@@ -1,0 +1,45 @@
+# Mopper
+
+A Windows 11 desktop cleaner that explains what's using your disk, what
+removing it would do, and why it thinks so. Rust + egui, single `.exe`.
+
+**Build 1 is read-only.** Nothing in the code may delete, move, rename or
+write to the user's drives. Cleanup buttons are shown but disabled. Any change
+that adds a destructive action needs an explicit decision from the user first.
+
+## Docs — keep these updated in the same change as the code
+
+- `docs/decisions.md` — every product decision we've agreed on. Add new ones
+  here as they're made; follow them when writing code.
+- `docs/architecture.md` — modules, scan phases, memory and responsiveness
+  design. Update when modules or phases change.
+- `docs/performance.md` — targets and a results log of real measurements.
+- `docs/building.md` — how to build, test and run.
+
+## Commands
+
+```bash
+cargo test                                         # unit tests (run on Linux too)
+cargo build --release --target x86_64-pc-windows-gnu   # Windows .exe from Linux (needs mingw-w64)
+cargo run                                          # run the UI locally (Linux dev only)
+mopper --report out.txt                            # headless scan: timings + findings
+```
+
+## Conventions
+
+- Visual style is iOS-inspired (decision 15): reuse the helpers in `app.rs`
+  (`grouped`, `section`, `card`, `check_circle`, `chevron`, `hairline`,
+  `segmented`, `pill`) and the palette constants rather than new colours.
+
+- UI copy: consequence first, then evidence (decision 8). Plain English, no
+  jargon. Say what Mopper *doesn't* know rather than guessing.
+- Uncertain findings (`Confidence::Possible`) are never pre-selected (decision 9).
+- Overview has exactly two fixed groups; rows inside a group never reorder on
+  their own (decision 12).
+- Personal data inside a finding is kept by default and shown as a collapsed
+  summary (decision 13).
+- Performance: anything on the scan path must avoid per-file allocations and
+  per-file syscalls beyond the directory enumeration itself. Small folders are
+  folded into their parent (see `walk.rs`).
+- Windows-only code lives behind `#[cfg(windows)]` in `platform.rs` / `walk.rs`
+  with a non-Windows fallback, so `cargo test` works on Linux.

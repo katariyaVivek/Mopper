@@ -1,0 +1,346 @@
+//! Runs the scan on a background thread and streams results to the UI.
+//!
+//! Phase order is chosen for time-to-first-result (decision 6A): small targeted
+//! cache walks first, then leftovers, then the full drive walk (C: first,
+//! other internal drives next, removable/network only on request — 7A).
+
+use crate::leftovers::{self, owner, personal_label, squash};
+use crate::model::*;
+use crate::platform::{self, is_within, KnownDirs};
+use crate::rules::{self, RULES};
+use crate::walk::{list_dir, Counters, Walker};
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MB: u64 = 1024 * 1024;
+
+pub enum Command {
+    ScanDrive(usize),
+}
+
+/// Live progress of the drive walk, read by the UI every frame.
+#[derive(Default)]
+pub struct Progress {
+    pub counters: Counters,
+    /// Drive index being walked, or usize::MAX.
+    pub drive: AtomicUsize,
+}
+
+pub struct Scan {
+    pub events: Receiver<ScanEvent>,
+    pub commands: Sender<Command>,
+    pub cancel: Arc<AtomicBool>,
+    pub progress: Arc<Progress>,
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        // Closing Mopper stops the scan (decision 5A).
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+type Repaint = Arc<dyn Fn() + Send + Sync>;
+
+struct Ctx {
+    tx: Mutex<Sender<ScanEvent>>,
+    repaint: Repaint,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<Progress>,
+    dirs: KnownDirs,
+}
+
+impl Ctx {
+    fn send(&self, e: ScanEvent) {
+        let _ = self.tx.lock().unwrap().send(e);
+        (self.repaint)();
+    }
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Relaxed)
+    }
+}
+
+pub fn start(repaint: Repaint) -> Scan {
+    let (tx, events) = channel();
+    let (commands, cmd_rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let progress = Arc::new(Progress { drive: AtomicUsize::new(usize::MAX), ..Default::default() });
+    let cx = Ctx {
+        tx: Mutex::new(tx),
+        repaint,
+        cancel: cancel.clone(),
+        progress: progress.clone(),
+        dirs: KnownDirs::from_env(),
+    };
+    std::thread::Builder::new()
+        .name("mopper-scan".into())
+        .spawn(move || run(cx, cmd_rx))
+        .expect("spawn scanner");
+    Scan { events, commands, cancel, progress }
+}
+
+fn run(cx: Ctx, commands: Receiver<Command>) {
+    platform::enter_background_mode();
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads((cores / 2).clamp(2, 6))
+        .thread_name(|i| format!("mopper-walk-{i}"))
+        .start_handler(|_| platform::enter_background_mode())
+        .build()
+        .expect("thread pool");
+
+    let drives = platform::drives();
+    cx.send(ScanEvent::Drives(drives.clone()));
+
+    pool.install(|| {
+        cx.send(ScanEvent::Phase("Looking for caches and temporary files".into()));
+        let claimed = caches(&cx);
+        if cx.cancelled() {
+            return;
+        }
+        cx.send(ScanEvent::Phase("Comparing app folders with installed programs".into()));
+        app_leftovers(&cx, &claimed);
+        for (i, d) in drives.iter().enumerate() {
+            if d.kind == DriveKind::Internal && !cx.cancelled() {
+                walk_drive(&cx, i, d);
+            }
+        }
+        cx.send(ScanEvent::Done);
+    });
+    // Removable and network drives are scanned only when asked (decision 7A).
+    loop {
+        if cx.cancelled() {
+            break;
+        }
+        match commands.recv_timeout(Duration::from_millis(250)) {
+            Ok(Command::ScanDrive(i)) => {
+                if let Some(d) = drives.get(i) {
+                    pool.install(|| walk_drive(&cx, i, d));
+                    cx.send(ScanEvent::Done);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+struct Sized {
+    bytes: u64,
+    files: u64,
+    newest: u64,
+    inside: Vec<(String, u64)>,
+}
+
+/// Size a set of folders in parallel and summarise what's inside.
+fn size_paths(cx: &Ctx, paths: &[PathBuf]) -> Sized {
+    let scratch = Counters::default();
+    let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: MB };
+    let nodes: Vec<DirNode> = paths.par_iter().map(|p| w.walk(p, short_label(p))).collect();
+    let mut inside: Vec<(String, u64)> = if nodes.len() == 1 {
+        let n = &nodes[0];
+        let mut v: Vec<_> = n.children.iter().map(|c| (c.name.clone(), c.bytes)).collect();
+        if n.other_bytes > 0 {
+            v.push(("Files and small folders".into(), n.other_bytes));
+        }
+        v
+    } else {
+        nodes.iter().map(|n| (n.name.clone(), n.bytes)).collect()
+    };
+    inside.sort_by(|a, b| b.1.cmp(&a.1));
+    Sized {
+        bytes: nodes.iter().map(|n| n.bytes).sum(),
+        files: nodes.iter().map(|n| n.files).sum(),
+        newest: nodes.iter().map(|n| n.newest).max().unwrap_or(0),
+        inside,
+    }
+}
+
+/// "Default › Cache" — enough of the path to tell sibling folders apart.
+fn short_label(p: &Path) -> String {
+    let c = platform::comps(p);
+    let n = c.len();
+    if n >= 2 { format!("{} › {}", c[n - 2], c[n - 1]) } else { c.join("") }
+}
+
+fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
+    let mut claimed: Vec<(PathBuf, u64)> = Vec::new();
+    let emit = |cx: &Ctx, claimed: &mut Vec<(PathBuf, u64)>, title: String, app: String, paths: Vec<PathBuf>, consequence: String, evidence: Vec<String>| {
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| !claimed.iter().any(|(c, _)| is_within(p, c) || is_within(c, p)))
+            .collect();
+        if paths.is_empty() || cx.cancelled() {
+            return;
+        }
+        let s = size_paths(cx, &paths);
+        // Record each path with its own share so leftovers can subtract it.
+        for p in &paths {
+            let b = if paths.len() == 1 { s.bytes } else { s.inside.iter().find(|(n, _)| *n == short_label(p)).map(|x| x.1).unwrap_or(0) };
+            claimed.push((p.clone(), b));
+        }
+        if s.bytes < MB {
+            return;
+        }
+        cx.send(ScanEvent::Finding(Finding {
+            group: Group::CachesTemp,
+            title,
+            app,
+            paths,
+            bytes: s.bytes,
+            files: s.files,
+            newest: s.newest,
+            confidence: Confidence::Verified,
+            action: Action::DeleteNow,
+            consequence,
+            evidence,
+            personal: vec![],
+            inside: s.inside,
+        }));
+    };
+
+    for r in RULES {
+        let paths: Vec<PathBuf> = r.patterns.iter().flat_map(|p| rules::expand(p, &cx.dirs)).collect();
+        emit(cx, &mut claimed, r.title.into(), r.app.into(), paths, r.consequence.into(), vec![r.evidence.into()]);
+    }
+    for c in rules::find_chromium_caches(&cx.dirs) {
+        let names: Vec<String> = {
+            let mut v: Vec<String> = c.dirs.iter().filter_map(|d| platform::comps(d).last().cloned()).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let consequence = format!(
+            "{} rebuilds these caches as you use it. Pages and screens may load a little slower at first. You stay signed in — sign-ins, bookmarks and settings live in other folders that Mopper leaves alone.",
+            c.app
+        );
+        let evidence = vec![
+            format!("Found {} cache folder{} ({}) arranged the way Chromium-based apps — browsers and apps built on Electron — store data they can rebuild.",
+                c.dirs.len(), if c.dirs.len() == 1 { "" } else { "s" }, names.join(", ")),
+            "Chromium recreates these folders automatically when they are missing.".into(),
+        ];
+        emit(cx, &mut claimed, format!("{} cache", c.app), c.app, c.dirs, consequence, evidence);
+    }
+    claimed
+}
+
+fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64)]) {
+    let apps = platform::installed_apps();
+    cx.send(ScanEvent::InstalledApps(apps.clone()));
+    let candidates: Vec<_> = leftovers::candidates(&cx.dirs)
+        .into_iter()
+        .filter(|c| squash(&c.name).len() >= 3 && owner(&c.path, &c.name, &apps).is_none())
+        .collect();
+    let program_dirs = [&cx.dirs.program_files, &cx.dirs.program_files_x86, &cx.dirs.local_appdata.as_ref().map(|l| l.join("Programs"))];
+
+    candidates.par_iter().for_each(|c| {
+        if cx.cancelled() {
+            return;
+        }
+        let scratch = Counters::default();
+        let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: 0 };
+        let tree = w.walk(&c.path, c.name.clone());
+        let in_caches: u64 = claimed.iter().filter(|(p, _)| is_within(p, &c.path)).map(|x| x.1).sum();
+        let bytes = tree.bytes.saturating_sub(in_caches);
+        if bytes < MB {
+            return;
+        }
+        let mut personal = Vec::new();
+        find_personal(&tree, &c.path, 0, &mut personal);
+
+        let mut evidence = vec![
+            format!("No app in Windows' list of {} installed programs matches “{}”.", apps.len(), c.name),
+            format!("Found in {}.", c.place),
+        ];
+        if in_caches > 0 {
+            evidence.push(format!("{} of cache inside it is listed under Caches & temporary files instead.", fmt_bytes(in_caches)));
+        }
+        let is_program = program_dirs.iter().any(|p| p.as_ref().is_some_and(|p| is_within(&c.path, p)));
+        let consequence = if is_program {
+            "If this app is really gone, nothing needs this folder. If it's a portable app or was installed without a setup program, it will stop working. Mopper would send it to the Recycle Bin, so you can restore it."
+        } else {
+            "If the app is gone for good, nothing will miss this folder. If you reinstall the app later, it starts with default settings. Mopper would send it to the Recycle Bin, so you can restore it."
+        };
+        let mut inside: Vec<(String, u64)> = tree.children.iter().map(|n| (n.name.clone(), n.bytes)).collect();
+        if tree.other_bytes > 0 {
+            inside.push(("Files".into(), tree.other_bytes));
+        }
+        inside.sort_by(|a, b| b.1.cmp(&a.1));
+        inside.truncate(6);
+        cx.send(ScanEvent::Finding(Finding {
+            group: Group::Leftovers,
+            title: c.name.clone(),
+            app: format!("In {}", c.place),
+            paths: vec![c.path.clone()],
+            bytes,
+            files: tree.files,
+            newest: tree.newest,
+            confidence: Confidence::Possible,
+            action: Action::Recycle,
+            consequence: consequence.into(),
+            evidence,
+            personal,
+            inside,
+        }));
+    });
+}
+
+fn find_personal(node: &DirNode, path: &Path, depth: u32, out: &mut Vec<PersonalData>) {
+    if depth > 3 {
+        return;
+    }
+    for c in &node.children {
+        let p = path.join(&c.name);
+        if let Some(label) = personal_label(&c.name) {
+            if c.bytes > 0 {
+                out.push(PersonalData { label: label.into(), path: p, bytes: c.bytes });
+            }
+        } else {
+            find_personal(c, &p, depth + 1, out);
+        }
+    }
+}
+
+fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
+    let started = Instant::now();
+    let pr = &cx.progress;
+    for c in [&pr.counters.files, &pr.counters.dirs, &pr.counters.bytes, &pr.counters.denied] {
+        c.store(0, Relaxed);
+    }
+    pr.drive.store(i, Relaxed);
+    cx.send(ScanEvent::Phase(format!("Scanning {}", d.root.display())));
+
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut root_bytes = 0;
+    let _ = list_dir(&d.root, &mut |e| {
+        if e.is_dir {
+            if !e.is_link {
+                dirs.push(e.name);
+            }
+        } else {
+            root_bytes += e.size;
+            files.push((e.name, e.size));
+        }
+    });
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    pr.counters.bytes.fetch_add(root_bytes, Relaxed);
+    cx.send(ScanEvent::DriveRootFiles { drive: i, files, bytes: root_bytes });
+
+    let w = Walker { cancel: &cx.cancel, counters: &pr.counters, keep_min: MB };
+    dirs.par_iter().for_each(|name| {
+        let node = w.walk(&d.root.join(name), name.clone());
+        if !cx.cancelled() {
+            cx.send(ScanEvent::DriveChild { drive: i, node });
+        }
+    });
+    pr.drive.store(usize::MAX, Relaxed);
+    if !cx.cancelled() {
+        cx.send(ScanEvent::DriveDone { drive: i, seconds: started.elapsed().as_secs_f32() });
+    }
+}
+

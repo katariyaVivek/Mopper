@@ -1,0 +1,75 @@
+//! `mopper --report <file>`: run the same scan without a window and write
+//! timings and findings to a text file. Used for performance measurements on
+//! real PCs (docs/performance.md) and for smoke tests.
+
+use crate::model::*;
+use crate::platform;
+use crate::scanner;
+use std::fmt::Write;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub fn run(out_path: &str) -> std::io::Result<()> {
+    let start = *crate::STARTED.get_or_init(Instant::now);
+    let scan = scanner::start(Arc::new(|| {}));
+    let mut first = None;
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut drives: Vec<Drive> = Vec::new();
+    let mut drive_lines = Vec::new();
+    let mut apps = 0;
+    let mut peak_mem = 0;
+    while let Ok(e) = scan.events.recv() {
+        peak_mem = peak_mem.max(platform::memory_used());
+        match e {
+            ScanEvent::Drives(d) => drives = d,
+            ScanEvent::Finding(f) => {
+                first.get_or_insert(start.elapsed());
+                findings.push(f);
+            }
+            ScanEvent::InstalledApps(a) => apps = a.len(),
+            ScanEvent::DriveDone { drive, seconds } => {
+                let c = &scan.progress.counters;
+                drive_lines.push(format!(
+                    "{}  {:.2} s  {} files  {} folders  {}  ({} folders not readable)",
+                    drives.get(drive).map(|d| d.root.display().to_string()).unwrap_or_default(),
+                    seconds,
+                    fmt_count(c.files.load(std::sync::atomic::Ordering::Relaxed)),
+                    fmt_count(c.dirs.load(std::sync::atomic::Ordering::Relaxed)),
+                    fmt_bytes(c.bytes.load(std::sync::atomic::Ordering::Relaxed)),
+                    c.denied.load(std::sync::atomic::Ordering::Relaxed),
+                ));
+            }
+            ScanEvent::Done => break,
+            _ => {}
+        }
+    }
+    let mut s = String::new();
+    let _ = writeln!(s, "Mopper {} scan report", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(s, "First finding: {:.3} s", first.map(|d| d.as_secs_f32()).unwrap_or(f32::NAN));
+    let _ = writeln!(s, "Total: {:.2} s", start.elapsed().as_secs_f32());
+    let _ = writeln!(s, "Peak memory seen: {}", fmt_bytes(peak_mem));
+    let _ = writeln!(s, "Installed programs read: {apps}");
+    let _ = writeln!(s, "\nDrives:");
+    for d in &drives {
+        let _ = writeln!(s, "  {} {:?} {} total, {} free, Recycle Bin {}", d.root.display(), d.kind, fmt_bytes(d.total), fmt_bytes(d.free), fmt_bytes(d.recycle_bin));
+    }
+    let _ = writeln!(s, "\nDrive walks:");
+    for l in drive_lines {
+        let _ = writeln!(s, "  {l}");
+    }
+    for g in [Group::CachesTemp, Group::Leftovers] {
+        let list: Vec<&Finding> = findings.iter().filter(|f| f.group == g).collect();
+        let total: u64 = list.iter().map(|f| f.reclaimable()).sum();
+        let _ = writeln!(s, "\n{:?}: {} in {} findings", g, fmt_bytes(total), list.len());
+        for f in list {
+            let _ = writeln!(s, "  {:>10}  {:?}  {}  [{}]", fmt_bytes(f.reclaimable()), f.confidence, f.title, f.app);
+            for p in &f.paths {
+                let _ = writeln!(s, "              {}", p.display());
+            }
+            for p in &f.personal {
+                let _ = writeln!(s, "              keeps {} ({}) at {}", fmt_bytes(p.bytes), p.label, p.path.display());
+            }
+        }
+    }
+    std::fs::write(out_path, s)
+}

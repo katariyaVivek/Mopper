@@ -1,0 +1,192 @@
+//! Shared data types passed between the scanner and the UI.
+
+use std::path::PathBuf;
+
+/// The two fixed overview groups (decision 12C).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Group {
+    CachesTemp,
+    Leftovers,
+}
+
+/// How sure Mopper is about what a finding is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confidence {
+    /// A documented location an app uses for disposable data.
+    Verified,
+    /// A name-based or layout-based guess Mopper could not confirm.
+    Possible,
+}
+
+/// What cleanup would do with the item once cleanup is enabled (decision 10B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Verified, rebuildable data: deleted immediately after confirmation.
+    DeleteNow,
+    /// Everything else: sent to the Recycle Bin.
+    Recycle,
+}
+
+/// Data inside a finding that Mopper keeps by default (decision 13B).
+#[derive(Clone, Debug)]
+pub struct PersonalData {
+    pub label: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Finding {
+    pub group: Group,
+    pub title: String,
+    pub app: String,
+    pub paths: Vec<PathBuf>,
+    pub bytes: u64,
+    pub files: u64,
+    pub newest: u64,
+    pub confidence: Confidence,
+    pub action: Action,
+    /// Plain-English consequence of removing this. Shown first (decision 8B).
+    pub consequence: String,
+    /// Why Mopper believes the consequence. Shown second (decision 8A).
+    pub evidence: Vec<String>,
+    pub personal: Vec<PersonalData>,
+    /// Largest things directly inside, for the small "inside" bar.
+    pub inside: Vec<(String, u64)>,
+}
+
+impl Finding {
+    pub fn default_selected(&self) -> bool {
+        self.confidence == Confidence::Verified
+    }
+    /// Bytes cleanup would touch, excluding personal data Mopper keeps.
+    pub fn reclaimable(&self) -> u64 {
+        let kept: u64 = self.personal.iter().map(|p| p.bytes).sum();
+        self.bytes.saturating_sub(kept)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum DriveKind {
+    Internal,
+    Removable,
+    Network,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct Drive {
+    /// Root path, e.g. `C:\`.
+    pub root: PathBuf,
+    pub label: String,
+    pub kind: DriveKind,
+    pub total: u64,
+    pub free: u64,
+    pub recycle_bin: u64,
+}
+
+/// A folder in the size tree. Small children are folded into `other_bytes`
+/// so the tree stays tiny even on drives with millions of files.
+#[derive(Clone, Debug, Default)]
+pub struct DirNode {
+    pub name: String,
+    pub bytes: u64,
+    pub files: u64,
+    /// Bytes of cloud-only placeholders (e.g. OneDrive files not on this PC).
+    pub cloud_bytes: u64,
+    /// Newest modification time inside, as Unix seconds.
+    pub newest: u64,
+    pub children: Vec<DirNode>,
+    /// Bytes in files directly here and in folded small subfolders.
+    pub other_bytes: u64,
+    /// Largest files directly in this folder.
+    pub big_files: Vec<(String, u64)>,
+    pub denied: bool,
+}
+
+impl DirNode {
+    pub fn child(&self, name: &str) -> Option<&DirNode> {
+        self.children.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// Messages from the scanner thread to the UI.
+#[derive(Debug)]
+pub enum ScanEvent {
+    Drives(Vec<Drive>),
+    Phase(String),
+    Finding(Finding),
+    /// A completed top-level folder of a drive (index into the drive list).
+    DriveChild { drive: usize, node: DirNode },
+    /// Files sitting directly in the drive root, e.g. pagefile.sys.
+    DriveRootFiles { drive: usize, files: Vec<(String, u64)>, bytes: u64 },
+    DriveDone { drive: usize, seconds: f32 },
+    InstalledApps(Vec<crate::platform::InstalledApp>),
+    Done,
+}
+
+pub fn fmt_bytes(b: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1000.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{b} B")
+    } else if v >= 100.0 {
+        format!("{v:.0} {}", UNITS[u])
+    } else if v >= 10.0 {
+        format!("{v:.1} {}", UNITS[u])
+    } else {
+        format!("{v:.2} {}", UNITS[u])
+    }
+}
+
+pub fn fmt_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "3 days ago", "14 months ago" etc. from Unix seconds.
+pub fn fmt_age(unix: u64) -> String {
+    if unix == 0 {
+        return "unknown".into();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let d = now.saturating_sub(unix);
+    let day = 86_400;
+    match d {
+        x if x < 3600 => "within the last hour".into(),
+        x if x < day => format!("{} hours ago", x / 3600),
+        x if x < 2 * day => "yesterday".into(),
+        x if x < 60 * day => format!("{} days ago", x / day),
+        x if x < 730 * day => format!("{} months ago", x / (30 * day)),
+        x => format!("{} years ago", x / (365 * day)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn formats() {
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(12 * 1024 * 1024 * 1024), "12.0 GB");
+        assert_eq!(fmt_bytes(1536), "1.50 KB");
+        assert_eq!(fmt_count(1234567), "1,234,567");
+        assert_eq!(fmt_count(12), "12");
+    }
+}

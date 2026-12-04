@@ -1,0 +1,386 @@
+//! Operating-system calls. Everything Windows-specific lives here (plus the
+//! directory enumeration in `walk.rs`). Non-Windows fallbacks exist only so the
+//! code builds, tests and runs on a Linux development machine.
+
+use crate::model::{Drive, DriveKind};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default)]
+pub struct InstalledApp {
+    pub name: String,
+    pub publisher: String,
+    pub location: Option<PathBuf>,
+}
+
+/// Well-known folders, read from the environment Windows sets for every process.
+#[derive(Clone, Debug, Default)]
+pub struct KnownDirs {
+    pub local_appdata: Option<PathBuf>,
+    pub appdata: Option<PathBuf>,
+    pub programdata: Option<PathBuf>,
+    pub program_files: Option<PathBuf>,
+    pub program_files_x86: Option<PathBuf>,
+    pub windir: Option<PathBuf>,
+    pub temp: Option<PathBuf>,
+    pub userprofile: Option<PathBuf>,
+}
+
+impl KnownDirs {
+    pub fn from_env() -> Self {
+        let get = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        KnownDirs {
+            local_appdata: get("LOCALAPPDATA"),
+            appdata: get("APPDATA"),
+            programdata: get("ProgramData").or_else(|| get("PROGRAMDATA")),
+            program_files: get("ProgramFiles").or_else(|| get("PROGRAMFILES")),
+            program_files_x86: get("ProgramFiles(x86)").or_else(|| get("PROGRAMFILES(X86)")),
+            windir: get("SystemRoot").or_else(|| get("windir")),
+            temp: get("TEMP").or_else(|| get("TMP")),
+            userprofile: get("USERPROFILE"),
+        }
+    }
+
+    /// Expand a `%NAME%` prefix used in the rule catalog.
+    pub fn expand(&self, var: &str) -> Option<&Path> {
+        let p = match var {
+            "LOCALAPPDATA" => &self.local_appdata,
+            "APPDATA" => &self.appdata,
+            "PROGRAMDATA" => &self.programdata,
+            "PROGRAMFILES" => &self.program_files,
+            "PROGRAMFILES(X86)" => &self.program_files_x86,
+            "WINDIR" => &self.windir,
+            "TEMP" => &self.temp,
+            "USERPROFILE" => &self.userprofile,
+            _ => &None,
+        };
+        p.as_deref()
+    }
+}
+
+/// Lowercased path string with `/` normalised to `\`, for case-insensitive
+/// prefix comparisons the way Windows does them.
+pub fn norm(p: &Path) -> String {
+    let mut s = p.to_string_lossy().to_lowercase().replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+/// True if `child` is `parent` or inside it (case-insensitive).
+pub fn is_within(child: &Path, parent: &Path) -> bool {
+    let c = norm(child);
+    let p = norm(parent);
+    c == p || (c.starts_with(&p) && (p.ends_with('\\') || c[p.len()..].starts_with('\\')))
+}
+
+// ---------------------------------------------------------------- Windows --
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::*;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::System::Ioctl::*;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn is_usb(letter: char) -> bool {
+        unsafe {
+            let dev = wide(&format!("\\\\.\\{letter}:"));
+            let h = CreateFileW(
+                dev.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if h == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut q: STORAGE_PROPERTY_QUERY = std::mem::zeroed();
+            q.PropertyId = StorageDeviceProperty;
+            q.QueryType = PropertyStandardQuery;
+            let mut buf = [0u8; 1024];
+            let mut ret = 0u32;
+            let ok = DeviceIoControl(
+                h,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                &q as *const _ as *const _,
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            );
+            CloseHandle(h);
+            if ok == 0 || (ret as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+                return false;
+            }
+            let d = &*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR);
+            d.BusType == BusTypeUsb || d.BusType == BusTypeSd || d.BusType == BusTypeMmc
+        }
+    }
+
+    fn recycle_bin_bytes(root: &str) -> u64 {
+        use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+        unsafe {
+            let mut info: SHQUERYRBINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<SHQUERYRBINFO>() as u32;
+            let r = wide(root);
+            if SHQueryRecycleBinW(r.as_ptr(), &mut info) == 0 {
+                info.i64Size.max(0) as u64
+            } else {
+                0
+            }
+        }
+    }
+
+    pub fn drives() -> Vec<Drive> {
+        let mut out = Vec::new();
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let letter = (b'A' + i as u8) as char;
+            let root = format!("{letter}:\\");
+            let w = wide(&root);
+            // GetDriveTypeW values (winbase.h).
+            const REMOVABLE: u32 = 2;
+            const FIXED: u32 = 3;
+            const REMOTE: u32 = 4;
+            let ty = unsafe { GetDriveTypeW(w.as_ptr()) };
+            let kind = match ty {
+                // External USB disks report as fixed; check the bus too.
+                FIXED if is_usb(letter) => DriveKind::Removable,
+                FIXED => DriveKind::Internal,
+                REMOVABLE => DriveKind::Removable,
+                REMOTE => DriveKind::Network,
+                _ => DriveKind::Other,
+            };
+            if kind == DriveKind::Other {
+                continue; // CD drives, RAM disks…
+            }
+            let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+            let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
+            if ok == 0 {
+                continue; // empty card reader etc.
+            }
+            let mut name = [0u16; 261];
+            let mut label = String::new();
+            let ok = unsafe {
+                GetVolumeInformationW(
+                    w.as_ptr(),
+                    name.as_mut_ptr(),
+                    name.len() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if ok != 0 {
+                let n = name.iter().position(|&c| c == 0).unwrap_or(0);
+                label = String::from_utf16_lossy(&name[..n]);
+            }
+            let recycle_bin = if kind == DriveKind::Network { 0 } else { recycle_bin_bytes(&root) };
+            out.push(Drive { root: PathBuf::from(root), label, kind, total, free, recycle_bin });
+        }
+        // C: (the system drive) first, as decided in question 7.
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_uppercase();
+        out.sort_by_key(|d| !d.root.to_string_lossy().to_uppercase().starts_with(&sys));
+        out
+    }
+
+    pub fn installed_apps() -> Vec<InstalledApp> {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        let roots = [
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        ];
+        let mut out = Vec::new();
+        for (hive, path) in roots {
+            let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(path, KEY_READ) else {
+                continue;
+            };
+            for sub in key.enum_keys().flatten() {
+                let Ok(k) = key.open_subkey_with_flags(&sub, KEY_READ) else { continue };
+                let name: String = k.get_value("DisplayName").unwrap_or_default();
+                if name.trim().is_empty() {
+                    continue;
+                }
+                let publisher: String = k.get_value("Publisher").unwrap_or_default();
+                let loc: String = k.get_value("InstallLocation").unwrap_or_default();
+                let mut location = clean_path(&loc);
+                if location.is_none() {
+                    // Fall back to the folder holding the uninstaller or the icon.
+                    for v in ["UninstallString", "DisplayIcon"] {
+                        let s: String = k.get_value(v).unwrap_or_default();
+                        if let Some(p) = exe_dir(&s) {
+                            location = Some(p);
+                            break;
+                        }
+                    }
+                }
+                out.push(InstalledApp { name: name.trim().to_string(), publisher, location });
+            }
+        }
+        out
+    }
+
+    fn clean_path(s: &str) -> Option<PathBuf> {
+        let t = s.trim().trim_matches('"').trim();
+        (t.len() > 3).then(|| PathBuf::from(t))
+    }
+
+    /// The directory of the executable in a command line like
+    /// `"C:\Program Files\Foo\uninst.exe" /S` or `C:\Foo\app.exe,0`.
+    fn exe_dir(cmd: &str) -> Option<PathBuf> {
+        let cmd = cmd.trim();
+        let exe = if let Some(rest) = cmd.strip_prefix('"') {
+            rest.split('"').next()?
+        } else {
+            let lower = cmd.to_lowercase();
+            let end = lower.find(".exe").map(|i| i + 4).unwrap_or(cmd.len());
+            &cmd[..end]
+        };
+        let exe = exe.split(',').next()?;
+        let p = PathBuf::from(exe);
+        let lower = exe.to_lowercase();
+        // msiexec / rundll32 live in System32 and say nothing about the app.
+        if lower.contains("\\windows\\") || !lower.contains(":\\") {
+            return None;
+        }
+        p.parent().map(Path::to_path_buf).filter(|d| d.as_os_str().len() > 3)
+    }
+
+    pub fn enter_background_mode() {
+        use windows_sys::Win32::System::Threading::*;
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN as i32);
+        }
+    }
+
+    pub fn memory_used() -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::*;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        unsafe {
+            let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            if GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) != 0 {
+                c.WorkingSetSize as u64
+            } else {
+                0
+            }
+        }
+    }
+
+    pub fn show_in_explorer(path: &Path) {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn();
+    }
+}
+
+#[cfg(windows)]
+pub use win::{drives, enter_background_mode, installed_apps, memory_used, show_in_explorer};
+
+// ------------------------------------------------------------ elsewhere --
+
+#[cfg(not(windows))]
+pub fn drives() -> Vec<Drive> {
+    let root = std::env::var_os("MOPPER_SCAN_ROOT").map(PathBuf::from).unwrap_or_else(|| "/".into());
+    let (mut total, mut free) = (0, 0);
+    if let Ok(c) = std::ffi::CString::new(root.to_string_lossy().as_bytes()) {
+        unsafe {
+            let mut s: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(c.as_ptr(), &mut s) == 0 {
+                total = s.f_blocks as u64 * s.f_frsize as u64;
+                free = s.f_bavail as u64 * s.f_frsize as u64;
+            }
+        }
+    }
+    if let Some(t) = std::env::var("MOPPER_DEMO_TOTAL").ok().and_then(|v| v.parse().ok()) {
+        total = t;
+        free = std::env::var("MOPPER_DEMO_FREE").ok().and_then(|v| v.parse().ok()).unwrap_or(free);
+    }
+    vec![Drive { root, label: "Local Disk".into(), kind: DriveKind::Internal, total, free, recycle_bin: 0 }]
+}
+
+/// Dev/test stand-in: `MOPPER_FAKE_APPS="Name|Publisher|Location;…"`.
+#[cfg(not(windows))]
+pub fn installed_apps() -> Vec<InstalledApp> {
+    std::env::var("MOPPER_FAKE_APPS")
+        .unwrap_or_default()
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let mut it = s.split('|');
+            InstalledApp {
+                name: it.next().unwrap_or("").into(),
+                publisher: it.next().unwrap_or("").into(),
+                location: it.next().filter(|l| !l.is_empty()).map(PathBuf::from),
+            }
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+pub fn enter_background_mode() {}
+
+#[cfg(not(windows))]
+pub fn memory_used() -> u64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map(|pages| pages * 4096)
+        .unwrap_or(0)
+}
+
+#[cfg(not(windows))]
+pub fn show_in_explorer(path: &Path) {
+    let _ = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn within() {
+        assert!(is_within(Path::new(r"C:\Users\A\AppData"), Path::new(r"c:\users")));
+        assert!(!is_within(Path::new(r"C:\Users2"), Path::new(r"C:\Users")));
+        assert!(is_within(Path::new(r"C:\Windows"), Path::new(r"C:\")));
+        assert!(is_within(Path::new(r"C:\Users"), Path::new(r"C:\Users\")));
+    }
+}
+
+/// Path components as strings, splitting on both `\` and `/` so Windows paths
+/// behave the same when tests run on Linux.
+pub fn comps(p: &Path) -> Vec<String> {
+    p.to_string_lossy()
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Components of `child` below `parent` (empty if not inside it).
+pub fn rel_comps(child: &Path, parent: &Path) -> Vec<String> {
+    if !is_within(child, parent) {
+        return vec![];
+    }
+    let c = comps(child);
+    let n = comps(parent).len();
+    c.get(n..).map(<[String]>::to_vec).unwrap_or_default()
+}

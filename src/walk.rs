@@ -1,0 +1,240 @@
+//! Fast parallel directory walker.
+//!
+//! On Windows it enumerates with `FindFirstFileExW` using the basic info level
+//! and large fetch buffers, which skips 8.3 names and needs no per-file stat.
+//! The size tree keeps only folders above a threshold, so memory stays flat
+//! no matter how many files the drive holds.
+
+use crate::model::DirNode;
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    /// Junction or symlink: not followed, so nothing is counted twice.
+    pub is_link: bool,
+    pub size: u64,
+    pub mtime: u64,
+    /// Cloud-only placeholder: listed with a size but not stored on this PC.
+    pub cloud: bool,
+}
+
+#[derive(Default)]
+pub struct Counters {
+    pub files: AtomicU64,
+    pub dirs: AtomicU64,
+    pub bytes: AtomicU64,
+    pub denied: AtomicU64,
+}
+
+pub struct Walker<'a> {
+    pub cancel: &'a AtomicBool,
+    pub counters: &'a Counters,
+    /// Folders smaller than this are folded into their parent.
+    pub keep_min: u64,
+}
+
+const BIG_FILES: usize = 5;
+
+impl Walker<'_> {
+    pub fn walk(&self, path: &Path, name: String) -> DirNode {
+        let mut node = DirNode { name, ..Default::default() };
+        if self.cancel.load(Relaxed) {
+            return node;
+        }
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        let mut files = 0u64;
+        let mut big: Vec<(String, u64)> = Vec::new();
+        let res = list_dir(path, &mut |e: Entry| {
+            if e.is_dir {
+                if e.is_link {
+                    return;
+                }
+                subdirs.push((path.join(&e.name), e.name));
+                return;
+            }
+            files += 1;
+            node.newest = node.newest.max(e.mtime);
+            if e.cloud {
+                node.cloud_bytes += e.size;
+                return;
+            }
+            node.bytes += e.size;
+            node.other_bytes += e.size;
+            if e.size >= self.keep_min {
+                big.push((e.name, e.size));
+            }
+        });
+        if res.is_err() {
+            node.denied = true;
+            self.counters.denied.fetch_add(1, Relaxed);
+        }
+        node.files = files;
+        self.counters.files.fetch_add(files, Relaxed);
+        self.counters.dirs.fetch_add(1, Relaxed);
+        self.counters.bytes.fetch_add(node.bytes, Relaxed);
+        big.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        big.truncate(BIG_FILES);
+        node.big_files = big;
+
+        let children: Vec<DirNode> = if subdirs.len() > 1 {
+            subdirs.into_par_iter().map(|(p, n)| self.walk(&p, n)).collect()
+        } else {
+            subdirs.into_iter().map(|(p, n)| self.walk(&p, n)).collect()
+        };
+        for c in children {
+            node.bytes += c.bytes;
+            node.files += c.files;
+            node.cloud_bytes += c.cloud_bytes;
+            node.newest = node.newest.max(c.newest);
+            if c.bytes >= self.keep_min {
+                node.children.push(c);
+            } else {
+                node.other_bytes += c.bytes;
+            }
+        }
+        node.children.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes));
+        node
+    }
+}
+
+/// Unix seconds from a Windows FILETIME (100 ns ticks since 1601).
+#[allow(dead_code)]
+pub fn filetime_to_unix(ft: u64) -> u64 {
+    (ft / 10_000_000).saturating_sub(11_644_473_600)
+}
+
+#[cfg(windows)]
+pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::*;
+
+    let s = path.as_os_str();
+    let mut wide: Vec<u16> = Vec::with_capacity(s.len() + 8);
+    let raw: Vec<u16> = s.encode_wide().collect();
+    // Long-path prefix so deep folders (node_modules…) are not skipped.
+    let has_prefix = raw.starts_with(&[b'\\' as u16, b'\\' as u16]);
+    if !has_prefix {
+        wide.extend("\\\\?\\".encode_utf16());
+    }
+    wide.extend_from_slice(&raw);
+    if wide.last() != Some(&(b'\\' as u16)) {
+        wide.push(b'\\' as u16);
+    }
+    wide.push(b'*' as u16);
+    wide.push(0);
+
+    unsafe {
+        let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
+        let h = FindFirstFileExW(
+            wide.as_ptr(),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        );
+        if h == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::from_raw_os_error(GetLastError() as i32));
+        }
+        loop {
+            let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(260);
+            let name16 = &data.cFileName[..len];
+            let dot = name16 == [b'.' as u16] || name16 == [b'.' as u16, b'.' as u16];
+            if !dot {
+                let attr = data.dwFileAttributes;
+                let is_dir = attr & FILE_ATTRIBUTE_DIRECTORY != 0;
+                let reparse = attr & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+                // Name-surrogate tags are junctions/symlinks; cloud tags are not.
+                let is_link = reparse && (data.dwReserved0 & 0x2000_0000) != 0;
+                let cloud = attr
+                    & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                        | FILE_ATTRIBUTE_OFFLINE)
+                    != 0;
+                let ft = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+                    | data.ftLastWriteTime.dwLowDateTime as u64;
+                f(Entry {
+                    name: String::from_utf16_lossy(name16),
+                    is_dir,
+                    is_link,
+                    size: ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64,
+                    mtime: filetime_to_unix(ft),
+                    cloud,
+                });
+            }
+            if FindNextFileW(h, &mut data) == 0 {
+                break;
+            }
+        }
+        FindClose(h);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
+    for e in std::fs::read_dir(path)? {
+        let Ok(e) = e else { continue };
+        let Ok(ft) = e.file_type() else { continue };
+        let name = e.file_name().to_string_lossy().into_owned();
+        let (size, mtime) = if ft.is_file() {
+            match e.metadata() {
+                Ok(m) => (
+                    m.len(),
+                    m.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                ),
+                Err(_) => (0, 0),
+            }
+        } else {
+            (0, 0)
+        };
+        f(Entry {
+            name,
+            is_dir: ft.is_dir(),
+            is_link: ft.is_symlink(),
+            size,
+            mtime,
+            cloud: false,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn walks_and_folds_small_folders() {
+        let dir = std::env::temp_dir().join(format!("mopper-walk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("big/inner")).unwrap();
+        fs::create_dir_all(dir.join("small")).unwrap();
+        fs::write(dir.join("big/inner/a.bin"), vec![0u8; 200_000]).unwrap();
+        fs::write(dir.join("big/b.bin"), vec![0u8; 50_000]).unwrap();
+        fs::write(dir.join("small/c.txt"), b"hi").unwrap();
+        fs::write(dir.join("root.txt"), b"hello").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let counters = Counters::default();
+        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1000 };
+        let n = w.walk(&dir, "root".into());
+        assert_eq!(n.bytes, 250_007);
+        assert_eq!(n.files, 4);
+        assert_eq!(n.children.len(), 1, "small folder folded away");
+        assert_eq!(n.children[0].name, "big");
+        assert_eq!(n.other_bytes, 7);
+        assert_eq!(n.children[0].child("inner").unwrap().big_files[0].1, 200_000);
+        assert_eq!(counters.files.load(Relaxed), 4);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
