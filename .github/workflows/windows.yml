@@ -1,0 +1,27 @@
+name: Windows build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release
+      - name: Smoke test (headless scan of this runner)
+        run: |
+          .\target\release\mopper.exe --report mopper-report.txt
+          Get-Content mopper-report.txt -TotalCount 25
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mopper-windows
+          path: |
+            target/release/mopper.exe
+            mopper-report.txt
