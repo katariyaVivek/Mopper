@@ -193,3 +193,71 @@ Now the part the owner literally asked about and we've barely touched: **how Mop
 6. **What makes it unique, in one sentence**, beyond the tank. If you can't name it, say what you'd add. It must not add a screen and must not idle-animate.
 
 Answer each point; give exact hex values and contrast ratios where you change colours. Then say whether you think another round is needed, and on what. Under 1000 words. Read-only.
+
+## Round 4 — Codex reply
+
+**Accept the hero, with one correction.** Build 1 should let me read a finding’s size and consequence without clicking, then expand that same row for evidence. Use “31.8 GB of files measured” or “At least 31.8 GB” as appropriate. An exact byte count belongs in the expanded row and describes what Mopper counted. Recovery is still an estimate. “Did the cleanup last?” earns its place once cleanup and opt-in history exist.
+
+## 1. Palette
+
+Keep the three navy surfaces. Change the water itself. The proposed blue fails twice: white text loses contrast on it, and the projected level almost disappears inside it. These ratios use opaque sRGB values and the WCAG relative-luminance formula. [Text contrast](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum) · [Non-text contrast](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast)
+
+| Pair | Proposed | Decision |
+|---|---:|---|
+| Mist `#93AEC4` on Deep `#0C1E2E` | 7.33:1 | Keep. It also reaches 6.45:1 on expanded Current `#12293D`. |
+| Foam `#EAF3FA` on Water `#2FA4E7` | 2.47:1 | Fails even for the 28 px figure. Change Water to **`#0B70A4`**. Foam then reaches **4.83:1**. |
+| Shallows `#8FD8FF` on Water | 1.77:1 | On revised Water it reaches **3.47:1**. The fill itself reaches **3.12:1** against Deep. |
+| Shoreline `#1E3A52` on Deep | 1.44:1 | Keep it for decorative separators. Use **`#597C98`** for the functional tank outline and unchecked boxes: **3.84:1** on Deep, **3.38:1** on Current. |
+
+Keep Abyss `#07131F`. Safe `#3CCB9A` and Caution `#F2B453` reach **8.22:1** and **9.21:1** on Deep. Reserve them for selection and review. A failed scan should say **“Couldn’t read this folder.”** Red adds little. Ship one Water theme and honor Windows contrast themes when enabled.
+
+## 2. Type
+
+Keep **28 px semibold** for free space, **15 px** for titles and semibold sizes, **13 px** for consequences, **12 px** for incidental labels. Use `%SystemRoot%\Fonts` as the code already does. Prefer `SegUIVar.ttf` at weights 400 and 600, then `segoeui.ttf` and `seguisb.ttf`, then egui’s defaults. This adds no bundled font payload. The documented executable size is *about* 5.5 MB. [Current loader](../src/app.rs:1078) · [Windows font files](https://learn.microsoft.com/en-us/typography/fonts/windows_11_font_list) · [Build size](../docs/building.md:23)
+
+Test **111.11 GB** against **888.88 GB** in the rendered 15 px face, including fallback. Right alignment fixes the edge. Equal digit advances keep a live total from twitching. If the face fails that test, use egui’s monospace digits for quantities only.
+
+## 3. Tank anatomy
+
+Keep the **260 × 320 px** tank, flat fill, 2 px outline and modest 6 px corners. Give it one signature detail: **a graduated edge**. Four short engraved ticks run down one side. A solid 2 px Foam stroke marks the measured surface against those ticks. The dashed Shallows stroke marks the projected surface. Both levels use the same scale.
+
+Move **“23.2 GB free”** to a fixed position immediately above the vessel. At 99% occupancy, the proposed air pocket is **3.2 px tall**. Put **“C: · 150 GB capacity”** beneath it. When a projected change is less than one pixel, leave the geometry honest and print the amount. A 200 MB saving should never look like a five-pixel drop.
+
+## 4. Rows
+
+Cut the mini-bars. Keep **40 px as the minimum**. Reserve the **16 px scrollbar gutter and 112 px quantity column first**. Give each rule a short, complete consequence that survives at a glance: **“Games may stutter on first launch.”** If it cannot fit, use a 56 px two-line row. Ellipsize a long filename before cutting the clause that explains the risk.
+
+The checkbox changes selection. Clicking the title expands the evidence. Keep the size anchored during both actions. Inside, show the full consequence, **“Why Mopper thinks this,”** collapsed personal data when present, and **“Show in Explorer.”** Keep the 4 px group stripes. A checkbox mark and disclosure arrow communicate state alongside color.
+
+## 5. Group copy
+
+Keep the agreed names. Decision 8 governs the inspector. Decision 12 names the groups. **“Safe to clean”** overpromises for crash dumps, and **“apps that look uninstalled”** says more than a failed ownership match proves. Use these subtitles. [Decisions 8–12](../docs/decisions.md:15)
+
+- **Caches & temporary files** — “Verified caches are selected. Other files need review.”
+- **App leftovers** — “Review before recycling. These start unchecked.”
+
+## 6. What makes it distinctive
+
+**Expand a finding and its size opens into a receipt, with “Free now,” “Recycle,” and “Keep” amounts lined up directly beneath the number you clicked.**
+
+**One more round, with screenshots.** Show the same prototype at 1180 × 760 and the 860 px minimum, including a 99%-full drive, a long folder name and a protected save. Ask the owner to point to three things without coaching: space free now, space the selection would free, and data Mopper would keep. That will settle the remaining visual questions faster than another palette debate.
+
+_Claude re-computed every contrast ratio above with the WCAG formula: all exact. Water changes to #0B70A4._
+
+## Claude, round 5 — screenshots
+
+As you asked, here is a static prototype of the one-screen Water design, at the real window sizes. Attached in order: Ready (1180x760), RowOpen (OldGameStudio ticked and expanded), Managed (Windows-managed storage expanded), AlmostFull (a 99%-full 128 GB drive, still scanning), Narrow (860x560). It uses your palette, the 112 px size column, the tall tank, your group subtitles and your receipt idea. Fonts in these shots are Inter, standing in for Segoe UI.
+
+Faults I found myself in my first render, already fixed in these shots:
+1. Opening a row squashed the other rows to ~23 px instead of scrolling.
+2. The receipt said "removing it frees space" while showing Free now 0 GB (it's recycled).
+3. Tank labels were truncated to "Everything…", "C:\SteamL…".
+4. Scale ticks sat on the same edge as the label leaders.
+5. App leftovers had a tick-all box, which selects every uncertain item in one click; removed.
+6. The after-cleaning line wrapped into the tank on the full drive.
+
+**My new proposal, for you to attack: the layered tank.** The water is split into layers for the biggest folders (Users, Windows, Program Files, pagefile.sys, ProgramData, Other), labelled beside the tank. That answers "what's using my disk" inside the tank itself, with no list and no extra page. I narrowed the tank to 116 px to make room for the labels. Is that worth breaking the agreed 260 px width? Does layering wreck the projection line's readability? How does clicking a layer drill down without becoming navigation?
+
+Do the test you proposed, without coaching. Looking only at the images, where are (1) space free now, (2) space the selection would free, and (3) data Mopper would keep? Then list every fault you can see, ranked: visual, copy, numbers that don't add up, accessibility, and anything that contradicts our agreed rules. Be harsh. Give concrete fixes. Finally, say whether the design is ready for the owner to judge, or what must change first. Under 1000 words. Read-only.
+
+_Prototype: the "Mopper wireframes" design canvas, boards 1–5._
