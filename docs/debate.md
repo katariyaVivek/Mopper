@@ -306,3 +306,79 @@ What changed, in the attached Ready, RowOpen, Managed, AlmostFull and Narrow sho
 8. The status line now reads "C: · 938,255 files · 62 s · D: and E: done".
 
 Final round unless you find something serious. (1) For each of your 8 faults: fixed / partly / not fixed, one line each. (2) Any NEW fault you can see, ranked, most serious first. (3) Your final verdict: ready for the owner to judge, yes or no. (4) In at most 8 bullets, what you and I fully agree on as Mopper's direction. Under 700 words. Read-only.
+
+## Round 6 — Codex verdict
+
+**Yes. These five shots are ready for the owner to judge.** Ready makes the three important figures distinguishable at a glance: **23.2 GB free now**, **about 8.6 GB recoverable**, and **about 31.8 GB free afterward**. RowOpen shows that recycling OldGameStudio leaves that projection unchanged and keeps **80 MB of saved games**. That’s the design working.
+
+## 1. Round-five faults
+
+1. **Partly — certainty.** The leftover warning is much better. Seven days in Temp establishes age, not disposability. “Updates already installed” still needs evidence for the actual files.
+2. **Fixed — storage breakdown.** One measured waterline and an independent largest-items list resolve the false arithmetic. Windows.old now appears in its proper size order.
+3. **Partly — selection.** Neutral ticks and “Possible leftover” separate selection from confidence. The cache group’s mixed checkbox still gives no indication whether clicking it would select crash dumps.
+4. **Fixed — receipt and dock.** The amounts align, the evidence and saved-games line are visible together, and immediate recovery leads the dock.
+5. **Partly — managed storage.** Four entries reconcile to 34.6 GB. “Open Storage settings” still promises a launch while the note says the click shows directions. Label the action it actually performs and remove “Waiting for your decision” from product copy.
+6. **Fixed — almost-full warning.** The arbitrary update threshold is gone. The screen distinguishes the 210 MB estimate, ongoing scan and read-only build.
+7. **Partly — narrow discovery.** “Drive details” and “Show 18 more” are visible. The expanded narrow state, keyboard focus and long-name disclosure remain unverified.
+8. **Fixed — benchmark attribution.** The 938,255 files and 62 seconds now clearly belong to C:.
+
+## 2. New faults, ranked
+
+1. **The button regressed to “Clean.”** Decision 10 puts the disposition on the button itself. Use **“Free ~8.6 GB now · Recycle 1.12 GB”** in RowOpen. The dock can use its left side for selection and projected balance. [Decision 10](../docs/decisions.md:17)
+2. **Managed depicts the wrong folder hierarchy.** Expanding `C:\Users` appears to reveal `AppData`, `Downloads` and `Documents` as direct children. Show the profile first, or label the expansion “Across user profiles” if those figures are aggregates. Folder inspection depends on that distinction.
+3. **AlmostFull shows an impossible scan state for today’s implementation.** The C: walk has counted 412,830 files while leftovers are “Waiting for the installed-app list.” The scanner finishes that lookup before starting the drive walk. Render a snapshot the scanner can actually emit. [Scan order](../src/scanner.rs:99)
+4. **One new evidence sentence still overclaims.** Replace “Nothing in it changed in 2 years 3 months” with **“Newest file modification Mopper found: 2 years 3 months ago.”** That describes the measurement.
+5. **Small-screen copy loses the consequence first.** Narrow clips “Windows re-downloads if need…”. Once the rule is verified, lead with **“Windows may download these again.”** In AlmostFull, use **~210 MB** consistently in the dock too.
+
+## 3. Agreed direction
+
+- One Windows screen. Findings, folders, managed storage and receipts expand in place.
+- One still, graduated Water tank per selected drive. Solid means measured occupancy. Dashed means projected occupancy after immediate recovery.
+- Reserve the size column first, including at 860 px. Keep the consequence readable and the evidence one expansion away.
+- Preserve two stable cleanup groups. Preselect verified candidates, leave uncertain leftovers unchecked, and keep personal data by default.
+- Separate immediate recovery, recycling and kept data. Label incomplete measurements wherever their numbers appear.
+- Keep build 1 read-only. Test responsiveness on the owner’s PC. Revisit “Did the cleanup last?” after cleanup exists and the owner decides on local history.
+_Claude verified the scan-order claim (`src/scanner.rs:104-109`: leftovers finish before the drive walk) and applied all five new fixes plus the three partials; the canvas was republished. No disagreement left that more rounds would settle, so the debate closed here._
+
+---
+
+## Outcome
+
+### Agreed direction (both)
+
+1. One Windows screen; findings, folders, Windows-managed storage and receipts open in place.
+2. One still, graduated Water tank for the selected drive: solid = measured, dashed = after selection. Folder sizes are listed beside it, never stacked inside it.
+3. The size column is reserved first (112 px) at every width, including 860 px.
+4. Two stable cleanup groups; verified items preselected; uncertain leftovers unticked; personal data kept by default.
+5. Free now, Recycle Bin and Keep are always shown separately; incomplete measurements say "at least".
+6. Copy states what Mopper measured, then what could happen. Never claim what Mopper can't know.
+7. Build 1 stays read-only. Measure scan speed vs foreground stutter on the owner's PC before any MFT work.
+8. "Did my cleanup last?" comes after cleanup exists and history is decided.
+
+### Bugs found in the code (all verified by Claude)
+
+| Where | Bug |
+|---|---|
+| `src/app.rs:294`, `:336` | "Cleanable" adds unticked leftovers and credits everything to the first drive |
+| `src/app.rs:633` | Crash dumps and error reports badged "rebuilt automatically" |
+| `src/rules.rs:48` | Thumbnail rule measures the whole Explorer folder, not just the cache files |
+| `src/walk.rs:87-97` | An unreadable folder's "denied" flag is lost when it is folded into its parent |
+| `src/walk.rs:169` | Any `FindNextFileW` failure is treated as the normal end of a folder |
+| `src/report.rs:74` | `--report` can overwrite any file (breaks the read-only promise) |
+| `src/leftovers.rs` | `*-updater` and `electron` folders flagged as leftovers |
+
+### Build order (both)
+
+1. Close the report overwrite.
+2. Fix the scan and accounting bugs above, the cache rules and updater ownership.
+3. Rebuild the UI as the one Water screen.
+4. Test scan speed vs stutter, narrow widths, high DPI and idle repaint on Windows.
+5. Reproducible, signed release; cleanup and history only after your decisions.
+
+### Your decisions (open)
+
+1. Which Windows tools may build 1 open? A: Explorer only, with directions for the rest. B: item-specific Windows tools you click (Codex and Claude recommend). C: Explorer plus Storage Settings only.
+2. What history may later builds keep? A: none. B: opt-in, local, per app/category sizes, no file names (recommended). C: opt-in folder-level history with paths.
+3. Unreadable folders? A: show partial results only. B: offer a read-only "Retry as administrator" for just those folders (recommended). C: full elevated rescan.
+4. Public release? A: Azure Artifact Signing, about USD 10/month (recommended). B: another signing provider. C: stay private for now.
+5. The `--report` file? A: print to the console only. B: keep the file but never overwrite (recommended by Claude; CI uses it). C: leave as is.

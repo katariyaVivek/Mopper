@@ -27,9 +27,9 @@ mopper --report out.txt                            # headless scan: timings + fi
 
 ## Conventions
 
-- Visual style is iOS-inspired (decision 15): reuse the helpers in `app.rs`
-  (`grouped`, `section`, `card`, `check_circle`, `chevron`, `hairline`,
-  `segmented`, `pill`) and the palette constants rather than new colours.
+- Visual style is **Water** on **one screen** (decisions 16–17): no sidebar,
+  tabs or pages; everything opens in place. Layout, palette and type are in
+  `docs/wireframes.md`. Never let a size be truncated or pushed off-screen.
 
 - UI copy: consequence first, then evidence (decision 8). Plain English, no
   jargon. Say what Mopper *doesn't* know rather than guessing.

@@ -1,37 +1,81 @@
-# Wireframes (build 2 layout)
+# Screen design: one screen, Water look
 
 Canvas: https://claude.ai/artifact/WWCRvtYTXhXG916qCeExmQ (private to the owner).
-Every frame is clickable in Play; the flow map shows how they connect.
+It shows one screen in five states plus a "how it works" board. The layout,
+colours and copy come out of the Claude vs Codex debate (`docs/debate.md`).
 
-## Why the layout changed
+## Rules (owner)
 
-On the first real Windows run (1920×1080, full screen) the size column was
-pushed off-screen: three drive cards in a wrapping row made the scroll area
-wider than the window, and every row stretched to that width. The new
-structure removes the cause rather than patching it:
+- **One screen.** No sidebar, no tabs, no pages, no Back button. Rows,
+  folders and Windows-managed storage open in place. The only thing that
+  leaves Mopper is *Show in Explorer*.
+- **Water look** (decision 16): deep navy, the selected drive drawn as a tank.
 
-- **Sidebar** (208 px): Overview · Clean up · Explore, plus live scan status.
-- **Fixed 96 px size column**, right-aligned, on every list. Names and
-  reasons truncate with "…"; sizes never do.
-- **Detail panel opens on demand** (420 px) instead of always taking space.
-- **One storage bar by category** replaces one card per drive; drives are chips.
-- **Docked action bar** whose label is the action: "Free 9.07 GB now · Recycle 200 MB".
+## Why the old layout failed
 
-## Frames
+On the first real Windows run (1920×1080) the size column was pushed
+off-screen: three drive cards in a wrapping row widened the scroll area, and
+sizes were painted against its right edge. An empty 420 px inspector also
+took space. The one-screen layout reserves the size column first, so this
+cannot recur.
 
-| # | Frame | Reached from | Goes to |
-|---|-------|--------------|---------|
-| 7 | First launch, still scanning | Launch | Overview (same screen, filling in) |
-| 1 | Overview | Sidebar, Done | Clean up, Explore |
-| 2 | Clean up list | Overview, sidebar | Item detail (row), Confirm (action bar) |
-| 3 | Item detail | Clean up row, Explore finding | Clean up (close), Explore |
-| 4 | Explore | Overview top folders, sidebar, Item detail | Item detail, Clean up |
-| 5 | Confirm cleanup (build 2) | Clean up action bar | Done, Clean up (cancel) |
-| 6 | Done (build 2) | Confirm | Overview, Clean up (retry skipped) |
+## Layout at 1180 × 760 (logical px)
+
+| Region | Size | Shows |
+|---|---|---|
+| Header | 48 | Mopper, per-drive scan status ("C: · 938,255 files · 62 s"), *Read-only preview* |
+| Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (104 × 320) with *Largest on C:* beside it, legend, other drives as small tanks |
+| Checklist | 830 wide | *Windows-managed storage* line, then the two fixed groups |
+| Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB" |
+
+Below 1180 px wide the left column collapses into a strip above the list
+(small tank, free space, drive chips, *Drive details ▾*).
+
+## Parts
+
+- **Tank.** One continuous fill = Windows' measured occupancy. Solid Foam
+  line = now; dashed Shallows line = after the current selection. Four ticks
+  on the left edge. A change under 1 px is not drawn; the amount is printed.
+  The level animates once (300 ms) when it changes; nothing animates at idle.
+- **Largest on C:** independent folder figures by file size (not
+  occupancy), expanding in place one level at a time (Users → profiles).
+  Lower bounds show "≥" with the number of unreadable folders.
+- **Rows.** 40 px minimum: checkbox, title (15 px), consequence (13 px,
+  must fit without truncation), size in a fixed 112 px right-aligned column,
+  disclosure arrow. Checkmarks are neutral; confidence is shown by the group
+  stripe and, when opened, a *Possible leftover* label.
+- **Opened row.** Consequence stated as observed fact plus what could happen;
+  *Why Mopper thinks this* (what was measured); kept personal data on one
+  line ("Saved games kept · 80 MB"); a receipt aligned under the size:
+  Free now · Recycle Bin · Keep · Total.
+- **Windows-managed storage.** One collapsed line (Previous Windows, Recycle
+  Bin, hibernation, restore points) with measured sizes and consequences. No
+  checkboxes; not counted in "Free now". Actions show directions until the
+  owner decides which Windows tools build 1 may open.
+
+## Palette (contrast checked with the WCAG formula)
+
+| Name | Hex | Use |
+|---|---|---|
+| Abyss | `#07131F` | window |
+| Deep | `#0C1E2E` | panels |
+| Current | `#12293D` | hover, opened rows |
+| Shoreline | `#1E3A52` | decorative hairlines |
+| Outline | `#597C98` | tank outline, unchecked boxes (3.84:1 on Deep) |
+| Foam | `#EAF3FA` | primary text, checkmarks, measured level |
+| Mist | `#93AEC4` | secondary text (7.33:1 on Deep) |
+| Water | `#0B70A4` | tank fill (Foam on it 4.83:1) |
+| Shallows | `#8FD8FF` | projection, links (3.47:1 on Water) |
+| Safe | `#3CCB9A` | caches group stripe |
+| Caution | `#F2B453` | leftovers group stripe, *Possible leftover* |
+
+No red in build 1. Type: Segoe UI Variable / Segoe UI loaded from
+`%SystemRoot%\Fonts` (no bundled font); 28 / 15 / 13 / 12 px.
 
 ## Findings from the first real run to fix
 
-- Electron auto-updater caches (`%LOCALAPPDATA%\<app>-updater`) showed up as
-  leftovers. They're installer downloads for apps that *are* installed:
-  treat them as caches.
+- Electron auto-updater folders (`%LOCALAPPDATA%\<app>-updater`) showed up as
+  leftovers. Match them to their installed owner; keep pending installers.
 - A bare `electron` folder in Local AppData is a developer cache, not an app.
+- See `docs/debate.md` for the full fix list (Cleanable total, badges, walker
+  error handling, report overwrite).

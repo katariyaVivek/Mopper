@@ -19,12 +19,21 @@ question number from the planning chat so we can refer back to it.
 | 12 | Overview while scanning | **Two stable groups** — *Caches & temporary files* and *App leftovers* — whose totals update live. Rows inside a group never jump while you read. |
 | 13 | Personal data in leftovers | **Collapsed "Personal data" row**, e.g. "80 MB of saved progress will be kept." Expand to select it deliberately. |
 | 14 | First build | **A real, read-only scan** of your own drives. Cleanup buttons are visible but disabled. |
-| 15 | Visual style | ~~iOS-inspired~~ — **rejected after the first real run** (sizes were cut off; the look wasn't distinctive). Next: wireframes first, then pick a unique visual direction. |
-| 17 | Screen structure | Proposed in the wireframe canvas (`docs/wireframes.md`): sidebar (Overview · Clean up · Explore), detail panel opened on demand, fixed size column, docked action bar. **Awaiting your review.** |
-| 16 | Project docs | `CLAUDE.md` and `docs/` are kept up to date in the same change as the code. |
+| 15 | Visual style | ~~iOS-inspired~~ — **rejected after the first real run** (sizes were cut off; the look wasn't distinctive). |
+| 16 | Visual direction | **Water** (16C): deep navy, the selected drive drawn as a tank whose level drops when you clean. Palette and type in `docs/wireframes.md`. |
+| 17 | Screen structure | **One screen** (owner: "Mopper is simple"). No sidebar, tabs, pages or Back button; everything opens in place. Replaces the sidebar proposal. |
+| — | Project docs | `CLAUDE.md` and `docs/` are kept up to date in the same change as the code. |
+
+Items agreed in the Claude vs Codex debate but not yet confirmed by you are
+listed at the end of `docs/debate.md`.
 
 ## What "read-only" means in build 1
 
 Mopper never deletes, moves or writes anything on your drives. The only
 actions it takes are reading folder listings, reading the installed-programs
 list from the registry, and opening File Explorer when you ask it to.
+
+**Known breach to fix:** `mopper --report <file>` writes a text file to the
+path you give it, and would overwrite an existing file (`src/report.rs:74`).
+Found in the debate; the fix (stdout only, or refuse to overwrite) awaits your
+choice.
