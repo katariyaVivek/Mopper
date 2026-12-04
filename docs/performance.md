@@ -20,5 +20,6 @@ Record real measurements here as we test on real PCs.
 
 | Date | PC / drive | Files | First finding | C: scan | Memory | Notes |
 |------|-----------|-------|---------------|---------|--------|-------|
+| 2026-12-04 | **Your Windows PC**, C: 150 GB (127 GB used) + D:, E: | 938,255 on C: | 0.69 s | 62.3 s | 110 MB with window | First real run. Scan runs in background I/O mode, which trades speed for responsiveness; we need to see how much that costs. |
 | 2026-12-04 | Linux dev container, `/usr` (not Windows — walker sanity check only) | 99,548 | 0.008 s | 0.38 s cold cache, 0.06 s warm | 4.5 MB (no window) | Linux path also stats every file; Windows path doesn't need to. |
 | 2026-12-04 | Linux dev container, fake 137 GB Windows layout | 41 | 0.04 s (with window, release) | <0.01 s | ~110 MB with window | Window memory here is inflated by the software OpenGL renderer; needs a real Windows measurement. |
