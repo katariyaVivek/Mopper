@@ -25,7 +25,11 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some("--report") {
         let out = args.get(2).cloned().unwrap_or_else(|| "mopper-report.txt".into());
         if let Err(e) = report::run(&out) {
-            eprintln!("Could not write {out}: {e}");
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                eprintln!("{out} already exists. Mopper never replaces a file; choose a new name.");
+            } else {
+                eprintln!("Could not write {out}: {e}");
+            }
             std::process::exit(1);
         }
         return Ok(());

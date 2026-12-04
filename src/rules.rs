@@ -13,29 +13,57 @@ pub struct Rule {
     pub patterns: &'static [&'static str],
     pub consequence: &'static str,
     pub evidence: &'static str,
+    /// Ticked by default. False for verified items someone may still want.
+    pub preselect: bool,
+    /// The app or Windows recreates this data on its own.
+    pub rebuilt: bool,
+    /// Count only files older than this many days (0 = all).
+    pub min_age_days: u32,
+    /// When set, count only files directly in the folder whose lowercase
+    /// name starts with one of these prefixes; nothing else is touched.
+    pub only_files: &'static [&'static str],
 }
+
+const BASE: Rule = Rule {
+    title: "",
+    app: "",
+    patterns: &[],
+    consequence: "",
+    evidence: "",
+    preselect: true,
+    rebuilt: true,
+    min_age_days: 0,
+    only_files: &[],
+};
 
 pub const RULES: &[Rule] = &[
     Rule {
         title: "Your temporary files",
         app: "Windows and your apps",
         patterns: &[r"%TEMP%"],
-        consequence: "Apps put short-lived working files here and normally clean up after themselves. Removing them is safe; files an app is still using are skipped.",
+        consequence: "Short-lived working files apps left behind. Only files older than 7 days are counted; files an app is still using are skipped.",
         evidence: "This is your user TEMP folder, the location Windows gives every app for temporary files.",
+        rebuilt: false,
+        min_age_days: 7,
+        ..BASE
     },
     Rule {
         title: "Windows temporary files",
         app: "Windows",
         patterns: &[r"%WINDIR%\Temp"],
-        consequence: "Windows and installers leave working files here. Removing them is safe; files in use are skipped.",
+        consequence: "Working files Windows and installers left behind. Only files older than 7 days are counted; files in use are skipped.",
         evidence: "This is the system TEMP folder inside the Windows folder.",
+        rebuilt: false,
+        min_age_days: 7,
+        ..BASE
     },
     Rule {
         title: "Windows Update downloads",
         app: "Windows Update",
         patterns: &[r"%WINDIR%\SoftwareDistribution\Download"],
-        consequence: "Update files that are already installed or will be downloaded again if needed. Removing them does not uninstall any update.",
+        consequence: "Windows may download these again. Removing them does not uninstall any update.",
         evidence: "Windows Update stores downloaded update packages in this folder.",
+        ..BASE
     },
     Rule {
         title: "Internet cache (legacy)",
@@ -43,13 +71,16 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Microsoft\Windows\INetCache"],
         consequence: "Cached web content used by Windows components and older apps. It downloads again when needed.",
         evidence: "This is the Windows Internet cache (INetCache) in your profile.",
+        ..BASE
     },
     Rule {
         title: "Thumbnail and icon cache",
         app: "File Explorer",
         patterns: &[r"%LOCALAPPDATA%\Microsoft\Windows\Explorer"],
         consequence: "File Explorer rebuilds thumbnails as you browse. Folders full of photos or videos show previews a little slower the first time.",
-        evidence: "File Explorer keeps its thumbcache and iconcache databases in this folder.",
+        evidence: "Only the thumbcache_*.db and iconcache_*.db files in this folder are counted; nothing else in it is touched.",
+        only_files: &["thumbcache_", "iconcache_"],
+        ..BASE
     },
     Rule {
         title: "App crash dumps",
@@ -57,6 +88,9 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\CrashDumps"],
         consequence: "Memory snapshots saved when apps crashed. Only useful if a developer asked you to send one.",
         evidence: "Windows Error Reporting writes per-user crash dumps to this folder.",
+        preselect: false,
+        rebuilt: false,
+        ..BASE
     },
     Rule {
         title: "Error reports",
@@ -69,6 +103,9 @@ pub const RULES: &[Rule] = &[
         ],
         consequence: "Problem reports that were sent or are waiting to be sent to Microsoft. Removing them only clears the history in Reliability Monitor.",
         evidence: "Windows Error Reporting archives and queues reports in these folders.",
+        preselect: false,
+        rebuilt: false,
+        ..BASE
     },
     Rule {
         title: "DirectX shader cache",
@@ -76,6 +113,7 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\D3DSCache"],
         consequence: "Games and apps rebuild shaders the next time they run. Expect slightly longer loading or brief stutter the first time.",
         evidence: "DirectX stores compiled shaders in D3DSCache.",
+        ..BASE
     },
     Rule {
         title: "NVIDIA shader cache",
@@ -88,6 +126,7 @@ pub const RULES: &[Rule] = &[
         ],
         consequence: "Games rebuild these shaders the next time they run. Expect slightly longer loading or brief stutter the first time.",
         evidence: "The NVIDIA driver keeps compiled shaders in these folders.",
+        ..BASE
     },
     Rule {
         title: "AMD shader cache",
@@ -100,6 +139,7 @@ pub const RULES: &[Rule] = &[
         ],
         consequence: "Games rebuild these shaders the next time they run. Expect slightly longer loading or brief stutter the first time.",
         evidence: "The AMD driver keeps compiled shaders in these folders.",
+        ..BASE
     },
     Rule {
         title: "Intel shader cache",
@@ -107,6 +147,7 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Intel\ShaderCache"],
         consequence: "Apps and games rebuild these shaders the next time they run.",
         evidence: "The Intel graphics driver keeps compiled shaders in this folder.",
+        ..BASE
     },
     Rule {
         title: "Steam shader pre-caching",
@@ -114,6 +155,7 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%PROGRAMFILES(X86)%\Steam\steamapps\shadercache"],
         consequence: "Steam downloads or rebuilds shaders for each game when you next play it. Your games and saves are not affected.",
         evidence: "Steam stores per-game shader pre-caches in steamapps\\shadercache.",
+        ..BASE
     },
     Rule {
         title: "Steam web cache",
@@ -121,6 +163,7 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Steam\htmlcache", r"%PROGRAMFILES(X86)%\Steam\appcache\httpcache"],
         consequence: "Store pages and images load again from the internet. You stay signed in.",
         evidence: "Steam's built-in browser caches web content in these folders.",
+        ..BASE
     },
     Rule {
         title: "Firefox cache",
@@ -128,6 +171,7 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Mozilla\Firefox\Profiles\*\cache2"],
         consequence: "Websites load their images and scripts again. Your bookmarks, passwords, history and logins are stored elsewhere and are not affected.",
         evidence: "Firefox keeps its disk cache in the cache2 folder of each profile under Local AppData.",
+        ..BASE
     },
     Rule {
         title: "Opera cache",
@@ -138,6 +182,7 @@ pub const RULES: &[Rule] = &[
         ],
         consequence: "Websites load their images and scripts again. Your bookmarks, passwords and logins are not affected.",
         evidence: "Opera keeps its disk cache in this folder under Local AppData.",
+        ..BASE
     },
     Rule {
         title: "Spotify offline cache",
@@ -145,6 +190,7 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Spotify\Data"],
         consequence: "Songs you played recently stream again from the internet. Downloaded playlists may need to download again.",
         evidence: "Spotify stores its streaming cache in this folder.",
+        ..BASE
     },
     Rule {
         title: "Store app web caches",
@@ -152,6 +198,7 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Packages\*\AC\INetCache", r"%LOCALAPPDATA%\Packages\*\TempState"],
         consequence: "Store apps download web content again and recreate temporary files when needed.",
         evidence: "Each Store app has its own INetCache and TempState folder inside its package folder.",
+        ..BASE
     },
 ];
 

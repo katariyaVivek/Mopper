@@ -34,6 +34,9 @@ pub struct Walker<'a> {
     pub counters: &'a Counters,
     /// Folders smaller than this are folded into their parent.
     pub keep_min: u64,
+    /// Only files last changed before this Unix time are counted in `bytes`
+    /// (0 = count everything). Used for "older than 7 days" temp rules.
+    pub older_than: u64,
 }
 
 const BIG_FILES: usize = 5;
@@ -55,6 +58,9 @@ impl Walker<'_> {
                 subdirs.push((path.join(&e.name), e.name));
                 return;
             }
+            if self.older_than != 0 && e.mtime >= self.older_than {
+                return;
+            }
             files += 1;
             node.newest = node.newest.max(e.mtime);
             if e.cloud {
@@ -69,6 +75,7 @@ impl Walker<'_> {
         });
         if res.is_err() {
             node.denied = true;
+            node.unreadable = 1;
             self.counters.denied.fetch_add(1, Relaxed);
         }
         node.files = files;
@@ -89,6 +96,8 @@ impl Walker<'_> {
             node.files += c.files;
             node.cloud_bytes += c.cloud_bytes;
             node.newest = node.newest.max(c.newest);
+            // Kept even when the child is folded away, so totals can say "at least".
+            node.unreadable += c.unreadable;
             if c.bytes >= self.keep_min {
                 node.children.push(c);
             } else {
@@ -109,7 +118,7 @@ pub fn filetime_to_unix(ft: u64) -> u64 {
 #[cfg(windows)]
 pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::*;
 
     let s = path.as_os_str();
@@ -167,12 +176,17 @@ pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
                 });
             }
             if FindNextFileW(h, &mut data) == 0 {
-                break;
+                // Only ERROR_NO_MORE_FILES is a normal end. Anything else means
+                // the listing stopped early, so the folder is only partly counted.
+                let err = GetLastError();
+                FindClose(h);
+                if err == ERROR_NO_MORE_FILES {
+                    return Ok(());
+                }
+                return Err(std::io::Error::from_raw_os_error(err as i32));
             }
         }
-        FindClose(h);
     }
-    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -226,7 +240,7 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
-        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1000 };
+        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1000, older_than: 0 };
         let n = w.walk(&dir, "root".into());
         assert_eq!(n.bytes, 250_007);
         assert_eq!(n.files, 4);
@@ -235,6 +249,27 @@ mod tests {
         assert_eq!(n.other_bytes, 7);
         assert_eq!(n.children[0].child("inner").unwrap().big_files[0].1, 200_000);
         assert_eq!(counters.files.load(Relaxed), 4);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn counts_only_old_files_when_asked() {
+        let dir = std::env::temp_dir().join(format!("mopper-age-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("new.tmp"), vec![0u8; 300]).unwrap();
+        fs::write(dir.join("old.tmp"), vec![0u8; 700]).unwrap();
+        let ten_days = std::time::Duration::from_secs(10 * 86_400);
+        let old = fs::File::options().write(true).open(dir.join("old.tmp")).unwrap();
+        old.set_modified(std::time::SystemTime::now() - ten_days).unwrap();
+        drop(old);
+
+        let cancel = AtomicBool::new(false);
+        let counters = Counters::default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 0, older_than: now - 7 * 86_400 };
+        let n = w.walk(&dir, "t".into());
+        assert_eq!((n.bytes, n.files), (700, 1), "only the 10-day-old file counts");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

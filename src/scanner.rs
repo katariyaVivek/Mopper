@@ -136,10 +136,49 @@ struct Sized {
     inside: Vec<(String, u64)>,
 }
 
+/// How a cache rule measures its folders.
+#[derive(Clone, Copy)]
+struct Measure {
+    preselect: bool,
+    rebuilt: bool,
+    min_age_days: u32,
+    only_files: &'static [&'static str],
+}
+
+const WHOLE_FOLDER: Measure = Measure { preselect: true, rebuilt: true, min_age_days: 0, only_files: &[] };
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Count only the named files directly inside each folder (e.g. Explorer's
+/// thumbcache_*.db), never the rest of the folder.
+fn size_files(paths: &[PathBuf], prefixes: &[&str]) -> Sized {
+    let mut s = Sized { bytes: 0, files: 0, newest: 0, inside: Vec::new() };
+    for p in paths {
+        let _ = list_dir(p, &mut |e| {
+            let lower = e.name.to_lowercase();
+            if !e.is_dir && lower.ends_with(".db") && prefixes.iter().any(|x| lower.starts_with(x)) {
+                s.bytes += e.size;
+                s.files += 1;
+                s.newest = s.newest.max(e.mtime);
+                s.inside.push((e.name, e.size));
+            }
+        });
+    }
+    s.inside.sort_by(|a, b| b.1.cmp(&a.1));
+    s.inside.truncate(6);
+    s
+}
+
 /// Size a set of folders in parallel and summarise what's inside.
-fn size_paths(cx: &Ctx, paths: &[PathBuf]) -> Sized {
+fn size_paths(cx: &Ctx, paths: &[PathBuf], m: Measure) -> Sized {
+    if !m.only_files.is_empty() {
+        return size_files(paths, m.only_files);
+    }
     let scratch = Counters::default();
-    let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: MB };
+    let older_than = if m.min_age_days == 0 { 0 } else { now_unix().saturating_sub(m.min_age_days as u64 * 86_400) };
+    let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: MB, older_than };
     let nodes: Vec<DirNode> = paths.par_iter().map(|p| w.walk(p, short_label(p))).collect();
     let mut inside: Vec<(String, u64)> = if nodes.len() == 1 {
         let n = &nodes[0];
@@ -169,7 +208,7 @@ fn short_label(p: &Path) -> String {
 
 fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
     let mut claimed: Vec<(PathBuf, u64)> = Vec::new();
-    let emit = |cx: &Ctx, claimed: &mut Vec<(PathBuf, u64)>, title: String, app: String, paths: Vec<PathBuf>, consequence: String, evidence: Vec<String>| {
+    let emit = |cx: &Ctx, claimed: &mut Vec<(PathBuf, u64)>, title: String, app: String, paths: Vec<PathBuf>, consequence: String, evidence: Vec<String>, m: Measure| {
         let paths: Vec<PathBuf> = paths
             .into_iter()
             .filter(|p| !claimed.iter().any(|(c, _)| is_within(p, c) || is_within(c, p)))
@@ -177,7 +216,7 @@ fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
         if paths.is_empty() || cx.cancelled() {
             return;
         }
-        let s = size_paths(cx, &paths);
+        let s = size_paths(cx, &paths, m);
         // Record each path with its own share so leftovers can subtract it.
         for p in &paths {
             let b = if paths.len() == 1 { s.bytes } else { s.inside.iter().find(|(n, _)| *n == short_label(p)).map(|x| x.1).unwrap_or(0) };
@@ -200,12 +239,15 @@ fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
             evidence,
             personal: vec![],
             inside: s.inside,
+            preselect: m.preselect,
+            rebuilt: m.rebuilt,
         }));
     };
 
     for r in RULES {
         let paths: Vec<PathBuf> = r.patterns.iter().flat_map(|p| rules::expand(p, &cx.dirs)).collect();
-        emit(cx, &mut claimed, r.title.into(), r.app.into(), paths, r.consequence.into(), vec![r.evidence.into()]);
+        let m = Measure { preselect: r.preselect, rebuilt: r.rebuilt, min_age_days: r.min_age_days, only_files: r.only_files };
+        emit(cx, &mut claimed, r.title.into(), r.app.into(), paths, r.consequence.into(), vec![r.evidence.into()], m);
     }
     for c in rules::find_chromium_caches(&cx.dirs) {
         let names: Vec<String> = {
@@ -223,7 +265,7 @@ fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
                 c.dirs.len(), if c.dirs.len() == 1 { "" } else { "s" }, names.join(", ")),
             "Chromium recreates these folders automatically when they are missing.".into(),
         ];
-        emit(cx, &mut claimed, format!("{} cache", c.app), c.app, c.dirs, consequence, evidence);
+        emit(cx, &mut claimed, format!("{} cache", c.app), c.app, c.dirs, consequence, evidence, WHOLE_FOLDER);
     }
     claimed
 }
@@ -242,7 +284,7 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64)]) {
             return;
         }
         let scratch = Counters::default();
-        let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: 0 };
+        let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: 0, older_than: 0 };
         let tree = w.walk(&c.path, c.name.clone());
         let in_caches: u64 = claimed.iter().filter(|(p, _)| is_within(p, &c.path)).map(|x| x.1).sum();
         let bytes = tree.bytes.saturating_sub(in_caches);
@@ -285,6 +327,8 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64)]) {
             evidence,
             personal,
             inside,
+            preselect: false,
+            rebuilt: false,
         }));
     });
 }
@@ -331,7 +375,7 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
     pr.counters.bytes.fetch_add(root_bytes, Relaxed);
     cx.send(ScanEvent::DriveRootFiles { drive: i, files, bytes: root_bytes });
 
-    let w = Walker { cancel: &cx.cancel, counters: &pr.counters, keep_min: MB };
+    let w = Walker { cancel: &cx.cancel, counters: &pr.counters, keep_min: MB, older_than: 0 };
     dirs.par_iter().for_each(|name| {
         let node = w.walk(&d.root.join(name), name.clone());
         if !cx.cancelled() {

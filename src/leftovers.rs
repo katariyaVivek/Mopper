@@ -30,6 +30,8 @@ const NEVER_LEFTOVER: &[&str] = &[
     "npm", "npm-cache", "pip", "pypa", "nuget", "yarn", "pnpm", "node-gyp", "go-build", "conda",
     "jedi", "pnpm-cache", "pnpm-state", "deno", "uv", "rustup", "cargo", "gradle", "gtk-3.0",
     "squirreltemp", "speech", "sun", "oracle", "java",
+    // Developer download caches (Electron, Playwright), not apps
+    "electron", "electron-builder", "ms-playwright",
     // Hardware vendors whose drivers are often listed under other names
     "intel", "amd", "nvidia", "nvidia corporation", "realtek", "dell", "hp", "lenovo", "asus",
 ];
@@ -49,7 +51,10 @@ pub fn squash(s: &str) -> String {
 
 /// Returns the installed app this folder most likely belongs to, if any.
 pub fn owner<'a>(folder: &Path, name: &str, apps: &'a [InstalledApp]) -> Option<&'a InstalledApp> {
-    let f = squash(name);
+    // Electron apps keep pending updates in "<app>-updater"; judge it by <app>.
+    let lower = name.to_lowercase();
+    let stem = lower.strip_suffix("-updater").or_else(|| lower.strip_suffix("_updater")).unwrap_or(&lower);
+    let f = squash(stem);
     // 1. An app is installed in (or contains) this folder.
     if let Some(a) = apps.iter().find(|a| {
         a.location.as_deref().is_some_and(|l| is_within(l, folder) || is_within(folder, l))
@@ -146,6 +151,10 @@ mod tests {
         assert!(owner(&p(r"C:\Users\a\AppData\Roaming\Valve"), "Valve", &apps).is_some());
         assert!(owner(&p(r"C:\Users\a\AppData\Local\Blender Foundation"), "Blender Foundation", &apps).is_none());
         assert!(owner(&p(r"C:\Users\a\AppData\Roaming\Zoom"), "Zoom", &apps).is_none());
+        // Updater caches belong to the installed app they update.
+        let apps = vec![app("Notion 3.1.0", "Notion Labs, Inc", None)];
+        assert!(owner(&p(r"C:\Users\a\AppData\Local\notion-updater"), "notion-updater", &apps).is_some());
+        assert!(owner(&p(r"C:\Users\a\AppData\Local\figma-updater"), "figma-updater", &apps).is_none());
     }
 
     #[test]

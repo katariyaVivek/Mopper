@@ -53,11 +53,16 @@ pub struct Finding {
     pub personal: Vec<PersonalData>,
     /// Largest things directly inside, for the small "inside" bar.
     pub inside: Vec<(String, u64)>,
+    /// Verified but still left unticked, e.g. crash dumps someone may need.
+    pub preselect: bool,
+    /// The owning app or Windows recreates this data on its own. False for
+    /// things that are simply not needed (crash dumps, old reports, temp files).
+    pub rebuilt: bool,
 }
 
 impl Finding {
     pub fn default_selected(&self) -> bool {
-        self.confidence == Confidence::Verified
+        self.confidence == Confidence::Verified && self.preselect
     }
     /// Bytes cleanup would touch, excluding personal data Mopper keeps.
     pub fn reclaimable(&self) -> u64 {
@@ -102,7 +107,11 @@ pub struct DirNode {
     pub other_bytes: u64,
     /// Largest files directly in this folder.
     pub big_files: Vec<(String, u64)>,
+    /// This folder itself could not be fully listed.
     pub denied: bool,
+    /// Folders in this subtree (this one included) that could not be fully
+    /// listed. Non-zero means `bytes` is a lower bound.
+    pub unreadable: u32,
 }
 
 impl DirNode {

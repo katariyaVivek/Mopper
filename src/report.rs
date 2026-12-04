@@ -71,5 +71,28 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
             }
         }
     }
-    std::fs::write(out_path, s)
+    write_new(out_path, &s)
+}
+
+/// Writes the report to a file that must not exist yet: the report is the one
+/// file Mopper writes, and it never replaces anything (decision 22).
+fn write_new(out_path: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(out_path)?;
+    f.write_all(text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn never_overwrites() {
+        let p = std::env::temp_dir().join(format!("mopper-report-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let path = p.to_str().unwrap();
+        super::write_new(path, "first").unwrap();
+        let err = super::write_new(path, "second").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "first");
+        std::fs::remove_file(&p).unwrap();
+    }
 }
