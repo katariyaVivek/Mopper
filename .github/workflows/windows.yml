@@ -16,11 +16,15 @@ jobs:
       - name: Build
         run: cargo build --release
       - name: Smoke test (headless scan of this runner)
+        # mopper.exe is a windowed app, so PowerShell must be told to wait for it.
         run: |
-          .\target\release\mopper.exe --report mopper-report.txt
-          Get-Content mopper-report.txt -TotalCount 25
+          $p = Start-Process -FilePath .\target\release\mopper.exe -ArgumentList '--report','mopper-report.txt' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+          Get-Content mopper-report.txt -TotalCount 40
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
+          if-no-files-found: ignore
           name: Mopper-windows
           path: |
             target/release/mopper.exe
