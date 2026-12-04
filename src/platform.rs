@@ -353,6 +353,48 @@ pub fn show_in_explorer(path: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
 }
 
+/// Windows tools Mopper may open when you click them (decision 18). Opening a
+/// tool changes nothing; the person decides what to do inside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinTool {
+    /// Settings › System › Storage (temporary files, previous Windows).
+    StorageSettings,
+    RecycleBin,
+    /// System Properties › System Protection (restore points).
+    SystemProtection,
+    /// Performance Options (virtual memory / page file is under Advanced).
+    PerformanceOptions,
+}
+
+impl WinTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            WinTool::StorageSettings => "Open Storage settings",
+            WinTool::RecycleBin => "Open Recycle Bin",
+            WinTool::SystemProtection => "Open System Protection",
+            WinTool::PerformanceOptions => "Open Performance Options",
+        }
+    }
+}
+
+pub fn open_tool(tool: WinTool) {
+    let (program, arg) = match tool {
+        WinTool::StorageSettings => ("explorer.exe", Some("ms-settings:storagesense")),
+        WinTool::RecycleBin => ("explorer.exe", Some("shell:RecycleBinFolder")),
+        WinTool::SystemProtection => ("SystemPropertiesProtection.exe", None),
+        WinTool::PerformanceOptions => ("SystemPropertiesPerformance.exe", None),
+    };
+    if cfg!(windows) {
+        let mut c = std::process::Command::new(program);
+        if let Some(a) = arg {
+            c.arg(a);
+        }
+        let _ = c.spawn();
+    } else {
+        eprintln!("Would open {program} {}", arg.unwrap_or(""));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

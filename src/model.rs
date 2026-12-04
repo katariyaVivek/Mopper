@@ -179,6 +179,7 @@ pub fn fmt_age(unix: u64) -> String {
     let day = 86_400;
     match d {
         x if x < 3600 => "within the last hour".into(),
+        x if x < 7200 => "an hour ago".into(),
         x if x < day => format!("{} hours ago", x / 3600),
         x if x < 2 * day => "yesterday".into(),
         x if x < 60 * day => format!("{} days ago", x / day),

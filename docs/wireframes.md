@@ -24,12 +24,16 @@ cannot recur.
 | Region | Size | Shows |
 |---|---|---|
 | Header | 48 | Mopper, per-drive scan status ("C: · 938,255 files · 62 s"), *Read-only preview* |
-| Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (104 × 320) with *Largest on C:* beside it, legend, other drives as small tanks |
+| Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks |
 | Checklist | 830 wide | *Windows-managed storage* line, then the two fixed groups |
 | Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB" |
 
-Below 1180 px wide the left column collapses into a strip above the list
-(small tank, free space, drive chips, *Drive details ▾*).
+Below about 1100 px wide the left column collapses into a strip above the
+list (small tank, free space, drive chips, *Drive details*, which opens the
+largest list and other drives in place).
+
+The tank was narrowed from the canvas's 104 px to 88 px in the real build so
+"Program Files (x86)" fits beside it at Segoe UI 13 px.
 
 ## Parts
 
@@ -41,7 +45,7 @@ Below 1180 px wide the left column collapses into a strip above the list
   occupancy), expanding in place one level at a time (Users → profiles).
   Lower bounds show "≥" with the number of unreadable folders.
 - **Rows.** 40 px minimum: checkbox, title (15 px), consequence (13 px,
-  must fit without truncation), size in a fixed 112 px right-aligned column,
+  never truncated: the row grows to two lines instead), size in a fixed 112 px right-aligned column,
   disclosure arrow. Checkmarks are neutral; confidence is shown by the group
   stripe and, when opened, a *Possible leftover* label.
 - **Opened row.** Consequence stated as observed fact plus what could happen;
@@ -50,8 +54,10 @@ Below 1180 px wide the left column collapses into a strip above the list
   Free now · Recycle Bin · Keep · Total.
 - **Windows-managed storage.** One collapsed line (Previous Windows, Recycle
   Bin, hibernation, restore points) with measured sizes and consequences. No
-  checkboxes; not counted in "Free now". Actions show directions until the
-  owner decides which Windows tools build 1 may open.
+  checkboxes; not counted in "Free now". Actions open the matching Windows
+  tool (decision 18): Storage settings, Recycle Bin, System Protection,
+  Performance Options. Hibernation has no settings page, so its link shows
+  the `powercfg /h off` directions in place.
 
 ## Palette (contrast checked with the WCAG formula)
 
@@ -77,5 +83,6 @@ No red in build 1. Type: Segoe UI Variable / Segoe UI loaded from
 - Electron auto-updater folders (`%LOCALAPPDATA%\<app>-updater`) showed up as
   leftovers. Match them to their installed owner; keep pending installers.
 - A bare `electron` folder in Local AppData is a developer cache, not an app.
-- See `docs/debate.md` for the full fix list (Cleanable total, badges, walker
-  error handling, report overwrite).
+- See `docs/debate.md` for the full fix list. Fixed in code: Cleanable
+  counts only ticked items on the selected drive; badges are per finding;
+  walker errors mark a folder unreadable ("≥"); the report never overwrites.

@@ -22,6 +22,11 @@ question number from the planning chat so we can refer back to it.
 | 15 | Visual style | ~~iOS-inspired~~ — **rejected after the first real run** (sizes were cut off; the look wasn't distinctive). |
 | 16 | Visual direction | **Water** (16C): deep navy, the selected drive drawn as a tank whose level drops when you clean. Palette and type in `docs/wireframes.md`. |
 | 17 | Screen structure | **One screen** (owner: "Mopper is simple"). No sidebar, tabs, pages or Back button; everything opens in place. Replaces the sidebar proposal. |
+| 18 | Windows tools build 1 may open | **(B) The matching Windows tool, when you click it**: Explorer, the Recycle Bin, Storage settings, System Protection, power options. Opening a tool is not a write; Mopper itself still changes nothing. |
+| 19 | History in later builds | **(B) Opt-in, stored only on this PC, sizes per app/category, no file names**, with "Forget history". Lets Mopper say "Zoom cache grew 6 GB since Nov 27". Not in build 1. |
+| 20 | Folders Mopper can't read | **(B) Show "at least" numbers and offer "Retry as administrator"** for just the unreadable folders, read-only. Declining UAC keeps the partial view. |
+| 21 | Public release | **(C) Stay private for now.** No code signing yet; builds come from CI artifacts. |
+| 22 | `--report` file | **(B) Keep writing the report file, but never overwrite an existing file.** |
 | — | Project docs | `CLAUDE.md` and `docs/` are kept up to date in the same change as the code. |
 
 Items agreed in the Claude vs Codex debate but not yet confirmed by you are
@@ -31,9 +36,9 @@ listed at the end of `docs/debate.md`.
 
 Mopper never deletes, moves or writes anything on your drives. The only
 actions it takes are reading folder listings, reading the installed-programs
-list from the registry, and opening File Explorer when you ask it to.
+list from the registry, and opening File Explorer or a Windows settings page
+when you click it (decision 18).
 
-**Known breach to fix:** `mopper --report <file>` writes a text file to the
-path you give it, and would overwrite an existing file (`src/report.rs:74`).
-Found in the debate; the fix (stdout only, or refuse to overwrite) awaits your
-choice.
+The one file Mopper can write is the report you ask for with
+`mopper --report <file>`, and it refuses to replace a file that already
+exists (decision 22).
