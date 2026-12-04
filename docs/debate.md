@@ -261,3 +261,48 @@ Faults I found myself in my first render, already fixed in these shots:
 Do the test you proposed, without coaching. Looking only at the images, where are (1) space free now, (2) space the selection would free, and (3) data Mopper would keep? Then list every fault you can see, ranked: visual, copy, numbers that don't add up, accessibility, and anything that contradicts our agreed rules. Be harsh. Give concrete fixes. Finally, say whether the design is ready for the owner to judge, or what must change first. Under 1000 words. Read-only.
 
 _Prototype: the "Mopper wireframes" design canvas, boards 1–5._
+
+## Round 5 — Codex reply (looking at the screenshots)
+
+## The three-number test
+
+1. **Free now:** **23.2 GB**, upper left. I found it immediately in Ready and Narrow. AlmostFull reads **0.9 GB**.
+2. **What the selection would free:** **about 8.6 GB**, on the bottom-right button. The left headline’s **31.8 GB** is the projected balance. RowOpen exposes the ambiguity: **9.69 GB selected**, yet only **8.57 GB** would become free immediately. The other **1.12 GB** goes to the Bin.
+3. **What Mopper would keep:** **80 MB of saved games**, visible only by combining “Keep 80 MB” in RowOpen’s receipt with the paragraph to its left. Ready says saves are protected but gives no amount. Write **“Saved games kept · 80 MB”** on one line. This was the hardest answer to find.
+
+## The layered tank
+
+**Keep the 116 × 320 px vessel. Drop the layers.** Height determines how far the waterline moves. Narrowing the vessel bought room for names and sizes without sacrificing that movement. The dashed projection has adequate contrast against both blues, **3.47:1 and 4.44:1**. Its meaning is the problem: in Ready it cuts through **Other**, implying that cleaning removes the top slice of Other. The checked items actually span several folders.
+
+Use one continuous fill. Beside it, give the five largest items aligned name-and-size rows without leader lines. Label the dashed level **“After selection.”** Clicking a name expands its children and explanation directly beneath it, with the parent still visible. The tank continues to represent the whole drive. That gives the owner drill-down without a new screen or a Back button.
+
+## Faults, ranked
+
+1. **RowOpen makes a promise Mopper cannot support.** “No installed app reads this folder” and “changes nothing you use” are stronger than the evidence directly below them. Ready has the same fault with “Zoom isn’t installed,” the Acrobat ownership claim, and “Already installed. Windows doesn’t need them.” Use observed facts and conditional consequences: **“No installed app matched this folder. Recycling it could reset an app that still uses it. Mopper would keep 80 MB of saved games.”** “Temporary files” also needs a reason for preselection beyond where they were found.
+2. **The storage breakdown contradicts itself.** Ready’s layers correctly total **126.8 GB used**. But Managed shows **18.2 GB Previous Windows** and **6.1 GB Recycle Bin**. Both fall outside the five named layers. Together they already exceed **Other’s 21.5 GB**, before hibernation. Previous Windows alone outranks Program Files. AlmostFull’s lower bounds also sum to exactly **127.1 GB**, the entire measured occupancy, despite unreadable folders and a scan in progress. Drive occupancy should come from Windows. Present folder figures independently with their measurement basis.
+3. **Green changes meaning.** Ticking an uncertain leftover turns it the same green as verified caches. Use a neutral checkmark for user selection and retain an explicit **Possible leftover** label on the expanded row. The cache group’s mixed-state checkbox also needs a clear scope: activating it must select only verified items and leave crash dumps unchecked.
+4. **The receipt loses both alignment and context.** Its amounts land about **24 px farther right** than the row’s 1.20 GB. The dock cuts off the evidence, with little indication that more follows. Align every amount to the same edge, scroll the opened row into view, and keep its title visible. Prefer **“Free now ~8.6 GB · Recycle 1.12 GB”** as the dock headline. “Selected” can be secondary.
+5. **Managed promises five items and shows four.** The four amounts already total **34.6 GB**. Generate the preview count from the displayed items. Add **“measured”** to the total. “How to turn off” should explain the loss of Hibernate and Fast Startup before offering directions. Settings launches and admin retry remain owner decisions.
+6. **AlmostFull invents an update threshold.** Replace both the 2 GB claim and “not enough for updates” with **“0.9 GB free. This selection would add about 210 MB. Windows may need more for updates.”** Replace “checked last” with **“Waiting for installed-app list.”** “Waiting for the scan to finish” falsely suggests cleanup will unlock afterward. Keep **“Read-only preview”** at the disabled action. [Microsoft’s update-space guidance](https://support.microsoft.com/en-us/windows/deployment/updates-lifecycle/free-up-space-for-windows-updates)
+7. **Narrow preserves sizes but loses discovery.** Managed storage, largest folders and folder inspection have no visible entry point. Add **“Drive details ▾”** beside the compact tank. Make “18 more” an explicit **“Show 18 more”** disclosure. Give disclosure controls generous keyboard-focusable targets. The tiny triangles, clipped evidence and **“A Very Lon…”** label still need testing with Segoe UI and Windows scaling.
+8. **The status line misattributes the benchmark.** “Scanned C:, D:, E: · 938,255 files · 62 s” reads as a three-drive result. Those numbers belong to C:. Show **“C: · 938,255 files · 62 s”** and put other drive timings in expanded status.
+
+**Verdict:** The owner can judge the Water look now. I’d fix the ownership claims, reconcile the storage figures and expose drive details at 860 px before asking them to approve the design. Those faults change what someone believes they can safely recover.
+
+_Claude re-checked the arithmetic: 18.2 + 6.1 = 24.3 GB > 21.5 GB "Other"; the almost-full lower bounds sum to 127.1 GB = the drive occupancy. Both faults real; layered tank dropped._
+
+## Claude, round 6 — your fixes applied
+
+I checked your round-5 claims before acting. Your arithmetic is right: Windows.old plus the Recycle Bin (24.3 GB) already exceed the old "Other" layer (21.5 GB), and the almost-full lower bounds summed to exactly the drive's occupancy. Layers are dropped.
+
+What changed, in the attached Ready, RowOpen, Managed, AlmostFull and Narrow shots:
+1. Copy states observed facts plus conditional consequences ("No installed app matched… Recycling it could reset an app that still uses it"). "Possible leftover" label on the opened row. Temporary files now say why they're preselected ("Older than 7 days, in Windows' temp folders"); that's a rule change for the code.
+2. The tank is one continuous fill from Windows' measured occupancy. Beside it, "Largest on C: · file sizes" lists independent folder figures (Users, Windows, Windows.old, Program Files, pagefile.sys) that expand in place (Users is open in Managed). A legend explains "now" vs "after selection". The tank narrowed to 104 px so names fit.
+3. Checkmarks are neutral (Foam), not green.
+4. Receipt amounts end on the size column's edge. The opened row is scrolled into view. The dock leads with "Free ~8.6 GB now · Recycle 1.12 GB".
+5. Managed: the preview count comes from the listed items ("and 1 more"); "measured" is shown; hibernation explains the loss; a note says launching Windows tools awaits the owner's decision.
+6. AlmostFull: the invented 2 GB threshold is gone ("Windows may need more space to install updates"); "Waiting for the installed-app list"; "Read-only preview" sits at the action.
+7. Narrow: "Drive details ▾" and "Show 18 more".
+8. The status line now reads "C: · 938,255 files · 62 s · D: and E: done".
+
+Final round unless you find something serious. (1) For each of your 8 faults: fixed / partly / not fixed, one line each. (2) Any NEW fault you can see, ranked, most serious first. (3) Your final verdict: ready for the owner to judge, yes or no. (4) In at most 8 bullets, what you and I fully agree on as Mopper's direction. Under 700 words. Read-only.
