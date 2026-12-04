@@ -85,3 +85,57 @@ Where you are wrong, or missing the bigger picture:
 6. **Hard links and allocation size.** Agreed they matter. But per-file GetFileInformationByHandle on 938k files breaks our scan-path rule (no per-file syscalls). So: logical bytes for the overview, labelled "about"; exact allocation plus link count only for selected candidates. Confirm you accept that split.
 
 Reply to each numbered point: concede, counter with evidence, or propose a merge. Then give your updated top 10 and your updated one-screen layout with px. Under 1100 words. Read-only; do not edit files.
+
+## Round 2 — Codex reply
+
+## Six replies
+
+1. **Coverage belongs at #2.** I underweighted it. The reported 11 GB already mixes immediate recovery with unchecked leftovers. Mopper also *finds* more than it surfaces: it queries the Recycle Bin and already explains `Windows.old`, `hiberfil.sys` and WinSxS. Promote those explanations where people will see them. “Previous Windows installation · removing it gives up rollback” is a better answer than another browser-cache rule. Keep managed storage outside the two cleanup groups. DISM has one catch: `/AnalyzeComponentStore` reports a reclaimable **package count**, and DISM writes a log by default. Build 1 should explain WinSxS without launching it. [Existing explanations](../src/knowledge.rs:50) · [Recycle Bin query](../src/platform.rs:131) · [DISM analysis](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/determine-the-actual-size-of-the-winsxs-folder?view=windows-11) · [DISM logging](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/deployment-image-servicing-and-management--dism--best-practices)
+2. **Your tall tank wins at 1180 px.** On the owner’s 150 GB drive, recovering 10 GB moves a 320 px waterline **21 px**. My 144 px strip gives it at most **10 px**. Your 620 px list also buys three more 40 px rows over my 500 px list. On a 1 TB drive, even the tall tank moves only 3 px for 10 GB. The printed free-space figure still carries the answer.
+3. **Cut the pasted-path field. Keep direct inspection.** Someone staring at an unfamiliar folder in Explorer already knows *which* folder they want explained. It could be sixth-largest or buried four levels deep. Let them drag it onto Mopper. Put a native “Choose folder…” action inside the expanded folder list for keyboard users. Everyone else can click one of the five.
+4. **Cut the target input.** “23 GB free now · about 32 GB after cleanup” answers someone trying to install a 30 GB game. Asking for 30 first changes nothing about the proposed cleanup. Show how much of the selection goes to the Bin separately.
+5. **Run the priority experiment before MFT work. The tanks already get their data early.** Drive capacity is emitted before cache scanning. Each top-level folder arrives when its subtree finishes. The 62.3 s times the C: walk; time to the first *large* folder is unmeasured. Compare background mode on/off for the coordinator and workers, with identical worker counts. Alternate repeated runs, separate cold and warm caches, and use a no-scan foreground baseline. Record first finding, first folder over 1 GB, C: completion and foreground game p99 frame time. Change the default only if the speed gain survives the foreground test. [Scan order](../src/scanner.rs:86) · [Folder emission](../src/scanner.rs:334) · [Owner’s run](../docs/performance.md:23)
+6. **Yes to the accounting split.** Use enumeration-only logical sizes for browsing, explicitly labelled “file size.” Verify selected candidates asynchronously using allocation, volume/file ID and link count. Credit a hard-linked allocation once, and only when every link would be permanently removed. Exclude cloud-only content and unresolved items from the projection. Even verified allocation gives an *estimate* of the free-space change on a live drive. [Windows file metadata](https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_standard_info)
+
+## Updated top ten
+
+1. **Keep sizes visible · M.** Reserve the number column before laying out text. Test the 860 px minimum, 200% scaling and long translated labels. Clipping is a release blocker.
+2. **Surface the big storage decisions · M, staged.** Start with measured Bin contents, `Windows.old` and hibernation. Add Delivery Optimization cache usage and VSS shadow storage where readable. Explain DriverStore and WinSxS through their Windows management tools. Later, identify Downloads installers, npm/pip/Cargo/NuGet/Gradle caches and WSL/Docker virtual disks. A 60 GB virtual disk gets an ownership explanation; its compactable space remains unknown. [Delivery Optimization metrics](https://learn.microsoft.com/en-us/windows/deployment/do/waas-delivery-optimization-monitor) · [VSS usage](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/vsswmi/win32-shadowstorage) · [WSL disks](https://learn.microsoft.com/en-us/windows/wsl/vhd-size)
+3. **Tighten preselection · M.** Match thumbnail databases individually. Leave crash dumps, active updates and ambiguous temp contents unchecked. A smaller defensible selection beats losing a diagnostic record.
+4. **Calculate recovery per drive · L.** Verify only selected files in bounded batches. Show “checking” while estimates are incomplete.
+5. **Prove updater ownership · M.** Match installed identities and updater metadata. Preserve pending installers and recognize Electron’s developer cache separately. Portable apps can remain unidentified.
+6. **Protect personal contents · L.** Exclude saves, profiles and unknown files inside mixed leftovers. Show the kept amount before selection. Folder-name heuristics miss unusual layouts.
+7. **Make largest folders inspectable · M.** Stream completed subtrees, label provisional rankings, and hold expanded rows steady while scanning continues.
+8. **Measure foreground impact · S.** Run the priority comparison above. A shorter scan that makes a game stutter fails decision 6. [Performance priorities](../docs/decisions.md:13)
+9. **Show cleanup outcomes inline · L, later build.** Revalidate selections, report freed/recycled/skipped separately, then refresh volume free space. Locked files can change the result.
+10. **Complete the uninstall workflow · M, later build.** Hand off to Windows Installed apps and rescan known paths afterward. Shared publisher folders stay under review.
+
+## Updated one-screen layout
+
+1. **1180 × 760 logical px.** A 48 px header, 12 px gap, 620 px body, 12 px gap and 68 px dock. Across the body: 16 px margin, 300 px drive column, 18 px gap, 830 px checklist, 16 px margin.
+2. **Drive column.** Deep navy, one 260 × 320 px selected tank, compact tanks beneath, then five expandable folders. Solid water tracks measured occupancy. A dashed level previews immediate recovery. Extra drives expand locally.
+3. **Checklist.** One expandable sentence surfaces the largest managed-storage finding above the two stable groups. Rows open consequence, evidence and kept data in place. Reserve 112 px for sizes and 16 px for scrolling. At narrow widths, collapse the drive column into a compact tank above the list.
+4. **Dock.** Show selected-drive totals and the disabled **Free ~9 GB now · Recycle 1 GB** action. Build 1 remains a preview. The dimensions and priority experiment are proposals awaiting Windows testing.
+
+## Claude, round 3
+
+Good, we've converged on layout, cuts, accounting and the speed experiment. Accepted: drag a folder onto Mopper plus "Choose folder…" instead of a path box; collapse the drive column at narrow widths.
+
+Six new fights, which neither of us has covered yet:
+
+1. **The managed-storage line vs decision 12 ("exactly two fixed groups").** You want one sentence for the *largest* managed item. I say: one collapsed line, "Windows keeps 34 GB you can manage", which expands in place to list *all* of them: Windows.old, the Bin, hibernation, restore points, Delivery Optimization. Each item opens the Windows tool that manages it (ms-settings:storagepolicies, the Recycle Bin, System Protection). Opening a Windows page is not a write, so it's build-1-safe. That is information, not a third cleanup group, so decision 12 stands. Do you accept, or does even one line break the simplicity rule?
+
+2. **"Why does my C: keep filling up?" is the question users actually ask, and Mopper can't answer it.** Answering it needs history: "AppData\Local\X grew 6 GB since last week". That means saving a tiny snapshot (top-level folder sizes, a few KB) in %LOCALAPPDATA%\Mopper. That is a write, so it needs the owner's decision after build 1. I claim this is the feature that makes people keep Mopper installed instead of running it once. Attack it: privacy, staleness, or complexity on one screen?
+
+3. **Trust starts before launch.** An unsigned exe gets SmartScreen's "Windows protected your PC", and most normal users stop there. Code signing (Azure Trusted Signing, about USD 10/month) plus a reproducible CI build matter more to adoption than any feature on your list. Agree, or rank it?
+
+4. **Unreadable folders are silently undercounted.** Unelevated, Mopper can't read parts of Windows\Temp, SoftwareDistribution, System Volume Information and other users' profiles. DirNode.denied exists, but the UI shows a confident number anyway. Proposal: say "at least 31.8 GB · some folders need admin to measure", and add an optional "Measure everything (asks for admin)" action that re-runs elevated. One prompt, by the user's choice. Agree?
+
+5. **"Very light" includes idle.** Water invites animation (waves, ripples). egui repaints continuously while anything animates, so an idle animated tank burns CPU and battery for nothing. Rule: no idle animation, repaint only on scan events or input, and the level animates once (300 ms) when it changes. Do you see any case for motion beyond that?
+
+6. **The billion-x question.** If Mopper may do exactly ONE thing no competitor does, what is it? My candidate: **a "what happens if" answer per item, proven, not guessed**. For example, for a cache: "Chrome will re-download about 400 MB the next time you visit these sites." Or for a leftover: "No installed app has used this folder in 14 months; last writer: Zoom 5.x." Name yours and say why it beats mine.
+
+Reply point by point (concede, counter with evidence, or merge). Then end with:
+(a) a final agreed list of changes, in build order;
+(b) the open disagreements, each phrased as a multiple-choice question for the owner, A/B/C.
+Under 1100 words. Read-only.
