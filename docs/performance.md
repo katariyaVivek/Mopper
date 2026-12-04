@@ -3,16 +3,29 @@
 From decision 6: the two measures that matter most are **time to the first
 useful result** and **how responsive the PC stays during a scan**.
 
-Mopper shows its own numbers in the footer of the window, so every test run
-produces a measurement.
+The window's header shows each drive's file count and scan time. Everything
+else comes from `mopper --report <new file>` (timings, settings, a timeline
+every 5 s, peak memory). The full test procedure, run by Claude Code on the
+owner's PC, is `docs/perf-test-prompt.md`.
 
 | Measure | Target for build 1 | How it's measured |
 |---------|-------------------|-------------------|
-| Time to first finding | < 1 s after launch | Footer: "First finding in …" (from process start to the first finding row) |
-| Full C: scan | Reported, not yet targeted | Footer: per-drive scan time |
-| PC responsiveness | No noticeable stutter in a game or video call during a scan | Manual check; scanner runs in Windows background mode |
-| Mopper memory | < 100 MB working set on a 1 TB drive | Footer: current memory use |
+| Time to first finding | < 1 s after launch | `--report`: "First finding" (process start to first finding) |
+| Full C: scan | Reported, not yet targeted | Header and `--report`: per-drive walk time |
+| PC responsiveness | No noticeable stutter in a game or video call during a scan | `docs/perf-test-prompt.md`: disk latency and timer stalls of a foreground probe, plus the owner's rating |
+| Mopper memory | < 100 MB working set on a 1 TB drive | `--report`: peak memory |
 | Download size | < 10 MB single `.exe` | Release build size |
+
+## Test-only settings
+
+Read by the scanner so tests can compare settings without a new build. The
+product never sets them.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MOPPER_THREADS` | half the CPU threads, 2 to 6 | Walker threads |
+| `MOPPER_PRIORITY` | background | `normal` skips Windows background mode |
+| `MOPPER_DRIVES` | all internal | e.g. `C` walks only C: |
 
 ## Results log
 

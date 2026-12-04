@@ -67,4 +67,7 @@ layout, point the environment at a fake drive:
 | `MOPPER_FAKE_APPS` | Installed apps: `Name\|Publisher\|InstallLocation;…` |
 | `MOPPER_DEMO_TOTAL`, `MOPPER_DEMO_FREE` | Drive size and free space in bytes. |
 
+`MOPPER_THREADS`, `MOPPER_PRIORITY` and `MOPPER_DRIVES` are test-only scan
+settings (see `docs/performance.md`); they work on Windows too.
+
 Sparse files (`truncate -s 2G file`) make realistic sizes without using disk.

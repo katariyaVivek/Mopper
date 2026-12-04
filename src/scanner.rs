@@ -83,13 +83,48 @@ pub fn start(repaint: Repaint) -> Scan {
     Scan { events, commands, cancel, progress }
 }
 
+/// Scan settings. Defaults are the product's; the `MOPPER_*` variables exist
+/// only so performance tests can compare settings (docs/performance.md).
+pub struct Tuning {
+    pub threads: usize,
+    pub background: bool,
+    /// Drive letters to walk, e.g. ["C"]; empty = all internal drives.
+    pub drives: Vec<String>,
+}
+
+impl Tuning {
+    pub fn from_env() -> Self {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let threads = std::env::var("MOPPER_THREADS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| (1..=64).contains(&n));
+        let background = !std::env::var("MOPPER_PRIORITY").is_ok_and(|v| v.eq_ignore_ascii_case("normal"));
+        let drives = std::env::var("MOPPER_DRIVES")
+            .map(|v| v.split(',').map(|d| d.trim().trim_end_matches([':', '\\']).to_uppercase()).filter(|d| !d.is_empty()).collect())
+            .unwrap_or_default();
+        Tuning { threads: threads.unwrap_or((cores / 2).clamp(2, 6)), background, drives }
+    }
+    fn wants(&self, d: &Drive) -> bool {
+        if self.drives.is_empty() {
+            return true;
+        }
+        let root = d.root.display().to_string().to_uppercase();
+        self.drives.iter().any(|l| root.trim_end_matches(['\\', '/', ':']) == l)
+    }
+}
+
 fn run(cx: Ctx, commands: Receiver<Command>) {
-    platform::enter_background_mode();
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let tune = Tuning::from_env();
+    let bg = tune.background;
+    if bg {
+        platform::enter_background_mode();
+    }
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads((cores / 2).clamp(2, 6))
+        .num_threads(tune.threads)
         .thread_name(|i| format!("mopper-walk-{i}"))
-        .start_handler(|_| platform::enter_background_mode())
+        .start_handler(move |_| {
+            if bg {
+                platform::enter_background_mode()
+            }
+        })
         .build()
         .expect("thread pool");
 
@@ -105,7 +140,7 @@ fn run(cx: Ctx, commands: Receiver<Command>) {
         cx.send(ScanEvent::Phase("Comparing app folders with installed programs".into()));
         app_leftovers(&cx, &claimed);
         for (i, d) in drives.iter().enumerate() {
-            if d.kind == DriveKind::Internal && !cx.cancelled() {
+            if d.kind == DriveKind::Internal && tune.wants(d) && !cx.cancelled() {
                 walk_drive(&cx, i, d);
             }
         }

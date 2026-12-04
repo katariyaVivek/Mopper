@@ -7,7 +7,8 @@ use crate::platform;
 use crate::scanner;
 use std::fmt::Write;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
 
 pub fn run(out_path: &str) -> std::io::Result<()> {
     let start = *crate::STARTED.get_or_init(Instant::now);
@@ -18,9 +19,40 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
     let mut drive_lines = Vec::new();
     let mut apps = 0;
     let mut peak_mem = 0;
-    while let Ok(e) = scan.events.recv() {
+    let tune = scanner::Tuning::from_env();
+    // A line every 5 s shows stalls (e.g. another app holding the disk).
+    let mut timeline = Vec::new();
+    let mut phase = String::from("Starting");
+    let mut next_tick = Duration::from_secs(5);
+    let mut last_files = 0u64;
+    loop {
+        let e = match scan.events.recv_timeout(Duration::from_millis(250)) {
+            Ok(e) => Some(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         peak_mem = peak_mem.max(platform::memory_used());
+        if start.elapsed() >= next_tick {
+            let c = &scan.progress.counters;
+            let files = c.files.load(Relaxed);
+            timeline.push(format!(
+                "{:>5} s  {:>10} files  {:>8} folders  +{:>7} files/5s  {:>9}  {phase}",
+                next_tick.as_secs(),
+                fmt_count(files),
+                fmt_count(c.dirs.load(Relaxed)),
+                fmt_count(files.saturating_sub(last_files)),
+                fmt_bytes(platform::memory_used()),
+            ));
+            last_files = files;
+            next_tick += Duration::from_secs(5);
+        }
+        let Some(e) = e else { continue };
         match e {
+            ScanEvent::Phase(p) => {
+                timeline.push(format!("{:>5.1} s  phase: {p}", start.elapsed().as_secs_f32()));
+                phase = p;
+                last_files = 0;
+            }
             ScanEvent::Drives(d) => drives = d,
             ScanEvent::Finding(f) => {
                 first.get_or_insert(start.elapsed());
@@ -33,10 +65,10 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
                     "{}  {:.2} s  {} files  {} folders  {}  ({} folders not readable)",
                     drives.get(drive).map(|d| d.root.display().to_string()).unwrap_or_default(),
                     seconds,
-                    fmt_count(c.files.load(std::sync::atomic::Ordering::Relaxed)),
-                    fmt_count(c.dirs.load(std::sync::atomic::Ordering::Relaxed)),
-                    fmt_bytes(c.bytes.load(std::sync::atomic::Ordering::Relaxed)),
-                    c.denied.load(std::sync::atomic::Ordering::Relaxed),
+                    fmt_count(c.files.load(Relaxed)),
+                    fmt_count(c.dirs.load(Relaxed)),
+                    fmt_bytes(c.bytes.load(Relaxed)),
+                    c.denied.load(Relaxed),
                 ));
             }
             ScanEvent::Done => break,
@@ -49,12 +81,23 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
     let _ = writeln!(s, "Total: {:.2} s", start.elapsed().as_secs_f32());
     let _ = writeln!(s, "Peak memory seen: {}", fmt_bytes(peak_mem));
     let _ = writeln!(s, "Installed programs read: {apps}");
+    let _ = writeln!(
+        s,
+        "Settings: {} threads, {} priority, drives: {}",
+        tune.threads,
+        if tune.background { "background" } else { "normal" },
+        if tune.drives.is_empty() { "all internal".to_string() } else { tune.drives.join(",") }
+    );
     let _ = writeln!(s, "\nDrives:");
     for d in &drives {
         let _ = writeln!(s, "  {} {:?} {} total, {} free, Recycle Bin {}", d.root.display(), d.kind, fmt_bytes(d.total), fmt_bytes(d.free), fmt_bytes(d.recycle_bin));
     }
     let _ = writeln!(s, "\nDrive walks:");
     for l in drive_lines {
+        let _ = writeln!(s, "  {l}");
+    }
+    let _ = writeln!(s, "\nTimeline (files counted during each drive walk):");
+    for l in timeline {
         let _ = writeln!(s, "  {l}");
     }
     for g in [Group::CachesTemp, Group::Leftovers] {
