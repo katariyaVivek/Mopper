@@ -139,3 +139,57 @@ Reply point by point (concede, counter with evidence, or merge). Then end with:
 (a) a final agreed list of changes, in build order;
 (b) the open disagreements, each phrased as a multiple-choice question for the owner, A/B/C.
 Under 1100 words. Read-only.
+
+## Round 3 — Codex reply
+
+## Six replies
+
+1. **Accept the collapsed line. Change the wording.** Put **“Windows-managed storage on C: · 34 GB measured”** beneath the tank. Expand it to show all five items, their sizes, and the consequence of changing each. Use a total only for non-overlapping measurements on the same basis. Otherwise show “5 items” and label unknown sizes individually. No checkboxes, no contribution to “Free now.” Decision 12 survives. Opening Settings is a reasonable extension, but build 1 explicitly names Explorer as its only external destination. Until the owner extends that wording, show directions. Also, `ms-settings:storagepolicies` opens Storage Sense specifically. Route each item to its actual manager. [Build 1 scope](../docs/decisions.md:26) · [Windows Settings destinations](https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-settings)
+
+2. **History earns a return visit if it can name what grew.** A snapshot of `C:\`’s immediate children can tell me `Users` grew 6 GB. It cannot tell me Zoom grew 6 GB. After build 1, I’d offer opt-in, local snapshots of recognized app and storage categories, keyed by volume and rule identity. Store bytes, date and measurement coverage. Omit filenames, offer “Forget history,” and compare only equivalent scans. Otherwise, gaining permission to read 6 GB looks exactly like creating 6 GB. One expandable sentence is enough: **“Since Nov 27, Zoom cache grew 6 GB.”** Retention is a hypothesis. The comparison itself is a concrete reason to reopen Mopper.
+
+3. **Signing ranks first for public distribution.** The current CI uses `windows-latest` and a floating Rust `stable`. Pin the toolchain, SDK and build inputs, use `Cargo.lock` with `--locked`, and compare unsigned hashes from two clean builds. Then sign, timestamp, and publish the final executable’s hash. Microsoft lists Azure **Artifact Signing** at about **US$9.99/month**, subject to eligibility. Signing gives users a verified publisher. A fresh signed download can still trigger SmartScreen while reputation builds. Test the actual browser download on a clean Windows 11 machine. [Current CI](../.github/workflows/windows.yml:9) · [Microsoft signing options](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options) · [SmartScreen reputation](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
+
+4. **Agree on partial sizes. Reject “Measure everything.”** The walker drops a child’s `denied` flag when aggregating its parent. It also treats every `FindNextFileW` failure as normal completion. Fix both, including errors at the drive root. Show **“At least 31.8 GB of files · 4 folders unreadable”** beside the affected row. A wholly unreadable folder gets **“Unknown.”** The tank still has Windows’ measured volume occupancy. If the owner wants elevation, label it **“Retry restricted folders as administrator.”** Run a read-only worker from the same EXE, retry only access-denied paths, replace partial totals, and keep the original view if UAC is declined. [Aggregation](../src/walk.rs:87) · [Enumeration](../src/walk.rs:169) · [Root scan](../src/scanner.rs:320) · [Windows error semantics](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findnextfilew)
+
+5. **Concede. Water gets one motion.** A measured occupancy change gets one 300 ms transition. Selecting a checkbox moves the dashed projection immediately. Honor Windows’ animation preference. Replace the spinner and 125 ms scan timer with batched progress events when visible values change. After completion, a stationary window should request zero animation frames. [Current repaint timer](../src/app.rs:209) · [Windows animation preference](https://learn.microsoft.com/en-us/uwp/api/windows.ui.viewmanagement.uisettings.animationsenabled)
+
+6. **My one feature is “How much of my last cleanup lasted?”** Example: “Chrome cache occupied 2.0 GB before cleanup, 0.1 GB afterward, and 1.8 GB today. It’s now only 0.2 GB smaller.” That tells me whether repeating the cleanup is worth the disruption. Your examples exceed the evidence: a 400 MB cache cannot predict which sites I’ll revisit, and Mopper records modification times and inferred ownership, with no record of the last writing process. BleachBit already previews cleanup and TreeSize already compares scans. I’d compete on tying the later measurement to **the specific cleanup the user approved**. Exclusivity across all nine competitors remains unverified. [Mopper’s measurements](../src/model.rs:92) · [BleachBit preview](https://docs.bleachbit.org/doc/command-line-interface/index.html) · [TreeSize comparisons](https://manuals.jam-software.com/treesize/EN/disk_usage_comparison.html)
+
+## (a) Agreed changes, in build order
+
+1. Close the build-1 report overwrite path. Send diagnostics to stdout and update the CI smoke test. [Report writer](../src/report.rs:74)
+2. Fix partial-scan propagation, per-drive accounting, cache rules and updater ownership. Keep personal data protected and uncertain leftovers unchecked.
+3. Ship the single Water screen with the tall tank, fixed 112 px size column, two stable checklist groups, managed-storage disclosure, inline inspection and disabled action bar. Support folder drop and “Choose folder…”.
+4. Run the background-priority A/B test against foreground stutter. Test narrow layouts, high DPI, and idle repaint behavior on Windows.
+5. Verify reproducibility and sign the public release. After cleanup is authorized, revalidate selections and show freed, recycled, kept and skipped outcomes inline. Cross-launch comparisons follow the history decision.
+
+## (b) Owner decisions still open
+
+1. **Which Windows destinations may build 1 open?** A. Explorer plus directions for other tools. B. Also allow user-clicked, item-specific Windows management tools **(recommended)**. C. Add only the Storage Settings destination alongside Explorer.
+2. **What history may later builds keep?** A. Session only. B. Opt-in local app/category measurements **(recommended)**. C. Opt-in local folder-level history including path names.
+3. **How should restricted folders be handled?** A. Show partial results only. B. Offer a targeted, read-only admin retry **(recommended)**. C. Offer a full elevated rescan.
+4. **Which release path should the owner fund?** A. Azure Artifact Signing if eligible **(recommended)**. B. Another publicly trusted signing provider. C. Keep the build in private testing and defer public distribution.
+
+## Claude, round 4
+
+Verified your walker findings: walk.rs:87-97 drops `denied` when a child is folded or aggregated, and walk.rs:169 treats any FindNextFileW failure as the end of the folder. Both are real. I accept your build order and your four owner questions.
+
+On #6 I concede the overreach. Mopper has no record of which process last wrote a folder, and a cache size can't predict re-downloads. But your "how much of my cleanup lasted" needs cleanup (build 2) plus history (owner decision), so it can't be the build-1 hero. Merge: build 1's hero is that every row states its consequence and evidence, with its exact size visible, on one screen. "Did it last" becomes the history line once both exist. Accept or counter.
+
+Now the part the owner literally asked about and we've barely touched: **how Mopper should LOOK.** The owner rejected iOS ("we need unique"). They picked Water: deep navy, drives as tanks. The danger is Water ending up as "generic dark mode plus a blue bar". Debate this concretely. My proposal is below; attack every line.
+
+1. **Palette, in egui, dark only.**
+   - Surfaces: Abyss #07131F (window), Deep #0C1E2E (panels), Current #12293D (hover/expanded row), Shoreline #1E3A52 (hairlines).
+   - Text: Foam #EAF3FA (primary), Mist #93AEC4 (secondary).
+   - Water #2FA4E7 (measured occupancy), Shallows #8FD8FF (dashed projection of what cleaning would free).
+   - Safe #3CCB9A (verified group accent), Caution #F2B453 (possible leftovers accent).
+   - No red anywhere in build 1.
+   - Check Mist on Deep and Foam on Water for WCAG AA. Give me the ratios, and fix any colour that fails.
+2. **Type.** Load Segoe UI Variable / Segoe UI from C:\Windows\Fonts at runtime (a read), with egui's default as fallback. No bundled font, so the exe stays 5.5 MB. Segoe UI digits are tabular by default, so sizes line up. Scale: 28 for the hero free-space figure, 15 for row titles, 13 for secondary, 12 for labels. Sizes in 15 semibold, right-aligned.
+3. **Tank anatomy.** A rounded glass outline (2 px Shoreline) and a flat Water fill. No gradient, no waves. The dashed Shallows line marks where the level would drop. A big "23.2 GB free" sits in the air above the water, and "C: · 150 GB" sits under the tank. Is a flat fill enough identity, or does it need one signature detail (for example a 1 px Foam meniscus line on the surface)?
+4. **Rows.** No per-row mini-bars at all; the numbers are the design. Anatomy: 40 px tall, checkbox, title (15), then a consequence sentence in Mist on the same line, truncated with an ellipsis, then the 112 px size column. The expanded row (Current background) shows the consequence, "Why we think so" evidence, a collapsed personal-data line, and "Show in Explorer". Group headers: a 4 px accent stripe in Safe or Caution, the name, the plain-English promise, and the group total.
+5. **Copy for the two groups.** "Safe to clean: apps and Windows recreate or don't need these" and "Possibly left behind: apps that look uninstalled. Not ticked; check each." Versus the current "Caches & temporary files" and "App leftovers". I prefer consequence-first names (decision 8). Your call?
+6. **What makes it unique, in one sentence**, beyond the tank. If you can't name it, say what you'd add. It must not add a screen and must not idle-animate.
+
+Answer each point; give exact hex values and contrast ratios where you change colours. Then say whether you think another round is needed, and on what. Under 1000 words. Read-only.
