@@ -24,7 +24,7 @@ product never sets them.
 | Variable | Default | Effect |
 |---|---|---|
 | `MOPPER_THREADS` | half the CPU threads, 2 to 6 | Walker threads |
-| `MOPPER_PRIORITY` | background | `normal` skips Windows background mode |
+| `MOPPER_PRIORITY` | adaptive (decision 23) | `background` = always background mode (the old default); `normal` = never |
 | `MOPPER_DRIVES` | all internal | e.g. `C` walks only C: |
 
 ## Results log

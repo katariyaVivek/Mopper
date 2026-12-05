@@ -264,10 +264,87 @@ mod win {
         p.parent().map(Path::to_path_buf).filter(|d| d.as_os_str().len() > 3)
     }
 
-    pub fn enter_background_mode() {
+    /// Windows background mode lowers CPU, I/O and memory priority of the
+    /// calling thread. Low memory priority is put back when leaving it.
+    pub fn set_background(on: bool) {
         use windows_sys::Win32::System::Threading::*;
         unsafe {
-            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN as i32);
+            let mode = if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END };
+            SetThreadPriority(GetCurrentThread(), mode as i32);
+        }
+        if !on {
+            low_memory_priority();
+        }
+    }
+
+    /// Pages this thread reads are the first to be dropped when memory is
+    /// short, so the scan doesn't push other apps out of RAM.
+    pub fn low_memory_priority() {
+        use windows_sys::Win32::System::Threading::*;
+        unsafe {
+            let info = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_LOW };
+            SetThreadInformation(
+                GetCurrentThread(),
+                ThreadMemoryPriority,
+                &info as *const _ as *const _,
+                std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+            );
+        }
+    }
+
+    /// Milliseconds since the last keyboard or mouse input in this session.
+    pub fn input_idle_ms() -> Option<u64> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        unsafe {
+            let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            if GetLastInputInfo(&mut li) == 0 {
+                return None;
+            }
+            Some(GetTickCount().wrapping_sub(li.dwTime) as u64)
+        }
+    }
+
+    /// Bytes per second written to all physical disks, by any process.
+    pub struct DiskWrites {
+        query: isize,
+        counter: isize,
+    }
+
+    // The PDH handles are only used from the pace thread that created them.
+    unsafe impl Send for DiskWrites {}
+
+    impl DiskWrites {
+        pub fn open() -> Option<Self> {
+            use windows_sys::Win32::System::Performance::*;
+            let path: Vec<u16> = "\\PhysicalDisk(_Total)\\Disk Write Bytes/sec\0".encode_utf16().collect();
+            unsafe {
+                let mut query: isize = 0;
+                if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+                    return None;
+                }
+                let mut counter: isize = 0;
+                if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 {
+                    PdhCloseQuery(query);
+                    return None;
+                }
+                PdhCollectQueryData(query);
+                Some(DiskWrites { query, counter })
+            }
+        }
+
+        pub fn bytes_per_sec(&mut self) -> Option<f64> {
+            use windows_sys::Win32::System::Performance::*;
+            unsafe {
+                if PdhCollectQueryData(self.query) != 0 {
+                    return None;
+                }
+                let mut v: PDH_FMT_COUNTERVALUE = std::mem::zeroed();
+                if PdhGetFormattedCounterValue(self.counter, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut v) != 0 {
+                    return None;
+                }
+                Some(v.Anonymous.doubleValue)
+            }
         }
     }
 
@@ -294,7 +371,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{drives, enter_background_mode, installed_apps, memory_used, show_in_explorer};
+pub use win::{drives, input_idle_ms, installed_apps, low_memory_priority, memory_used, set_background, show_in_explorer, DiskWrites};
 
 // ------------------------------------------------------------ elsewhere --
 
@@ -337,7 +414,24 @@ pub fn installed_apps() -> Vec<InstalledApp> {
 }
 
 #[cfg(not(windows))]
-pub fn enter_background_mode() {}
+pub fn set_background(_on: bool) {}
+#[cfg(not(windows))]
+pub fn low_memory_priority() {}
+#[cfg(not(windows))]
+pub fn input_idle_ms() -> Option<u64> {
+    None
+}
+#[cfg(not(windows))]
+pub struct DiskWrites;
+#[cfg(not(windows))]
+impl DiskWrites {
+    pub fn open() -> Option<Self> {
+        None
+    }
+    pub fn bytes_per_sec(&mut self) -> Option<f64> {
+        None
+    }
+}
 
 #[cfg(not(windows))]
 pub fn memory_used() -> u64 {

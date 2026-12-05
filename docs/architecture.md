@@ -53,11 +53,24 @@ The scan is ordered for **time to first useful result** (decision 6A):
 4. **Full drive walk** — C: first, then other internal drives (decision 7A).
    Each top-level folder appears in *Largest on C:* as soon as it finishes.
 
-## Keeping the PC responsive (decision 6C)
+## Keeping the PC responsive (decisions 6C and 23)
 
-* Scanner threads put themselves in Windows **background mode**
-  (`THREAD_MODE_BACKGROUND_BEGIN`), which lowers their CPU, I/O and memory
-  priority. Your foreground apps and games win every contention.
+* `pace.rs` decides how hard the scan pushes. A monitor thread checks every
+  250 ms, only while a scan runs:
+  - you typed or clicked in the last 2 s (`GetLastInputInfo`), or
+  - the disk is taking more than 20 MB/s of writes (PDH
+    `\PhysicalDisk(_Total)\Disk Write Bytes/sec`; Mopper never writes, so
+    that load is another app's; it must stay quiet for 2 s before the scan
+    speeds up again).
+  If either is true, scanner threads enter Windows **background mode**
+  (`THREAD_MODE_BACKGROUND_BEGIN`: low CPU, I/O and memory priority).
+  Otherwise they run at normal priority.
+* Each scanning thread checks the shared state before listing a folder (one
+  atomic load); it makes a system call only when the state changes.
+* Scanner threads always keep **low memory priority**, so pages they read are
+  dropped first when RAM is short.
+* The window's status line says "going slower while you use the PC" or
+  "… while another app writes to disk" when it backs off.
 * The worker pool is capped at half the CPU cores (2 minimum, 6 maximum).
 * The UI repaints only when a scan event arrives or you interact, plus a
   500 ms tick while a drive is being walked (for the file counter). At idle

@@ -27,6 +27,7 @@ question number from the planning chat so we can refer back to it.
 | 20 | Folders Mopper can't read | **(B) Show "at least" numbers and offer "Retry as administrator"** for just the unreadable folders, read-only. Declining UAC keeps the partial view. |
 | 21 | Public release | **(C) Stay private for now.** No code signing yet; builds come from CI artifacts. |
 | 22 | `--report` file | **(B) Keep writing the report file, but never overwrite an existing file.** |
+| 23 | Scan speed vs the PC | **(B) Adaptive.** Scan at normal priority while the PC is idle; drop to Windows background mode while you type or click (last 2 s) or while another app writes more than 20 MB/s to disk. Memory priority stays low throughout. The status line says when the scan is going slower and why. Chosen after the 2026-12-05 test: background mode made C: 3.3× slower (38 s vs 11.5 s) with no noticeable benefit on an idle PC. |
 | — | Project docs | `CLAUDE.md` and `docs/` are kept up to date in the same change as the code. |
 
 Items agreed in the Claude vs Codex debate but not yet confirmed by you are

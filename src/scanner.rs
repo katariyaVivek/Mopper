@@ -6,6 +6,7 @@
 
 use crate::leftovers::{self, owner, personal_label, squash};
 use crate::model::*;
+use crate::pace;
 use crate::platform::{self, is_within, KnownDirs};
 use crate::rules::{self, RULES};
 use crate::walk::{list_dir, Counters, Walker};
@@ -87,7 +88,7 @@ pub fn start(repaint: Repaint) -> Scan {
 /// only so performance tests can compare settings (docs/performance.md).
 pub struct Tuning {
     pub threads: usize,
-    pub background: bool,
+    pub mode: pace::Mode,
     /// Drive letters to walk, e.g. ["C"]; empty = all internal drives.
     pub drives: Vec<String>,
 }
@@ -96,11 +97,15 @@ impl Tuning {
     pub fn from_env() -> Self {
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let threads = std::env::var("MOPPER_THREADS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| (1..=64).contains(&n));
-        let background = !std::env::var("MOPPER_PRIORITY").is_ok_and(|v| v.eq_ignore_ascii_case("normal"));
+        let mode = match std::env::var("MOPPER_PRIORITY").unwrap_or_default().to_lowercase().as_str() {
+            "normal" => pace::Mode::Normal,
+            "background" => pace::Mode::Background,
+            _ => pace::Mode::Adaptive,
+        };
         let drives = std::env::var("MOPPER_DRIVES")
             .map(|v| v.split(',').map(|d| d.trim().trim_end_matches([':', '\\']).to_uppercase()).filter(|d| !d.is_empty()).collect())
             .unwrap_or_default();
-        Tuning { threads: threads.unwrap_or((cores / 2).clamp(2, 6)), background, drives }
+        Tuning { threads: threads.unwrap_or((cores / 2).clamp(2, 6)), mode, drives }
     }
     fn wants(&self, d: &Drive) -> bool {
         if self.drives.is_empty() {
@@ -113,24 +118,19 @@ impl Tuning {
 
 fn run(cx: Ctx, commands: Receiver<Command>) {
     let tune = Tuning::from_env();
-    let bg = tune.background;
-    if bg {
-        platform::enter_background_mode();
-    }
+    pace::init_thread();
+    pace::start_monitor(tune.mode);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(tune.threads)
         .thread_name(|i| format!("mopper-walk-{i}"))
-        .start_handler(move |_| {
-            if bg {
-                platform::enter_background_mode()
-            }
-        })
+        .start_handler(|_| pace::init_thread())
         .build()
         .expect("thread pool");
 
     let drives = platform::drives();
     cx.send(ScanEvent::Drives(drives.clone()));
 
+    pace::set_active(true);
     pool.install(|| {
         cx.send(ScanEvent::Phase("Looking for caches and temporary files".into()));
         let claimed = caches(&cx);
@@ -144,6 +144,7 @@ fn run(cx: Ctx, commands: Receiver<Command>) {
                 walk_drive(&cx, i, d);
             }
         }
+        pace::set_active(false);
         cx.send(ScanEvent::Done);
     });
     // Removable and network drives are scanned only when asked (decision 7A).
@@ -154,7 +155,9 @@ fn run(cx: Ctx, commands: Receiver<Command>) {
         match commands.recv_timeout(Duration::from_millis(250)) {
             Ok(Command::ScanDrive(i)) => {
                 if let Some(d) = drives.get(i) {
+                    pace::set_active(true);
                     pool.install(|| walk_drive(&cx, i, d));
+                    pace::set_active(false);
                     cx.send(ScanEvent::Done);
                 }
             }

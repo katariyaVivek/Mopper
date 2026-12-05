@@ -36,12 +36,13 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
             let c = &scan.progress.counters;
             let files = c.files.load(Relaxed);
             timeline.push(format!(
-                "{:>5} s  {:>10} files  {:>8} folders  +{:>7} files/5s  {:>9}  {phase}",
+                "{:>5} s  {:>10} files  {:>8} folders  +{:>7} files/5s  {:>9}  {:<6}  {phase}",
                 next_tick.as_secs(),
                 fmt_count(files),
                 fmt_count(c.dirs.load(Relaxed)),
                 fmt_count(files.saturating_sub(last_files)),
                 fmt_bytes(platform::memory_used()),
+                ["fast", "input", "disk", "forced"][crate::pace::reason().min(3) as usize],
             ));
             last_files = files;
             next_tick += Duration::from_secs(5);
@@ -85,8 +86,19 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
         s,
         "Settings: {} threads, {} priority, drives: {}",
         tune.threads,
-        if tune.background { "background" } else { "normal" },
+        tune.mode.name(),
         if tune.drives.is_empty() { "all internal".to_string() } else { tune.drives.join(",") }
+    );
+    let ps = &crate::pace::STATS;
+    let secs = |a: &std::sync::atomic::AtomicU64| a.load(Relaxed) as f32 / 1000.0;
+    let _ = writeln!(
+        s,
+        "Pace: full speed {:.1} s, slowed for input {:.1} s, slowed for disk writes {:.1} s, forced background {:.1} s, {} switches",
+        secs(&ps.fast_ms),
+        secs(&ps.input_ms),
+        secs(&ps.disk_ms),
+        secs(&ps.forced_ms),
+        ps.switches.load(Relaxed)
     );
     let _ = writeln!(s, "\nDrives:");
     for d in &drives {

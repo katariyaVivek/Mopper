@@ -5,6 +5,7 @@ mod app;
 mod knowledge;
 mod leftovers;
 mod model;
+mod pace;
 mod platform;
 mod report;
 mod rules;

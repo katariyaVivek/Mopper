@@ -20,6 +20,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Ioctl",
     "Win32_UI_Shell",
     "Win32_Security",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 [target.'cfg(not(windows))'.dependencies]

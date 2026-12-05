@@ -11,7 +11,11 @@ You are helping test **Mopper**, a read-only Windows disk scanner, on this PC.
 The developers need hard numbers on two questions:
 
 1. How much does Mopper's scan slow this PC down (disk latency, stalls)?
-2. Why is the scan itself slow here, and which settings help?
+2. How fast is the scan, and does its adaptive pacing work? By default
+   Mopper scans at normal priority and slows down (Windows background mode)
+   while the user types or clicks, or while another app writes more than
+   20 MB/s to disk. Each report has a `Pace:` line with the seconds spent in
+   each state.
 
 Measure; don't fix. Write a short, accurate report. Say "not measured" rather
 than guess.
@@ -21,7 +25,8 @@ than guess.
 - **Measure only.** Do not stop, pause, kill or reprioritise any process you
   did not start, change any setting, install anything, or run as
   administrator. If something needs any of that, skip it and say so.
-- Delete nothing. All output goes in a **new** folder:
+- Delete nothing, except the step 6 test file you create yourself. All output
+  goes in a **new** folder:
   `%USERPROFILE%\Desktop\mopper-perf-<yyyyMMdd-HHmm>`.
 - You may stop a `mopper.exe` process only if *you* started it in this test.
 - Use PowerShell. Keep your own measuring overhead small (sample once a
@@ -37,7 +42,7 @@ than guess.
 - Check that it's the build with test settings: run
   `mopper.exe --report <new file in the output folder>` with `MOPPER_DRIVES`
   set to a letter that doesn't exist (e.g. `Q`), so that only caches and
-  leftovers are scanned. The report must contain a line starting `Settings:`.
+  leftovers are scanned. The report must contain a line starting `Pace:`.
   If it doesn't, stop and tell the user to download the newest
   `Mopper-windows` artifact from the CI run they were given.
 - If `mopper.exe` is already running, ask the user to close it. Don't kill it.
@@ -106,15 +111,26 @@ Then, with 30 s of idle between steps:
 | Step | What | Environment |
 |---|---|---|
 | A | Baseline, Mopper not running | 60 s |
-| 1 | `mopper.exe --report run1.txt` | `MOPPER_DRIVES=C` (defaults otherwise) |
-| 2 | same again, warm cache | `MOPPER_DRIVES=C` |
-| 3 | fewer threads | `MOPPER_DRIVES=C`, `MOPPER_THREADS=2` |
-| 4 | one thread | `MOPPER_DRIVES=C`, `MOPPER_THREADS=1` |
-| 5 | normal priority | `MOPPER_DRIVES=C`, `MOPPER_PRIORITY=normal` |
-| 6 | normal priority, 2 threads | `MOPPER_DRIVES=C`, `MOPPER_PRIORITY=normal`, `MOPPER_THREADS=2` |
-| 7 | defaults again (checks drift) | `MOPPER_DRIVES=C` |
+| 1 | `mopper.exe --report run1.txt`, nobody touching the PC | `MOPPER_DRIVES=C` |
+| 2 | same again | `MOPPER_DRIVES=C` |
+| 3 | always background (the old default) | `MOPPER_DRIVES=C`, `MOPPER_PRIORITY=background` |
+| 4 | always normal | `MOPPER_DRIVES=C`, `MOPPER_PRIORITY=normal` |
+| 5 | adaptive while the user types | `MOPPER_DRIVES=C` |
+| 6 | adaptive while another program writes to disk (optional) | `MOPPER_DRIVES=C` |
+| 7 | adaptive, nobody touching the PC (checks drift) | `MOPPER_DRIVES=C` |
 | G | The window, used normally | no variables |
 
+- Steps 1–4 and 7: ask the user not to touch the keyboard or mouse until
+  the run ends (any input makes Mopper slow down on purpose). Tell them when
+  they can use the PC again.
+- **Step 5:** ask the user to open Notepad and type continuously (anything,
+  don't save) from the moment you start the run until you say stop. Record
+  the user's impression in a sentence.
+- **Step 6 (ask the user first; skip if they decline):** start Mopper, and
+  while it scans write one 2 GB file of zeros *inside the output folder* in
+  4 MB chunks as fast as the disk allows, then delete that file. This is the
+  only file you may create outside the CSVs and reports, and you must delete
+  it. Record its write rate.
 - Set the variables only for the Mopper process (e.g. `Start-Process` from a
   child scope, or `$env:` set and cleared around the call), and
   confirm from each report's `Settings:` line that they took effect.
@@ -139,7 +155,8 @@ Under 300 lines, plain text and tables, in this order:
    processes from `top-io.csv`, with MB/s), and what the user chose at the
    start.
 3. **Results table**, one row per step (A, 1–7, G):
-   settings (threads, priority) · wall time · C: walk time · files on C: ·
+   settings (threads, priority) · the `Pace:` line's seconds (full speed /
+   input / disk writes / forced background) and switches · wall time · C: walk time · files on C: ·
    files per second · Mopper CPU avg · Mopper private memory peak · Mopper IO
    ops/s (read + other) avg and max · disk idle % avg and min · disk queue avg
    and max · Avg. Disk sec/Read avg and 95th percentile (ms) · probe read
@@ -148,7 +165,9 @@ Under 300 lines, plain text and tables, in this order:
    avg.
 4. **For each report:** the header lines up to and including the timeline,
    copied exactly. Leave out the findings lists.
-5. **The user's rating and comments** from step G.
+5. **The user's rating and comments** from steps 5 and G. In step G, also
+   ask whether the status line showed "going slower while you use the PC"
+   while they worked, and record the answer.
 6. **Observations:** at most 8 bullets, each tied to a number in the table
    (e.g. "probe latency p95 went from 3 ms at baseline to 180 ms in run 1 and
    12 ms in run 4"). Say clearly what you could not measure.

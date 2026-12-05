@@ -117,6 +117,7 @@ pub fn filetime_to_unix(ft: u64) -> u64 {
 
 #[cfg(windows)]
 pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
+    crate::pace::obey();
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::*;
@@ -191,6 +192,7 @@ pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
 
 #[cfg(not(windows))]
 pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
+    crate::pace::obey();
     for e in std::fs::read_dir(path)? {
         let Ok(e) = e else { continue };
         let Ok(ft) = e.file_type() else { continue };

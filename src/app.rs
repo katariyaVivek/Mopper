@@ -423,7 +423,12 @@ impl MopperApp {
                 DriveStatus::Scanning(t) => t.elapsed().as_secs(),
                 _ => 0,
             };
-            return format!("Scanning {} · {} files · {} s", d.letter(), fmt_count(c.files.load(Relaxed)), secs);
+            let why = match crate::pace::reason() {
+                crate::pace::INPUT => " · going slower while you use the PC",
+                crate::pace::DISK => " · going slower while another app writes to disk",
+                _ => "",
+            };
+            return format!("Scanning {} · {} files · {} s{why}", d.letter(), fmt_count(c.files.load(Relaxed)), secs);
         }
         let Some(sel) = self.drives.get(self.drive_sel) else { return self.phase.clone() };
         match sel.status {
