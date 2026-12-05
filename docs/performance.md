@@ -37,3 +37,32 @@ Record real measurements here as we test on real PCs.
 | 2026-12-04 | Linux dev container, `/usr` (not Windows — walker sanity check only) | 99,548 | 0.008 s | 0.38 s cold cache, 0.06 s warm | 4.5 MB (no window) | Linux path also stats every file; Windows path doesn't need to. |
 | 2026-12-04 | Linux dev container, fake 137 GB Windows layout | 41 | 0.04 s (with window, release) | <0.01 s | ~110 MB with window | Window memory here is inflated by the software OpenGL renderer; needs a real Windows measurement. |
 | 2026-12-04 | Linux dev container, demo layout, one-screen UI (debug build) | 43 | — | <0.01 s | — | Idle check: 0 CPU ticks over 5 s after the scan finished, so the window draws nothing at idle. Still to measure on Windows: speed vs stutter, DPI, narrow widths. |
+| 2026-12-05 | **Owner's PC** (Windows reports Ryzen 5 7430U, 7.4 GB RAM, Micron 512 GB NVMe; Quick Heal antivirus; fresh boot), C: only, `docs/perf-test-prompt.md` | 943,814 on C: (256,522 folders) | 0.044 s | 38.1 s (6 threads, background); 28.2–38.6 s across 3 identical runs | 28 MB headless, 113 MB with window | See "2026-12-05 test" below. |
+
+### 2026-12-05 test (owner's PC, full summary in the session)
+
+| Run | Threads / priority | C: walk | Probe read p95 / max | Stalls > 100 ms |
+|---|---|---|---|---|
+| Baseline | not running | – | 1.6 / 1.8 ms | 0 |
+| 1, 2, 7 | 6 / background | 38.1, 38.6, 28.2 s | 1.4–30.6 / 1.8–110 ms * | 0 |
+| 3 | 2 / background | 46.5 s | 1.4 / 1.5 ms | 0 |
+| 4 | 1 / background | 58.9 s | 2.0 / 2.9 ms | 0 |
+| 5 | 6 / normal | **11.5 s** | 6.0 / 7.5 ms | 0 |
+| 6 | 2 / normal | 21.6 s | 5.3 / 9.1 ms | 0 |
+| Window | defaults, C: + D: + E: | 77 s | 3.6 / 49 ms | 0 |
+
+\* Run 2's spike came from the antivirus updating at the same time (27.9 MB/s avg), not Mopper.
+
+- **Background mode is the main brake**: 3.3× slower on a quiet disk, and it
+  starves when another app is busy (the owner's earlier run, during an Office
+  update with 86% memory used: about 80k files in 400 s).
+- **The walk is bound by folders per second, not files**: about 7–8k
+  folders/s at background priority and 22k at normal. The last ~100k folders
+  on C: are nearly empty, so the file count stalls while folders keep rising.
+- **Normal priority was not noticeable**: foreground reads stayed under 10 ms
+  and there were no timer stalls. The owner rated the window run "smooth like
+  normal, maybe 1.5" out of 5.
+- **Window mode uses 113 MB** private memory against 28 MB headless. Over the
+  100 MB target; not yet investigated (likely the OpenGL driver).
+- Hard page reads rose to 2–8k/s during scans (NTFS metadata, scaling with
+  Mopper's IO). Worth watching on a 7.4 GB PC, where memory is tight.
