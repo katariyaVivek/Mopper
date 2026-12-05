@@ -2,7 +2,9 @@
 
 Mopper is a single native Windows executable written in Rust. The UI uses
 [egui](https://github.com/emilk/egui) via `eframe` with the OpenGL (glow)
-backend: no browser engine, no runtime to install.
+backend: no browser engine, no runtime to install. A wgpu renderer is also
+compiled in for a memory experiment (`docs/performance.md`); one of the two
+will be removed.
 
 The scanner thread starts in `main()` *before* the window is created, so the
 first findings are often ready by the time the first frame is drawn.
@@ -37,6 +39,8 @@ the frame, so drawing code only reads state.
 | `rules.rs` | Catalog of known cache and temp locations, with consequence and evidence text. |
 | `leftovers.rs` | Finds folders that look like they belong to apps that are no longer installed. |
 | `knowledge.rs` | Explains any folder you click: Windows folders, installed apps, user folders, unknowns. |
+| `pace.rs` | Decision 23: when scanner threads run at normal priority and when they drop to background mode. |
+| `heapstats.rs` | Experiment-only heap counter (`--features heap-stats`). |
 | `report.rs` | `mopper --report <file>`: the same scan without a window; writes timings and findings to a text file. |
 | `platform.rs` | OS calls: drives, installed apps (registry), Recycle Bin size, memory use, background I/O priority, opening Explorer and Windows settings pages (`WinTool`). Non-Windows stubs exist so the code builds and tests on Linux. |
 

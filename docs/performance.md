@@ -63,6 +63,23 @@ Record real measurements here as we test on real PCs.
   and there were no timer stalls. The owner rated the window run "smooth like
   normal, maybe 1.5" out of 5.
 - **Window mode uses 113 MB** private memory against 28 MB headless. Over the
-  100 MB target; not yet investigated (likely the OpenGL driver).
+  100 MB target. Investigated below.
 - Hard page reads rose to 2–8k/s during scans (NTFS metadata, scaling with
   Mopper's IO). Worth watching on a 7.4 GB PC, where memory is tight.
+
+### Window memory (2026-12-05)
+
+Mopper's own heap, counted with `--features heap-stats` (Linux, window open):
+
+| Case | Rust heap now / peak | Process RSS |
+|---|---|---|
+| Demo layout | 3.8 / 6.3 MB | 117 MB |
+| Whole container, 254k files | 4.1 / 5.8 MB | 118 MB |
+
+So Mopper's data is a few MB; the rest of the window's memory is the graphics
+stack (on Windows, the GPU vendor's OpenGL driver). The build can now draw
+with either OpenGL (glow, default) or wgpu (`MOPPER_RENDERER=wgpu`, with
+`WGPU_BACKEND=dx12|vulkan` and `MOPPER_ADAPTER=cpu` for WARP). The wgpu path
+draws the same screen (checked on Linux with Mesa's software Vulkan).
+`docs/memory-test-prompt.md` measures each on Windows. Carrying both
+renderers makes the `.exe` 10.4 MB instead of 5.7 MB; the loser gets removed.

@@ -2,6 +2,8 @@
 //! Mopper — see what's using your disk, what removing it would do, and why.
 
 mod app;
+#[cfg(feature = "heap-stats")]
+mod heapstats;
 mod knowledge;
 mod leftovers;
 mod model;
@@ -22,6 +24,8 @@ pub static UI_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
 
 fn main() -> eframe::Result<()> {
     STARTED.get_or_init(Instant::now);
+    #[cfg(feature = "heap-stats")]
+    heapstats::start_logger();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--report") {
         let out = args.get(2).cloned().unwrap_or_else(|| "mopper-report.txt".into());
@@ -42,7 +46,7 @@ fn main() -> eframe::Result<()> {
             ctx.request_repaint();
         }
     }));
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Mopper")
             .with_inner_size([1180.0, 760.0])
@@ -50,5 +54,29 @@ fn main() -> eframe::Result<()> {
         centered: true,
         ..Default::default()
     };
+    choose_renderer(&mut options);
     eframe::run_native("Mopper", options, Box::new(move |cc| Ok(Box::new(app::MopperApp::new(cc, scan)))))
+}
+
+/// Memory experiment (docs/performance.md): `MOPPER_RENDERER=wgpu` draws with
+/// wgpu instead of OpenGL; `WGPU_BACKEND=dx12|vulkan|gl` picks its API and
+/// `MOPPER_ADAPTER=cpu` picks a software adapter (WARP on Windows).
+fn choose_renderer(options: &mut eframe::NativeOptions) {
+    use eframe::egui_wgpu::{wgpu, WgpuSetup, WgpuSetupCreateNew};
+    if !std::env::var("MOPPER_RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("wgpu")) {
+        options.renderer = eframe::Renderer::Glow;
+        return;
+    }
+    options.renderer = eframe::Renderer::Wgpu;
+    if std::env::var("MOPPER_ADAPTER").is_ok_and(|v| v.eq_ignore_ascii_case("cpu")) {
+        let mut setup = WgpuSetupCreateNew::without_display_handle();
+        setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters: &[wgpu::Adapter], _| {
+            adapters
+                .iter()
+                .find(|a| a.get_info().device_type == wgpu::DeviceType::Cpu)
+                .cloned()
+                .ok_or_else(|| "no software adapter".to_string())
+        }));
+        options.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(setup);
+    }
 }

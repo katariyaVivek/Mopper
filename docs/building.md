@@ -67,6 +67,12 @@ layout, point the environment at a fake drive:
 | `MOPPER_FAKE_APPS` | Installed apps: `Name\|Publisher\|InstallLocation;…` |
 | `MOPPER_DEMO_TOTAL`, `MOPPER_DEMO_FREE` | Drive size and free space in bytes. |
 
+`cargo run --release --features heap-stats` logs Mopper's own heap and the
+process RSS every second (Linux; memory experiments only).
+
+`MOPPER_RENDERER`, `WGPU_BACKEND` and `MOPPER_ADAPTER` choose how the window
+is drawn (memory experiment, see `docs/performance.md`).
+
 `MOPPER_THREADS`, `MOPPER_PRIORITY` and `MOPPER_DRIVES` are test-only scan
 settings (see `docs/performance.md`); they work on Windows too.
 
