@@ -198,7 +198,7 @@ impl MopperApp {
                         d.tree.children.sort_by(|a, b| b.bytes.cmp(&a.bytes));
                     }
                 }
-                ScanEvent::DriveDone { drive, seconds } => {
+                ScanEvent::DriveDone { drive, seconds, .. } => {
                     if let Some(d) = self.drives.get_mut(drive) {
                         d.status = DriveStatus::Done(seconds);
                     }

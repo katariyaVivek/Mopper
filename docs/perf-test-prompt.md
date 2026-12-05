@@ -60,6 +60,8 @@ than guess.
 - Defender real-time protection on or off (`Get-MpComputerStatus`; if it
   fails, write "not readable").
 - Uptime, and the 10 processes using the most memory.
+- `fsutil behavior query disablelastaccess` (whether Windows updates folders'
+  last-access time when they're read). If it needs admin, write "needs admin".
 
 ## 3. Instruments (run for the whole test, 1 sample per second)
 

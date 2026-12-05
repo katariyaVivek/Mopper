@@ -305,19 +305,26 @@ mod win {
         }
     }
 
-    /// Bytes per second written to all physical disks, by any process.
-    pub struct DiskWrites {
+    /// Bytes per second written by programs other than Mopper and Windows'
+    /// own kernel processes (PDH `\Process(*)\IO Write Bytes/sec`). This
+    /// counts what programs ask to write, so writes Windows makes by itself
+    /// while Mopper reads folders are not counted. It also counts network
+    /// uploads, which only makes the scan back off a little more often.
+    pub struct OtherWrites {
         query: isize,
         counter: isize,
+        buf: Vec<u8>,
     }
 
     // The PDH handles are only used from the pace thread that created them.
-    unsafe impl Send for DiskWrites {}
+    unsafe impl Send for OtherWrites {}
 
-    impl DiskWrites {
+    const SKIP: &[&str] = &["_total", "idle", "system", "secure system", "registry", "memory compression"];
+
+    impl OtherWrites {
         pub fn open() -> Option<Self> {
             use windows_sys::Win32::System::Performance::*;
-            let path: Vec<u16> = "\\PhysicalDisk(_Total)\\Disk Write Bytes/sec\0".encode_utf16().collect();
+            let path: Vec<u16> = "\\Process(*)\\IO Write Bytes/sec\0".encode_utf16().collect();
             unsafe {
                 let mut query: isize = 0;
                 if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
@@ -329,21 +336,45 @@ mod win {
                     return None;
                 }
                 PdhCollectQueryData(query);
-                Some(DiskWrites { query, counter })
+                Some(OtherWrites { query, counter, buf: Vec::new() })
             }
         }
 
         pub fn bytes_per_sec(&mut self) -> Option<f64> {
             use windows_sys::Win32::System::Performance::*;
+            const PDH_MORE_DATA: u32 = 0x8000_07D2;
             unsafe {
                 if PdhCollectQueryData(self.query) != 0 {
                     return None;
                 }
-                let mut v: PDH_FMT_COUNTERVALUE = std::mem::zeroed();
-                if PdhGetFormattedCounterValue(self.counter, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut v) != 0 {
+                let (mut size, mut count) = (0u32, 0u32);
+                let r = PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, std::ptr::null_mut());
+                if r != PDH_MORE_DATA || size == 0 {
                     return None;
                 }
-                Some(v.Anonymous.doubleValue)
+                // u64-aligned buffer, reused between calls.
+                self.buf.resize(size as usize + 8, 0);
+                let items = self.buf.as_mut_ptr().add(self.buf.as_ptr().align_offset(8)) as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                if PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, items) != 0 {
+                    return None;
+                }
+                let mut total = 0.0;
+                for i in 0..count as usize {
+                    let it = &*items.add(i);
+                    let mut n = 0;
+                    while *it.szName.add(n) != 0 {
+                        n += 1;
+                    }
+                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.szName, n)).to_lowercase();
+                    if SKIP.contains(&name.as_str()) || name.starts_with("mopper") {
+                        continue;
+                    }
+                    // PDH_CSTATUS_VALID_DATA (0) or PDH_CSTATUS_NEW_DATA (1).
+                    if it.FmtValue.CStatus <= 1 {
+                        total += it.FmtValue.Anonymous.doubleValue;
+                    }
+                }
+                Some(total)
             }
         }
     }
@@ -371,7 +402,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{drives, input_idle_ms, installed_apps, low_memory_priority, memory_used, set_background, show_in_explorer, DiskWrites};
+pub use win::{drives, input_idle_ms, installed_apps, low_memory_priority, memory_used, set_background, show_in_explorer, OtherWrites};
 
 // ------------------------------------------------------------ elsewhere --
 
@@ -422,9 +453,9 @@ pub fn input_idle_ms() -> Option<u64> {
     None
 }
 #[cfg(not(windows))]
-pub struct DiskWrites;
+pub struct OtherWrites;
 #[cfg(not(windows))]
-impl DiskWrites {
+impl OtherWrites {
     pub fn open() -> Option<Self> {
         None
     }

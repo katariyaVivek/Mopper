@@ -60,16 +60,15 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
                 findings.push(f);
             }
             ScanEvent::InstalledApps(a) => apps = a.len(),
-            ScanEvent::DriveDone { drive, seconds } => {
-                let c = &scan.progress.counters;
+            ScanEvent::DriveDone { drive, seconds, files, dirs, bytes, unreadable } => {
                 drive_lines.push(format!(
                     "{}  {:.2} s  {} files  {} folders  {}  ({} folders not readable)",
                     drives.get(drive).map(|d| d.root.display().to_string()).unwrap_or_default(),
                     seconds,
-                    fmt_count(c.files.load(Relaxed)),
-                    fmt_count(c.dirs.load(Relaxed)),
-                    fmt_bytes(c.bytes.load(Relaxed)),
-                    c.denied.load(Relaxed),
+                    fmt_count(files),
+                    fmt_count(dirs),
+                    fmt_bytes(bytes),
+                    unreadable,
                 ));
             }
             ScanEvent::Done => break,
@@ -93,12 +92,14 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
     let secs = |a: &std::sync::atomic::AtomicU64| a.load(Relaxed) as f32 / 1000.0;
     let _ = writeln!(
         s,
-        "Pace: full speed {:.1} s, slowed for input {:.1} s, slowed for disk writes {:.1} s, forced background {:.1} s, {} switches",
+        "Pace: full speed {:.1} s, slowed for input {:.1} s, slowed for disk writes {:.1} s, forced background {:.1} s, {} switches; other programs' writes peaked at {}/s{}",
         secs(&ps.fast_ms),
         secs(&ps.input_ms),
         secs(&ps.disk_ms),
         secs(&ps.forced_ms),
-        ps.switches.load(Relaxed)
+        ps.switches.load(Relaxed),
+        fmt_bytes(ps.writes_peak.load(Relaxed)),
+        if ps.writes_known.load(Relaxed) { "" } else { " (not measurable here)" },
     );
     let _ = writeln!(s, "\nDrives:");
     for d in &drives {

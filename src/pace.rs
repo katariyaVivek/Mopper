@@ -2,8 +2,10 @@
 //!
 //! The scan runs at normal priority while the PC is otherwise idle, and drops
 //! to Windows background mode while the user is typing or clicking, or while
-//! another app writes heavily to disk (Mopper itself never writes, so any
-//! write load belongs to someone else). Memory priority stays low throughout
+//! other programs write heavily. Writes are summed per program, leaving out
+//! Mopper and Windows' own System process: a directory scan makes Windows
+//! write metadata on its own (seen on the owner's PC: 4,000+ writes/s with no
+//! program to blame), and counting that made the scan slow itself down. Memory priority stays low throughout
 //! so the scan doesn't push the user's apps out of RAM.
 //!
 //! Scanning threads call [`obey`] before listing each folder: one relaxed
@@ -40,7 +42,7 @@ impl Mode {
 
 /// Input within this long counts as "the user is using the PC".
 const INPUT_HOLD_MS: u64 = 2_000;
-/// Disk writes above this, from any app, count as "another app is busy".
+/// Writes above this, summed over other programs, count as "another app is busy".
 const DISK_HOT_BYTES: f64 = 20.0 * 1024.0 * 1024.0;
 /// The disk must stay quiet this many ticks before the scan speeds up again.
 const DISK_COOL_TICKS: u32 = 8;
@@ -56,6 +58,9 @@ pub struct Stats {
     pub disk_ms: AtomicU64,
     pub forced_ms: AtomicU64,
     pub switches: AtomicU64,
+    /// Highest other-program write rate seen, bytes/s.
+    pub writes_peak: AtomicU64,
+    pub writes_known: AtomicBool,
 }
 
 pub static STATS: Stats = Stats {
@@ -64,6 +69,8 @@ pub static STATS: Stats = Stats {
     disk_ms: AtomicU64::new(0),
     forced_ms: AtomicU64::new(0),
     switches: AtomicU64::new(0),
+    writes_peak: AtomicU64::new(0),
+    writes_known: AtomicBool::new(false),
 };
 
 thread_local! {
@@ -142,7 +149,7 @@ pub fn decide(mode: Mode, idle_ms: Option<u64>, disk_write: Option<f64>, d: &mut
 pub fn start_monitor(mode: Mode) {
     STATE.store(decide(mode, None, None, &mut DiskHot::default()), Relaxed);
     let spawned = std::thread::Builder::new().name("mopper-pace".into()).spawn(move || {
-        let mut disk = platform::DiskWrites::open();
+        let mut disk = platform::OtherWrites::open();
         let mut hot = DiskHot::default();
         loop {
             while !ACTIVE.load(Relaxed) {
@@ -152,6 +159,10 @@ pub fn start_monitor(mode: Mode) {
             while ACTIVE.load(Relaxed) {
                 std::thread::park_timeout(TICK);
                 let writes = disk.as_mut().and_then(|d| d.bytes_per_sec());
+                if let Some(w) = writes {
+                    STATS.writes_known.store(true, Relaxed);
+                    STATS.writes_peak.fetch_max(w as u64, Relaxed);
+                }
                 let now = decide(mode, platform::input_idle_ms(), writes, &mut hot);
                 let ms = last.elapsed().as_millis() as u64;
                 last = Instant::now();

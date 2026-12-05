@@ -422,7 +422,15 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
     });
     pr.drive.store(usize::MAX, Relaxed);
     if !cx.cancelled() {
-        cx.send(ScanEvent::DriveDone { drive: i, seconds: started.elapsed().as_secs_f32() });
+        let c = &pr.counters;
+        cx.send(ScanEvent::DriveDone {
+            drive: i,
+            seconds: started.elapsed().as_secs_f32(),
+            files: c.files.load(Relaxed),
+            dirs: c.dirs.load(Relaxed),
+            bytes: c.bytes.load(Relaxed),
+            unreadable: c.denied.load(Relaxed),
+        });
     }
 }
 

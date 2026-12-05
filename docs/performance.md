@@ -83,3 +83,25 @@ with either OpenGL (glow, default) or wgpu (`MOPPER_RENDERER=wgpu`, with
 draws the same screen (checked on Linux with Mesa's software Vulkan).
 `docs/memory-test-prompt.md` measures each on Windows. Carrying both
 renderers makes the `.exe` 10.4 MB instead of 5.7 MB; the loser gets removed.
+
+### 2026-12-05 test, round 2: adaptive pace (owner's AIO)
+
+| Run | Mode | Pace (full / input / writes / forced) | C: walk |
+|---|---|---|---|
+| 1, 2, 7 | adaptive, hands off | 0.3–1.8 / 0 / 19–37 / 0 s | 36.1, 20.0, 30.4 s |
+| 3 | background | 0 / 0 / 0 / 26.1 s | 24.8 s |
+| 4 | normal | 15.2 / 0 / 0 / 0 s | **14.5 s** |
+| 5 | adaptive, owner typing | 0 / 35.0 / 0 / 0 s | 33.8 s |
+| 6 | adaptive, 2 GB written by another program | 8.9 / 0 / 32.5 / 0 s | 40.5 s |
+
+- **Input detection works**: run 5 slowed for the whole scan; the owner said
+  "felt smooth, no lag while typing" and saw the status line in the window.
+- **Bug, fixed**: the write detector read whole-disk writes, which the scan
+  itself raises (561/s at rest, 3,700–4,700/s while scanning, no program to
+  blame), so hands-off scans spent 90–98% of the time slowed. It now sums
+  writes per program without Mopper and System.
+- **Bug, fixed**: `--report` over several drives showed 0 files for C:,
+  because it read the shared counters after the next drive had reset them.
+  Counts now travel with the "drive done" event. The window was not affected.
+- Normal priority again cost nothing measurable (probe p95 1.59 ms against a
+  1.54 ms baseline, no stalls).

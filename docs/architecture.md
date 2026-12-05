@@ -62,10 +62,12 @@ The scan is ordered for **time to first useful result** (decision 6A):
 * `pace.rs` decides how hard the scan pushes. A monitor thread checks every
   250 ms, only while a scan runs:
   - you typed or clicked in the last 2 s (`GetLastInputInfo`), or
-  - the disk is taking more than 20 MB/s of writes (PDH
-    `\PhysicalDisk(_Total)\Disk Write Bytes/sec`; Mopper never writes, so
-    that load is another app's; it must stay quiet for 2 s before the scan
-    speeds up again).
+  - other programs write more than 20 MB/s (PDH `\Process(*)\IO Write
+    Bytes/sec`, summed without Mopper and Windows' own System, Registry and
+    Memory Compression processes; it must stay under for 2 s before the scan
+    speeds up again). Whole-disk writes can't be used: listing folders makes
+    Windows write metadata by itself (4,000+ writes/s on the owner's PC,
+    booked to no program), and counting it made the scan slow itself down.
   If either is true, scanner threads enter Windows **background mode**
   (`THREAD_MODE_BACKGROUND_BEGIN`: low CPU, I/O and memory priority).
   Otherwise they run at normal priority.

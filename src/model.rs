@@ -130,7 +130,9 @@ pub enum ScanEvent {
     DriveChild { drive: usize, node: DirNode },
     /// Files sitting directly in the drive root, e.g. pagefile.sys.
     DriveRootFiles { drive: usize, files: Vec<(String, u64)>, bytes: u64 },
-    DriveDone { drive: usize, seconds: f32 },
+    /// Counts are carried here because the shared counters are reset as
+    /// soon as the next drive starts.
+    DriveDone { drive: usize, seconds: f32, files: u64, dirs: u64, bytes: u64, unreadable: u64 },
     InstalledApps(Vec<crate::platform::InstalledApp>),
     Done,
 }
