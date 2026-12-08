@@ -60,6 +60,11 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
                 findings.push(f);
             }
             ScanEvent::InstalledApps(a) => apps = a.len(),
+            ScanEvent::RecycleBin { drive, bytes } => {
+                if let Some(d) = drives.get_mut(drive) {
+                    d.recycle_bin = bytes;
+                }
+            }
             ScanEvent::DriveDone { drive, seconds, files, dirs, bytes, unreadable } => {
                 drive_lines.push(format!(
                     "{}  {:.2} s  {} files  {} folders  {}  ({} folders not readable)",
@@ -103,7 +108,10 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
     );
     let _ = writeln!(s, "\nDrives:");
     for d in &drives {
-        let _ = writeln!(s, "  {} {:?} {} total, {} free, Recycle Bin {}", d.root.display(), d.kind, fmt_bytes(d.total), fmt_bytes(d.free), fmt_bytes(d.recycle_bin));
+        // Only internal drives are read without asking (decision 7); the
+        // report never opts in, so other drives show volume details only.
+        let bin = if d.kind == DriveKind::Internal { fmt_bytes(d.recycle_bin) } else { "not read (not scanned)".into() };
+        let _ = writeln!(s, "  {} {:?} {} total, {} free, Recycle Bin {}", d.root.display(), d.kind, fmt_bytes(d.total), fmt_bytes(d.free), bin);
     }
     let _ = writeln!(s, "\nDrive walks:");
     for l in drive_lines {

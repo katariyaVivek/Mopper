@@ -4,20 +4,31 @@
 //! switch is on (today only Explorer's thumbnail and icon cache). At the
 //! moment of cleaning it checks again everything the scan relied on:
 //!
-//! - the finding comes from that rule and says "delete now";
-//! - each folder is still one the rule points to on this PC, and it and every
-//!   folder above it is a real folder, not a link to somewhere else;
-//! - on Windows the folder is then held open so that, until cleaning ends,
-//!   nobody can move, delete or replace it or (on NTFS) a folder above it,
-//!   and Windows is asked where the open folder really is: if that isn't the
-//!   expected path, nothing is deleted;
-//! - only files *directly* in that folder that `rules::covers` accepts, that
-//!   the scan measured, and that are no bigger now than when measured are
-//!   touched. So Mopper never deletes more than the button showed. Files
-//!   that appeared or grew since are left and reported; subfolders, links
-//!   and every other file are left alone;
-//! - a file Windows won't delete is skipped and reported, never retried or
-//!   forced, and Mopper never changes its permissions or attributes.
+//! 1. the finding comes from that rule and says "delete now";
+//! 2. each folder is still one the rule points to on this PC, and it and every
+//!    folder above it, from the drive down, is a real folder, not a link to
+//!    somewhere else;
+//! 3. on Windows the folder is then held open so that, until cleaning ends,
+//!    nobody can move, delete or replace it or (on NTFS) a folder above it,
+//!    and Windows is asked where the open folder really is: if that isn't the
+//!    expected path, nothing is deleted;
+//! 4. only files *directly* in that folder that `rules::covers` accepts and
+//!    whose names the scan measured are considered. Subfolders, links and
+//!    every other file are left alone;
+//! 5. on Windows each such file is opened (without following links, and
+//!    without letting anyone else write to, rename or delete it while it is
+//!    open), checked through that handle — a plain file, only one name, still
+//!    in that folder, no bigger than measured — and deleted through the same
+//!    handle. So the file that was checked is the file that is deleted, at the
+//!    size that was checked, and Mopper never deletes more than the button
+//!    showed. A file that is new or bigger is left and reported;
+//! 6. a file Windows won't delete (in use, permissions, read-only) is skipped
+//!    and reported, never retried or forced, and Mopper never changes its
+//!    permissions or attributes.
+//!
+//! What this does *not* bind: which version of a file it is. If Explorer
+//! rewrote a cache file after the scan without it growing, the new version is
+//! deleted; it is the same cache file, by name, in the same folder.
 //!
 //! Deleted files are gone for good; they do not go to the Recycle Bin
 //! (decision 10). The receipt reports what actually happened, next to what
@@ -41,11 +52,12 @@ pub struct Receipt {
     pub deleted: Vec<(String, u64)>,
     /// Open in another program (sharing or lock violation). Left in place.
     pub in_use: Vec<(String, u64)>,
-    /// Windows refused access: still open in a way Windows reports as
-    /// "access denied", protected by permissions, or already being deleted.
-    /// Mopper can't tell these apart. Left in place.
+    /// Windows refused access: read-only, protected by permissions, already
+    /// being deleted, or still open in a way Windows reports as "access
+    /// denied". Mopper can't tell these apart. Left in place.
     pub denied: Vec<(String, u64)>,
-    /// Appeared or grew after the scan, so not part of what was confirmed.
+    /// New or bigger than when measured, or no longer a plain file, so not
+    /// part of what was confirmed. Left in place.
     pub changed: Vec<(String, u64)>,
     /// Anything else that went wrong, as full sentences.
     pub problems: Vec<String>,
@@ -73,7 +85,10 @@ impl Receipt {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
     NotCleanable,
+    /// Missing, not a folder this rule covers, or changed while being checked.
     FolderChanged(PathBuf),
+    /// The folder, or one above it, is a junction or symbolic link.
+    Linked(PathBuf),
 }
 
 impl Refused {
@@ -81,7 +96,11 @@ impl Refused {
         match self {
             Refused::NotCleanable => "This build can't clean this item, so nothing was deleted.".into(),
             Refused::FolderChanged(p) => format!(
-                "{} is no longer the folder Mopper scanned (it moved, or it or a folder above it is now a link). Nothing was deleted. Scan again.",
+                "{} is no longer the folder Mopper scanned (it is missing, moved, or changed while Mopper was checking it). Nothing was deleted. Scan again.",
+                p.display()
+            ),
+            Refused::Linked(p) => format!(
+                "{} is reached through a link (a junction or symbolic link), so Mopper won't delete anything there: it can't be sure where those files really are. Nothing was deleted. This can be a deliberate setup, such as AppData moved to another drive.",
                 p.display()
             ),
         }
@@ -94,28 +113,55 @@ pub fn clean(f: &Finding, dirs: &KnownDirs, drive_root: &Path) -> Result<Receipt
     clean_logged(f, dirs, drive_root, &Mutex::new(Vec::new()))
 }
 
+/// Tests only: a callback run at named moments during cleaning.
+#[cfg(test)]
+type Hook = Box<dyn FnMut(&str, &Path, &str)>;
+
 #[cfg(test)]
 thread_local! {
     /// Tests only: stop (panic) right after this many deletions.
     static FAIL_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Tests only: the folder listing fails at this entry (0 = the first).
+    static FAIL_LISTING_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Tests only: reading this file's details fails.
+    static FAIL_DETAILS_OF: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Tests only: called at "before pin" (folder, ""), "listed" and "opened"
+    /// (folder, file name), so a test can change things at that moment.
+    static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
 }
+
+#[cfg(test)]
+fn hook(stage: &str, dir: &Path, name: &str) {
+    HOOK.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f(stage, dir, name);
+        }
+    });
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn hook(_: &str, _: &Path, _: &str) {}
 
 /// Clean one finding, pushing each deleted file to `done` the moment it is
 /// gone, so a caller can still report it if cleaning stops partway.
 pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, done: &Mutex<Vec<(String, u64)>>) -> Result<Receipt, Refused> {
+    // (1) The rule, and the finding as that rule measured it.
     let rule = f.rule.and_then(rules::by_id).filter(|r| r.cleanup);
     let Some(rule) = rule else { return Err(Refused::NotCleanable) };
     if f.action != Action::DeleteNow || f.scope.only_files != rule.only_files || f.scope.min_age_days != rule.min_age_days {
         return Err(Refused::NotCleanable);
     }
-    // Every folder must still be one the rule points to; it and every folder
-    // above it must be real folders; and it is held open until we're done.
+    // (2) Every folder must still be one the rule points to, reached without
+    // links; (3) then it is held open until we're done.
     let allowed: Vec<String> = rule.patterns.iter().flat_map(|p| rules::expand(p, dirs)).map(|p| norm(&p)).collect();
     let mut pins = Vec::new();
     for p in &f.paths {
-        if !allowed.contains(&norm(p)) || !real_chain(p) {
+        if !allowed.contains(&norm(p)) {
             return Err(Refused::FolderChanged(p.clone()));
         }
+        chain(p)?;
+        hook("before pin", p, "");
         match pin(p) {
             Some(h) => pins.push(h),
             None => return Err(Refused::FolderChanged(p.clone())),
@@ -136,7 +182,9 @@ pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, done: &Mut
                 continue;
             }
         };
-        for e in entries {
+        for (_i, e) in entries.enumerate() {
+            #[cfg(test)]
+            let e = if FAIL_LISTING_AT.with(|c| c.get()) == Some(_i) { Err(std::io::Error::other("test: listing failed")) } else { e };
             let e = match e {
                 Ok(e) => e,
                 Err(err) => {
@@ -148,7 +196,10 @@ pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, done: &Mut
             };
             let name = e.file_name().to_string_lossy().into_owned();
             // Not followed: a link reports itself, never its target.
-            let meta = match e.metadata() {
+            let meta = e.metadata();
+            #[cfg(test)]
+            let meta = if FAIL_DETAILS_OF.with(|c| c.borrow().as_deref() == Some(name.as_str())) { Err(std::io::Error::other("test: details unreadable")) } else { meta };
+            let meta = match meta {
                 Ok(m) => m,
                 Err(err) => {
                     if rules::covers(f.scope.only_files, 0, &name, 0) {
@@ -157,6 +208,7 @@ pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, done: &Mut
                     continue;
                 }
             };
+            // (4) Plain files the rule covers, by name, that the scan measured.
             if !meta.file_type().is_file() || is_reparse(&meta) {
                 continue;
             }
@@ -164,28 +216,34 @@ pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, done: &Mut
             if !rules::covers(f.scope.only_files, cutoff, &name, mtime) {
                 continue;
             }
-            // Only what the scan measured, at no more than its measured size.
-            match f.seen.iter().find(|s| s.0 == name) {
-                Some(s) if meta.len() <= s.1 => {}
+            let max = match f.seen.iter().find(|s| s.0 == name) {
+                Some(s) if meta.len() <= s.1 => s.1,
                 _ => {
                     r.changed.push((name, meta.len()));
                     continue;
                 }
-            }
-            match fs::remove_file(e.path()) {
-                Ok(()) => {
-                    done.lock().unwrap_or_else(|p| p.into_inner()).push((name.clone(), meta.len()));
+            };
+            hook("listed", dir, &name);
+            // (5) Checked and deleted through one handle.
+            match remove_checked(dir, &name, max, cutoff) {
+                Removal::Deleted(n) => {
+                    done.lock().unwrap_or_else(|p| p.into_inner()).push((name.clone(), n));
                     r.deleted_files += 1;
-                    r.deleted_bytes += meta.len();
-                    r.deleted.push((name, meta.len()));
+                    r.deleted_bytes += n;
+                    r.deleted.push((name, n));
                     #[cfg(test)]
                     if FAIL_AFTER.with(|c| c.get()) == Some(r.deleted_files) {
                         panic!("test: cleaner stopped after {} deletion(s)", r.deleted_files);
                     }
                 }
-                Err(err) if in_use(&err) => r.in_use.push((name, meta.len())),
-                Err(err) if denied(&err) => r.denied.push((name, meta.len())),
-                Err(err) => r.problems.push(format!("{name} was left: {err}")),
+                Removal::Changed(n) => r.changed.push((name, n)),
+                Removal::Linked => {
+                    r.problems.push(format!("{name} was left: it also has another name elsewhere on the drive (a hard link), so deleting it here wouldn't free space."))
+                }
+                // (6) Never retried or forced.
+                Removal::Failed(err) if in_use(&err) => r.in_use.push((name, meta.len())),
+                Removal::Failed(err) if denied(&err) => r.denied.push((name, meta.len())),
+                Removal::Failed(err) => r.problems.push(format!("{name} was left: {err}")),
             }
         }
     }
@@ -197,11 +255,112 @@ pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, done: &Mut
     Ok(r)
 }
 
+/// What happened to one file.
+#[derive(Debug)]
+enum Removal {
+    /// Deleted; its size, read through the handle that deleted it.
+    Deleted(u64),
+    /// No longer a plain file, bigger than measured, or too new. Left.
+    Changed(u64),
+    /// It has more than one name (hard links). Left.
+    Linked,
+    /// Windows refused. Left.
+    Failed(std::io::Error),
+}
+
+/// Opens `dir\name` without following links and without letting anyone else
+/// write to, rename or delete it while it is open; checks through that handle
+/// that it is a plain file with one name, directly in `dir`, no bigger than
+/// `max` and old enough for `cutoff`; then deletes it through the same handle.
+/// The file checked is the file deleted, at the size checked.
+#[cfg(windows)]
+fn remove_checked(dir: &Path, name: &str, max: u64, cutoff: u64) -> Removal {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileDispositionInfo,
+        FileDispositionInfoEx, SYNCHRONIZE,
+    };
+    let path = dir.join(name);
+    let file = match fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) => return Removal::Failed(e),
+    };
+    let h = file.as_raw_handle();
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(h as _, &mut info) } == 0 {
+        return Removal::Failed(std::io::Error::last_os_error());
+    }
+    let size = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
+    let ticks = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32) | info.ftLastWriteTime.dwLowDateTime as u64;
+    let mtime = (ticks / 10_000_000).saturating_sub(11_644_473_600);
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 || size > max || !rules::covers(&[], cutoff, name, mtime) {
+        return Removal::Changed(size);
+    }
+    if info.nNumberOfLinks > 1 {
+        return Removal::Linked;
+    }
+    match final_path(h) {
+        Some(real) if norm(&real) == norm(&long_path(dir).join(name)) => {}
+        _ => return Removal::Failed(std::io::Error::other("it moved while Mopper was checking it")),
+    }
+    hook("opened", dir, name);
+    // POSIX-style delete: the name goes as soon as this handle closes. Not
+    // forced: a read-only file is refused (access denied) and left.
+    let ex = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
+    let ok = unsafe { SetFileInformationByHandle(h as _, FileDispositionInfoEx, &ex as *const _ as *const _, std::mem::size_of_val(&ex) as u32) };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        // File systems or Windows versions without it (invalid function, not
+        // supported, invalid parameter): the classic call, on the same handle.
+        if !matches!(err.raw_os_error(), Some(1 | 50 | 87)) {
+            return Removal::Failed(err);
+        }
+        let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        if unsafe { SetFileInformationByHandle(h as _, FileDispositionInfo, &old as *const _ as *const _, std::mem::size_of_val(&old) as u32) } == 0 {
+            return Removal::Failed(std::io::Error::last_os_error());
+        }
+    }
+    drop(file);
+    Removal::Deleted(size)
+}
+
+/// Development fallback (Linux): the same checks, but by path, so it does not
+/// close the gap between checking and deleting. Mopper only cleans on Windows.
+#[cfg(not(windows))]
+fn remove_checked(dir: &Path, name: &str, max: u64, cutoff: u64) -> Removal {
+    use std::os::unix::fs::MetadataExt;
+    let path = dir.join(name);
+    let m = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) => return Removal::Failed(e),
+    };
+    if !m.file_type().is_file() || m.len() > max || !rules::covers(&[], cutoff, name, m.mtime().max(0) as u64) {
+        return Removal::Changed(m.len());
+    }
+    if m.nlink() > 1 {
+        return Removal::Linked;
+    }
+    hook("opened", dir, name);
+    match fs::remove_file(&path) {
+        Ok(()) => Removal::Deleted(m.len()),
+        Err(e) => Removal::Failed(e),
+    }
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// A folder in its own right, not a junction or symbolic link.
+#[cfg(not(windows))]
 fn real_folder(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir() && !is_reparse(&m))
 }
@@ -209,21 +368,23 @@ fn real_folder(p: &Path) -> bool {
 /// `p` is written with plain names only (no `.` or `..`), and every folder on
 /// the way to it, from the drive down, is a real folder and not a link. This
 /// includes %LOCALAPPDATA% itself: if it is redirected, Mopper refuses.
-fn real_chain(p: &Path) -> bool {
+fn chain(p: &Path) -> Result<(), Refused> {
     let mut cur = PathBuf::new();
     for c in p.components() {
         match c {
             Component::Prefix(_) | Component::RootDir => cur.push(c.as_os_str()),
             Component::Normal(n) => {
                 cur.push(n);
-                if !real_folder(&cur) {
-                    return false;
+                match fs::symlink_metadata(&cur) {
+                    Ok(m) if is_reparse(&m) => return Err(Refused::Linked(p.to_path_buf())),
+                    Ok(m) if m.file_type().is_dir() => {}
+                    _ => return Err(Refused::FolderChanged(p.to_path_buf())),
                 }
             }
-            Component::CurDir | Component::ParentDir => return false,
+            Component::CurDir | Component::ParentDir => return Err(Refused::FolderChanged(p.to_path_buf())),
         }
     }
-    true
+    Ok(())
 }
 
 /// Opens the folder without following links and without letting anyone
@@ -254,9 +415,12 @@ fn pin(dir: &Path) -> Option<fs::File> {
     (norm(&real) == norm(&long_path(dir))).then_some(h)
 }
 
+/// Development fallback (Linux): the folder resolves to itself, with no link
+/// anywhere on the way. Nothing is held open.
 #[cfg(not(windows))]
 fn pin(dir: &Path) -> Option<()> {
-    real_folder(dir).then_some(())
+    let real = fs::canonicalize(dir).ok()?;
+    (real_folder(dir) && norm(&real) == norm(dir)).then_some(())
 }
 
 /// Where an open handle really is, every junction and link resolved.
@@ -310,8 +474,9 @@ fn in_use(e: &std::io::Error) -> bool {
 }
 
 /// Access denied (5). On Windows this covers permissions, read-only files
-/// (on toolchains that don't delete them), files already being deleted and
-/// some files another program still has mapped; Mopper can't tell which.
+/// (Mopper's delete doesn't override the read-only attribute), files already
+/// being deleted and some files another program still has mapped; Mopper
+/// can't tell which.
 fn denied(e: &std::io::Error) -> bool {
     (cfg!(windows) && e.raw_os_error() == Some(5)) || e.kind() == std::io::ErrorKind::PermissionDenied
 }
@@ -429,7 +594,51 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
-    // ---- Regression tests from the 2026-12 oversight hearing (Q10-Q12) ----
+
+    // ---- Regression tests from the 2026-12 oversight hearing ----
+
+    /// Paths in test output start at %TEMP%, so public CI logs don't show
+    /// the runner's profile folder.
+    fn rel(p: &Path) -> String {
+        let t = std::env::temp_dir();
+        match p.strip_prefix(&t) {
+            Ok(r) => format!("%TEMP%{}{}", std::path::MAIN_SEPARATOR, r.display()),
+            Err(_) => p.display().to_string(),
+        }
+    }
+
+    /// The same for paths quoted inside messages.
+    fn rel_text(s: &str) -> String {
+        let t = std::env::temp_dir().display().to_string();
+        let t = t.trim_end_matches(['\\', '/']);
+        s.replace(t, "%TEMP%")
+    }
+
+    fn outcome(r: &Result<Receipt, Refused>) -> String {
+        match r {
+            Ok(r) => format!("deleted {} file(s), {} B", r.deleted_files, r.deleted_bytes),
+            Err(Refused::NotCleanable) => "refused: NotCleanable".into(),
+            Err(Refused::FolderChanged(_)) => "refused: FolderChanged".into(),
+            Err(Refused::Linked(_)) => "refused: Linked".into(),
+        }
+    }
+
+    fn listing(dir: &Path) -> Vec<(String, u64)> {
+        let mut v: Vec<(String, u64)> = fs::read_dir(dir).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().map_or(0, |m| m.len()))).collect();
+        v.sort();
+        v
+    }
+
+    fn set_hook(f: impl FnMut(&str, &Path, &str) + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    fn clear_faults() {
+        HOOK.with(|h| *h.borrow_mut() = None);
+        FAIL_AFTER.with(|c| c.set(None));
+        FAIL_LISTING_AT.with(|c| c.set(None));
+        FAIL_DETAILS_OF.with(|c| *c.borrow_mut() = None);
+    }
 
     #[test]
     fn leaves_files_that_arrived_after_the_scan() {
@@ -467,14 +676,14 @@ mod tests {
         for p in [dotdot, dot] {
             fs::write(ex.join("thumbcache_32.db"), b"x").unwrap();
             let r = clean(&finding(vec![p.clone()], "thumbnails"), &dirs, &base);
-            eprintln!("NORM {}: {:?}", p.display(), r.as_ref().map(|r| r.deleted_files));
+            eprintln!("NORM {}: {}", rel(&p), outcome(&r));
             assert!(matches!(r, Err(Refused::FolderChanged(_))), "{}", p.display());
             assert!(ex.join("thumbcache_32.db").exists());
         }
         let mut trailing = ex.clone().into_os_string();
         trailing.push(std::path::MAIN_SEPARATOR_STR);
         let r = clean(&scanned(vec![PathBuf::from(&trailing)]), &dirs, &base);
-        eprintln!("NORM trailing separator: {:?}", r.as_ref().map(|r| r.deleted_files));
+        eprintln!("NORM trailing separator: {}", outcome(&r));
         assert!(r.is_ok());
         fs::remove_dir_all(&base).unwrap();
     }
@@ -489,9 +698,9 @@ mod tests {
         {
             let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(from).arg(to).output().unwrap();
             assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
-            let m = fs::symlink_metadata(from).unwrap();
-            eprintln!("JUNCTION {} -> {} (reparse point: {})", from.display(), to.display(), is_reparse(&m));
         }
+        let m = fs::symlink_metadata(from).unwrap();
+        eprintln!("JUNCTION {} -> {} (reparse point: {})", rel(from), rel(to), is_reparse(&m));
     }
 
     fn unlink(link: &Path) {
@@ -519,9 +728,12 @@ mod tests {
         let moved_ex = to.join(ex.strip_prefix(&from).unwrap());
         let r = clean(&f, &dirs, &base);
         let survived = moved_ex.join("thumbcache_32.db").exists();
-        eprintln!("REDIRECT {tag}: link at {} -> {:?}; target thumbcache survived: {survived}; keep.txt survived: {}", from.display(), r.as_ref().map(|r| (r.deleted_files, r.deleted_bytes)), moved_ex.join("keep.txt").exists());
+        eprintln!("REDIRECT {tag}: link at {} -> {}; target thumbcache survived: {survived}; keep.txt survived: {}", rel(&from), outcome(&r), moved_ex.join("keep.txt").exists());
+        if let Err(e) = &r {
+            eprintln!("REDIRECT {tag}: dock text: {}", rel_text(&e.text()));
+        }
         unlink(&from);
-        assert!(matches!(r, Err(Refused::FolderChanged(_))), "{tag}: not refused");
+        assert!(matches!(r, Err(Refused::Linked(_))), "{tag}: not refused as a link");
         assert!(survived, "{tag}: a file behind the link was deleted");
         fs::remove_dir_all(&base).unwrap();
     }
@@ -543,6 +755,152 @@ mod tests {
         refuses_redirect_at("base", 3);
     }
 
+    /// A folder above the cache is swapped for a link after the folder-by-
+    /// folder check and before the folder is held open: the final-path check
+    /// in `pin` catches it, end to end through `clean`.
+    #[test]
+    fn refuses_a_folder_swapped_for_a_link_just_before_it_is_held() {
+        let (base, dirs, ex) = setup("swap-before-pin");
+        fs::write(ex.join("thumbcache_32.db"), vec![0u8; 100]).unwrap();
+        let f = scanned(vec![ex.clone()]);
+        let ms = base.join("Local").join("Microsoft");
+        let moved = base.join("elsewhere").join("Microsoft");
+        let (a, b) = (ms.clone(), moved.clone());
+        set_hook(move |stage, _, _| {
+            if stage == "before pin" {
+                redirect(&a, &b);
+            }
+        });
+        let r = clean(&f, &dirs, &base);
+        clear_faults();
+        let target = moved.join("Windows").join("Explorer").join("thumbcache_32.db");
+        eprintln!("SWAP BEFORE PIN: {}; file behind the link survived: {}", outcome(&r), target.exists());
+        unlink(&ms);
+        assert!(matches!(r, Err(Refused::FolderChanged(_))));
+        assert!(target.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The file is changed after it was listed and before it is opened for
+    /// deletion. Mopper checks it again through the handle it deletes with.
+    fn swap_after_listing(tag: &str, swap: impl Fn(&Path, &Path) -> String + 'static) -> (Result<Receipt, Refused>, PathBuf, PathBuf, PathBuf) {
+        let (base, dirs, ex) = setup(tag);
+        fs::write(ex.join("thumbcache_32.db"), vec![1u8; 300]).unwrap();
+        let outside = base.join("precious.db");
+        fs::write(&outside, vec![7u8; 100]).unwrap();
+        let f = scanned(vec![ex.clone()]);
+        let mut once = false;
+        let out = outside.clone();
+        set_hook(move |stage, dir, name| {
+            if stage == "listed" && name == "thumbcache_32.db" && !once {
+                once = true;
+                let what = swap(&dir.join(name), &out);
+                eprintln!("SWAP AFTER LISTING {}: {what}", name);
+            }
+        });
+        let r = clean(&f, &dirs, &base);
+        clear_faults();
+        (r, base, ex, outside)
+    }
+
+    #[test]
+    fn a_file_that_grew_after_listing_is_left() {
+        let (r, base, ex, _) = swap_after_listing("swap-bigger", |p, _| {
+            fs::write(p, vec![2u8; 900]).unwrap();
+            "rewritten at 900 B (measured 300 B)".into()
+        });
+        let r = r.unwrap();
+        eprintln!("SWAP BIGGER: deleted {} B; changed {:?}; on disk {:?}", r.deleted_bytes, r.changed, listing(&ex));
+        assert_eq!(r.deleted_files, 0);
+        assert_eq!(r.changed, vec![("thumbcache_32.db".to_string(), 900)]);
+        assert_eq!(fs::metadata(ex.join("thumbcache_32.db")).unwrap().len(), 900);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_hard_link_to_an_outside_file_is_left() {
+        let (r, base, ex, outside) = swap_after_listing("swap-hardlink", |p, out| {
+            fs::remove_file(p).unwrap();
+            fs::hard_link(out, p).unwrap();
+            "replaced by a hard link to precious.db (100 B) outside the cache".into()
+        });
+        let r = r.unwrap();
+        eprintln!("SWAP HARD LINK: deleted {} B; problems {:?}; precious.db intact: {}; link still there: {}", r.deleted_bytes, r.problems, fs::read(&outside).unwrap() == vec![7u8; 100], ex.join("thumbcache_32.db").exists());
+        assert_eq!(r.deleted_files, 0);
+        assert_eq!(fs::read(&outside).unwrap(), vec![7u8; 100]);
+        assert_eq!(r.problems.len(), 1);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_symbolic_link_to_an_outside_file_is_left() {
+        let (r, base, ex, outside) = swap_after_listing("swap-symlink", |p, out| {
+            fs::remove_file(p).unwrap();
+            #[cfg(unix)]
+            let made = std::os::unix::fs::symlink(out, p);
+            #[cfg(windows)]
+            let made = std::os::windows::fs::symlink_file(out, p);
+            match made {
+                Ok(()) => "replaced by a symbolic link to precious.db outside the cache".into(),
+                Err(e) => format!("couldn't make a symbolic link here ({e})"),
+            }
+        });
+        let r = r.unwrap();
+        let link = fs::symlink_metadata(ex.join("thumbcache_32.db")).is_ok();
+        eprintln!("SWAP SYMLINK: deleted {} B; changed {:?}; precious.db intact: {}; link still there: {link}", r.deleted_bytes, r.changed, fs::read(&outside).unwrap() == vec![7u8; 100]);
+        assert_eq!(r.deleted_files, 0);
+        assert_eq!(fs::read(&outside).unwrap(), vec![7u8; 100]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The limit, shown rather than hidden: a different file with the same
+    /// name and no bigger is deleted. The byte cap holds; the version doesn't.
+    #[test]
+    fn a_same_size_replacement_is_deleted_within_the_cap() {
+        let (r, base, ex, outside) = swap_after_listing("swap-same", |p, _| {
+            let tmp = p.with_extension("tmp");
+            fs::write(&tmp, vec![3u8; 300]).unwrap();
+            fs::rename(&tmp, p).unwrap();
+            "replaced by a different 300 B file with the same name".into()
+        });
+        let r = r.unwrap();
+        eprintln!("SWAP SAME SIZE: deleted {} file(s), {} B (button showed 300 B); on disk {:?}; precious.db intact: {}", r.deleted_files, r.deleted_bytes, listing(&ex), fs::read(&outside).unwrap() == vec![7u8; 100]);
+        assert_eq!((r.deleted_files, r.deleted_bytes), (1, 300));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// While Mopper holds the file for deletion, nobody can write to, grow,
+    /// rename or delete it, so the size checked is the size deleted (NTFS).
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_deletion_cannot_be_changed() {
+        let (base, dirs, ex) = setup("held");
+        fs::write(ex.join("thumbcache_32.db"), vec![1u8; 300]).unwrap();
+        let f = scanned(vec![ex.clone()]);
+        let tries = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let t = tries.clone();
+        set_hook(move |stage, dir, name| {
+            if stage == "opened" {
+                let p = dir.join(name);
+                let append = fs::OpenOptions::new().append(true).open(&p).map(|_| ());
+                let rewrite = fs::write(&p, vec![9u8; 5000]);
+                let rename = fs::rename(&p, p.with_extension("moved"));
+                let delete = fs::remove_file(&p);
+                t.borrow_mut().push(format!("open to append -> {append:?}; rewrite at 5000 B -> {rewrite:?}; rename -> {rename:?}; delete by another caller -> {delete:?}"));
+            }
+        });
+        let r = clean(&f, &dirs, &base).unwrap();
+        clear_faults();
+        for line in tries.borrow().iter() {
+            eprintln!("HELD FOR DELETION: {line}");
+        }
+        eprintln!("HELD FOR DELETION: deleted {} file(s), {} B (button showed {} B); on disk afterwards {:?}", r.deleted_files, r.deleted_bytes, f.bytes, listing(&ex));
+        assert_eq!((r.deleted_files, r.deleted_bytes), (1, 300));
+        assert!(listing(&ex).is_empty());
+        assert!(tries.borrow().iter().all(|l| !l.contains("Ok(())")), "something changed the file while it was held");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     /// File Explorer-style lock: open without FILE_SHARE_DELETE.
     #[cfg(windows)]
     #[test]
@@ -560,27 +918,45 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    /// A read-only cache file. Mopper deletes through its own handle and
+    /// doesn't override the attribute, so the file is left and reported.
+    /// For comparison, this toolchain's `std::fs::remove_file` is also tried
+    /// on a separate read-only file outside the cache.
     #[cfg(windows)]
     #[test]
-    fn a_read_only_file_is_deleted_or_reported_never_lost() {
+    fn a_read_only_file_is_left_and_reported() {
+        use std::os::windows::fs::MetadataExt;
         let (base, dirs, ex) = setup("readonly");
         let p = ex.join("thumbcache_32.db");
         fs::write(&p, vec![0u8; 100]).unwrap();
         let mut perm = fs::metadata(&p).unwrap().permissions();
         perm.set_readonly(true);
+        fs::set_permissions(&p, perm.clone()).unwrap();
+        let f = scanned(vec![ex.clone()]);
+        let before = fs::metadata(&p).unwrap().file_attributes();
+        let r = clean(&f, &dirs, &base).unwrap();
+        let after = fs::metadata(&p).map(|m| format!("{:#x}", m.file_attributes())).unwrap_or_else(|e| format!("gone ({e})"));
+        eprintln!("READ-ONLY: attributes before {before:#x} (0x1 = read-only); Mopper deleted {}, denied {:?}, in use {:?}, problems {:?}; still there: {}; attributes after {after}", r.deleted_files, r.denied, r.in_use, r.problems, p.exists());
+        let other = base.join("std-readonly.db");
+        fs::write(&other, b"x").unwrap();
+        fs::set_permissions(&other, perm).unwrap();
+        let other_before = fs::metadata(&other).unwrap().file_attributes();
+        let std_result = fs::remove_file(&other);
+        eprintln!("READ-ONLY: for comparison, std::fs::remove_file on a read-only file (attributes {other_before:#x}) -> {std_result:?}; still there: {}", other.exists());
+        assert!(p.exists(), "a read-only file was deleted");
+        assert_eq!(before & 0x1, 0x1);
+        assert_eq!(r.deleted_files, 0);
+        assert!(r.in_use.is_empty(), "a read-only file is not 'in use'");
+        assert_eq!(r.denied.len(), 1, "reported as refused by Windows");
+        let mut perm = fs::metadata(&p).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
         fs::set_permissions(&p, perm).unwrap();
-        let r = clean(&scanned(vec![ex.clone()]), &dirs, &base).unwrap();
-        eprintln!("READ-ONLY: deleted {}, in use {:?}, problems {:?}, still there: {}", r.deleted_files, r.in_use, r.problems, p.exists());
-        if p.exists() {
-            assert_eq!(r.deleted_files, 0);
-            assert!(r.in_use.is_empty(), "a read-only file is not 'in use'");
-            assert_eq!(r.denied.len() + r.problems.len(), 1, "reported");
-            let mut perm = fs::metadata(&p).unwrap().permissions();
+        if other.exists() {
+            let mut perm = fs::metadata(&other).unwrap().permissions();
             #[allow(clippy::permissions_set_readonly_false)]
             perm.set_readonly(false);
-            fs::set_permissions(&p, perm).unwrap();
-        } else {
-            assert_eq!(r.deleted_files, 1);
+            fs::set_permissions(&other, perm).unwrap();
         }
         fs::remove_dir_all(&base).unwrap();
     }
@@ -599,7 +975,7 @@ mod tests {
         icacls(&[p.as_os_str(), "/deny".as_ref(), "*S-1-1-0:(DE)".as_ref()]);
         icacls(&[ex.as_os_str(), "/deny".as_ref(), "*S-1-1-0:(DC)".as_ref()]);
         let r = clean(&scanned(vec![ex.clone()]), &dirs, &base).unwrap();
-        eprintln!("ACL DENIED: deleted {}, in use {:?}, problems {:?}, still there: {}", r.deleted_files, r.in_use, r.problems, p.exists());
+        eprintln!("ACL DENIED: deleted {}, in use {:?}, denied {:?}, problems {:?}, still there: {}", r.deleted_files, r.in_use, r.denied, r.problems, p.exists());
         icacls(&[ex.as_os_str(), "/remove:d".as_ref(), "*S-1-1-0".as_ref()]);
         icacls(&[p.as_os_str(), "/remove:d".as_ref(), "*S-1-1-0".as_ref()]);
         assert!(p.exists());
@@ -608,8 +984,50 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    /// Fault injection: the folder listing fails at its second entry.
+    #[test]
+    fn a_listing_that_stops_partway_is_reported() {
+        let (base, dirs, ex) = setup("listing");
+        for n in ["thumbcache_16.db", "thumbcache_32.db", "thumbcache_48.db"] {
+            fs::write(ex.join(n), vec![0u8; 100]).unwrap();
+        }
+        let f = scanned(vec![ex.clone()]);
+        let before = listing(&ex);
+        FAIL_LISTING_AT.with(|c| c.set(Some(1)));
+        let r = clean(&f, &dirs, &base).unwrap();
+        clear_faults();
+        let after = listing(&ex);
+        eprintln!("LISTING FAILS AT ENTRY 2: before {before:?}; deleted {:?}; problems {:?}; after {after:?}", r.deleted, r.problems.iter().map(|p| rel_text(p)).collect::<Vec<_>>());
+        assert_eq!(r.deleted_files, 1);
+        assert_eq!(r.problems.len(), 1);
+        assert!(r.problems[0].contains("stopped listing"));
+        assert_eq!(after.len(), 2);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Fault injection: one matching file's details can't be read.
+    #[test]
+    fn a_file_whose_details_cant_be_read_is_reported() {
+        let (base, dirs, ex) = setup("details");
+        for n in ["thumbcache_16.db", "thumbcache_32.db"] {
+            fs::write(ex.join(n), vec![0u8; 100]).unwrap();
+        }
+        let f = scanned(vec![ex.clone()]);
+        let before = listing(&ex);
+        FAIL_DETAILS_OF.with(|c| *c.borrow_mut() = Some("thumbcache_32.db".into()));
+        let r = clean(&f, &dirs, &base).unwrap();
+        clear_faults();
+        let after = listing(&ex);
+        eprintln!("DETAILS UNREADABLE: before {before:?}; deleted {:?}; problems {:?}; after {after:?}", r.deleted, r.problems);
+        assert_eq!(r.deleted_files, 1);
+        assert_eq!(r.problems, vec!["thumbcache_32.db was left: Mopper couldn't read its details (test: details unreadable).".to_string()]);
+        assert_eq!(after, vec![("thumbcache_32.db".to_string(), 100)]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     /// Fault injection: the cleaner stops (panics) after its first deletion.
-    /// What it deleted before stopping is still known, and matches the disk.
+    /// What it deleted before stopping is still known, matches the disk, and
+    /// is what the dock says.
     #[test]
     fn an_interrupted_clean_still_reports_what_it_deleted() {
         let (base, dirs, ex) = setup("stop");
@@ -617,6 +1035,7 @@ mod tests {
             fs::write(ex.join(n), vec![0u8; 100]).unwrap();
         }
         let f = scanned(vec![ex.clone()]);
+        let before = listing(&ex);
         let done = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (d, b) = (done.clone(), base.clone());
         let joined = std::thread::spawn(move || {
@@ -625,13 +1044,16 @@ mod tests {
         })
         .join();
         let done = done.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let mut left: Vec<String> = fs::read_dir(&ex).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        left.sort();
-        eprintln!("INTERRUPTED: cleaner thread ended in a panic: {}; logged as deleted: {done:?}; still on disk: {left:?}", joined.is_err());
+        let after = listing(&ex);
+        let (head, line) = crate::app::dock_after_stop(&done);
+        eprintln!("INTERRUPTED: build: {}; cleaner thread ended in a panic: {}; before {before:?}; logged as deleted: {done:?}; after {after:?}", if cfg!(debug_assertions) { "debug" } else { "release" }, joined.is_err());
+        eprintln!("INTERRUPTED: dock shows \"{head}\" / \"{line}\"");
         assert!(joined.is_err());
         assert_eq!(done.len(), 1);
         assert!(!ex.join(&done[0].0).exists(), "the logged file is really gone");
-        assert_eq!(left.len(), 2);
+        assert_eq!(after.len(), 2);
+        assert_eq!(head, "Cleaning stopped partway");
+        assert!(line.starts_with("Deleted before it stopped: 1 file (100 B)."), "{line}");
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -684,7 +1106,7 @@ mod tests {
         fs::remove_dir_all(&ex).unwrap();
         std::os::unix::fs::symlink(&real, &ex).unwrap();
         let f = finding(vec![ex.clone()], "thumbnails");
-        assert!(matches!(clean(&f, &dirs, &base), Err(Refused::FolderChanged(_))));
+        assert!(matches!(clean(&f, &dirs, &base), Err(Refused::Linked(_))));
         assert!(real.join("thumbcache_32.db").exists());
         fs::remove_dir_all(&base).unwrap();
     }

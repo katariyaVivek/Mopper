@@ -116,7 +116,7 @@ impl Tuning {
     }
 }
 
-fn run(cx: Ctx, commands: Receiver<Command>) {
+fn run(mut cx: Ctx, commands: Receiver<Command>) {
     let tune = Tuning::from_env();
     pace::init_thread();
     pace::start_monitor(tune.mode);
@@ -129,16 +129,16 @@ fn run(cx: Ctx, commands: Receiver<Command>) {
 
     let drives = platform::drives();
     cx.send(ScanEvent::Drives(drives.clone()));
+    // Known folders on a USB or network drive, or on a \\server\share
+    // path, are not read until the user opts in to that drive (decision 7).
+    let all_dirs = before_consent(&mut cx, &drives);
 
     pace::set_active(true);
     pool.install(|| {
-        cx.send(ScanEvent::Phase("Looking for caches and temporary files".into()));
-        let claimed = caches(&cx);
+        targeted(&cx);
         if cx.cancelled() {
             return;
         }
-        cx.send(ScanEvent::Phase("Comparing app folders with installed programs".into()));
-        app_leftovers(&cx, &claimed);
         for (i, d) in drives.iter().enumerate() {
             if d.kind == DriveKind::Internal && tune.wants(d) && !cx.cancelled() {
                 walk_drive(&cx, i, d);
@@ -156,7 +156,7 @@ fn run(cx: Ctx, commands: Receiver<Command>) {
             Ok(Command::ScanDrive(i)) => {
                 if let Some(d) = drives.get(i) {
                     pace::set_active(true);
-                    pool.install(|| walk_drive(&cx, i, d));
+                    pool.install(|| opted_in(&mut cx, &all_dirs, i, d));
                     pace::set_active(false);
                     cx.send(ScanEvent::Done);
                 }
@@ -164,6 +164,43 @@ fn run(cx: Ctx, commands: Receiver<Command>) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+}
+
+/// Narrow the known folders to internal drives and return the full set.
+fn before_consent(cx: &mut Ctx, drives: &[Drive]) -> KnownDirs {
+    let internal: Vec<PathBuf> = drives.iter().filter(|d| d.kind == DriveKind::Internal).map(|d| d.root.clone()).collect();
+    let all = std::mem::take(&mut cx.dirs);
+    cx.dirs = all.only_on(&internal);
+    all
+}
+
+/// Caches and app leftovers in the known folders `cx.dirs` holds.
+fn targeted(cx: &Ctx) {
+    cx.send(ScanEvent::Phase("Looking for caches and temporary files".into()));
+    let claimed = caches(cx);
+    if cx.cancelled() {
+        return;
+    }
+    cx.send(ScanEvent::Phase("Comparing app folders with installed programs".into()));
+    app_leftovers(cx, &claimed);
+}
+
+/// Everything read on a drive after the user clicks Scan for it: its
+/// Recycle Bin, known folders that live there, then the whole drive.
+fn opted_in(cx: &mut Ctx, all: &KnownDirs, i: usize, d: &Drive) {
+    if d.kind != DriveKind::Internal {
+        if d.kind != DriveKind::Network {
+            cx.send(ScanEvent::RecycleBin { drive: i, bytes: platform::recycle_bin(&d.root) });
+        }
+        let here = all.only_on(std::slice::from_ref(&d.root));
+        if !here.is_empty() {
+            cx.dirs = here;
+            targeted(cx);
+        }
+    }
+    if !cx.cancelled() {
+        walk_drive(cx, i, d);
     }
 }
 
@@ -545,5 +582,81 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
         let shown: u64 = rows.iter().map(|r| r.2).sum();
         assert_eq!(shown, 2_619_392, "bytes shown across all rows for this folder");
+    }
+
+    fn summary(events: &[ScanEvent]) -> Vec<String> {
+        events
+            .iter()
+            .map(|e| match e {
+                ScanEvent::Finding(f) => format!("Finding({:?})", f.title),
+                ScanEvent::RecycleBin { drive, bytes } => format!("RecycleBin {{ drive: {drive}, bytes: {bytes} }}"),
+                ScanEvent::DriveDone { drive, .. } => format!("DriveDone {{ drive: {drive} }}"),
+                ScanEvent::DriveChild { drive, node } => format!("DriveChild {{ drive: {drive}, {:?} }}", node.name),
+                ScanEvent::DriveRootFiles { drive, .. } => format!("DriveRootFiles {{ drive: {drive} }}"),
+                ScanEvent::Phase(p) => format!("Phase({p:?})"),
+                ScanEvent::InstalledApps(a) => format!("InstalledApps({})", a.len()),
+                ScanEvent::Drives(d) => format!("Drives({})", d.len()),
+                ScanEvent::Done => "Done".into(),
+            })
+            .collect()
+    }
+
+    /// A USB drive holding AppData (a redirected profile): nothing on it is
+    /// listed until the user clicks Scan for it (decision 7). The trace is
+    /// every folder `list_dir` opened, taken from `walk::LISTED`.
+    #[test]
+    fn nothing_on_another_drive_is_read_before_consent() {
+        let base = std::env::temp_dir().join(format!("mopper-consent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (int, ext) = (base.join("int"), base.join("ext"));
+        let local = ext.join("AppData").join("Local");
+        let explorer = local.join("Microsoft").join("Windows").join("Explorer");
+        fs::create_dir_all(&explorer).unwrap();
+        fs::write(explorer.join("thumbcache_32.db"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        fs::create_dir_all(local.join("ZzqConsentApp").join("Data")).unwrap();
+        fs::write(local.join("ZzqConsentApp").join("Data").join("f.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        fs::create_dir_all(int.join("Windows")).unwrap();
+        fs::write(int.join("Windows").join("w.bin"), b"internal").unwrap();
+        let drive = |root: &PathBuf, kind| Drive { root: root.clone(), label: String::new(), kind, total: 0, free: 0, recycle_bin: 0 };
+        let drives = vec![drive(&int, DriveKind::Internal), drive(&ext, DriveKind::Removable)];
+        let (mut cx, rx) = ctx(KnownDirs { local_appdata: Some(local.clone()), windir: Some(int.join("Windows")), ..Default::default() });
+        let listed = |root: &Path| -> Vec<String> {
+            crate::walk::LISTED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| is_within(p, root))
+                .map(|p| p.strip_prefix(&base).unwrap_or(p).display().to_string())
+                .collect()
+        };
+
+        // What run() does before any ScanDrive command.
+        let all = before_consent(&mut cx, &drives);
+        targeted(&cx);
+        walk_drive(&cx, 0, &drives[0]);
+        let before: Vec<ScanEvent> = rx.try_iter().collect();
+        let (ext_before, int_before) = (listed(&ext), listed(&int));
+        eprintln!("CONSENT fixture: internal drive %TEMP%\\mopper-consent-N\\int, USB drive ...\\ext holding AppData\\Local");
+        eprintln!("CONSENT before ScanDrive: known folders kept = {:?}", cx.dirs);
+        eprintln!("CONSENT before ScanDrive: events {:?}", summary(&before));
+        eprintln!("CONSENT before ScanDrive: folders listed on the internal drive: {int_before:?}");
+        eprintln!("CONSENT before ScanDrive: folders listed on the USB drive: {ext_before:?}");
+
+        // The user clicks Scan for the USB drive.
+        opted_in(&mut cx, &all, 1, &drives[1]);
+        let after: Vec<ScanEvent> = rx.try_iter().collect();
+        let ext_after = listed(&ext);
+        eprintln!("CONSENT after ScanDrive(1): events {:?}", summary(&after));
+        eprintln!("CONSENT after ScanDrive(1): folders listed on the USB drive: {ext_after:?}");
+        fs::remove_dir_all(&base).unwrap();
+
+        assert!(ext_before.is_empty(), "nothing on the USB drive is listed before consent");
+        assert!(!int_before.is_empty(), "the internal drive is scanned");
+        assert!(!before.iter().any(|e| matches!(e, ScanEvent::Finding(_) | ScanEvent::RecycleBin { .. })));
+        let titles: Vec<String> = after.iter().filter_map(|e| if let ScanEvent::Finding(f) = e { Some(f.title.clone()) } else { None }).collect();
+        assert!(titles.iter().any(|t| t.contains("Thumbnail")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("ZzqConsentApp")), "{titles:?}");
+        assert!(after.iter().any(|e| matches!(e, ScanEvent::RecycleBin { drive: 1, .. })));
+        assert!(!ext_after.is_empty());
     }
 }

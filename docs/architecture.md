@@ -44,19 +44,26 @@ the frame, so drawing code only reads state.
 | `walk.rs` | Parallel directory walker. Windows: `FindFirstFileExW` with `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`. |
 | `scanner.rs` | Runs the scan phases on a background thread and streams `ScanEvent`s to the UI. |
 | `rules.rs` | Catalog of known cache and temp locations, with consequence and evidence text, a stable `id` and the per-rule `cleanup` switch. `covers()` is the one file test shared by the scan and cleanup. |
-| `clean.rs` | The only code that deletes (decision 24). Re-checks the rule; refuses if the folder or any folder above it (LOCALAPPDATA included) is a link; on Windows holds the folder open (no delete sharing) and checks with `GetFinalPathNameByHandleW` that it really is that folder; then deletes only files the scan measured (`Finding::seen`) that still pass `covers()` and are no bigger than measured. Files that are in use, refused by Windows, or new or grown since the scan are left and listed in the `Receipt`. Each deletion is logged as it happens, so a cleaner that stops partway still reports what it deleted. Runs on its own thread. |
+| `clean.rs` | The only code that deletes (decision 24). Re-checks the rule; refuses if the folder or any folder above it (LOCALAPPDATA included) is a link (`Refused::Linked`, which says a deliberate setup such as AppData moved to another drive is refused too); on Windows holds the folder open (no delete sharing) and checks with `GetFinalPathNameByHandleW` that it really is that folder. Then, for each file the scan measured (`Finding::seen`) that still passes `covers()`: opens it with delete access and only read sharing (no one else can write, rename or delete it while it is open), reads size, link count and attributes from that handle, checks its final path again, and deletes it through the same handle (`FileDispositionInfoEx`, POSIX semantics, falling back to `FileDispositionInfo`). A file that is bigger than measured, no longer a plain file, a hard link, in use, read-only or refused by Windows is left and listed in the `Receipt`. A same-name file no bigger than measured is deleted: the byte cap holds, the file's identity is not checked. A folder listing or file details that fail partway are reported, not skipped silently. Each deletion is logged as it happens, so a cleaner that stops partway still reports what it deleted. Runs on its own thread. |
 | `leftovers.rs` | Finds folders that look like they belong to apps that are no longer installed. Ownership is checked against installed programs, Store apps and Start menu shortcuts. |
 | `knowledge.rs` | Explains any folder you click: Windows folders, installed apps, user folders, unknowns. |
 | `pace.rs` | Decision 23: when scanner threads run at normal priority and when they drop to background mode. |
 | `heapstats.rs` | Experiment-only heap counter (`--features heap-stats`). |
 | `report.rs` | `mopper --report <file>`: the same scan without a window; writes timings and findings to a text file. |
-| `platform.rs` | OS calls: drives, free space, installed apps (registry, Store packages), Recycle Bin size, memory use, background I/O priority, opening Explorer and Windows settings pages (`WinTool`). Non-Windows stubs exist so the code builds and tests on Linux. |
+| `platform.rs` | OS calls: drives, free space, installed apps (registry, Store packages), Recycle Bin size, memory use, background I/O priority, opening Explorer and Windows settings pages (`WinTool`). `fixed_disk_kind` decides whether a "fixed" drive is internal (bus type and hot-plug, decision 7); `KnownDirs::only_on` keeps the known folders on given drives. Non-Windows stubs exist so the code builds and tests on Linux. |
 
 ## Scan phases
 
 The scan is ordered for **time to first useful result** (decision 6A):
 
-1. **Drives** — list drives, sizes, free space, Recycle Bin size. Instant.
+1. **Drives** — list drives, sizes, free space; Recycle Bin size for
+   internal drives. Instant. A "fixed" drive on USB, SD, MMC or FireWire, an
+   NVMe that Windows says is hot-pluggable, or one whose bus Windows won't
+   report is treated as removable; the drive Windows runs from is always
+   internal (`platform::fixed_disk_kind`). The known folders (`KnownDirs`)
+   are then narrowed to internal drives, so phases 2–3 list nothing on a
+   USB or network drive or a `\\server\share` path, e.g. a redirected
+   AppData (decision 7).
 2. **Caches & temporary files** — size each known location from `rules.rs`.
    These are small, targeted walks, so the first finding usually appears in
    well under a second.
@@ -66,6 +73,13 @@ The scan is ordered for **time to first useful result** (decision 6A):
    subtracted using the exact per-folder sizes recorded in phase 2.
 4. **Full drive walk** — C: first, then other internal drives (decision 7A).
    Each top-level folder appears in *Largest on C:* as soon as it finishes.
+5. **On request** — when you click Scan for a USB or network drive
+   (`Command::ScanDrive`), Mopper reads its Recycle Bin (not for network
+   drives), runs phases 2–3 for known folders on that drive, then walks it.
+   Before that click, the only things read about such a drive are its
+   volume details (size, free space, name) and its bus type. Known folders
+   on a `\\server\share` path are never read; there is no opt-in for
+   them yet, and Mopper doesn't yet say that it skipped them.
 
 ## Keeping the PC responsive (decisions 6C and 23)
 

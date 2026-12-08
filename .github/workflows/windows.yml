@@ -21,6 +21,8 @@ jobs:
         run: |
           cargo build --release
           "mopper.exe bytes: $((Get-Item target\release\mopper.exe).Length)"
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target\release\mopper.exe, packaging\README.txt out\
       - name: Smoke test (headless scan of this runner)
         # mopper.exe is a windowed app, so PowerShell must be told to wait for it.
         # Only the timing lines are printed: the rest of the report lists this
@@ -34,6 +36,30 @@ jobs:
         with:
           if-no-files-found: ignore
           name: Mopper-windows
-          # The exe only; the scan report stays on the runner. Kept 14 days.
-          path: target/release/mopper.exe
+          # The exe and packaging/README.txt (what it deletes and what hasn't been
+          # tested); the scan report stays on the runner. Kept 14 days.
+          path: out/
           retention-days: 14
+
+  size:
+    # Where the exe's bytes come from: the build-1 commit, this commit with
+    # panic = "abort" (build 1's setting) and this commit as shipped
+    # (panic = "unwind"), all on the same runner with the same toolchain.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build three ways
+        run: |
+          rustc -vV
+          git worktree add ..\base 2857afb6b0cb30e3d85807bace230f23552054c9
+          cargo build --release --manifest-path ..\base\Cargo.toml --target-dir target-base
+          $env:CARGO_PROFILE_RELEASE_PANIC = "abort"
+          cargo build --release --target-dir target-abort
+          Remove-Item Env:CARGO_PROFILE_RELEASE_PANIC
+          cargo build --release --target-dir target-unwind
+          "2857afb (build 1, panic=abort) mopper.exe bytes: $((Get-Item target-base\release\mopper.exe).Length)"
+          "$(git rev-parse --short HEAD) panic=abort mopper.exe bytes: $((Get-Item target-abort\release\mopper.exe).Length)"
+          "$(git rev-parse --short HEAD) panic=unwind mopper.exe bytes: $((Get-Item target-unwind\release\mopper.exe).Length)"

@@ -118,9 +118,24 @@ pub fn filetime_to_unix(ft: u64) -> u64 {
     (ft / 10_000_000).saturating_sub(11_644_473_600)
 }
 
+/// Every folder listed, in test builds only, so tests can show which
+/// folders a scan stage read (e.g. nothing on a drive before consent).
+#[cfg(test)]
+pub(crate) static LISTED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn trace(path: &Path) {
+    LISTED.lock().unwrap().push(path.to_path_buf());
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn trace(_: &Path) {}
+
 #[cfg(windows)]
 pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
     crate::pace::obey();
+    trace(path);
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::*;
@@ -196,6 +211,7 @@ pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
 #[cfg(not(windows))]
 pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
     crate::pace::obey();
+    trace(path);
     for e in std::fs::read_dir(path)? {
         let Ok(e) = e else { continue };
         let Ok(ft) = e.file_type() else { continue };

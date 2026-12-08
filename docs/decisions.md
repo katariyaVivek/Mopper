@@ -43,11 +43,29 @@ deleting, Mopper checks again that the folder is still that folder, that
 neither it nor any folder above it (LOCALAPPDATA included) is a link, and,
 on Windows, holds it open and asks Windows where it really is. It deletes
 only files the scan measured, still passing the same test, and no bigger
-than when measured, so it never deletes more than the button showed. It
-never touches subfolders, links or any other file in that folder. Files that
-are in use, that Windows refuses to delete, or that appeared or grew since
-the scan are left and reported. (Tightened after the 2026-12-08 oversight
-hearing; Windows results are in CI, see `docs/building.md`.)
+than when measured, so it never deletes more than the button showed. On
+Windows each file is opened so no other program can change, rename or
+delete it, checked through that open handle, and deleted through it. It
+never touches subfolders, links, hard-linked files or any other file in that
+folder. Files that are in use, read-only, that Windows refuses to delete, or
+that appeared or grew since the scan are left and reported. What it can't
+tell: a file Explorer replaced with a new one of the same name and no bigger
+size is deleted; the amount stays within what was shown. If AppData was
+moved to another drive through a link, Mopper refuses to clean and says so,
+because it can't be sure where the files really are. (Tightened after the
+2026-12-08 oversight hearing; Windows results are in CI, see
+`docs/building.md`. Cleanup has not yet been run on a real PC's live
+Explorer cache: `docs/cleanup-test-prompt.md`; the CI download's README says
+so.)
+
+Drive consent (decision 7), as built: only internal drives are read when
+Mopper opens. A drive on USB, SD, MMC or FireWire, an NVMe drive Windows
+says can be unplugged, and a drive whose bus Windows won't report wait for
+*Scan*; the drive Windows runs from is always scanned. Known folders such as
+AppData that live on a waiting drive are not listed, and its Recycle Bin is
+not measured, until you click *Scan* for it. Before that, Mopper reads only
+the drive's size, free space, name and bus type. Known folders on a network
+path (`\\server\share`) are not read at all yet.
 
 Everything else is still read-only. Apart from that one cleanup, Mopper only
 reads folder listings, reads the installed-programs and Store-app lists from

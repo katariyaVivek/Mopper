@@ -157,6 +157,8 @@ pub enum ScanEvent {
     /// soon as the next drive starts.
     DriveDone { drive: usize, seconds: f32, files: u64, dirs: u64, bytes: u64, unreadable: u64 },
     InstalledApps(Vec<crate::platform::InstalledApp>),
+    /// A drive's Recycle Bin, measured once the user opted in to the drive.
+    RecycleBin { drive: usize, bytes: u64 },
     Done,
 }
 

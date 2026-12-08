@@ -237,6 +237,11 @@ impl MopperApp {
                         d.tree.children.sort_by(|a, b| b.bytes.cmp(&a.bytes));
                     }
                 }
+                ScanEvent::RecycleBin { drive, bytes } => {
+                    if let Some(d) = self.drives.get_mut(drive) {
+                        d.info.recycle_bin = bytes;
+                    }
+                }
                 ScanEvent::DriveDone { drive, seconds, .. } => {
                     if let Some(d) = self.drives.get_mut(drive) {
                         d.status = DriveStatus::Done(seconds);
@@ -324,22 +329,8 @@ impl MopperApp {
     fn finish_cleaning(&mut self) {
         let CleanState::Running(h, log) = std::mem::replace(&mut self.clean_state, CleanState::Idle) else { return };
         let Ok(results) = h.join() else {
-            // The cleaner stopped partway. Say exactly what it logged as
-            // deleted, and that Mopper doesn't know what happened after.
             let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let bytes: u64 = done.iter().map(|d| d.1).sum();
-            self.last_clean = Some(Cleaned {
-                drive: self.drive_sel,
-                deleted: bytes,
-                left_files: 0,
-                problems: 0,
-                refused: Some(format!(
-                    "Deleted before it stopped: {} ({}). Mopper can't tell what happened after that; scan again to see what's left.",
-                    files_text(done.len() as u64),
-                    fmt_bytes(bytes)
-                )),
-                stopped: true,
-            });
+            self.last_clean = Some(stopped_partway(self.drive_sel, &done));
             return;
         };
         let mut sum = Cleaned { drive: self.drive_sel, deleted: 0, left_files: 0, problems: 0, refused: None, stopped: false };
@@ -660,7 +651,7 @@ impl MopperApp {
         let note = if running {
             "Deleting the selected cache files…".to_string()
         } else if confirm {
-            "Can't be undone · only what the scan measured · Explorer rebuilds it".to_string()
+            "Can't be undone · never more than shown · Explorer rebuilds it".to_string()
         } else if can > 0 && later > 0 {
             format!("This build cleans only the thumbnail cache · the other {} stays", fmt_bytes(later))
         } else if can > 0 {
@@ -674,19 +665,7 @@ impl MopperApp {
         // The result stays until the selection changes.
         let done = self.last_clean.as_ref().filter(|l| l.drive == self.drive_sel && !running);
         let (primary, secondary) = if let Some(l) = done {
-            if let Some(why) = &l.refused {
-                let head = if l.stopped { "Cleaning stopped partway" } else { "Nothing was deleted" };
-                (head.to_string(), why.clone())
-            } else {
-                let mut s2 = format!("{letter} now has {} free", fmt_bytes(free));
-                if l.left_files > 0 {
-                    s2 = format!("{} file{} left · {s2}", l.left_files, if l.left_files == 1 { " was" } else { "s were" });
-                }
-                if l.problems > 0 {
-                    s2.push_str(" · some files couldn't be deleted, see the row");
-                }
-                (format!("Freed {} on {letter}", fmt_bytes(l.deleted)), s2)
-            }
+            result_lines(l, &letter, free)
         } else {
             let primary = if now + rec == 0 { format!("Nothing selected on {letter}") } else { format!("{} selected on {letter}", fmt_bytes(now + rec)) };
             let mut secondary = format!("{letter} would have about {} free", fmt_bytes(free + now));
@@ -1297,7 +1276,7 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
     ui.add_space(4.0);
     receipt_line(ui, &format!("Deleted · {}", files_text(r.deleted_files)), &fmt_bytes(r.deleted_bytes), true);
     receipt_line(ui, &format!("Left, in use · {}", r.in_use.len()), &fmt_bytes(r.in_use_bytes()), false);
-    for (label, v) in [("Left, Windows refused · ", &r.denied), ("Left, new or grown since the scan · ", &r.changed)] {
+    for (label, v) in [("Left, Windows refused · ", &r.denied), ("Left, changed since the scan · ", &r.changed)] {
         if !v.is_empty() {
             receipt_line(ui, &format!("{label}{}", v.len()), &fmt_bytes(v.iter().map(|x| x.1).sum()), false);
         }
@@ -1317,7 +1296,7 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
         notes.push("Windows refused to delete some files. They may still be in use, protected by permissions, or already being deleted; Mopper can't tell which and doesn't change permissions.".into());
     }
     if !r.changed.is_empty() {
-        notes.push("Some files appeared or grew after the scan. Mopper deletes only what it showed you; scan again to include them.".into());
+        notes.push("Some files were new, bigger, or no longer plain files when Mopper checked them, so they were left: Mopper never deletes more than it showed you. Scan again to include them.".into());
     }
     if r.free_gained().is_some_and(|g| (g - r.deleted_bytes as i64).unsigned_abs() > 64 * 1024 * 1024) {
         notes.push("Free space changed by a different amount than Mopper deleted, usually because other programs were writing to the drive at the same time.".into());
@@ -1334,6 +1313,52 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
 
 fn files_text(n: u64) -> String {
     if n == 1 { "1 file".into() } else { format!("{} files", fmt_count(n)) }
+}
+
+/// The dock's result when the cleaner thread stopped partway: exactly what it
+/// logged as deleted, and that Mopper doesn't know what happened after.
+fn stopped_partway(drive: usize, done: &[(String, u64)]) -> Cleaned {
+    let bytes: u64 = done.iter().map(|d| d.1).sum();
+    Cleaned {
+        drive,
+        deleted: bytes,
+        left_files: 0,
+        problems: 0,
+        refused: Some(format!(
+            "Deleted before it stopped: {} ({}). Mopper can't tell what happened after that; scan again to see what's left.",
+            files_text(done.len() as u64),
+            fmt_bytes(bytes)
+        )),
+        stopped: true,
+    }
+}
+
+/// The dock's two lines after cleaning: what happened first (decision 8).
+fn result_lines(l: &Cleaned, letter: &str, free: u64) -> (String, String) {
+    if let Some(why) = &l.refused {
+        let head = if l.stopped {
+            "Cleaning stopped partway".to_string()
+        } else if l.deleted > 0 {
+            format!("Freed {} on {letter}", fmt_bytes(l.deleted))
+        } else {
+            "Nothing was deleted".to_string()
+        };
+        return (head, why.clone());
+    }
+    let mut s2 = format!("{letter} now has {} free", fmt_bytes(free));
+    if l.left_files > 0 {
+        s2 = format!("{} file{} left · {s2}", l.left_files, if l.left_files == 1 { " was" } else { "s were" });
+    }
+    if l.problems > 0 {
+        s2.push_str(" · some files couldn't be deleted, see the row");
+    }
+    (format!("Freed {} on {letter}", fmt_bytes(l.deleted)), s2)
+}
+
+/// Tests only: the dock's lines after the cleaner stopped partway.
+#[cfg(test)]
+pub(crate) fn dock_after_stop(done: &[(String, u64)]) -> (String, String) {
+    result_lines(&stopped_partway(0, done), "C:", 0)
 }
 
 fn receipt_rule(ui: &mut Ui) {

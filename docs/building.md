@@ -57,14 +57,29 @@ path logic is string-based so Windows paths behave the same everywhere.
 
 Some cleanup tests run only on Windows, because they need NTFS: junctions
 made with `mklink /J` at the Explorer folder and each folder above it, a file
-held open without delete sharing, a read-only file, a file Windows refuses
-to delete (an `icacls` deny), and a folder held open while its parents are
-renamed. CI (`.github/workflows/windows.yml`) runs every test on
-`windows-latest` with `--nocapture`, so each test's observed result is in the
-log, along with the `rustc` version and the `.exe` size in bytes. CI uploads
-only `mopper.exe` (kept 14 days); the runner's scan report stays on the
-runner and only its timing lines are printed, because this repository's logs
-are public.
+held open without delete sharing, a read-only file (attributes printed
+before and after), a file Windows refuses to delete (an `icacls` deny), a
+folder held open while its parents are renamed, and a file held for
+deletion that another program tries to change. Tests on both platforms
+swap the folder for a link just before it is held, and swap a file after it
+was listed (bigger, a hard or symbolic link to an outside file, a same-size
+replacement); they inject a listing error, a file-details error and a panic
+after one deletion, and print the dock text the user would see. Drive tests
+print how each bus type is classified and trace which folders are listed
+before and after the user opts in to a drive; on Windows one prints the
+runner's own drives.
+
+CI (`.github/workflows/windows.yml`) runs every test on `windows-latest`
+with `--nocapture`, so each test's observed result is in the log, along with
+the `rustc` version and the `.exe` size in bytes. Test output names temporary
+folders relative to `%TEMP%`. A second job, `size`, builds the build-1
+commit (2857afb), this commit with `panic = "abort"` and this commit as
+shipped (`panic = "unwind"`) on the same runner and prints each `.exe` size.
+CI uploads `mopper.exe` and `packaging/README.txt`, which tells whoever
+downloads it what the build deletes and that cleanup hasn't yet been run on
+a real PC (kept 14 days). The runner's scan report stays on the runner and
+only its timing lines are printed, because this repository's logs are
+public.
 
 ## Developing on Linux
 

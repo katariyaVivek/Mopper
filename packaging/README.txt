@@ -1,0 +1,29 @@
+Mopper - test build from CI (unsigned, not a release)
+
+What this build can delete
+--------------------------
+One thing only: File Explorer's thumbnail and icon cache files
+(thumbcache_*.db and iconcache_*.db directly inside
+%LOCALAPPDATA%\Microsoft\Windows\Explorer). It does that only after you
+click Clean and then "Delete ... for good". Deleted files do not go to the
+Recycle Bin and cannot be restored; Explorer rebuilds them as it needs them.
+Everything else in Mopper only reads.
+
+What has and has not been checked
+---------------------------------
+- Automated tests run on GitHub's Windows Server runner (NTFS) for every
+  build: links and junctions, files in use, read-only files, files that
+  appear, grow or are swapped during cleanup. The log of the run that made
+  this file shows the results.
+- Cleanup has NOT yet been run against a real, live Explorer cache on a
+  real Windows 11 PC. The procedure for that test is
+  docs/cleanup-test-prompt.md in the repository; until it has been done and
+  recorded, treat cleanup as untested on real PCs.
+- The switch that enables it is `cleanup: true` on the "Thumbnail and icon
+  cache" rule in src/rules.rs.
+
+Drives
+------
+Mopper scans the drive Windows runs from and other internal drives when it
+opens. USB drives, SD cards, network drives and drives it can't identify
+are only listed (name, size, free space) until you click Scan for them.
