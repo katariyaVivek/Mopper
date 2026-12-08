@@ -86,6 +86,28 @@ draws the same screen (checked on Linux with Mesa's software Vulkan).
 `docs/memory-test-prompt.md` measures each on Windows. Carrying both
 renderers makes the `.exe` 10.4 MB instead of 5.7 MB; the loser gets removed.
 
+### Executable size (2026-12-08, CI)
+
+Built by the `size` job of run 48107791041 on one `windows-latest` runner,
+rustc 1.100.1, same settings except `panic`:
+
+| Build | `mopper.exe` bytes | MiB |
+|---|---|---|
+| 2857afb (build 1 code, `panic = "abort"`) | 10,092,032 | 9.62 |
+| 1e57748, `panic = "abort"` | 10,109,952 | 9.64 |
+| 1e57748 as shipped, `panic = "unwind"` | 12,816,384 | 12.22 |
+
+- The cleanup and drive-consent code adds 17,920 bytes. Unwinding adds
+  2,706,432 bytes and puts the `.exe` over the < 10 MB target.
+- Unwinding is what lets the window say what was deleted if the cleaner
+  thread panics (`app.rs`, `finish_cleaning`); with `abort` a panic closes
+  Mopper with no report. Keeping it, or getting the size back another way
+  (dropping one renderer, above, is the larger saving), is the owner's call
+  and still open.
+- The same run's headless smoke scan of the runner (not a user PC, not
+  comparable with the rows above): first finding 0.122 s, peak memory seen
+  24.4 MB, 612 installed programs read.
+
 ### 2026-12-05 test, round 2: adaptive pace (owner's AIO)
 
 | Run | Mode | Pace (full / input / writes / forced) | C: walk |
