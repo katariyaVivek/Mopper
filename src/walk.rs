@@ -27,6 +27,8 @@ pub struct Counters {
     pub dirs: AtomicU64,
     pub bytes: AtomicU64,
     pub denied: AtomicU64,
+    /// Bytes left out because the files are newer than `older_than`.
+    pub too_new: AtomicU64,
 }
 
 pub struct Walker<'a> {
@@ -58,7 +60,8 @@ impl Walker<'_> {
                 subdirs.push((path.join(&e.name), e.name));
                 return;
             }
-            if self.older_than != 0 && e.mtime >= self.older_than {
+            if !crate::rules::covers(&[], self.older_than, &e.name, e.mtime) {
+                self.counters.too_new.fetch_add(e.size, Relaxed);
                 return;
             }
             files += 1;
@@ -272,6 +275,7 @@ mod tests {
         let w = Walker { cancel: &cancel, counters: &counters, keep_min: 0, older_than: now - 7 * 86_400 };
         let n = w.walk(&dir, "t".into());
         assert_eq!((n.bytes, n.files), (700, 1), "only the 10-day-old file counts");
+        assert_eq!(counters.too_new.load(Relaxed), 300, "the new file is reported as left out");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

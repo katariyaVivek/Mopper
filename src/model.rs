@@ -58,9 +58,28 @@ pub struct Finding {
     /// The owning app or Windows recreates this data on its own. False for
     /// things that are simply not needed (crash dumps, old reports, temp files).
     pub rebuilt: bool,
+    /// The catalog rule that produced it (`rules::RULES`), if any.
+    pub rule: Option<&'static str>,
+    /// What inside `paths` was measured. Cleanup applies exactly this, so it
+    /// can never reach files the scan did not count.
+    pub scope: Scope,
+}
+
+/// The part of a finding's folders that was measured.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    /// Only files older than this many days (0 = all).
+    pub min_age_days: u32,
+    /// Only files directly in the folder matching these name prefixes
+    /// (see `rules::covers`); empty = the whole folder.
+    pub only_files: &'static [&'static str],
 }
 
 impl Finding {
+    /// This build can clean it (decision 24: the thumbnail cache only).
+    pub fn cleanable(&self) -> bool {
+        self.rule.and_then(crate::rules::by_id).is_some_and(|r| r.cleanup) && self.action == Action::DeleteNow
+    }
     pub fn default_selected(&self) -> bool {
         self.confidence == Confidence::Verified && self.preselect
     }

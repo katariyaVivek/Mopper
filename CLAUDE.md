@@ -3,9 +3,13 @@
 A Windows 11 desktop cleaner that explains what's using your disk, what
 removing it would do, and why it thinks so. Rust + egui, single `.exe`.
 
-**Build 1 is read-only.** Nothing in the code may delete, move, rename or
-write to the user's drives. Cleanup buttons are shown but disabled. Any change
-that adds a destructive action needs an explicit decision from the user first.
+**Build 2 deletes one thing only** (decision 24): File Explorer's thumbnail
+and icon cache files, after the user confirms in the dock. That code lives in
+`src/clean.rs` and nowhere else; it runs only for a rule in `rules.rs` whose
+`cleanup` switch is on. Everything else stays read-only: nothing may delete,
+move, rename or write to the user's drives. Turning `cleanup` on for another
+rule, or adding any other destructive action, needs an explicit decision from
+the user first.
 
 ## Docs — keep these updated in the same change as the code
 
@@ -34,6 +38,10 @@ mopper --report out.txt                            # headless scan: timings + fi
 - UI copy: consequence first, then evidence (decision 8). Plain English, no
   jargon. Say what Mopper *doesn't* know rather than guessing.
 - Uncertain findings (`Confidence::Possible`) are never pre-selected (decision 9).
+  Caches found only by folder layout are `Possible` and would be recycled.
+- What the scan measures and what cleanup deletes use the same test
+  (`rules::covers`, the finding's `Scope`). Never clean a finding's root path
+  directly.
 - Overview has exactly two fixed groups; rows inside a group never reorder on
   their own (decision 12).
 - Personal data inside a finding is kept by default and shown as a collapsed

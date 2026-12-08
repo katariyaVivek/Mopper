@@ -172,6 +172,11 @@ struct Sized {
     files: u64,
     newest: u64,
     inside: Vec<(String, u64)>,
+    /// Bytes of each input path, in the same order, so overlapping findings
+    /// can subtract exactly what was counted here.
+    per_path: Vec<u64>,
+    /// Bytes left out because the files are newer than the rule's age limit.
+    too_new: u64,
 }
 
 /// How a cache rule measures its folders.
@@ -179,30 +184,36 @@ struct Sized {
 struct Measure {
     preselect: bool,
     rebuilt: bool,
-    min_age_days: u32,
-    only_files: &'static [&'static str],
+    scope: Scope,
 }
 
-const WHOLE_FOLDER: Measure = Measure { preselect: true, rebuilt: true, min_age_days: 0, only_files: &[] };
+const WHOLE_FOLDER: Measure = Measure { preselect: true, rebuilt: true, scope: Scope { min_age_days: 0, only_files: &[] } };
 
 fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+fn older_than(scope: Scope) -> u64 {
+    if scope.min_age_days == 0 { 0 } else { now_unix().saturating_sub(scope.min_age_days as u64 * 86_400) }
+}
+
 /// Count only the named files directly inside each folder (e.g. Explorer's
 /// thumbcache_*.db), never the rest of the folder.
-fn size_files(paths: &[PathBuf], prefixes: &[&str]) -> Sized {
-    let mut s = Sized { bytes: 0, files: 0, newest: 0, inside: Vec::new() };
+fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
+    let mut s = Sized { bytes: 0, files: 0, newest: 0, inside: Vec::new(), per_path: Vec::new(), too_new: 0 };
+    let cutoff = older_than(scope);
     for p in paths {
+        let mut here = 0;
         let _ = list_dir(p, &mut |e| {
-            let lower = e.name.to_lowercase();
-            if !e.is_dir && lower.ends_with(".db") && prefixes.iter().any(|x| lower.starts_with(x)) {
-                s.bytes += e.size;
+            if !e.is_dir && !e.is_link && rules::covers(scope.only_files, cutoff, &e.name, e.mtime) {
+                here += e.size;
                 s.files += 1;
                 s.newest = s.newest.max(e.mtime);
                 s.inside.push((e.name, e.size));
             }
         });
+        s.bytes += here;
+        s.per_path.push(here);
     }
     s.inside.sort_by(|a, b| b.1.cmp(&a.1));
     s.inside.truncate(6);
@@ -211,12 +222,11 @@ fn size_files(paths: &[PathBuf], prefixes: &[&str]) -> Sized {
 
 /// Size a set of folders in parallel and summarise what's inside.
 fn size_paths(cx: &Ctx, paths: &[PathBuf], m: Measure) -> Sized {
-    if !m.only_files.is_empty() {
-        return size_files(paths, m.only_files);
+    if !m.scope.only_files.is_empty() {
+        return size_files(paths, m.scope);
     }
     let scratch = Counters::default();
-    let older_than = if m.min_age_days == 0 { 0 } else { now_unix().saturating_sub(m.min_age_days as u64 * 86_400) };
-    let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: MB, older_than };
+    let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: MB, older_than: older_than(m.scope) };
     let nodes: Vec<DirNode> = paths.par_iter().map(|p| w.walk(p, short_label(p))).collect();
     let mut inside: Vec<(String, u64)> = if nodes.len() == 1 {
         let n = &nodes[0];
@@ -234,6 +244,8 @@ fn size_paths(cx: &Ctx, paths: &[PathBuf], m: Measure) -> Sized {
         files: nodes.iter().map(|n| n.files).sum(),
         newest: nodes.iter().map(|n| n.newest).max().unwrap_or(0),
         inside,
+        per_path: nodes.iter().map(|n| n.bytes).collect(),
+        too_new: scratch.too_new.load(Relaxed),
     }
 }
 
@@ -244,9 +256,21 @@ fn short_label(p: &Path) -> String {
     if n >= 2 { format!("{} › {}", c[n - 2], c[n - 1]) } else { c.join("") }
 }
 
+/// What a cache finding is, apart from its paths and sizes.
+struct Kind {
+    title: String,
+    app: String,
+    consequence: String,
+    evidence: Vec<String>,
+    rule: Option<&'static str>,
+    confidence: Confidence,
+    action: Action,
+    m: Measure,
+}
+
 fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
     let mut claimed: Vec<(PathBuf, u64)> = Vec::new();
-    let emit = |cx: &Ctx, claimed: &mut Vec<(PathBuf, u64)>, title: String, app: String, paths: Vec<PathBuf>, consequence: String, evidence: Vec<String>, m: Measure| {
+    let emit = |cx: &Ctx, claimed: &mut Vec<(PathBuf, u64)>, paths: Vec<PathBuf>, k: Kind| {
         let paths: Vec<PathBuf> = paths
             .into_iter()
             .filter(|p| !claimed.iter().any(|(c, _)| is_within(p, c) || is_within(c, p)))
@@ -254,38 +278,56 @@ fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
         if paths.is_empty() || cx.cancelled() {
             return;
         }
-        let s = size_paths(cx, &paths, m);
-        // Record each path with its own share so leftovers can subtract it.
-        for p in &paths {
-            let b = if paths.len() == 1 { s.bytes } else { s.inside.iter().find(|(n, _)| *n == short_label(p)).map(|x| x.1).unwrap_or(0) };
-            claimed.push((p.clone(), b));
-        }
+        let s = size_paths(cx, &paths, k.m);
+        // Record each path with exactly the bytes counted for it, so a
+        // leftover folder around it can subtract them (no double counting).
+        claimed.extend(paths.iter().cloned().zip(s.per_path.iter().copied()));
         if s.bytes < MB {
             return;
         }
+        let mut evidence = k.evidence;
+        if k.m.scope.min_age_days > 0 && s.too_new > 0 {
+            evidence.push(format!(
+                "Files changed in the last {} days are left alone: {} of them right now.",
+                k.m.scope.min_age_days,
+                fmt_bytes(s.too_new)
+            ));
+        }
         cx.send(ScanEvent::Finding(Finding {
             group: Group::CachesTemp,
-            title,
-            app,
+            title: k.title,
+            app: k.app,
             paths,
             bytes: s.bytes,
             files: s.files,
             newest: s.newest,
-            confidence: Confidence::Verified,
-            action: Action::DeleteNow,
-            consequence,
+            confidence: k.confidence,
+            action: k.action,
+            consequence: k.consequence,
             evidence,
             personal: vec![],
             inside: s.inside,
-            preselect: m.preselect,
-            rebuilt: m.rebuilt,
+            preselect: k.m.preselect,
+            rebuilt: k.m.rebuilt,
+            rule: k.rule,
+            scope: k.m.scope,
         }));
     };
 
     for r in RULES {
         let paths: Vec<PathBuf> = r.patterns.iter().flat_map(|p| rules::expand(p, &cx.dirs)).collect();
-        let m = Measure { preselect: r.preselect, rebuilt: r.rebuilt, min_age_days: r.min_age_days, only_files: r.only_files };
-        emit(cx, &mut claimed, r.title.into(), r.app.into(), paths, r.consequence.into(), vec![r.evidence.into()], m);
+        let m = Measure { preselect: r.preselect, rebuilt: r.rebuilt, scope: Scope { min_age_days: r.min_age_days, only_files: r.only_files } };
+        let k = Kind {
+            title: r.title.into(),
+            app: r.app.into(),
+            consequence: r.consequence.into(),
+            evidence: vec![r.evidence.into()],
+            rule: Some(r.id),
+            confidence: Confidence::Verified,
+            action: Action::DeleteNow,
+            m,
+        };
+        emit(cx, &mut claimed, paths, k);
     }
     for c in rules::find_chromium_caches(&cx.dirs) {
         let names: Vec<String> = {
@@ -295,21 +337,31 @@ fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
             v
         };
         let consequence = format!(
-            "{} rebuilds these caches as you use it. Pages and screens may load a little slower at first. You stay signed in — sign-ins, bookmarks and settings live in other folders that Mopper leaves alone.",
+            "{} rebuilds these caches as you use it. Pages and screens may load a little slower at first. Only cache folders are counted; Chromium-based apps keep sign-ins, cookies and settings in other folders, so you should stay signed in.",
             c.app
         );
-        let evidence = vec![
+        let mut evidence = vec![
             format!("Found {} cache folder{} ({}) arranged the way Chromium-based apps — browsers and apps built on Electron — store data they can rebuild.",
                 c.dirs.len(), if c.dirs.len() == 1 { "" } else { "s" }, names.join(", ")),
             "Chromium recreates these folders automatically when they are missing.".into(),
         ];
-        emit(cx, &mut claimed, format!("{} cache", c.app), c.app, c.dirs, consequence, evidence, WHOLE_FOLDER);
+        // Only the layout says this is Chromium for apps Mopper doesn't know:
+        // never pre-selected, and recycled rather than deleted (decision 24).
+        let (confidence, action, m) = if c.known {
+            (Confidence::Verified, Action::DeleteNow, WHOLE_FOLDER)
+        } else {
+            evidence.push(format!("Mopper doesn't know {} by name, so it can't confirm the app rebuilds these. It would send them to the Recycle Bin.", c.app));
+            (Confidence::Possible, Action::Recycle, Measure { preselect: false, ..WHOLE_FOLDER })
+        };
+        let k = Kind { title: format!("{} cache", c.app), app: c.app, consequence, evidence, rule: None, confidence, action, m };
+        emit(cx, &mut claimed, c.dirs, k);
     }
     claimed
 }
 
 fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64)]) {
-    let apps = platform::installed_apps();
+    let mut apps = platform::installed_apps();
+    apps.extend(leftovers::shortcuts(&cx.dirs));
     cx.send(ScanEvent::InstalledApps(apps.clone()));
     let candidates: Vec<_> = leftovers::candidates(&cx.dirs)
         .into_iter()
@@ -333,7 +385,8 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64)]) {
         find_personal(&tree, &c.path, 0, &mut personal);
 
         let mut evidence = vec![
-            format!("No app in Windows' list of {} installed programs matches “{}”.", apps.len(), c.name),
+            format!("“{}” matched none of the {}.", c.name, leftovers::compared_with(&apps)),
+            "Portable apps, which run without being installed, aren't listed anywhere, so Mopper can't rule them out.".into(),
             format!("Found in {}.", c.place),
         ];
         if in_caches > 0 {
@@ -367,6 +420,8 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64)]) {
             inside,
             preselect: false,
             rebuilt: false,
+            rule: None,
+            scope: Scope::default(),
         }));
     });
 }

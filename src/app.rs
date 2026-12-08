@@ -6,6 +6,7 @@
 //! cleaning would do (decision 10). Everything opens in place; nothing opens a
 //! new page. Layout, palette and copy rules are in docs/wireframes.md.
 
+use crate::clean::{self, Receipt};
 use crate::knowledge;
 use crate::model::*;
 use crate::platform::{self, is_within, InstalledApp, KnownDirs, WinTool};
@@ -106,6 +107,31 @@ struct Clicks {
     scan_drive: Option<usize>,
     kept: bool,
     details: bool,
+    clean: Option<CleanClick>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CleanClick {
+    Ask,
+    Confirm,
+    Cancel,
+}
+
+/// Cleaning happens in place, in the dock (decision 17): a first click asks,
+/// a second click deletes. Changing the selection cancels the question.
+enum CleanState {
+    Idle,
+    Confirm,
+    Running(std::thread::JoinHandle<Vec<(usize, Result<Receipt, String>)>>),
+}
+
+/// The last cleaning, for the dock.
+struct Cleaned {
+    drive: usize,
+    deleted: u64,
+    in_use_files: usize,
+    problems: usize,
+    refused: Option<String>,
 }
 
 pub struct MopperApp {
@@ -128,6 +154,10 @@ pub struct MopperApp {
     directions: Option<&'static str>,
     show_more: [bool; 2],
     details_open: bool,
+    /// What cleaning did, per finding (same index as `findings`).
+    outcome: Vec<Option<Result<Receipt, String>>>,
+    clean_state: CleanState,
+    last_clean: Option<Cleaned>,
 }
 
 impl MopperApp {
@@ -153,6 +183,9 @@ impl MopperApp {
             directions: None,
             show_more: [false, false],
             details_open: false,
+            outcome: vec![],
+            clean_state: CleanState::Idle,
+            last_clean: None,
         }
     }
 
@@ -173,6 +206,7 @@ impl MopperApp {
                 ScanEvent::Phase(p) => self.phase = p,
                 ScanEvent::Finding(f) => {
                     self.checked.push(f.default_selected());
+                    self.outcome.push(None);
                     self.order[f.group as usize].push(self.findings.len());
                     self.findings.push(f);
                 }
@@ -238,6 +272,69 @@ impl MopperApp {
         (now, rec, kept)
     }
 
+    /// Ticked findings on the selected drive that this build can clean.
+    fn cleanable_selection(&self) -> Vec<usize> {
+        (0..self.findings.len())
+            .filter(|&i| self.checked[i] && self.findings[i].cleanable() && self.drive_of(&self.findings[i]) == self.drive_sel)
+            .collect()
+    }
+
+    fn start_cleaning(&mut self) {
+        let jobs: Vec<(usize, Finding, PathBuf)> = self
+            .cleanable_selection()
+            .into_iter()
+            .map(|i| (i, self.findings[i].clone(), self.drives[self.drive_sel].info.root.clone()))
+            .collect();
+        if jobs.is_empty() {
+            self.clean_state = CleanState::Idle;
+            return;
+        }
+        let dirs = self.dirs.clone();
+        let ctx = crate::UI_CTX.get().cloned();
+        let handle = std::thread::Builder::new()
+            .name("mopper-clean".into())
+            .spawn(move || {
+                let out = jobs.into_iter().map(|(i, f, root)| (i, clean::clean(&f, &dirs, &root).map_err(|e| e.text()))).collect();
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+                out
+            })
+            .expect("spawn cleaner");
+        self.clean_state = CleanState::Running(handle);
+    }
+
+    fn finish_cleaning(&mut self) {
+        let CleanState::Running(h) = std::mem::replace(&mut self.clean_state, CleanState::Idle) else { return };
+        let results = h.join().unwrap_or_default();
+        let mut sum = Cleaned { drive: self.drive_sel, deleted: 0, in_use_files: 0, problems: 0, refused: None };
+        for (i, res) in results {
+            match &res {
+                Ok(r) => {
+                    let d = self.drive_of(&self.findings[i]);
+                    let f = &mut self.findings[i];
+                    f.bytes = f.bytes.saturating_sub(r.deleted_bytes);
+                    f.files = f.files.saturating_sub(r.deleted_files);
+                    f.inside = r.in_use.iter().take(6).cloned().collect();
+                    self.checked[i] = false;
+                    if let Some(dr) = self.drives.get_mut(d) {
+                        // Move by the measured change, so the tank and "free" stay
+                        // consistent with the reading taken at scan time.
+                        let gained = r.free_gained().unwrap_or(r.deleted_bytes as i64);
+                        dr.info.free = (dr.info.free as i64 + gained).max(0) as u64;
+                    }
+                    sum.drive = d;
+                    sum.deleted += r.deleted_bytes;
+                    sum.in_use_files += r.in_use.len();
+                    sum.problems += r.problems.len();
+                }
+                Err(e) => sum.refused = Some(e.clone()),
+            }
+            self.outcome[i] = Some(res);
+        }
+        self.last_clean = Some(sum);
+    }
+
     fn managed(&self) -> Vec<Managed> {
         let Some(d) = self.drives.get(self.drive_sel) else { return vec![] };
         let root_file = |n: &str| d.root_files.iter().find(|f| f.0.eq_ignore_ascii_case(n)).map(|f| f.1);
@@ -289,6 +386,13 @@ impl MopperApp {
 impl eframe::App for MopperApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        if let CleanState::Running(h) = &self.clean_state {
+            if h.is_finished() {
+                self.finish_cleaning();
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            }
+        }
         // Repaint only while a drive is being walked (for the file counter);
         // otherwise only scan events and input wake the window.
         if self.scan.progress.drive.load(Relaxed) != usize::MAX {
@@ -310,7 +414,7 @@ impl eframe::App for MopperApp {
             .exact_size(68.0)
             .show_separator_line(false)
             .frame(Frame::new().fill(DEEP).inner_margin(Margin::symmetric(16, 0)).stroke(Stroke::new(1.0, SHORE)))
-            .show(ui, |ui| self.dock(ui));
+            .show(ui, |ui| self.dock(ui, &mut c));
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ABYSS).inner_margin(Margin { left: 16, right: 6, top: 12, bottom: 12 }))
             .show(ui, |ui| {
@@ -338,6 +442,20 @@ impl eframe::App for MopperApp {
 
 impl MopperApp {
     fn apply(&mut self, c: Clicks) {
+        // The question names an amount; any change to what it covers withdraws it.
+        let selection_changed = c.toggle_check.is_some() || c.group_box.is_some() || c.drive.is_some_and(|d| d != self.drive_sel);
+        if selection_changed && matches!(self.clean_state, CleanState::Confirm) {
+            self.clean_state = CleanState::Idle;
+        }
+        if selection_changed {
+            self.last_clean = None;
+        }
+        match c.clean {
+            Some(CleanClick::Ask) if matches!(self.clean_state, CleanState::Idle) => self.clean_state = CleanState::Confirm,
+            Some(CleanClick::Cancel) if matches!(self.clean_state, CleanState::Confirm) => self.clean_state = CleanState::Idle,
+            Some(CleanClick::Confirm) if matches!(self.clean_state, CleanState::Confirm) && !selection_changed => self.start_cleaning(),
+            _ => {}
+        }
         if let Some(i) = c.toggle_check {
             self.checked[i] = !self.checked[i];
         }
@@ -405,7 +523,7 @@ impl MopperApp {
         p.rect_stroke(mark, 3.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
         p.text(Pos2::new(rect.min.x + 24.0, y), Align2::LEFT_CENTER, "Mopper", FontId::new(15.0, semi()), FOAM);
 
-        let pill_text = "Read-only preview";
+        let pill_text = "Cleans the thumbnail cache only";
         let g = p.layout_no_wrap(pill_text.into(), FontId::proportional(12.0), MIST);
         let pill = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 20.0, y - 11.0), Vec2::new(g.size().x + 20.0, 22.0));
         p.rect_stroke(pill, 11.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
@@ -413,7 +531,7 @@ impl MopperApp {
         let status = self.status_line();
         p.text(Pos2::new(pill.min.x - 12.0, y), Align2::RIGHT_CENTER, status, FontId::proportional(13.0), MIST);
         ui.interact(pill, ui.scope_id().with("ro"), Sense::hover())
-            .on_hover_text("This build only reads your drives. It never deletes, moves or changes anything.");
+            .on_hover_text("This build deletes only File Explorer's thumbnail and icon cache, and only after you confirm. Everything else is read-only.");
     }
 
     fn status_line(&self) -> String {
@@ -448,36 +566,98 @@ impl MopperApp {
 
     // -------------------------------------------------------------- dock --
 
-    fn dock(&self, ui: &mut Ui) {
+    fn dock(&self, ui: &mut Ui, c: &mut Clicks) {
         let rect = ui.max_rect();
-        let p = ui.painter();
         let y = rect.center().y;
         let letter = self.drives.get(self.drive_sel).map(|d| d.letter()).unwrap_or_default();
         let free = self.drives.get(self.drive_sel).map(|d| d.info.free).unwrap_or(0);
         let (now, rec, _) = self.selection();
+        let can: u64 = self.cleanable_selection().iter().map(|&i| self.findings[i].reclaimable()).sum();
+        let later = (now + rec).saturating_sub(can);
+        let running = matches!(self.clean_state, CleanState::Running(_));
+        let confirm = matches!(self.clean_state, CleanState::Confirm);
 
-        let button = if now + rec == 0 {
-            "Nothing selected".to_string()
+        let (label, enabled) = if running {
+            ("Cleaning…".to_string(), false)
+        } else if confirm {
+            (format!("Delete {} for good", fmt_bytes(can)), true)
+        } else if can > 0 {
+            (format!("Clean {} now", fmt_bytes(can)), true)
+        } else if now + rec == 0 {
+            ("Nothing selected".to_string(), false)
         } else if rec == 0 {
-            format!("Free ~{} now", fmt_bytes(now))
+            (format!("Free ~{} now", fmt_bytes(now)), false)
         } else if now == 0 {
-            format!("Recycle {}", fmt_bytes(rec))
+            (format!("Recycle {}", fmt_bytes(rec)), false)
         } else {
-            format!("Free ~{} now · Recycle {}", fmt_bytes(now), fmt_bytes(rec))
+            (format!("Free ~{} now · Recycle {}", fmt_bytes(now), fmt_bytes(rec)), false)
         };
-        let g = p.layout_no_wrap(button, FontId::new(15.0, semi()), MIST);
+        let p = ui.painter().clone();
+        let g = p.layout_no_wrap(label, FontId::new(15.0, semi()), if enabled { FOAM } else { MIST });
         let b = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 40.0, y - 22.0), Vec2::new(g.size().x + 40.0, 44.0));
-        p.rect_stroke(b, 8.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
-        p.galley(b.center() - g.size() / 2.0, g, MIST);
-        ui.interact(b, ui.scope_id().with("clean"), Sense::hover())
-            .on_hover_text("Cleaning comes in a later build. This build only reads your drives.");
-        p.text(Pos2::new(b.min.x - 16.0, y), Align2::RIGHT_CENTER, "Read-only preview · cleaning comes in a later build", FontId::proportional(12.0), MIST);
-
-        let primary = if now + rec == 0 { format!("Nothing selected on {letter}") } else { format!("{} selected on {letter}", fmt_bytes(now + rec)) };
-        let mut secondary = format!("{letter} would have about {} free", fmt_bytes(free + now));
-        if rec > 0 {
-            secondary.push_str(&format!(" · {} more after you empty the Bin", fmt_bytes(rec)));
+        if enabled {
+            p.rect_filled(b, 8.0, WATER);
+        } else {
+            p.rect_stroke(b, 8.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
         }
+        p.galley(b.center() - g.size() / 2.0, g, MIST);
+        let r = ui.interact(b, ui.scope_id().with("clean"), if enabled { Sense::click() } else { Sense::hover() });
+        let r = if enabled {
+            r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            r.on_hover_text("This build cleans only File Explorer's thumbnail and icon cache. Cleaning other items comes in a later build.")
+        };
+        if r.clicked() {
+            c.clean = Some(if confirm { CleanClick::Confirm } else { CleanClick::Ask });
+        }
+        let mut note_x = b.min.x - 16.0;
+        if confirm {
+            let cg = p.layout_no_wrap("Cancel".into(), FontId::proportional(15.0), FOAM);
+            let cb = Rect::from_min_size(Pos2::new(b.min.x - 12.0 - cg.size().x - 32.0, y - 22.0), Vec2::new(cg.size().x + 32.0, 44.0));
+            p.rect_stroke(cb, 8.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
+            p.galley(cb.center() - cg.size() / 2.0, cg, FOAM);
+            if ui.interact(cb, ui.scope_id().with("cancel"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                c.clean = Some(CleanClick::Cancel);
+            }
+            note_x = cb.min.x - 16.0;
+        }
+        let note = if running {
+            "Deleting the selected cache files…".to_string()
+        } else if confirm {
+            "Can't be undone. File Explorer rebuilds these files as you browse.".to_string()
+        } else if can > 0 && later > 0 {
+            format!("This build cleans only the thumbnail cache · the other {} stays", fmt_bytes(later))
+        } else if can > 0 {
+            "Deleted for good · File Explorer rebuilds it".to_string()
+        } else {
+            "This build cleans only the thumbnail cache".to_string()
+        };
+        let note_color = if confirm { CAUTION } else { MIST };
+        p.text(Pos2::new(note_x, y), Align2::RIGHT_CENTER, note, FontId::proportional(12.0), note_color);
+
+        // The result stays until the selection changes.
+        let done = self.last_clean.as_ref().filter(|l| l.drive == self.drive_sel && !running);
+        let (primary, secondary) = if let Some(l) = done {
+            if let Some(why) = &l.refused {
+                ("Nothing was deleted".to_string(), why.clone())
+            } else {
+                let mut s2 = format!("{letter} now has {} free", fmt_bytes(free));
+                if l.in_use_files > 0 {
+                    s2 = format!("{} file{} in use {} left · {s2}", l.in_use_files, if l.in_use_files == 1 { "" } else { "s" }, if l.in_use_files == 1 { "was" } else { "were" });
+                }
+                if l.problems > 0 {
+                    s2.push_str(" · some files couldn't be deleted, see the row");
+                }
+                (format!("Freed {} on {letter}", fmt_bytes(l.deleted)), s2)
+            }
+        } else {
+            let primary = if now + rec == 0 { format!("Nothing selected on {letter}") } else { format!("{} selected on {letter}", fmt_bytes(now + rec)) };
+            let mut secondary = format!("{letter} would have about {} free", fmt_bytes(free + now));
+            if rec > 0 {
+                secondary.push_str(&format!(" · {} more after you empty the Bin", fmt_bytes(rec)));
+            }
+            (primary, secondary)
+        };
         p.text(Pos2::new(rect.min.x, y - 9.0), Align2::LEFT_CENTER, primary, FontId::new(15.0, semi()), FOAM);
         p.text(Pos2::new(rect.min.x, y + 11.0), Align2::LEFT_CENTER, secondary, FontId::proportional(13.0), MIST);
     }
@@ -837,7 +1017,12 @@ impl MopperApp {
         let mut hidden = (0usize, 0u64, 0u64);
         for &i in &idx {
             let f = &self.findings[i];
-            if !more && f.reclaimable() < SMALL_ROW {
+            // Sized as first measured, so cleaning never moves a row (decision 12).
+            let first_size = match &self.outcome[i] {
+                Some(Ok(r)) => r.measured,
+                _ => f.reclaimable(),
+            };
+            if !more && first_size < SMALL_ROW {
                 hidden.0 += 1;
                 hidden.1 += f.reclaimable();
                 if self.checked[i] {
@@ -881,7 +1066,7 @@ impl MopperApp {
         let cons_dx = 50.0 + title_w + 12.0;
         let cons_w = width - 40.0 - SIZE_COL - 12.0 - cons_dx;
         let cons = (cons_w > 60.0).then(|| {
-            let mut job = LayoutJob::single_section(row_line(f), TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
+            let mut job = LayoutJob::single_section(row_line(f, self.outcome[i].as_ref()), TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
             job.wrap.max_width = cons_w;
             ui.fonts_mut(|fo| fo.layout_job(job))
         });
@@ -929,8 +1114,9 @@ impl MopperApp {
                     ui.set_width(left_w);
                     ui.spacing_mut().item_spacing.y = 4.0;
                     if f.confidence == Confidence::Possible {
+                        let badge = if f.group == Group::Leftovers { "Possible leftover" } else { "Not verified" };
                         Frame::new().stroke(Stroke::new(1.0, CAUTION)).corner_radius(10.0).inner_margin(Margin::symmetric(8, 1)).show(ui, |ui| {
-                            ui.label(RichText::new("Possible leftover").size(12.0).color(CAUTION));
+                            ui.label(RichText::new(badge).size(12.0).color(CAUTION));
                         });
                         ui.add_space(4.0);
                     }
@@ -941,9 +1127,9 @@ impl MopperApp {
                         bullet(ui, e);
                     }
                     if f.newest == 0 {
-                        bullet(ui, &format!("{} files.", fmt_count(f.files)));
+                        bullet(ui, &format!("{}.", files_text(f.files)));
                     } else {
-                        bullet(ui, &format!("{} files. Newest file Mopper found was changed {}.", fmt_count(f.files), fmt_age(f.newest)));
+                        bullet(ui, &format!("{}. Newest file Mopper found was changed {}.", files_text(f.files), fmt_age(f.newest)));
                     }
                     if !f.inside.is_empty() {
                         let parts: Vec<String> = f.inside.iter().take(3).map(|(n, b)| format!("{n} {}", fmt_bytes(*b))).collect();
@@ -988,7 +1174,10 @@ impl MopperApp {
                 ui.add_space(20.0);
                 ui.vertical(|ui| {
                     ui.set_width(200.0);
-                    receipt(ui, f, kept);
+                    match &self.outcome[i] {
+                        Some(o) => what_happened(ui, o, &self.drives.get(self.drive_of(f)).map(|d| d.letter()).unwrap_or_default()),
+                        None => receipt(ui, f, kept),
+                    }
                 });
             });
         });
@@ -998,7 +1187,13 @@ impl MopperApp {
 // ------------------------------------------------------------- copy --
 
 /// The one-line consequence on a closed row. Must stay short (decision 8).
-fn row_line(f: &Finding) -> String {
+fn row_line(f: &Finding, outcome: Option<&Result<Receipt, String>>) -> String {
+    match outcome {
+        Some(Ok(r)) if r.in_use.is_empty() => return format!("Cleaned: {} deleted.", fmt_bytes(r.deleted_bytes)),
+        Some(Ok(r)) => return format!("Cleaned: {} deleted. {} in use was left.", fmt_bytes(r.deleted_bytes), fmt_bytes(r.in_use_bytes())),
+        Some(Err(_)) => return "Not cleaned. Open for why.".into(),
+        None => {}
+    }
     if f.group == Group::Leftovers {
         return match f.personal.first() {
             Some(p) => format!("No installed app matched. {} is kept.", p.label),
@@ -1034,12 +1229,65 @@ fn receipt(ui: &mut Ui, f: &Finding, kept: u64) {
     };
     ui.label(RichText::new("If you clean it").size(12.0).color(MIST));
     ui.add_space(4.0);
-    for (k, v) in [("Free now", now), ("Recycle Bin", rec), ("Keep", kept)] {
+    // Permanent deletion is named before the click, not after (decision 24).
+    for (k, v) in [("Deleted for good", now), ("To the Recycle Bin", rec), ("Kept", kept)] {
         receipt_line(ui, k, &fmt_bytes(v), false);
     }
+    receipt_rule(ui);
+    receipt_line(ui, "Total", &fmt_bytes(f.bytes), true);
+    ui.add_space(6.0);
+    let note = if f.cleanable() {
+        "You can clean this now: tick it and use the button below."
+    } else {
+        "Cleaning this comes in a later build."
+    };
+    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(MIST)).wrap());
+}
+
+/// The receipt after cleaning: what actually happened, next to what the
+/// scan measured.
+fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
+    let r = match o {
+        Ok(r) => r,
+        Err(why) => {
+            ui.label(RichText::new("Nothing was deleted").size(12.0).color(CAUTION));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(why).size(12.0).color(FOAM)).wrap());
+            return;
+        }
+    };
+    ui.label(RichText::new("What happened").size(12.0).color(MIST));
+    ui.add_space(4.0);
+    receipt_line(ui, &format!("Deleted · {}", files_text(r.deleted_files)), &fmt_bytes(r.deleted_bytes), true);
+    receipt_line(ui, &format!("Left, in use · {}", r.in_use.len()), &fmt_bytes(r.in_use_bytes()), false);
+    receipt_rule(ui);
+    receipt_line(ui, "The scan measured", &fmt_bytes(r.measured), false);
+    if let Some(g) = r.free_gained() {
+        let v = if g >= 0 { format!("+{}", fmt_bytes(g as u64)) } else { format!("−{}", fmt_bytes(g.unsigned_abs())) };
+        receipt_line(ui, &format!("{letter} free space"), &v, false);
+    }
+    ui.add_space(6.0);
+    let mut notes: Vec<String> = Vec::new();
+    if !r.in_use.is_empty() {
+        notes.push("File Explorer had some of these open, so they were left. They usually free up after a restart; then scan and clean again.".into());
+    }
+    if r.free_gained().is_some_and(|g| (g - r.deleted_bytes as i64).unsigned_abs() > 64 * 1024 * 1024) {
+        notes.push("Free space changed by a different amount than Mopper deleted, usually because other programs were writing to the drive at the same time.".into());
+    }
+    notes.extend(r.problems.iter().take(3).map(|p| format!("Couldn't delete {p}")));
+    for n in notes {
+        ui.add(egui::Label::new(RichText::new(n).size(12.0).color(MIST)).wrap());
+        ui.add_space(4.0);
+    }
+}
+
+fn files_text(n: u64) -> String {
+    if n == 1 { "1 file".into() } else { format!("{} files", fmt_count(n)) }
+}
+
+fn receipt_rule(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 7.0), Sense::hover());
     ui.painter().line_segment([Pos2::new(r.min.x, r.center().y), Pos2::new(r.max.x, r.center().y)], Stroke::new(1.0, SHORE));
-    receipt_line(ui, "Total", &fmt_bytes(f.bytes), true);
 }
 
 fn receipt_line(ui: &mut Ui, k: &str, v: &str, strong: bool) {

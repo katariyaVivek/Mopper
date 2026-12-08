@@ -23,10 +23,10 @@ cannot recur.
 
 | Region | Size | Shows |
 |---|---|---|
-| Header | 48 | Mopper, per-drive scan status ("C: · 938,255 files · 62 s"), *Read-only preview* |
+| Header | 48 | Mopper, per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans the thumbnail cache only* |
 | Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks |
 | Checklist | 830 wide | *Windows-managed storage* line, then the two fixed groups |
-| Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB" |
+| Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". In build 2 it is enabled only for the thumbnail cache: *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution, then "Freed 440 MB on C:" |
 
 Below about 1100 px wide the left column collapses into a strip above the
 list (small tank, free space, drive chips, *Drive details*, which opens the
@@ -47,11 +47,15 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 - **Rows.** 40 px minimum: checkbox, title (15 px), consequence (13 px,
   never truncated: the row grows to two lines instead), size in a fixed 112 px right-aligned column,
   disclosure arrow. Checkmarks are neutral; confidence is shown by the group
-  stripe and, when opened, a *Possible leftover* label.
+  stripe and, when opened, a *Possible leftover* (or, for a cache found only by its layout, *Not verified*) label.
 - **Opened row.** Consequence stated as observed fact plus what could happen;
   *Why Mopper thinks this* (what was measured); kept personal data on one
   line ("Saved games kept · 80 MB"); a receipt aligned under the size:
-  Free now · Recycle Bin · Keep · Total.
+  Deleted for good · To the Recycle Bin · Kept · Total, and whether this
+  build can clean it. After cleaning the receipt becomes *What happened*:
+  Deleted (files) · Left, in use · The scan measured · C: free space, with a
+  plain note for files File Explorer had open. A cleaned row keeps its
+  place (decision 12) and its line reads "Cleaned: 440 MB deleted…".
 - **Windows-managed storage.** One collapsed line (Previous Windows, Recycle
   Bin, hibernation, restore points) with measured sizes and consequences. No
   checkboxes; not counted in "Free now". Actions open the matching Windows

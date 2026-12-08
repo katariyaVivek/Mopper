@@ -14,14 +14,19 @@ first findings are often ready by the time the first frame is drawn.
 Water, on one screen (decisions 16 and 17). The full layout, palette and
 copy rules are in `docs/wireframes.md`. In code, `app.rs` draws:
 
-- **Header** (48 px): per-drive scan status and the *Read-only preview* pill.
+- **Header** (48 px): per-drive scan status and the *Cleans the thumbnail
+  cache only* pill.
 - **Left column** (300 px): free space, the tank, *Largest on C:* beside it
   (opens in place, one level at a time), other drives as small tanks.
 - **Checklist**: *Windows-managed storage* (no checkboxes; buttons open the
   matching Windows tool, decision 18), then the two fixed groups. Rows grow
   to fit their consequence; a size is never cut or pushed off-screen.
-- **Dock** (68 px): selection, projected free space, and a disabled button
-  that names the disposition ("Free ~8.6 GB now · Recycle 1.12 GB").
+- **Dock** (68 px): selection, projected free space, and the button. It is
+  enabled only when something this build can clean is ticked (decision 24):
+  *Clean 452 MB now* → *Cancel* / *Delete 452 MB for good* with "Can't be
+  undone" → after cleaning, "Freed 440 MB on C:" and what was left. Changing
+  the selection withdraws the question. Otherwise the button is disabled and
+  names the disposition ("Free ~8.6 GB now · Recycle 1.12 GB").
 - Below ~1100 px wide the left column becomes a strip above the list.
 
 Clicks are collected in a `Clicks` struct while drawing and applied after
@@ -36,13 +41,14 @@ the frame, so drawing code only reads state.
 | `model.rs` | Types shared by scanner and UI (`Finding`, `DirNode`, `Drive`, `ScanEvent`) and formatting helpers. |
 | `walk.rs` | Parallel directory walker. Windows: `FindFirstFileExW` with `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`. |
 | `scanner.rs` | Runs the scan phases on a background thread and streams `ScanEvent`s to the UI. |
-| `rules.rs` | Catalog of known cache and temp locations, with consequence and evidence text. |
-| `leftovers.rs` | Finds folders that look like they belong to apps that are no longer installed. |
+| `rules.rs` | Catalog of known cache and temp locations, with consequence and evidence text, a stable `id` and the per-rule `cleanup` switch. `covers()` is the one file test shared by the scan and cleanup. |
+| `clean.rs` | The only code that deletes (decision 24). Re-checks the rule, the folder and each file with `covers()`, deletes permanently, skips files in use, returns a `Receipt`. Runs on its own thread. |
+| `leftovers.rs` | Finds folders that look like they belong to apps that are no longer installed. Ownership is checked against installed programs, Store apps and Start menu shortcuts. |
 | `knowledge.rs` | Explains any folder you click: Windows folders, installed apps, user folders, unknowns. |
 | `pace.rs` | Decision 23: when scanner threads run at normal priority and when they drop to background mode. |
 | `heapstats.rs` | Experiment-only heap counter (`--features heap-stats`). |
 | `report.rs` | `mopper --report <file>`: the same scan without a window; writes timings and findings to a text file. |
-| `platform.rs` | OS calls: drives, installed apps (registry), Recycle Bin size, memory use, background I/O priority, opening Explorer and Windows settings pages (`WinTool`). Non-Windows stubs exist so the code builds and tests on Linux. |
+| `platform.rs` | OS calls: drives, free space, installed apps (registry, Store packages), Recycle Bin size, memory use, background I/O priority, opening Explorer and Windows settings pages (`WinTool`). Non-Windows stubs exist so the code builds and tests on Linux. |
 
 ## Scan phases
 
@@ -52,8 +58,10 @@ The scan is ordered for **time to first useful result** (decision 6A):
 2. **Caches & temporary files** — size each known location from `rules.rs`.
    These are small, targeted walks, so the first finding usually appears in
    well under a second.
-3. **App leftovers** — read the installed-programs list, then compare it with
-   folders in `AppData`, `ProgramData` and `Program Files`.
+3. **App leftovers** — read the installed-programs list, Store packages and
+   Start menu shortcuts, then compare them with folders in `AppData`,
+   `ProgramData` and `Program Files`. Cache bytes inside a leftover are
+   subtracted using the exact per-folder sizes recorded in phase 2.
 4. **Full drive walk** — C: first, then other internal drives (decision 7A).
    Each top-level folder appears in *Largest on C:* as soon as it finishes.
 
@@ -98,3 +106,7 @@ number of files (millions).
 * NTFS hard links are counted once per link. This mainly affects
   `C:\Windows\WinSxS`, which *Largest on C:* explains when opened.
 * Sizes are logical sizes, not size on disk (compression is ignored).
+* Every finding carries the `Scope` it was measured with (age limit, file
+  name test). Cleanup applies the same scope, so it can't reach files the
+  scan didn't count. Rules with an age limit report the newer bytes they
+  left out.

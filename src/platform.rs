@@ -10,6 +10,30 @@ pub struct InstalledApp {
     pub name: String,
     pub publisher: String,
     pub location: Option<PathBuf>,
+    pub source: AppSource,
+}
+
+/// Where Mopper learned that an app is on this PC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppSource {
+    /// Windows' installed-programs list (Settings › Apps, the registry).
+    #[default]
+    Programs,
+    /// A Microsoft Store / MSIX package.
+    Store,
+    /// A shortcut in the Start menu.
+    Shortcut,
+}
+
+impl AppSource {
+    /// "in Windows' list of installed programs", for evidence lines.
+    pub fn place(self) -> &'static str {
+        match self {
+            AppSource::Programs => "in Windows' list of installed programs",
+            AppSource::Store => "among your Microsoft Store apps",
+            AppSource::Shortcut => "among your Start menu shortcuts",
+        }
+    }
 }
 
 /// Well-known folders, read from the environment Windows sets for every process.
@@ -142,6 +166,14 @@ mod win {
         }
     }
 
+    /// Free bytes on the volume holding `root`, as Explorer shows it.
+    pub fn free_space(root: &Path) -> Option<u64> {
+        let w = wide(&root.to_string_lossy());
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
+        (ok != 0).then_some(free)
+    }
+
     pub fn drives() -> Vec<Drive> {
         let mut out = Vec::new();
         let mask = unsafe { GetLogicalDrives() };
@@ -232,8 +264,33 @@ mod win {
                         }
                     }
                 }
-                out.push(InstalledApp { name: name.trim().to_string(), publisher, location });
+                out.push(InstalledApp { name: name.trim().to_string(), publisher, location, source: AppSource::Programs });
             }
+        }
+        out.extend(store_apps());
+        out
+    }
+
+    /// Microsoft Store / MSIX packages registered for this user. They are not
+    /// in the Uninstall keys, so without this their folders look abandoned.
+    fn store_apps() -> Vec<InstalledApp> {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        const PACKAGES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+        let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(PACKAGES, KEY_READ) else {
+            return vec![];
+        };
+        let mut out: Vec<InstalledApp> = Vec::new();
+        for full in key.enum_keys().flatten() {
+            let Some((publisher, id_name)) = crate::leftovers::package_names(&full) else { continue };
+            let k = key.open_subkey_with_flags(&full, KEY_READ).ok();
+            let display: String = k.as_ref().and_then(|k| k.get_value("DisplayName").ok()).unwrap_or_default();
+            let name = if display.trim().is_empty() || display.starts_with('@') { id_name } else { display.trim().to_string() };
+            let root: String = k.as_ref().and_then(|k| k.get_value("PackageRootFolder").ok()).unwrap_or_default();
+            if out.iter().any(|a| a.name == name) {
+                continue; // one entry per app, not per version or architecture
+            }
+            out.push(InstalledApp { name, publisher, location: clean_path(&root), source: AppSource::Store });
         }
         out
     }
@@ -402,7 +459,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{drives, input_idle_ms, installed_apps, low_memory_priority, memory_used, set_background, show_in_explorer, OtherWrites};
+pub use win::{drives, free_space, input_idle_ms, installed_apps, low_memory_priority, memory_used, set_background, show_in_explorer, OtherWrites};
 
 // ------------------------------------------------------------ elsewhere --
 
@@ -426,6 +483,15 @@ pub fn drives() -> Vec<Drive> {
     vec![Drive { root, label: "Local Disk".into(), kind: DriveKind::Internal, total, free, recycle_bin: 0 }]
 }
 
+#[cfg(not(windows))]
+pub fn free_space(root: &Path) -> Option<u64> {
+    let c = std::ffi::CString::new(root.to_string_lossy().as_bytes()).ok()?;
+    unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(c.as_ptr(), &mut s) == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    }
+}
+
 /// Dev/test stand-in: `MOPPER_FAKE_APPS="Name|Publisher|Location;…"`.
 #[cfg(not(windows))]
 pub fn installed_apps() -> Vec<InstalledApp> {
@@ -439,6 +505,7 @@ pub fn installed_apps() -> Vec<InstalledApp> {
                 name: it.next().unwrap_or("").into(),
                 publisher: it.next().unwrap_or("").into(),
                 location: it.next().filter(|l| !l.is_empty()).map(PathBuf::from),
+                source: AppSource::Programs,
             }
         })
         .collect()

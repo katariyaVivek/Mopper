@@ -28,17 +28,32 @@ question number from the planning chat so we can refer back to it.
 | 21 | Public release | **(C) Stay private for now.** No code signing yet; builds come from CI artifacts. |
 | 22 | `--report` file | **(B) Keep writing the report file, but never overwrite an existing file.** |
 | 23 | Scan speed vs the PC | **(B) Adaptive.** Scan at normal priority while the PC is idle; drop to Windows background mode while you type or click (last 2 s) or while another app writes more than 20 MB/s to disk. Memory priority stays low throughout. The status line says when the scan is going slower and why. Chosen after the 2026-12-05 test: background mode made C: 3.3× slower (38 s vs 11.5 s) with no noticeable benefit on an idle PC. |
+| 24 | Build 2: first real cleanup | **(A) Fix the trust problems first, then clean one rule end to end.** Chosen 2026-12-08 after a five-model review. Fixed while still read-only: caches found only by folder layout are *unverified*, unticked and would be recycled; sizes are recorded per folder, so a leftover around a cache is never counted twice; "you stay signed in" is no longer promised as fact; leftover ownership also checks Store apps and Start menu shortcuts, and says portable apps can't be ruled out; generic folder names ("Data", "Updates"…) are never leftovers; Windows Update downloads and temp files count only files older than 7 days, and the newer bytes left out are shown. Then **the thumbnail and icon cache is the only thing build 2 deletes**: permanently, after a second click in the dock that says it can't be undone, using the exact file test the scan used, re-checked at that moment. Files File Explorer has open are left and reported. The receipt shows what was deleted, what was left, what the scan measured and how the drive's free space changed. |
 | — | Project docs | `CLAUDE.md` and `docs/` are kept up to date in the same change as the code. |
 
 Items agreed in the Claude vs Codex debate but not yet confirmed by you are
 listed at the end of `docs/debate.md`.
 
-## What "read-only" means in build 1
+## What build 2 changes, and what it doesn't
 
-Mopper never deletes, moves or writes anything on your drives. The only
-actions it takes are reading folder listings, reading the installed-programs
-list from the registry, and opening File Explorer or a Windows settings page
-when you click it (decision 18).
+Build 2 deletes exactly one thing: the `thumbcache_*.db` and `iconcache_*.db`
+files directly inside `%LOCALAPPDATA%\Microsoft\Windows\Explorer`, and only
+after you click *Clean* and then *Delete … for good* (decision 24). Before
+deleting, Mopper checks again that the folder is still that folder and not a
+link, and that each file still passes the same test the scan used. It never
+touches subfolders, links or any other file in that folder. Files File
+Explorer has open are skipped and reported.
+
+Everything else is still read-only. Apart from that one cleanup, Mopper only
+reads folder listings, reads the installed-programs and Store-app lists from
+the registry, lists Start menu shortcuts, and opens File Explorer or a
+Windows settings page when you click it (decision 18).
+
+Rules for any future cleanup, agreed in the same review: execution must use
+the finding's `Scope`, never just its root path; a leftover folder is never
+recycled whole while it contains personal data Mopper promised to keep;
+recycling frees no space until the Bin is emptied, and the receipt must say
+so.
 
 The one file Mopper can write is the report you ask for with
 `mopper --report <file>`, and it refuses to replace a file that already

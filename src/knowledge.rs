@@ -180,13 +180,13 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
             if let Some(app) = owner(&top_path, &top, cx.apps) {
                 return ex(Verdict::AppData, &format!("{} data", app.name),
                     format!("Settings and data for {}, which is installed. Deleting it resets the app and may delete things it stores here, such as sign-ins, projects or saves.", app.name),
-                    &[&format!("The folder name “{top}” matches {}{} in Windows' list of installed programs.",
-                        app.name, if app.publisher.is_empty() { String::new() } else { format!(" by {}", app.publisher) })]);
+                    &[&format!("The folder name “{top}” matches {}{} {}.",
+                        app.name, if app.publisher.is_empty() { String::new() } else { format!(" by {}", app.publisher) }, app.source.place())]);
             }
             if cx.apps_loaded {
                 return ex(Verdict::Review, "Possibly left behind",
                     format!("Mopper couldn't match “{top}” to an installed app. It may be left over from an app you removed — or belong to a portable app, a game launcher or a command-line tool. Open it and look for an app name you recognise."),
-                    &[&format!("No app in Windows' list of installed programs matches “{top}”."),
+                    &[&format!("“{top}” matched none of the {}.", crate::leftovers::compared_with(cx.apps)),
                       &format!("It's in {place}, where apps keep their own data.")]);
             }
         }
@@ -216,6 +216,7 @@ mod tests {
             name: "Blender".into(),
             publisher: "Blender Foundation".into(),
             location: Some(r"C:\Program Files\Blender Foundation".into()),
+            ..Default::default()
         }];
         let cx = Context { dirs: &dirs, apps: &apps, apps_loaded: true };
         let v = |p: &str| explain(&PathBuf::from(p), false, &cx).verdict;

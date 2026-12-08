@@ -2,6 +2,7 @@
 //! Mopper — see what's using your disk, what removing it would do, and why.
 
 mod app;
+mod clean;
 #[cfg(feature = "heap-stats")]
 mod heapstats;
 mod knowledge;

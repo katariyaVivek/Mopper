@@ -5,7 +5,7 @@
 //! *possible* leftover: Mopper cannot prove who owns it, so it is shown
 //! unchecked with the reason (decision 9A).
 
-use crate::platform::{is_within, InstalledApp, KnownDirs};
+use crate::platform::{is_within, AppSource, InstalledApp, KnownDirs};
 use crate::walk::list_dir;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +34,12 @@ const NEVER_LEFTOVER: &[&str] = &[
     "electron", "electron-builder", "ms-playwright",
     // Hardware vendors whose drivers are often listed under other names
     "intel", "amd", "nvidia", "nvidia corporation", "realtek", "dell", "hp", "lenovo", "asus",
+    // Generic names that say nothing about which app made them
+    "data", "config", "configs", "settings", "tmp", "log", "downloads", "download", "backup",
+    "backups", "plugins", "common", "shared", "update", "updates", "updater", "crashpad",
+    "crash reports", "crashreports", "user", "users", "default", "app", "apps", "bin", "lib",
+    "tools", "local", "roaming", "locallow", "storage", "files", "media", "assets", "resources",
+    "profiles", "extensions", "addons", "cache2", "temporary files", "setup", "install",
 ];
 
 #[derive(Debug, Clone)]
@@ -76,6 +82,69 @@ pub fn owner<'a>(folder: &Path, name: &str, apps: &'a [InstalledApp]) -> Option<
 
 fn first_word(s: &str) -> Option<String> {
     s.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).map(squash)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// Publisher and app name from a Store package name such as
+/// `SpotifyAB.SpotifyMusic_1.2.3.0_x64__zpdnekdrzrea0`.
+pub fn package_names(full: &str) -> Option<(String, String)> {
+    let family = full.split('_').next()?.trim();
+    if family.is_empty() {
+        return None;
+    }
+    Some(match family.split_once('.') {
+        Some((p, n)) if !n.is_empty() => (p.to_string(), n.to_string()),
+        _ => (String::new(), family.to_string()),
+    })
+}
+
+/// Start menu shortcuts, as apps. Portable and per-user apps often have one
+/// even though they are missing from the installed-programs list.
+pub fn shortcuts(dirs: &KnownDirs) -> Vec<InstalledApp> {
+    const NOT_APP_NAMES: &[&str] = &["uninstall", "readme", "help", "website", "manual", "documentation", "license", "release notes", "changelog"];
+    let menu = |p: &Option<PathBuf>| p.as_ref().map(|p| p.join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
+    let mut out: Vec<InstalledApp> = Vec::new();
+    let visit = |dir: &Path, folder: &str, out: &mut Vec<InstalledApp>, subdirs: &mut Vec<(PathBuf, String)>| {
+        let _ = list_dir(dir, &mut |e| {
+            if e.is_dir {
+                if !e.is_link {
+                    subdirs.push((dir.join(&e.name), e.name));
+                }
+                return;
+            }
+            let Some(stem) = e.name.strip_suffix(".lnk").or_else(|| e.name.strip_suffix(".LNK")) else { return };
+            let lower = stem.to_lowercase();
+            if NOT_APP_NAMES.iter().any(|w| lower.contains(w)) || squash(stem).len() < 3 {
+                return;
+            }
+            if !out.iter().any(|a| a.name == stem) {
+                out.push(InstalledApp { name: stem.into(), publisher: folder.into(), location: None, source: AppSource::Shortcut });
+            }
+        });
+    };
+    for root in [menu(&dirs.appdata), menu(&dirs.programdata)].into_iter().flatten() {
+        let mut level1 = Vec::new();
+        visit(&root, "", &mut out, &mut level1);
+        for (d, name) in level1 {
+            let mut deeper = Vec::new();
+            visit(&d, &name, &mut out, &mut deeper);
+            for (d2, _) in deeper {
+                visit(&d2, &name, &mut out, &mut Vec::new());
+            }
+        }
+    }
+    out
+}
+
+/// "142 installed programs, 37 Store apps and 88 Start menu shortcuts".
+pub fn compared_with(apps: &[InstalledApp]) -> String {
+    let n = |s: AppSource| apps.iter().filter(|a| a.source == s).count();
+    format!(
+        "{} installed programs, {} Store apps and {} Start menu shortcuts Mopper compared it with",
+        n(AppSource::Programs),
+        n(AppSource::Store),
+        n(AppSource::Shortcut)
+    )
 }
 
 pub fn candidates(dirs: &KnownDirs) -> Vec<Candidate> {
@@ -132,7 +201,45 @@ mod tests {
     use super::*;
 
     fn app(name: &str, publisher: &str, loc: Option<&str>) -> InstalledApp {
-        InstalledApp { name: name.into(), publisher: publisher.into(), location: loc.map(PathBuf::from) }
+        InstalledApp { name: name.into(), publisher: publisher.into(), location: loc.map(PathBuf::from), ..Default::default() }
+    }
+
+    #[test]
+    fn store_package_names() {
+        assert_eq!(package_names("SpotifyAB.SpotifyMusic_1.2.3.0_x64__zpdnekdrzrea0"), Some(("SpotifyAB".into(), "SpotifyMusic".into())));
+        assert_eq!(package_names("Microsoft.WindowsTerminal_1.21_x64__8wekyb3d8bbwe"), Some(("Microsoft".into(), "WindowsTerminal".into())));
+        assert_eq!(package_names("Clipchamp_2.0_neutral__x"), Some(("".into(), "Clipchamp".into())));
+        assert_eq!(package_names(""), None);
+        // A Store app's own folder is matched, so it is not called a leftover.
+        let apps = vec![InstalledApp { name: "SpotifyMusic".into(), publisher: "SpotifyAB".into(), location: None, source: AppSource::Store }];
+        assert!(owner(&PathBuf::from(r"C:\Users\a\AppData\Roaming\Spotify"), "Spotify", &apps).is_some());
+    }
+
+    #[test]
+    fn start_menu_shortcuts_count_as_apps() {
+        let base = std::env::temp_dir().join(format!("mopper-lnk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let menu = base.join("Roaming").join("Microsoft").join("Windows").join("Start Menu").join("Programs");
+        std::fs::create_dir_all(menu.join("Obsidian Labs")).unwrap();
+        std::fs::write(menu.join("Obsidian Labs").join("Obsidian.lnk"), b"").unwrap();
+        std::fs::write(menu.join("Obsidian Labs").join("Uninstall Obsidian.lnk"), b"").unwrap();
+        std::fs::write(menu.join("Krita.lnk"), b"").unwrap();
+        std::fs::write(menu.join("notes.txt"), b"").unwrap();
+        let dirs = KnownDirs { appdata: Some(base.join("Roaming")), ..Default::default() };
+        let mut names: Vec<_> = shortcuts(&dirs).into_iter().map(|a| (a.name, a.publisher)).collect();
+        names.sort();
+        assert_eq!(names, [("Krita".to_string(), "".to_string()), ("Obsidian".into(), "Obsidian Labs".into())]);
+        let apps = shortcuts(&dirs);
+        assert!(owner(&base.join("Roaming").join("obsidian"), "obsidian", &apps).is_some());
+        assert!(owner(&base.join("Roaming").join("krita"), "krita", &apps).is_some());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn generic_names_are_never_leftovers() {
+        for n in ["Data", "Config", "Updates", "Crashpad", "User"] {
+            assert!(NEVER_LEFTOVER.contains(&n.to_lowercase().as_str()), "{n}");
+        }
     }
 
     #[test]
