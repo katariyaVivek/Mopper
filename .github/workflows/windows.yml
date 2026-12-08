@@ -12,20 +12,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: cargo test --release
+        # Test output is printed so failures and Windows-only results are
+        # readable in the log.
+        run: |
+          rustc -vV
+          cargo test --release -- --nocapture --test-threads=1
       - name: Build
-        run: cargo build --release
+        run: |
+          cargo build --release
+          "mopper.exe bytes: $((Get-Item target\release\mopper.exe).Length)"
       - name: Smoke test (headless scan of this runner)
         # mopper.exe is a windowed app, so PowerShell must be told to wait for it.
+        # Only the timing lines are printed: the rest of the report lists this
+        # runner's drives and folders, and this repository's logs are public.
         run: |
           $p = Start-Process -FilePath .\target\release\mopper.exe -ArgumentList '--report','mopper-report.txt' -Wait -PassThru
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
-          Get-Content mopper-report.txt -TotalCount 40
+          Get-Content mopper-report.txt -TotalCount 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           if-no-files-found: ignore
           name: Mopper-windows
-          path: |
-            target/release/mopper.exe
-            mopper-report.txt
+          # The exe only; the scan report stays on the runner. Kept 14 days.
+          path: target/release/mopper.exe
+          retention-days: 14

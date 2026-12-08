@@ -453,6 +453,41 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_timestamp_is_never_old_enough() {
+        // 0 is what an unreadable or pre-1970 timestamp becomes.
+        assert!(!covers(&[], 1000, "a.tmp", 0), "a file with no known age passed a 7-day limit");
+        assert!(covers(&[], 0, "a.tmp", 0), "no age limit: still counted");
+    }
+
+    #[test]
+    fn skips_microsoft_windows_when_looking_for_chromium_caches() {
+        let base = std::env::temp_dir().join(format!("mopper-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let app = base.join("Microsoft").join("Windows").join("SomeApp");
+        for d in ["GPUCache", "Cache"] {
+            fs::create_dir_all(app.join(d)).unwrap();
+        }
+        // Edge lives under Microsoft too and must still be found.
+        for d in ["GPUCache", "Cache"] {
+            fs::create_dir_all(base.join("Microsoft").join("Edge").join("User Data").join("Default").join(d)).unwrap();
+        }
+        let dirs = KnownDirs { local_appdata: Some(base.clone()), ..Default::default() };
+        let found: Vec<_> = find_chromium_caches(&dirs).into_iter().map(|c| (c.app, c.dirs.len())).collect();
+        eprintln!("SKIP LIST: found {found:?}");
+        fs::remove_dir_all(&base).unwrap();
+        assert!(found.iter().all(|(app, _)| app != "Windows"), "searched inside Microsoft\\Windows: {found:?}");
+        assert!(found.iter().any(|(app, _)| app == "Microsoft Edge"), "{found:?}");
+    }
+
+    #[test]
+    fn no_rule_promises_you_stay_signed_in() {
+        // Decision 24: Mopper can't check sign-ins, so it doesn't promise them.
+        for r in RULES {
+            assert!(!r.consequence.contains("You stay signed in"), "{}: {}", r.id, r.consequence);
+        }
+    }
+
+    #[test]
     fn age_limit_skips_new_files() {
         assert!(covers(&[], 1000, "a.tmp", 999));
         assert!(!covers(&[], 1000, "a.tmp", 1000));

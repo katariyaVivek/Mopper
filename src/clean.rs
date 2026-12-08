@@ -245,6 +245,201 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    // ---- Regression tests from the 2026-12 oversight hearing (Q10-Q12) ----
+
+    /// What the button showed: the files and bytes in the folder right now.
+    fn measured(f: &mut Finding) {
+        let mut bytes = 0;
+        let mut files = 0;
+        for e in fs::read_dir(&f.paths[0]).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let m = e.metadata().unwrap();
+            if m.is_file() && rules::covers(f.scope.only_files, 0, &name, 0) {
+                bytes += m.len();
+                files += 1;
+            }
+        }
+        f.bytes = bytes;
+        f.files = files;
+    }
+
+    #[test]
+    fn leaves_files_that_arrived_after_the_scan() {
+        let (base, dirs, ex) = setup("late");
+        fs::write(ex.join("thumbcache_32.db"), vec![0u8; 300]).unwrap();
+        let mut f = finding(vec![ex.clone()], "thumbnails");
+        measured(&mut f);
+        fs::write(ex.join("thumbcache_2560.db"), vec![0u8; 5000]).unwrap();
+        let r = clean(&f, &dirs, &base).unwrap();
+        eprintln!("LATE FILE: shown {} B; deleted {} files, {} B; late file still there: {}", f.bytes, r.deleted_files, r.deleted_bytes, ex.join("thumbcache_2560.db").exists());
+        assert!(r.deleted_bytes <= f.bytes, "deleted {} B but the button showed {} B", r.deleted_bytes, f.bytes);
+        assert!(ex.join("thumbcache_2560.db").exists(), "a file that arrived after the scan was deleted");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn leaves_files_that_grew_after_the_scan() {
+        let (base, dirs, ex) = setup("grew");
+        fs::write(ex.join("thumbcache_32.db"), vec![0u8; 300]).unwrap();
+        fs::write(ex.join("thumbcache_idx.db"), vec![0u8; 20]).unwrap();
+        let mut f = finding(vec![ex.clone()], "thumbnails");
+        measured(&mut f);
+        fs::write(ex.join("thumbcache_32.db"), vec![0u8; 900]).unwrap();
+        let r = clean(&f, &dirs, &base).unwrap();
+        eprintln!("GROWN FILE: shown {} B; deleted {} files, {} B; grown file still there: {}", f.bytes, r.deleted_files, r.deleted_bytes, ex.join("thumbcache_32.db").exists());
+        assert!(r.deleted_bytes <= f.bytes, "deleted {} B but the button showed {} B", r.deleted_bytes, f.bytes);
+        assert!(!ex.join("thumbcache_idx.db").exists(), "the unchanged file is deleted");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn refuses_paths_with_dot_components_and_accepts_a_trailing_separator() {
+        let (base, dirs, ex) = setup("norm");
+        let local = base.join("Local");
+        let dotdot = local.join("Microsoft").join("Windows").join("..").join("Windows").join("Explorer");
+        let dot = local.join("Microsoft").join(".").join("Windows").join("Explorer");
+        for p in [dotdot, dot] {
+            fs::write(ex.join("thumbcache_32.db"), b"x").unwrap();
+            let r = clean(&finding(vec![p.clone()], "thumbnails"), &dirs, &base);
+            eprintln!("NORM {}: {:?}", p.display(), r.as_ref().map(|r| r.deleted_files));
+            assert!(matches!(r, Err(Refused::FolderChanged(_))), "{}", p.display());
+            assert!(ex.join("thumbcache_32.db").exists());
+        }
+        let mut trailing = ex.clone().into_os_string();
+        trailing.push(std::path::MAIN_SEPARATOR_STR);
+        let r = clean(&finding(vec![PathBuf::from(&trailing)], "thumbnails"), &dirs, &base);
+        eprintln!("NORM trailing separator: {:?}", r.as_ref().map(|r| r.deleted_files));
+        assert!(r.is_ok());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Moves `from` to `to` and puts a link (a junction on Windows) at `from`.
+    fn redirect(from: &Path, to: &Path) {
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::rename(from, to).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, from).unwrap();
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(from).arg(to).output().unwrap();
+            assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+            let m = fs::symlink_metadata(from).unwrap();
+            eprintln!("JUNCTION {} -> {} (reparse point: {})", from.display(), to.display(), is_reparse(&m));
+        }
+    }
+
+    fn unlink(link: &Path) {
+        // Removes the link itself, never what it points to.
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+    }
+
+    /// The Explorer folder, one of its parents, or LOCALAPPDATA itself is a
+    /// link to somewhere else: nothing there may be deleted.
+    fn refuses_redirect_at(tag: &str, depth: usize) {
+        let (base, dirs, ex) = setup(tag);
+        fs::write(ex.join("thumbcache_32.db"), vec![0u8; 100]).unwrap();
+        fs::write(ex.join("keep.txt"), b"keep").unwrap();
+        // depth 0 = Explorer, 1 = Windows, 2 = Microsoft, 3 = Local.
+        let mut from = ex.clone();
+        for _ in 0..depth {
+            from = from.parent().unwrap().to_path_buf();
+        }
+        let to = base.join("elsewhere").join(from.file_name().unwrap());
+        redirect(&from, &to);
+        let moved_ex = to.join(ex.strip_prefix(&from).unwrap());
+        let f = finding(vec![ex.clone()], "thumbnails");
+        let r = clean(&f, &dirs, &base);
+        let survived = moved_ex.join("thumbcache_32.db").exists();
+        eprintln!("REDIRECT {tag}: link at {} -> {:?}; target thumbcache survived: {survived}; keep.txt survived: {}", from.display(), r.as_ref().map(|r| (r.deleted_files, r.deleted_bytes)), moved_ex.join("keep.txt").exists());
+        unlink(&from);
+        assert!(matches!(r, Err(Refused::FolderChanged(_))), "{tag}: not refused");
+        assert!(survived, "{tag}: a file behind the link was deleted");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn refuses_when_the_explorer_folder_is_a_link() {
+        refuses_redirect_at("leaf", 0);
+    }
+    #[test]
+    fn refuses_when_windows_folder_is_a_link() {
+        refuses_redirect_at("windows", 1);
+    }
+    #[test]
+    fn refuses_when_microsoft_folder_is_a_link() {
+        refuses_redirect_at("microsoft", 2);
+    }
+    #[test]
+    fn refuses_when_local_appdata_is_a_link() {
+        refuses_redirect_at("base", 3);
+    }
+
+    /// File Explorer-style lock: open without FILE_SHARE_DELETE.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_open_is_left_and_reported_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (base, dirs, ex) = setup("open");
+        let p = ex.join("thumbcache_32.db");
+        fs::write(&p, vec![0u8; 100]).unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&p).unwrap();
+        let r = clean(&finding(vec![ex.clone()], "thumbnails"), &dirs, &base).unwrap();
+        eprintln!("SHARING VIOLATION: deleted {}, in use {:?}, problems {:?}, still there: {}", r.deleted_files, r.in_use, r.problems, p.exists());
+        drop(held);
+        assert!(p.exists());
+        assert_eq!(r.in_use.len(), 1);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_file_is_deleted_or_reported_never_lost() {
+        let (base, dirs, ex) = setup("readonly");
+        let p = ex.join("thumbcache_32.db");
+        fs::write(&p, vec![0u8; 100]).unwrap();
+        let mut perm = fs::metadata(&p).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&p, perm).unwrap();
+        let r = clean(&finding(vec![ex.clone()], "thumbnails"), &dirs, &base).unwrap();
+        eprintln!("READ-ONLY: deleted {}, in use {:?}, problems {:?}, still there: {}", r.deleted_files, r.in_use, r.problems, p.exists());
+        if p.exists() {
+            assert_eq!(r.deleted_files, 0);
+            assert!(r.in_use.is_empty(), "a read-only file is not 'in use'");
+            let mut perm = fs::metadata(&p).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            fs::set_permissions(&p, perm).unwrap();
+        } else {
+            assert_eq!(r.deleted_files, 1);
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Everyone is denied delete on the file and delete-child on the folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_windows_refuses_is_not_called_in_use() {
+        let (base, dirs, ex) = setup("acl");
+        let p = ex.join("thumbcache_32.db");
+        fs::write(&p, vec![0u8; 100]).unwrap();
+        let icacls = |args: &[&std::ffi::OsStr]| {
+            let out = std::process::Command::new("icacls").args(args).output().unwrap();
+            assert!(out.status.success(), "icacls {:?}: {}", args, String::from_utf8_lossy(&out.stdout));
+        };
+        icacls(&[p.as_os_str(), "/deny".as_ref(), "*S-1-1-0:(DE)".as_ref()]);
+        icacls(&[ex.as_os_str(), "/deny".as_ref(), "*S-1-1-0:(DC)".as_ref()]);
+        let r = clean(&finding(vec![ex.clone()], "thumbnails"), &dirs, &base).unwrap();
+        eprintln!("ACL DENIED: deleted {}, in use {:?}, problems {:?}, still there: {}", r.deleted_files, r.in_use, r.problems, p.exists());
+        icacls(&[ex.as_os_str(), "/remove:d".as_ref(), "*S-1-1-0".as_ref()]);
+        icacls(&[p.as_os_str(), "/remove:d".as_ref(), "*S-1-1-0".as_ref()]);
+        assert!(p.exists());
+        assert!(r.in_use.is_empty(), "access denied was reported as 'in use': {:?}", r.in_use);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_a_folder_replaced_by_a_link() {

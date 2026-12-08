@@ -489,3 +489,48 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn ctx(dirs: KnownDirs) -> (Ctx, Receiver<ScanEvent>) {
+        let (tx, rx) = channel();
+        let cx = Ctx {
+            tx: Mutex::new(tx),
+            repaint: Arc::new(|| {}),
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+            dirs,
+        };
+        (cx, rx)
+    }
+
+    /// A cache too small for its own row (< 1 MB) inside an app leftover:
+    /// its bytes must show up somewhere, in the leftover.
+    #[test]
+    fn small_cache_bytes_stay_with_their_leftover() {
+        let base = std::env::temp_dir().join(format!("mopper-small-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let app = base.join("Local").join("ZzqFixtureApp");
+        for (dir, len) in [("GPUCache", 10 * 1024), ("Cache", 500 * 1024), ("Data", 2 * 1024 * 1024)] {
+            fs::create_dir_all(app.join(dir)).unwrap();
+            fs::write(app.join(dir).join("f.bin"), vec![0u8; len]).unwrap();
+        }
+        let (cx, rx) = ctx(KnownDirs { local_appdata: Some(base.join("Local")), ..Default::default() });
+        let claimed = caches(&cx);
+        app_leftovers(&cx, &claimed);
+        let rows: Vec<(Group, String, u64)> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                ScanEvent::Finding(f) if is_within(&f.paths[0], &app) => Some((f.group, f.title, f.bytes)),
+                _ => None,
+            })
+            .collect();
+        eprintln!("SMALL CACHE: fixture 10 KB GPUCache + 500 KB Cache + 2 MB Data = 2,631,680 B; rows: {rows:?}");
+        fs::remove_dir_all(&base).unwrap();
+        let shown: u64 = rows.iter().map(|r| r.2).sum();
+        assert_eq!(shown, 2_631_680, "bytes shown across all rows for this folder");
+    }
+}
