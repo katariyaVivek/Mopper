@@ -60,9 +60,13 @@ pub struct Finding {
     pub rebuilt: bool,
     /// The catalog rule that produced it (`rules::RULES`), if any.
     pub rule: Option<&'static str>,
-    /// What inside `paths` was measured. Cleanup applies exactly this, so it
-    /// can never reach files the scan did not count.
+    /// What inside `paths` was measured. Cleanup applies the same scope again
+    /// at the moment of cleaning, so it never reaches files outside it.
     pub scope: Scope,
+    /// For scopes that name files (`Scope::only_files`): each file the scan
+    /// measured, with its size then. Cleanup deletes only these, and only
+    /// while they are no bigger, so it never deletes more than was shown.
+    pub seen: Vec<(String, u64)>,
 }
 
 /// The part of a finding's folders that was measured.

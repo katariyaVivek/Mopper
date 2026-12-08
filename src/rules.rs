@@ -183,7 +183,7 @@ pub const RULES: &[Rule] = &[
         title: "Steam web cache",
         app: "Steam",
         patterns: &[r"%LOCALAPPDATA%\Steam\htmlcache", r"%PROGRAMFILES(X86)%\Steam\appcache\httpcache"],
-        consequence: "Store pages and images load again from the internet. You stay signed in.",
+        consequence: "Store pages and images load again from the internet. Mopper doesn't know whether Steam's built-in store pages will ask you to sign in again.",
         evidence: "Steam's built-in browser caches web content in these folders.",
         ..BASE
     },
@@ -236,7 +236,9 @@ pub fn by_id(id: &str) -> Option<&'static Rule> {
 /// (what Mopper measures) and cleanup (what Mopper deletes), so the two can
 /// never disagree. `older_than` is a Unix time, 0 for no age limit.
 pub fn covers(only_files: &[&str], older_than: u64, name: &str, mtime: u64) -> bool {
-    if older_than != 0 && mtime >= older_than {
+    // An unknown timestamp (0: unreadable or before 1970) is never taken as
+    // "old enough".
+    if older_than != 0 && (mtime == 0 || mtime >= older_than) {
         return false;
     }
     if only_files.is_empty() {
@@ -344,9 +346,11 @@ fn visit(root: &Path, dir: &Path, depth: u32, budget: &mut usize, out: &mut Vec<
         return;
     }
     for s in subdirs {
-        let skip = depth == 0
-            && ["packages", "temp", "microsoft\\windows", "programs", "crashdumps", "d3dscache"]
-                .contains(&s.to_lowercase().as_str());
+        // Compared with the path below the AppData root, so the two-part
+        // "microsoft\\windows" entry can match (a single name never could).
+        let child = crate::platform::norm(&dir.join(&s));
+        let rel = child.strip_prefix(&crate::platform::norm(root)).unwrap_or(&child).trim_start_matches('\\');
+        let skip = ["packages", "temp", "microsoft\\windows", "programs", "crashdumps", "d3dscache"].contains(&rel);
         let skip = skip || CHROMIUM_CACHE_DIRS.iter().any(|c| c.eq_ignore_ascii_case(&s));
         if !skip {
             visit(root, &dir.join(&s), depth + 1, budget, out);

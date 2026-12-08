@@ -17,7 +17,7 @@ use eframe::egui::{
 };
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------- palette --
@@ -122,16 +122,21 @@ enum CleanClick {
 enum CleanState {
     Idle,
     Confirm,
-    Running(std::thread::JoinHandle<Vec<(usize, Result<Receipt, String>)>>),
+    /// The cleaner thread, and the files it has deleted so far (logged as it
+    /// goes, so they are known even if it stops partway).
+    Running(std::thread::JoinHandle<Vec<(usize, Result<Receipt, String>)>>, Arc<Mutex<Vec<(String, u64)>>>),
 }
 
 /// The last cleaning, for the dock.
 struct Cleaned {
     drive: usize,
     deleted: u64,
-    in_use_files: usize,
+    /// Files left in place for any reason (in use, refused, new or grown).
+    left_files: usize,
     problems: usize,
     refused: Option<String>,
+    /// The cleaner stopped partway; `deleted` is what it logged before that.
+    stopped: bool,
 }
 
 pub struct MopperApp {
@@ -291,23 +296,53 @@ impl MopperApp {
         }
         let dirs = self.dirs.clone();
         let ctx = crate::UI_CTX.get().cloned();
-        let handle = std::thread::Builder::new()
-            .name("mopper-clean".into())
-            .spawn(move || {
-                let out = jobs.into_iter().map(|(i, f, root)| (i, clean::clean(&f, &dirs, &root).map_err(|e| e.text()))).collect();
-                if let Some(c) = ctx {
-                    c.request_repaint();
-                }
-                out
-            })
-            .expect("spawn cleaner");
-        self.clean_state = CleanState::Running(handle);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let done = log.clone();
+        let spawned = std::thread::Builder::new().name("mopper-clean".into()).spawn(move || {
+            let out = jobs.into_iter().map(|(i, f, root)| (i, clean::clean_logged(&f, &dirs, &root, &done).map_err(|e| e.text()))).collect();
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+            out
+        });
+        match spawned {
+            Ok(handle) => self.clean_state = CleanState::Running(handle, log),
+            Err(e) => {
+                self.clean_state = CleanState::Idle;
+                self.last_clean = Some(Cleaned {
+                    drive: self.drive_sel,
+                    deleted: 0,
+                    left_files: 0,
+                    problems: 0,
+                    refused: Some(format!("Mopper couldn't start cleaning ({e}).")),
+                    stopped: false,
+                });
+            }
+        }
     }
 
     fn finish_cleaning(&mut self) {
-        let CleanState::Running(h) = std::mem::replace(&mut self.clean_state, CleanState::Idle) else { return };
-        let results = h.join().unwrap_or_default();
-        let mut sum = Cleaned { drive: self.drive_sel, deleted: 0, in_use_files: 0, problems: 0, refused: None };
+        let CleanState::Running(h, log) = std::mem::replace(&mut self.clean_state, CleanState::Idle) else { return };
+        let Ok(results) = h.join() else {
+            // The cleaner stopped partway. Say exactly what it logged as
+            // deleted, and that Mopper doesn't know what happened after.
+            let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let bytes: u64 = done.iter().map(|d| d.1).sum();
+            self.last_clean = Some(Cleaned {
+                drive: self.drive_sel,
+                deleted: bytes,
+                left_files: 0,
+                problems: 0,
+                refused: Some(format!(
+                    "Deleted before it stopped: {} ({}). Mopper can't tell what happened after that; scan again to see what's left.",
+                    files_text(done.len() as u64),
+                    fmt_bytes(bytes)
+                )),
+                stopped: true,
+            });
+            return;
+        };
+        let mut sum = Cleaned { drive: self.drive_sel, deleted: 0, left_files: 0, problems: 0, refused: None, stopped: false };
         for (i, res) in results {
             match &res {
                 Ok(r) => {
@@ -315,7 +350,8 @@ impl MopperApp {
                     let f = &mut self.findings[i];
                     f.bytes = f.bytes.saturating_sub(r.deleted_bytes);
                     f.files = f.files.saturating_sub(r.deleted_files);
-                    f.inside = r.in_use.iter().take(6).cloned().collect();
+                    f.seen.retain(|s| !r.deleted.iter().any(|d| d.0 == s.0));
+                    f.inside = r.in_use.iter().chain(&r.denied).chain(&r.changed).take(6).cloned().collect();
                     self.checked[i] = false;
                     if let Some(dr) = self.drives.get_mut(d) {
                         // Move by the measured change, so the tank and "free" stay
@@ -325,7 +361,7 @@ impl MopperApp {
                     }
                     sum.drive = d;
                     sum.deleted += r.deleted_bytes;
-                    sum.in_use_files += r.in_use.len();
+                    sum.left_files += r.left().0;
                     sum.problems += r.problems.len();
                 }
                 Err(e) => sum.refused = Some(e.clone()),
@@ -386,7 +422,7 @@ impl MopperApp {
 impl eframe::App for MopperApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
-        if let CleanState::Running(h) = &self.clean_state {
+        if let CleanState::Running(h, _) = &self.clean_state {
             if h.is_finished() {
                 self.finish_cleaning();
             } else {
@@ -574,7 +610,7 @@ impl MopperApp {
         let (now, rec, _) = self.selection();
         let can: u64 = self.cleanable_selection().iter().map(|&i| self.findings[i].reclaimable()).sum();
         let later = (now + rec).saturating_sub(can);
-        let running = matches!(self.clean_state, CleanState::Running(_));
+        let running = matches!(self.clean_state, CleanState::Running(..));
         let confirm = matches!(self.clean_state, CleanState::Confirm);
 
         let (label, enabled) = if running {
@@ -624,7 +660,7 @@ impl MopperApp {
         let note = if running {
             "Deleting the selected cache files…".to_string()
         } else if confirm {
-            "Can't be undone. File Explorer rebuilds these files as you browse.".to_string()
+            "Can't be undone · only what the scan measured · Explorer rebuilds it".to_string()
         } else if can > 0 && later > 0 {
             format!("This build cleans only the thumbnail cache · the other {} stays", fmt_bytes(later))
         } else if can > 0 {
@@ -639,11 +675,12 @@ impl MopperApp {
         let done = self.last_clean.as_ref().filter(|l| l.drive == self.drive_sel && !running);
         let (primary, secondary) = if let Some(l) = done {
             if let Some(why) = &l.refused {
-                ("Nothing was deleted".to_string(), why.clone())
+                let head = if l.stopped { "Cleaning stopped partway" } else { "Nothing was deleted" };
+                (head.to_string(), why.clone())
             } else {
                 let mut s2 = format!("{letter} now has {} free", fmt_bytes(free));
-                if l.in_use_files > 0 {
-                    s2 = format!("{} file{} in use {} left · {s2}", l.in_use_files, if l.in_use_files == 1 { "" } else { "s" }, if l.in_use_files == 1 { "was" } else { "were" });
+                if l.left_files > 0 {
+                    s2 = format!("{} file{} left · {s2}", l.left_files, if l.left_files == 1 { " was" } else { "s were" });
                 }
                 if l.problems > 0 {
                     s2.push_str(" · some files couldn't be deleted, see the row");
@@ -1189,8 +1226,8 @@ impl MopperApp {
 /// The one-line consequence on a closed row. Must stay short (decision 8).
 fn row_line(f: &Finding, outcome: Option<&Result<Receipt, String>>) -> String {
     match outcome {
-        Some(Ok(r)) if r.in_use.is_empty() => return format!("Cleaned: {} deleted.", fmt_bytes(r.deleted_bytes)),
-        Some(Ok(r)) => return format!("Cleaned: {} deleted. {} in use was left.", fmt_bytes(r.deleted_bytes), fmt_bytes(r.in_use_bytes())),
+        Some(Ok(r)) if r.left().0 == 0 => return format!("Cleaned: {} deleted.", fmt_bytes(r.deleted_bytes)),
+        Some(Ok(r)) => return format!("Cleaned: {} deleted. {} was left; open for why.", fmt_bytes(r.deleted_bytes), fmt_bytes(r.left().1)),
         Some(Err(_)) => return "Not cleaned. Open for why.".into(),
         None => {}
     }
@@ -1260,6 +1297,11 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
     ui.add_space(4.0);
     receipt_line(ui, &format!("Deleted · {}", files_text(r.deleted_files)), &fmt_bytes(r.deleted_bytes), true);
     receipt_line(ui, &format!("Left, in use · {}", r.in_use.len()), &fmt_bytes(r.in_use_bytes()), false);
+    for (label, v) in [("Left, Windows refused · ", &r.denied), ("Left, new or grown since the scan · ", &r.changed)] {
+        if !v.is_empty() {
+            receipt_line(ui, &format!("{label}{}", v.len()), &fmt_bytes(v.iter().map(|x| x.1).sum()), false);
+        }
+    }
     receipt_rule(ui);
     receipt_line(ui, "The scan measured", &fmt_bytes(r.measured), false);
     if let Some(g) = r.free_gained() {
@@ -1269,12 +1311,21 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
     ui.add_space(6.0);
     let mut notes: Vec<String> = Vec::new();
     if !r.in_use.is_empty() {
-        notes.push("File Explorer had some of these open, so they were left. They usually free up after a restart; then scan and clean again.".into());
+        notes.push("File Explorer or another program had some of these open, so they were left. They usually free up after a restart; then scan and clean again.".into());
+    }
+    if !r.denied.is_empty() {
+        notes.push("Windows refused to delete some files. They may still be in use, protected by permissions, or already being deleted; Mopper can't tell which and doesn't change permissions.".into());
+    }
+    if !r.changed.is_empty() {
+        notes.push("Some files appeared or grew after the scan. Mopper deletes only what it showed you; scan again to include them.".into());
     }
     if r.free_gained().is_some_and(|g| (g - r.deleted_bytes as i64).unsigned_abs() > 64 * 1024 * 1024) {
         notes.push("Free space changed by a different amount than Mopper deleted, usually because other programs were writing to the drive at the same time.".into());
     }
-    notes.extend(r.problems.iter().take(3).map(|p| format!("Couldn't delete {p}")));
+    notes.extend(r.problems.iter().take(3).cloned());
+    if r.problems.len() > 3 {
+        notes.push(format!("…and {} more like these.", r.problems.len() - 3));
+    }
     for n in notes {
         ui.add(egui::Label::new(RichText::new(n).size(12.0).color(MIST)).wrap());
         ui.add_space(4.0);

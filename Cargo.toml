@@ -33,7 +33,9 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "wgpu
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# Unwind, not abort: if the cleaner thread panics, the window stays open and
+# says what was deleted before it stopped (src/app.rs, finish_cleaning).
+panic = "unwind"
 strip = true
 
 [profile.dev.package."*"]

@@ -13,8 +13,8 @@ owner's PC, is `docs/perf-test-prompt.md`.
 | Time to first finding | < 1 s after launch | `--report`: "First finding" (process start to first finding) |
 | Full C: scan | Reported, not yet targeted | Header and `--report`: per-drive walk time |
 | PC responsiveness | No noticeable stutter in a game or video call during a scan | `docs/perf-test-prompt.md`: disk latency and timer stalls of a foreground probe, plus the owner's rating |
-| Mopper memory | < 100 MB working set on a 1 TB drive | `--report`: peak memory |
-| Download size | < 10 MB single `.exe` | Release build size |
+| Mopper memory | < 100 MB working set on a 1 TB drive | `--report`: "Peak memory seen" = the highest `WorkingSetSize` (`GetProcessMemoryInfo`), sampled about every 250 ms, so a lower bound. The window runs in `docs/perf-test-prompt.md` record WMI `WorkingSetPrivate` (private working set, which is smaller than the working set) once a second |
+| Download size | < 10 MB single `.exe` | Release build size, printed in bytes by CI ("mopper.exe bytes") |
 
 ## Test-only settings
 
@@ -62,8 +62,10 @@ Record real measurements here as we test on real PCs.
 - **Normal priority was not noticeable**: foreground reads stayed under 10 ms
   and there were no timer stalls. The owner rated the window run "smooth like
   normal, maybe 1.5" out of 5.
-- **Window mode uses 113 MB** private memory against 28 MB headless. Over the
-  100 MB target. Investigated below.
+- **Window mode uses 113 MB** of private working set (WMI
+  `WorkingSetPrivate`, per-second peak, per `docs/perf-test-prompt.md`)
+  against 28 MB headless. The target is the full working set, which is at
+  least this, so it is over the 100 MB target. Investigated below.
 - Hard page reads rose to 2–8k/s during scans (NTFS metadata, scaling with
   Mopper's IO). Worth watching on a 7.4 GB PC, where memory is tight.
 

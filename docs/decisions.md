@@ -39,10 +39,15 @@ listed at the end of `docs/debate.md`.
 Build 2 deletes exactly one thing: the `thumbcache_*.db` and `iconcache_*.db`
 files directly inside `%LOCALAPPDATA%\Microsoft\Windows\Explorer`, and only
 after you click *Clean* and then *Delete … for good* (decision 24). Before
-deleting, Mopper checks again that the folder is still that folder and not a
-link, and that each file still passes the same test the scan used. It never
-touches subfolders, links or any other file in that folder. Files File
-Explorer has open are skipped and reported.
+deleting, Mopper checks again that the folder is still that folder, that
+neither it nor any folder above it (LOCALAPPDATA included) is a link, and,
+on Windows, holds it open and asks Windows where it really is. It deletes
+only files the scan measured, still passing the same test, and no bigger
+than when measured, so it never deletes more than the button showed. It
+never touches subfolders, links or any other file in that folder. Files that
+are in use, that Windows refuses to delete, or that appeared or grew since
+the scan are left and reported. (Tightened after the 2026-12-08 oversight
+hearing; Windows results are in CI, see `docs/building.md`.)
 
 Everything else is still read-only. Apart from that one cleanup, Mopper only
 reads folder listings, reads the installed-programs and Store-app lists from

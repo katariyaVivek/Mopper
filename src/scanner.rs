@@ -167,9 +167,9 @@ fn run(cx: Ctx, commands: Receiver<Command>) {
     }
 }
 
-struct Sized {
-    bytes: u64,
-    files: u64,
+pub(crate) struct Sized {
+    pub(crate) bytes: u64,
+    pub(crate) files: u64,
     newest: u64,
     inside: Vec<(String, u64)>,
     /// Bytes of each input path, in the same order, so overlapping findings
@@ -177,6 +177,8 @@ struct Sized {
     per_path: Vec<u64>,
     /// Bytes left out because the files are newer than the rule's age limit.
     too_new: u64,
+    /// Every file counted, by name and size (named-file scopes only).
+    pub(crate) seen: Vec<(String, u64)>,
 }
 
 /// How a cache rule measures its folders.
@@ -199,8 +201,8 @@ fn older_than(scope: Scope) -> u64 {
 
 /// Count only the named files directly inside each folder (e.g. Explorer's
 /// thumbcache_*.db), never the rest of the folder.
-fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
-    let mut s = Sized { bytes: 0, files: 0, newest: 0, inside: Vec::new(), per_path: Vec::new(), too_new: 0 };
+pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
+    let mut s = Sized { bytes: 0, files: 0, newest: 0, inside: Vec::new(), per_path: Vec::new(), too_new: 0, seen: Vec::new() };
     let cutoff = older_than(scope);
     for p in paths {
         let mut here = 0;
@@ -209,6 +211,7 @@ fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
                 here += e.size;
                 s.files += 1;
                 s.newest = s.newest.max(e.mtime);
+                s.seen.push((e.name.clone(), e.size));
                 s.inside.push((e.name, e.size));
             }
         });
@@ -246,6 +249,7 @@ fn size_paths(cx: &Ctx, paths: &[PathBuf], m: Measure) -> Sized {
         inside,
         per_path: nodes.iter().map(|n| n.bytes).collect(),
         too_new: scratch.too_new.load(Relaxed),
+        seen: Vec::new(),
     }
 }
 
@@ -268,12 +272,16 @@ struct Kind {
     m: Measure,
 }
 
-fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
-    let mut claimed: Vec<(PathBuf, u64)> = Vec::new();
-    let emit = |cx: &Ctx, claimed: &mut Vec<(PathBuf, u64)>, paths: Vec<PathBuf>, k: Kind| {
+/// Cache paths already measured: (path, bytes counted for it, has a row).
+/// Paths under 1 MB in total get no row of their own.
+type Claimed = Vec<(PathBuf, u64, bool)>;
+
+fn caches(cx: &Ctx) -> Claimed {
+    let mut claimed: Claimed = Vec::new();
+    let emit = |cx: &Ctx, claimed: &mut Claimed, paths: Vec<PathBuf>, k: Kind| {
         let paths: Vec<PathBuf> = paths
             .into_iter()
-            .filter(|p| !claimed.iter().any(|(c, _)| is_within(p, c) || is_within(c, p)))
+            .filter(|p| !claimed.iter().any(|(c, _, _)| is_within(p, c) || is_within(c, p)))
             .collect();
         if paths.is_empty() || cx.cancelled() {
             return;
@@ -281,8 +289,9 @@ fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
         let s = size_paths(cx, &paths, k.m);
         // Record each path with exactly the bytes counted for it, so a
         // leftover folder around it can subtract them (no double counting).
-        claimed.extend(paths.iter().cloned().zip(s.per_path.iter().copied()));
-        if s.bytes < MB {
+        let listed = s.bytes >= MB;
+        claimed.extend(paths.iter().cloned().zip(s.per_path.iter().copied()).map(|(p, b)| (p, b, listed)));
+        if !listed {
             return;
         }
         let mut evidence = k.evidence;
@@ -311,6 +320,7 @@ fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
             rebuilt: k.m.rebuilt,
             rule: k.rule,
             scope: k.m.scope,
+            seen: s.seen,
         }));
     };
 
@@ -359,7 +369,7 @@ fn caches(cx: &Ctx) -> Vec<(PathBuf, u64)> {
     claimed
 }
 
-fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64)]) {
+fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
     let mut apps = platform::installed_apps();
     apps.extend(leftovers::shortcuts(&cx.dirs));
     cx.send(ScanEvent::InstalledApps(apps.clone()));
@@ -376,7 +386,9 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64)]) {
         let scratch = Counters::default();
         let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: 0, older_than: 0 };
         let tree = w.walk(&c.path, c.name.clone());
-        let in_caches: u64 = claimed.iter().filter(|(p, _)| is_within(p, &c.path)).map(|x| x.1).sum();
+        // Only caches with a row of their own are taken out; a cache too
+        // small for a row stays counted here, so its bytes don't vanish.
+        let in_caches: u64 = claimed.iter().filter(|(p, _, listed)| *listed && is_within(p, &c.path)).map(|x| x.1).sum();
         let bytes = tree.bytes.saturating_sub(in_caches);
         if bytes < MB {
             return;
@@ -422,6 +434,7 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64)]) {
             rebuilt: false,
             rule: None,
             scope: Scope::default(),
+            seen: vec![],
         }));
     });
 }
@@ -528,9 +541,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        eprintln!("SMALL CACHE: fixture 10 KB GPUCache + 500 KB Cache + 2 MB Data = 2,631,680 B; rows: {rows:?}");
+        eprintln!("SMALL CACHE: fixture 10 KB GPUCache + 500 KB Cache + 2 MB Data = 2,619,392 B; rows: {rows:?}");
         fs::remove_dir_all(&base).unwrap();
         let shown: u64 = rows.iter().map(|r| r.2).sum();
-        assert_eq!(shown, 2_631_680, "bytes shown across all rows for this folder");
+        assert_eq!(shown, 2_619_392, "bytes shown across all rows for this folder");
     }
 }

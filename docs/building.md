@@ -55,6 +55,17 @@ cargo test
 Tests run on Linux too: Windows-specific calls have non-Windows fallbacks, and
 path logic is string-based so Windows paths behave the same everywhere.
 
+Some cleanup tests run only on Windows, because they need NTFS: junctions
+made with `mklink /J` at the Explorer folder and each folder above it, a file
+held open without delete sharing, a read-only file, a file Windows refuses
+to delete (an `icacls` deny), and a folder held open while its parents are
+renamed. CI (`.github/workflows/windows.yml`) runs every test on
+`windows-latest` with `--nocapture`, so each test's observed result is in the
+log, along with the `rustc` version and the `.exe` size in bytes. CI uploads
+only `mopper.exe` (kept 14 days); the runner's scan report stays on the
+runner and only its timing lines are printed, because this repository's logs
+are public.
+
 ## Developing on Linux
 
 `cargo run` opens the UI against your Linux filesystem. To simulate a Windows

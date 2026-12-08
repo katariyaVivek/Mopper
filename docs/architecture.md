@@ -24,7 +24,9 @@ copy rules are in `docs/wireframes.md`. In code, `app.rs` draws:
 - **Dock** (68 px): selection, projected free space, and the button. It is
   enabled only when something this build can clean is ticked (decision 24):
   *Clean 452 MB now* → *Cancel* / *Delete 452 MB for good* with "Can't be
-  undone" → after cleaning, "Freed 440 MB on C:" and what was left. Changing
+  undone · only what the scan measured" → after cleaning, "Freed 440 MB on
+  C:" and what was left. If the cleaner stops partway, the dock says
+  "Cleaning stopped partway" and what it deleted before stopping. Changing
   the selection withdraws the question. Otherwise the button is disabled and
   names the disposition ("Free ~8.6 GB now · Recycle 1.12 GB").
 - Below ~1100 px wide the left column becomes a strip above the list.
@@ -42,7 +44,7 @@ the frame, so drawing code only reads state.
 | `walk.rs` | Parallel directory walker. Windows: `FindFirstFileExW` with `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`. |
 | `scanner.rs` | Runs the scan phases on a background thread and streams `ScanEvent`s to the UI. |
 | `rules.rs` | Catalog of known cache and temp locations, with consequence and evidence text, a stable `id` and the per-rule `cleanup` switch. `covers()` is the one file test shared by the scan and cleanup. |
-| `clean.rs` | The only code that deletes (decision 24). Re-checks the rule, the folder and each file with `covers()`, deletes permanently, skips files in use, returns a `Receipt`. Runs on its own thread. |
+| `clean.rs` | The only code that deletes (decision 24). Re-checks the rule; refuses if the folder or any folder above it (LOCALAPPDATA included) is a link; on Windows holds the folder open (no delete sharing) and checks with `GetFinalPathNameByHandleW` that it really is that folder; then deletes only files the scan measured (`Finding::seen`) that still pass `covers()` and are no bigger than measured. Files that are in use, refused by Windows, or new or grown since the scan are left and listed in the `Receipt`. Each deletion is logged as it happens, so a cleaner that stops partway still reports what it deleted. Runs on its own thread. |
 | `leftovers.rs` | Finds folders that look like they belong to apps that are no longer installed. Ownership is checked against installed programs, Store apps and Start menu shortcuts. |
 | `knowledge.rs` | Explains any folder you click: Windows folders, installed apps, user folders, unknowns. |
 | `pace.rs` | Decision 23: when scanner threads run at normal priority and when they drop to background mode. |
@@ -107,6 +109,10 @@ number of files (millions).
   `C:\Windows\WinSxS`, which *Largest on C:* explains when opened.
 * Sizes are logical sizes, not size on disk (compression is ignored).
 * Every finding carries the `Scope` it was measured with (age limit, file
-  name test). Cleanup applies the same scope, so it can't reach files the
-  scan didn't count. Rules with an age limit report the newer bytes they
-  left out.
+  name test). Cleanup applies the same scope, and for named-file scopes it
+  also deletes only the files the scan measured, at no more than their
+  measured size, so it never deletes more than the button showed. Rules with
+  an age limit report the newer bytes they left out; a file whose timestamp
+  can't be read never counts as old.
+* A cache too small for its own row (under 1 MB) stays counted in the app
+  leftover around it, so its bytes always appear somewhere.

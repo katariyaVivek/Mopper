@@ -113,7 +113,9 @@ mod win {
         std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
-    fn is_usb(letter: char) -> bool {
+    /// Some(true) for an external bus (USB, SD, MMC, FireWire), Some(false)
+    /// for any other bus, None when Windows wouldn't say.
+    fn external_bus(letter: char) -> Option<bool> {
         unsafe {
             let dev = wide(&format!("\\\\.\\{letter}:"));
             let h = CreateFileW(
@@ -126,7 +128,7 @@ mod win {
                 std::ptr::null_mut(),
             );
             if h == INVALID_HANDLE_VALUE {
-                return false;
+                return None;
             }
             let mut q: STORAGE_PROPERTY_QUERY = std::mem::zeroed();
             q.PropertyId = StorageDeviceProperty;
@@ -145,10 +147,10 @@ mod win {
             );
             CloseHandle(h);
             if ok == 0 || (ret as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
-                return false;
+                return None;
             }
             let d = &*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR);
-            d.BusType == BusTypeUsb || d.BusType == BusTypeSd || d.BusType == BusTypeMmc
+            Some(d.BusType == BusTypeUsb || d.BusType == BusTypeSd || d.BusType == BusTypeMmc || d.BusType == BusType1394)
         }
     }
 
@@ -174,6 +176,11 @@ mod win {
         (ok != 0).then_some(free)
     }
 
+    fn is_system_drive(letter: char) -> bool {
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        sys.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&letter))
+    }
+
     pub fn drives() -> Vec<Drive> {
         let mut out = Vec::new();
         let mask = unsafe { GetLogicalDrives() };
@@ -190,9 +197,14 @@ mod win {
             const REMOTE: u32 = 4;
             let ty = unsafe { GetDriveTypeW(w.as_ptr()) };
             let kind = match ty {
-                // External USB disks report as fixed; check the bus too.
-                FIXED if is_usb(letter) => DriveKind::Removable,
-                FIXED => DriveKind::Internal,
+                // External USB disks report as fixed; check the bus too. If
+                // Windows won't say, only the system drive counts as internal:
+                // any other drive waits for the user to opt in (decision 7).
+                FIXED => match external_bus(letter) {
+                    Some(false) => DriveKind::Internal,
+                    None if is_system_drive(letter) => DriveKind::Internal,
+                    _ => DriveKind::Removable,
+                },
                 REMOVABLE => DriveKind::Removable,
                 REMOTE => DriveKind::Network,
                 _ => DriveKind::Other,
