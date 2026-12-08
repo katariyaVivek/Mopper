@@ -555,7 +555,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{bus_info, drives, free_space, input_idle_ms, installed_apps, low_memory_priority, memory_used, recycle_bin, set_background, show_in_explorer, OtherWrites};
+pub use win::{drives, free_space, input_idle_ms, installed_apps, low_memory_priority, memory_used, recycle_bin, set_background, show_in_explorer, OtherWrites};
 
 // ------------------------------------------------------------ elsewhere --
 
@@ -759,7 +759,7 @@ mod tests {
     fn prints_this_pcs_drive_classification() {
         for d in drives() {
             let letter = d.root.to_string_lossy().chars().next().unwrap_or('?');
-            let (b, hp) = bus_info(letter);
+            let (b, hp) = win::bus_info(letter);
             eprintln!("THIS PC {} bus={b:?} hotplug={hp:?} -> {:?}, Recycle Bin {} B", d.root.display(), d.kind, d.recycle_bin);
         }
     }
