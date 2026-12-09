@@ -82,6 +82,25 @@ impl KnownDirs {
         }
     }
 
+    /// Folders that are on none of `roots`, with the name a user knows them
+    /// by. Mopper never reads these: there is no drive to opt in to (e.g. a
+    /// redirected AppData on a `\\server\share` path with no drive letter).
+    pub fn outside(&self, roots: &[PathBuf]) -> Vec<(&'static str, PathBuf)> {
+        [
+            ("AppData\\Local", &self.local_appdata),
+            ("AppData\\Roaming", &self.appdata),
+            ("ProgramData", &self.programdata),
+            ("Program Files", &self.program_files),
+            ("Program Files (x86)", &self.program_files_x86),
+            ("Windows", &self.windir),
+            ("Temp", &self.temp),
+            ("your user folder", &self.userprofile),
+        ]
+        .into_iter()
+        .filter_map(|(name, p)| p.clone().filter(|p| !roots.iter().any(|r| is_within(p, r))).map(|p| (name, p)))
+        .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         [&self.local_appdata, &self.appdata, &self.programdata, &self.program_files, &self.program_files_x86, &self.windir, &self.temp, &self.userprofile]
             .iter()
@@ -127,37 +146,85 @@ pub fn is_within(child: &Path, parent: &Path) -> bool {
 /// Storage bus types Windows reports (`STORAGE_BUS_TYPE`, ntddstor.h).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod bus {
+    pub const UNKNOWN: i32 = 0;
+    pub const SCSI: i32 = 1;
+    pub const ATAPI: i32 = 2;
+    pub const ATA: i32 = 3;
     pub const IEEE1394: i32 = 4;
+    pub const SSA: i32 = 5;
+    pub const FIBRE: i32 = 6;
     pub const USB: i32 = 7;
+    pub const RAID: i32 = 8;
+    pub const ISCSI: i32 = 9;
+    pub const SAS: i32 = 10;
+    pub const SATA: i32 = 11;
     pub const SD: i32 = 12;
     pub const MMC: i32 = 13;
+    pub const VIRTUAL: i32 = 14;
+    pub const FILE_BACKED_VIRTUAL: i32 = 15;
+    pub const SPACES: i32 = 16;
     pub const NVME: i32 = 17;
+    pub const SCM: i32 = 18;
+    pub const UFS: i32 = 19;
+}
+
+/// The bus in plain words, for `--report`.
+pub fn bus_name(bus_type: Option<i32>) -> &'static str {
+    match bus_type {
+        None => "bus not reported",
+        Some(bus::SCSI) => "SCSI",
+        Some(bus::ATAPI) => "ATAPI",
+        Some(bus::ATA) => "ATA",
+        Some(bus::IEEE1394) => "FireWire",
+        Some(bus::SSA) => "SSA",
+        Some(bus::FIBRE) => "Fibre Channel",
+        Some(bus::USB) => "USB",
+        Some(bus::RAID) => "RAID",
+        Some(bus::ISCSI) => "iSCSI",
+        Some(bus::SAS) => "SAS",
+        Some(bus::SATA) => "SATA",
+        Some(bus::SD) => "SD",
+        Some(bus::MMC) => "MMC",
+        Some(bus::VIRTUAL) => "virtual disk",
+        Some(bus::FILE_BACKED_VIRTUAL) => "disk image file (VHD)",
+        Some(bus::SPACES) => "Storage Spaces",
+        Some(bus::NVME) => "NVMe",
+        Some(bus::SCM) => "storage-class memory",
+        Some(bus::UFS) => "UFS",
+        Some(bus::UNKNOWN) => "unknown bus",
+        Some(_) => "a bus this build doesn't know",
+    }
 }
 
 /// What a drive Windows calls "fixed" really is. Only internal drives are
 /// scanned without asking (decision 7), so anything Mopper can't place
 /// waits for the user:
 ///
-/// * USB, SD, MMC and FireWire are external.
-/// * NVMe is external when Windows says the device can be unplugged while
-///   running (Thunderbolt and USB4 enclosures). An internal NVMe in a
-///   hot-plug slot is then treated as external too; the user clicks Scan.
-/// * SATA, SAS, SCSI, RAID and virtual disks are internal. Hot-plug is not
-///   used for them: many PCs mark every SATA port hot-pluggable.
-/// * No answer from Windows: the drive waits.
+/// Only buses that sit inside the PC count as internal; everything else,
+/// including anything Windows reports that Mopper doesn't recognise, waits:
+///
+/// * SATA, ATA, ATAPI, SAS, SCSI, SSA, RAID, Storage Spaces, storage-class
+///   memory, UFS and a virtual machine's own disks are internal. Hot-plug is
+///   not used for them: many PCs mark every SATA port hot-pluggable.
+/// * NVMe is internal only when Windows says the device can't be unplugged
+///   while running. Thunderbolt and USB4 enclosures report that they can,
+///   and so may an internal NVMe in a hot-plug slot; those wait.
+/// * USB, SD, MMC and FireWire are external and wait.
+/// * iSCSI and Fibre Channel disks live on a storage network, and a disk
+///   image (VHD) can be a file on any drive or share; they wait.
+/// * "Unknown", no answer at all, or a bus newer than this list: waits.
 /// * The drive Windows runs from is always scanned ("C: first"), whatever
 ///   its bus, even when Windows itself was started from a USB drive.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn fixed_disk_kind(bus_type: Option<i32>, device_hotplug: Option<bool>, system: bool) -> DriveKind {
+    use bus::*;
     if system {
         return DriveKind::Internal;
     }
     match bus_type {
-        Some(bus::USB | bus::SD | bus::MMC | bus::IEEE1394) => DriveKind::Removable,
-        Some(bus::NVME) if device_hotplug == Some(false) => DriveKind::Internal,
-        Some(bus::NVME) => DriveKind::Removable,
-        Some(_) => DriveKind::Internal,
-        None => DriveKind::Removable,
+        Some(SATA | ATA | ATAPI | SAS | SCSI | SSA | RAID | SPACES | SCM | UFS | VIRTUAL) => DriveKind::Internal,
+        Some(NVME) if device_hotplug == Some(false) => DriveKind::Internal,
+        _ => DriveKind::Removable,
     }
 }
 
@@ -280,12 +347,13 @@ mod win {
             const FIXED: u32 = 3;
             const REMOTE: u32 = 4;
             let ty = unsafe { GetDriveTypeW(w.as_ptr()) };
+            let (mut bus, mut hotplug) = (None, None);
             let kind = match ty {
                 // External USB disks report as fixed; check the bus too. If
                 // Windows won't say, only the system drive counts as internal:
                 // any other drive waits for the user to opt in (decision 7).
                 FIXED => {
-                    let (bus, hotplug) = bus_info(letter);
+                    (bus, hotplug) = bus_info(letter);
                     fixed_disk_kind(bus, hotplug, is_system_drive(letter))
                 }
                 REMOVABLE => DriveKind::Removable,
@@ -320,7 +388,7 @@ mod win {
             }
             // Other drives' Recycle Bins are read when the user scans them.
             let recycle_bin = if kind == DriveKind::Internal { recycle_bin_bytes(&root) } else { 0 };
-            out.push(Drive { root: PathBuf::from(root), label, kind, total, free, recycle_bin });
+            out.push(Drive { root: PathBuf::from(root), label, kind, total, free, recycle_bin, bus, hotplug });
         }
         // C: (the system drive) first, as decided in question 7.
         let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_uppercase();
@@ -576,7 +644,7 @@ pub fn drives() -> Vec<Drive> {
         total = t;
         free = std::env::var("MOPPER_DEMO_FREE").ok().and_then(|v| v.parse().ok()).unwrap_or(free);
     }
-    vec![Drive { root, label: "Local Disk".into(), kind: DriveKind::Internal, total, free, recycle_bin: 0 }]
+    vec![Drive { root, label: "Local Disk".into(), kind: DriveKind::Internal, total, free, recycle_bin: 0, bus: None, hotplug: None }]
 }
 
 #[cfg(not(windows))]
@@ -704,7 +772,7 @@ mod tests {
     #[test]
     fn classifies_fixed_drives() {
         use DriveKind::*;
-        let cases: [(&str, Option<i32>, Option<bool>, bool, DriveKind); 15] = [
+        let cases: [(&str, Option<i32>, Option<bool>, bool, DriveKind); 24] = [
             ("bus unknown, system drive", None, None, true, Internal),
             ("bus unknown, other drive", None, None, false, Removable),
             ("bus unknown, other drive, hot-plug said no", None, Some(false), false, Removable),
@@ -717,8 +785,17 @@ mod tests {
             ("NVMe, hot-plug unknown, other drive", Some(bus::NVME), None, false, Removable),
             ("NVMe, hot-plug unknown, system drive", Some(bus::NVME), None, true, Internal),
             ("NVMe system drive in a hot-plug slot", Some(bus::NVME), Some(true), true, Internal),
-            ("SATA on a hot-plug port", Some(11), Some(true), false, Internal),
-            ("SAS", Some(10), None, false, Internal),
+            ("SATA on a hot-plug port", Some(bus::SATA), Some(true), false, Internal),
+            ("SAS", Some(bus::SAS), None, false, Internal),
+            ("SCSI", Some(bus::SCSI), None, false, Internal),
+            ("RAID", Some(bus::RAID), None, false, Internal),
+            ("Storage Spaces", Some(bus::SPACES), None, false, Internal),
+            ("virtual machine's own disk", Some(bus::VIRTUAL), None, false, Internal),
+            ("Windows answered 'unknown bus'", Some(bus::UNKNOWN), Some(false), false, Removable),
+            ("iSCSI (storage network)", Some(bus::ISCSI), Some(false), false, Removable),
+            ("Fibre Channel (storage network)", Some(bus::FIBRE), Some(false), false, Removable),
+            ("disk image file (VHD)", Some(bus::FILE_BACKED_VIRTUAL), Some(false), false, Removable),
+            ("a bus newer than Mopper knows", Some(20), Some(false), false, Removable),
             ("USB system drive (Windows started from USB)", Some(bus::USB), Some(true), true, Internal),
         ];
         for (what, b, hp, sys, want) in cases {
@@ -749,6 +826,10 @@ mod tests {
         assert_eq!(e.temp.as_deref(), Some(Path::new(r"E:\Temp")));
         assert!(e.local_appdata.is_none() && e.appdata.is_none() && e.windir.is_none());
         assert!(dirs.only_on(&[]).is_empty());
+        // The share has no drive to opt in to, so it is reported instead.
+        let off = dirs.outside(&[r"C:\".into(), r"E:\".into()]);
+        eprintln!("ON NO DRIVE: {off:?}");
+        assert_eq!(off, vec![("AppData\\Roaming", PathBuf::from(r"\\server\profiles\A\AppData\Roaming"))]);
     }
 
     /// The bus, hot-plug answer and resulting kind for this PC's drives.
@@ -760,7 +841,8 @@ mod tests {
         for d in drives() {
             let letter = d.root.to_string_lossy().chars().next().unwrap_or('?');
             let (b, hp) = win::bus_info(letter);
-            eprintln!("THIS PC {} bus={b:?} hotplug={hp:?} -> {:?}, Recycle Bin {} B", d.root.display(), d.kind, d.recycle_bin);
+            eprintln!("THIS PC {} bus={b:?} ({}) hotplug={hp:?} -> {:?}, Recycle Bin {} B", d.root.display(), bus_name(b), d.kind, d.recycle_bin);
+            assert_eq!((d.bus, d.hotplug), (b, hp), "the drive list keeps what Windows said");
         }
     }
 }

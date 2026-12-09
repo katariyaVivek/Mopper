@@ -3,8 +3,8 @@
 Mopper is a single native Windows executable written in Rust. The UI uses
 [egui](https://github.com/emilk/egui) via `eframe` with the OpenGL (glow)
 backend: no browser engine, no runtime to install. A wgpu renderer is also
-compiled in for a memory experiment (`docs/performance.md`); one of the two
-will be removed.
+compiled in for a memory experiment (`docs/performance.md`), behind the
+default-on Cargo feature `wgpu`; one of the two will be removed.
 
 The scanner thread starts in `main()` *before* the window is created, so the
 first findings are often ready by the time the first frame is drawn.
@@ -24,7 +24,7 @@ copy rules are in `docs/wireframes.md`. In code, `app.rs` draws:
 - **Dock** (68 px): selection, projected free space, and the button. It is
   enabled only when something this build can clean is ticked (decision 24):
   *Clean 452 MB now* → *Cancel* / *Delete 452 MB for good* with "Can't be
-  undone · only what the scan measured" → after cleaning, "Freed 440 MB on
+  undone · never more than shown · Explorer rebuilds it" → after cleaning, "Freed 440 MB on
   C:" and what was left. If the cleaner stops partway, the dock says
   "Cleaning stopped partway" and what it deleted before stopping. Changing
   the selection withdraws the question. Otherwise the button is disabled and
@@ -57,13 +57,19 @@ the frame, so drawing code only reads state.
 The scan is ordered for **time to first useful result** (decision 6A):
 
 1. **Drives** — list drives, sizes, free space; Recycle Bin size for
-   internal drives. Instant. A "fixed" drive on USB, SD, MMC or FireWire, an
-   NVMe that Windows says is hot-pluggable, or one whose bus Windows won't
-   report is treated as removable; the drive Windows runs from is always
-   internal (`platform::fixed_disk_kind`). The known folders (`KnownDirs`)
-   are then narrowed to internal drives, so phases 2–3 list nothing on a
-   USB or network drive or a `\\server\share` path, e.g. a redirected
-   AppData (decision 7).
+   internal drives. Instant. `platform::fixed_disk_kind` is an allow-list: a
+   "fixed" drive is internal only on a bus inside the PC (SATA, ATA, ATAPI,
+   SAS, SCSI, SSA, RAID, Storage Spaces, SCM, UFS, a VM's virtual disk) or
+   an NVMe that Windows says can't be hot-plugged. Anything else (USB, SD,
+   MMC, FireWire, hot-pluggable NVMe, iSCSI, Fibre Channel, VHD, unknown,
+   unreported or unrecognised) is treated as removable; the drive Windows
+   runs from is always internal. The bus and hot-plug answer are kept on the
+   `Drive` and printed by `--report`. The known folders (`KnownDirs`) are
+   then narrowed to internal drives, so phases 2–3 list nothing on a USB or
+   network drive or a `\\server\share` path, e.g. a redirected AppData
+   (decision 7). Known folders on no listed drive are sent as
+   `ScanEvent::Unlisted`; the window shows them as *Not counted* under the
+   drive list (and in the narrow layout's strip), and `--report` lists them.
 2. **Caches & temporary files** — size each known location from `rules.rs`.
    These are small, targeted walks, so the first finding usually appears in
    well under a second.
@@ -79,7 +85,7 @@ The scan is ordered for **time to first useful result** (decision 6A):
    Before that click, the only things read about such a drive are its
    volume details (size, free space, name) and its bus type. Known folders
    on a `\\server\share` path are never read; there is no opt-in for
-   them yet, and Mopper doesn't yet say that it skipped them.
+   them, and the window names them as *Not counted* (phase 1).
 
 ## Keeping the PC responsive (decisions 6C and 23)
 
@@ -124,8 +130,11 @@ number of files (millions).
 * Sizes are logical sizes, not size on disk (compression is ignored).
 * Every finding carries the `Scope` it was measured with (age limit, file
   name test). Cleanup applies the same scope, and for named-file scopes it
-  also deletes only the files the scan measured, at no more than their
-  measured size, so it never deletes more than the button showed. Rules with
+  also deletes only files with the names the scan measured, at no more than
+  their measured size, so it never deletes more bytes than the button
+  showed. It goes by name and size, not version: a file replaced under the
+  same name and no bigger is deleted (`clean.rs`, "What this does not
+  bind"). Rules with
   an age limit report the newer bytes they left out; a file whose timestamp
   can't be read never counts as old.
 * A cache too small for its own row (under 1 MB) stays counted in the app

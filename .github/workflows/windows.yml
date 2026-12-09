@@ -13,10 +13,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test
         # Test output is printed so failures and Windows-only results are
-        # readable in the log.
+        # readable in the log. Tests name their temporary folders relative to
+        # %TEMP%; as a backstop the runner's user folder name is redacted on
+        # the way to the log, and the step fails if the raw output had it.
+        # (GitHub's own step headers show CARGO_HOME under C:\Users\runneradmin,
+        # the same on every hosted Windows runner; that is outside the tests.)
+        shell: bash
         run: |
           rustc -vV
-          cargo test --release -- --nocapture --test-threads=1
+          cargo test --release -- --nocapture --test-threads=1 2>&1 | tee test.log | sed -E 's/runner~1|runneradmin/<user>/Ig'
+          n=$(grep -c -i -E 'runner~1|runneradmin' test.log || true)
+          echo "test output lines naming the runner's user folder: $n"
+          if [ "$n" != 0 ]; then exit 1; fi
       - name: Build
         run: |
           cargo build --release
@@ -43,15 +51,16 @@ jobs:
 
   size:
     # Where the exe's bytes come from: the build-1 commit, this commit with
-    # panic = "abort" (build 1's setting) and this commit as shipped
-    # (panic = "unwind"), all on the same runner with the same toolchain.
+    # panic = "abort" (build 1's setting), this commit as shipped
+    # (panic = "unwind"), and this commit without the second renderer (wgpu)
+    # both ways, all on the same runner with the same toolchain.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build three ways
+      - name: Build five ways
         run: |
           rustc -vV
           git worktree add ..\base 2857afb6b0cb30e3d85807bace230f23552054c9
@@ -60,6 +69,13 @@ jobs:
           cargo build --release --target-dir target-abort
           Remove-Item Env:CARGO_PROFILE_RELEASE_PANIC
           cargo build --release --target-dir target-unwind
+          cargo build --release --no-default-features --target-dir target-gl-unwind
+          $env:CARGO_PROFILE_RELEASE_PANIC = "abort"
+          cargo build --release --no-default-features --target-dir target-gl-abort
+          Remove-Item Env:CARGO_PROFILE_RELEASE_PANIC
+          $h = git rev-parse --short HEAD
           "2857afb (build 1, panic=abort) mopper.exe bytes: $((Get-Item target-base\release\mopper.exe).Length)"
-          "$(git rev-parse --short HEAD) panic=abort mopper.exe bytes: $((Get-Item target-abort\release\mopper.exe).Length)"
-          "$(git rev-parse --short HEAD) panic=unwind mopper.exe bytes: $((Get-Item target-unwind\release\mopper.exe).Length)"
+          "$h panic=abort mopper.exe bytes: $((Get-Item target-abort\release\mopper.exe).Length)"
+          "$h panic=unwind (as shipped) mopper.exe bytes: $((Get-Item target-unwind\release\mopper.exe).Length)"
+          "$h OpenGL only, panic=unwind mopper.exe bytes: $((Get-Item target-gl-unwind\release\mopper.exe).Length)"
+          "$h OpenGL only, panic=abort mopper.exe bytes: $((Get-Item target-gl-abort\release\mopper.exe).Length)"

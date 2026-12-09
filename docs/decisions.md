@@ -42,8 +42,9 @@ after you click *Clean* and then *Delete … for good* (decision 24). Before
 deleting, Mopper checks again that the folder is still that folder, that
 neither it nor any folder above it (LOCALAPPDATA included) is a link, and,
 on Windows, holds it open and asks Windows where it really is. It deletes
-only files the scan measured, still passing the same test, and no bigger
-than when measured, so it never deletes more than the button showed. On
+only files with the names the scan measured, still passing the same test,
+and no bigger than when measured, so it never deletes more bytes than the
+button showed. On
 Windows each file is opened so no other program can change, rename or
 delete it, checked through that open handle, and deleted through it. It
 never touches subfolders, links, hard-linked files or any other file in that
@@ -59,13 +60,22 @@ Explorer cache: `docs/cleanup-test-prompt.md`; the CI download's README says
 so.)
 
 Drive consent (decision 7), as built: only internal drives are read when
-Mopper opens. A drive on USB, SD, MMC or FireWire, an NVMe drive Windows
-says can be unplugged, and a drive whose bus Windows won't report wait for
-*Scan*; the drive Windows runs from is always scanned. Known folders such as
-AppData that live on a waiting drive are not listed, and its Recycle Bin is
-not measured, until you click *Scan* for it. Before that, Mopper reads only
-the drive's size, free space, name and bus type. Known folders on a network
-path (`\\server\share`) are not read at all yet.
+Mopper opens. A "fixed" drive counts as internal only if Windows reports a
+bus that sits inside the PC (SATA, ATA, SAS, SCSI, RAID, Storage Spaces, a
+virtual machine's own disk and similar) or an NVMe drive it says can't be
+unplugged while running. Everything else waits for *Scan*: USB, SD, MMC,
+FireWire, an NVMe drive that can be unplugged (Thunderbolt and USB4
+enclosures), iSCSI, Fibre Channel, a disk image (VHD), "unknown", no answer,
+or a bus newer than Mopper knows. The drive Windows runs from is always
+scanned. Known folders such as AppData that live on a waiting drive are not
+listed, and its Recycle Bin is not measured, until you click *Scan* for it.
+Before that, Mopper reads only the drive's size, free space, name and bus
+type (Windows volume queries, no folder is opened). Known folders on no
+listed drive, e.g. AppData on a network path (`\\server\share`) without a
+drive letter, are never read; the window says *Not counted* and names them.
+None of this has been checked with real USB, Thunderbolt or FireWire
+hardware yet: `mopper --report` prints each drive's bus and hot-plug answer
+so it can be.
 
 Everything else is still read-only. Apart from that one cleanup, Mopper only
 reads folder listings, reads the installed-programs and Store-app lists from

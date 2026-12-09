@@ -7,7 +7,10 @@ One thing only: File Explorer's thumbnail and icon cache files
 %LOCALAPPDATA%\Microsoft\Windows\Explorer). It does that only after you
 click Clean and then "Delete ... for good". Deleted files do not go to the
 Recycle Bin and cannot be restored; Explorer rebuilds them as it needs them.
-Everything else in Mopper only reads.
+It deletes only files with the names the scan measured and never more bytes
+than the button showed, but it goes by name and size: if a file was
+replaced after the scan by another of the same name and no bigger, that
+file is deleted. Everything else in Mopper only reads.
 
 What has and has not been checked
 ---------------------------------
@@ -25,5 +28,11 @@ What has and has not been checked
 Drives
 ------
 Mopper scans the drive Windows runs from and other internal drives when it
-opens. USB drives, SD cards, network drives and drives it can't identify
-are only listed (name, size, free space) until you click Scan for them.
+opens. USB drives, SD cards, network drives, Thunderbolt or USB4 drives and
+drives it can't identify are only listed (name, size, free space, and the
+bus Windows reports) until you click Scan for them. A folder such as
+AppData that is on no listed drive (a network share without a drive
+letter) is never read; the window lists it under "Not counted". How real
+USB, Thunderbolt and FireWire drives are sorted has not yet been checked on
+real hardware: "mopper --report out.txt" prints each drive's bus and
+whether it waits for Scan.

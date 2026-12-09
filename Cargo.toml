@@ -6,7 +6,7 @@ description = "Mopper: understand what's using your disk, and what removing it w
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "wgpu", "default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
 rayon = "1.12"
 
 [target.'cfg(windows)'.dependencies]
@@ -27,7 +27,7 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2"
-eframe = { version = "0.38", default-features = false, features = ["glow", "wgpu", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 
 [profile.release]
 opt-level = 3
@@ -42,5 +42,10 @@ strip = true
 opt-level = 2
 
 [features]
+default = ["wgpu"]
+# The second renderer, for the memory experiment (docs/performance.md). On by
+# default, so the shipped build carries it; CI's size job also builds without
+# it to measure what it costs.
+wgpu = ["eframe/wgpu"]
 # Counts heap bytes and logs them every second to stderr (memory experiments only).
 heap-stats = []

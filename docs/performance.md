@@ -83,8 +83,17 @@ stack (on Windows, the GPU vendor's OpenGL driver). The build can now draw
 with either OpenGL (glow, default) or wgpu (`MOPPER_RENDERER=wgpu`, with
 `WGPU_BACKEND=dx12|vulkan` and `MOPPER_ADAPTER=cpu` for WARP). The wgpu path
 draws the same screen (checked on Linux with Mesa's software Vulkan).
-`docs/memory-test-prompt.md` measures each on Windows. Carrying both
-renderers makes the `.exe` 10.4 MB instead of 5.7 MB; the loser gets removed.
+`docs/memory-test-prompt.md` measures each on Windows; it has not been run
+yet, so which renderer uses less memory on a real PC is not known. The loser
+gets removed.
+
+Correction (2026-12-09): this paragraph used to say that carrying both
+renderers makes the `.exe` "10.4 MB instead of 5.7 MB". No build log,
+toolchain or target was recorded for those numbers, and CI later measured
+build 1 (which carries both) at 10,092,032 bytes, not 10.4 MB. Both numbers
+are withdrawn. The `wgpu` renderer is now a Cargo feature (on by default, so
+the shipped build is unchanged) and CI's `size` job builds without it; see
+*Executable size* below for measured bytes.
 
 ### Executable size (2026-12-08, CI)
 
@@ -102,8 +111,8 @@ rustc 1.100.1, same settings except `panic`:
 - Unwinding is what lets the window say what was deleted if the cleaner
   thread panics (`app.rs`, `finish_cleaning`); with `abort` a panic closes
   Mopper with no report. Keeping it, or getting the size back another way
-  (dropping one renderer, above, is the larger saving), is the owner's call
-  and still open.
+  (dropping one renderer, measured below), is the owner's call and still
+  open.
 - The same run's headless smoke scan of the runner (not a user PC, not
   comparable with the rows above): first finding 0.122 s, peak memory seen
   24.4 MB, 612 installed programs read.

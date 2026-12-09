@@ -63,9 +63,28 @@ pub struct Receipt {
     pub problems: Vec<String>,
     pub free_before: Option<u64>,
     pub free_after: Option<u64>,
+    /// The cleaner stopped partway: only `deleted` (what it logged before
+    /// stopping) is known; nothing else is.
+    pub stopped: bool,
 }
 
 impl Receipt {
+    /// What is known about a finding when the cleaner stopped partway: the
+    /// files it logged as deleted, and nothing more.
+    pub fn stopped_partway(measured: u64, done: Vec<(String, u64)>) -> Receipt {
+        Receipt {
+            measured,
+            deleted_files: done.len() as u64,
+            deleted_bytes: done.iter().map(|d| d.1).sum(),
+            deleted: done,
+            problems: vec![
+                "Cleaning stopped partway. Above is what Mopper logged as deleted before it stopped; it can't tell what happened after that. Scan again to see what's left.".into(),
+            ],
+            stopped: true,
+            ..Default::default()
+        }
+    }
+
     pub fn in_use_bytes(&self) -> u64 {
         self.in_use.iter().map(|x| x.1).sum()
     }
@@ -117,10 +136,19 @@ pub fn clean(f: &Finding, dirs: &KnownDirs, drive_root: &Path) -> Result<Receipt
 #[cfg(test)]
 type Hook = Box<dyn FnMut(&str, &Path, &str)>;
 
+/// Tests only: stop (panic) right after this many deletions in this folder.
+/// Shared by all threads, so a test can stop the window's own cleaner
+/// thread; keyed by folder, so tests running at the same time don't meet.
+#[cfg(test)]
+pub(crate) static FAIL_AFTER: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn fail_after(dir: &Path) -> Option<u64> {
+    FAIL_AFTER.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(d, _)| d == dir).map(|x| x.1)
+}
+
 #[cfg(test)]
 thread_local! {
-    /// Tests only: stop (panic) right after this many deletions.
-    static FAIL_AFTER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Tests only: the folder listing fails at this entry (0 = the first).
     static FAIL_LISTING_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Tests only: reading this file's details fails.
@@ -232,7 +260,7 @@ pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, done: &Mut
                     r.deleted_bytes += n;
                     r.deleted.push((name, n));
                     #[cfg(test)]
-                    if FAIL_AFTER.with(|c| c.get()) == Some(r.deleted_files) {
+                    if fail_after(dir) == Some(r.deleted_files) {
                         panic!("test: cleaner stopped after {} deletion(s)", r.deleted_files);
                     }
                 }
@@ -482,7 +510,7 @@ fn denied(e: &std::io::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::{Confidence, Group, Scope};
 
@@ -520,13 +548,13 @@ mod tests {
     }
 
     /// A finding for `paths` measured by the scan right now.
-    fn scanned(paths: Vec<PathBuf>) -> Finding {
+    pub(crate) fn scanned(paths: Vec<PathBuf>) -> Finding {
         let mut f = finding(paths, "thumbnails");
         scan(&mut f);
         f
     }
 
-    fn setup(tag: &str) -> (PathBuf, KnownDirs, PathBuf) {
+    pub(crate) fn setup(tag: &str) -> (PathBuf, KnownDirs, PathBuf) {
         let base = std::env::temp_dir().join(format!("mopper-clean-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let local = base.join("Local");
@@ -599,7 +627,7 @@ mod tests {
 
     /// Paths in test output start at %TEMP%, so public CI logs don't show
     /// the runner's profile folder.
-    fn rel(p: &Path) -> String {
+    pub(crate) fn rel(p: &Path) -> String {
         let t = std::env::temp_dir();
         match p.strip_prefix(&t) {
             Ok(r) => format!("%TEMP%{}{}", std::path::MAIN_SEPARATOR, r.display()),
@@ -607,11 +635,29 @@ mod tests {
         }
     }
 
-    /// The same for paths quoted inside messages.
-    fn rel_text(s: &str) -> String {
+    /// The same for paths quoted inside messages, including the forms
+    /// `{:?}` gives (once and nested), where each `\` is escaped, so CI logs
+    /// never carry the runner's own folder names.
+    pub(crate) fn rel_text(s: &str) -> String {
+        let t = std::env::temp_dir().display().to_string();
+        let t = t.trim_end_matches(['\\', '/']).to_string();
+        let once = t.replace('\\', "\\\\");
+        let twice = once.replace('\\', "\\\\");
+        s.replace(&twice, "%TEMP%").replace(&once, "%TEMP%").replace(&t, "%TEMP%")
+    }
+
+    /// Test output quotes paths raw, through `{:?}` and through nested
+    /// `{:?}`; none of them may name the temporary folder itself.
+    #[test]
+    fn test_output_names_no_temp_folder() {
+        let p = std::env::temp_dir().join("mopper-x").join("y");
+        let nested = format!("{:?}", vec![format!("Phase({:?})", format!("Scanning {}", p.display()))]);
+        let s = rel_text(&format!("{} {:?} {nested}", p.display(), p));
         let t = std::env::temp_dir().display().to_string();
         let t = t.trim_end_matches(['\\', '/']);
-        s.replace(t, "%TEMP%")
+        eprintln!("SCRUB: {s}");
+        assert!(!s.contains(t) && !s.contains(&t.replace('\\', "\\\\")), "{s}");
+        assert_eq!(s.matches("%TEMP%").count(), 3, "{s}");
     }
 
     fn outcome(r: &Result<Receipt, Refused>) -> String {
@@ -623,10 +669,19 @@ mod tests {
         }
     }
 
-    fn listing(dir: &Path) -> Vec<(String, u64)> {
+    pub(crate) fn listing(dir: &Path) -> Vec<(String, u64)> {
         let mut v: Vec<(String, u64)> = fs::read_dir(dir).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().map_or(0, |m| m.len()))).collect();
         v.sort();
         v
+    }
+
+    /// Cleaning `dir` panics right after `n` deletions, on any thread.
+    pub(crate) fn stop_after(dir: &Path, n: u64) {
+        FAIL_AFTER.lock().unwrap_or_else(|p| p.into_inner()).push((dir.to_path_buf(), n));
+    }
+
+    pub(crate) fn dont_stop(dir: &Path) {
+        FAIL_AFTER.lock().unwrap_or_else(|p| p.into_inner()).retain(|(d, _)| d != dir);
     }
 
     fn set_hook(f: impl FnMut(&str, &Path, &str) + 'static) {
@@ -635,7 +690,6 @@ mod tests {
 
     fn clear_faults() {
         HOOK.with(|h| *h.borrow_mut() = None);
-        FAIL_AFTER.with(|c| c.set(None));
         FAIL_LISTING_AT.with(|c| c.set(None));
         FAIL_DETAILS_OF.with(|c| *c.borrow_mut() = None);
     }
@@ -1038,11 +1092,9 @@ mod tests {
         let before = listing(&ex);
         let done = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (d, b) = (done.clone(), base.clone());
-        let joined = std::thread::spawn(move || {
-            FAIL_AFTER.with(|c| c.set(Some(1)));
-            clean_logged(&f, &dirs, &b, &d)
-        })
-        .join();
+        stop_after(&ex, 1);
+        let joined = std::thread::spawn(move || clean_logged(&f, &dirs, &b, &d)).join();
+        dont_stop(&ex);
         let done = done.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let after = listing(&ex);
         let (head, line) = crate::app::dock_after_stop(&done);

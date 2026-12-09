@@ -86,7 +86,8 @@ fn first_word(s: &str) -> Option<String> {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 /// Publisher and app name from a Store package name such as
-/// `SpotifyAB.SpotifyMusic_1.2.3.0_x64__zpdnekdrzrea0`.
+/// `ZzqLabs.ZzqTunes_1.2.3.0_x64__aaaaaaaaaaaaa` (made-up names; the
+/// 13-character publisher ID after `__` is not read).
 pub fn package_names(full: &str) -> Option<(String, String)> {
     let family = full.split('_').next()?.trim();
     if family.is_empty() {
@@ -206,13 +207,15 @@ mod tests {
 
     #[test]
     fn store_package_names() {
-        assert_eq!(package_names("SpotifyAB.SpotifyMusic_1.2.3.0_x64__zpdnekdrzrea0"), Some(("SpotifyAB".into(), "SpotifyMusic".into())));
-        assert_eq!(package_names("Microsoft.WindowsTerminal_1.21_x64__8wekyb3d8bbwe"), Some(("Microsoft".into(), "WindowsTerminal".into())));
+        // Synthetic package names: the publisher ID after `__` is not read,
+        // so it is a placeholder, not a real app's ID.
+        assert_eq!(package_names("ZzqLabs.ZzqTunes_1.2.3.0_x64__aaaaaaaaaaaaa"), Some(("ZzqLabs".into(), "ZzqTunes".into())));
+        assert_eq!(package_names("ZzqCorp.ZzqTerminal_1.21_x64__bbbbbbbbbbbbb"), Some(("ZzqCorp".into(), "ZzqTerminal".into())));
         assert_eq!(package_names("Clipchamp_2.0_neutral__x"), Some(("".into(), "Clipchamp".into())));
         assert_eq!(package_names(""), None);
         // A Store app's own folder is matched, so it is not called a leftover.
-        let apps = vec![InstalledApp { name: "SpotifyMusic".into(), publisher: "SpotifyAB".into(), location: None, source: AppSource::Store }];
-        assert!(owner(&PathBuf::from(r"C:\Users\a\AppData\Roaming\Spotify"), "Spotify", &apps).is_some());
+        let apps = vec![InstalledApp { name: "ZzqTunesMusic".into(), publisher: "ZzqTunesAB".into(), location: None, source: AppSource::Store }];
+        assert!(owner(&PathBuf::from(r"C:\Users\a\AppData\Roaming\ZzqTunes"), "ZzqTunes", &apps).is_some());
     }
 
     #[test]

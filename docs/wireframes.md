@@ -24,13 +24,14 @@ cannot recur.
 | Region | Size | Shows |
 |---|---|---|
 | Header | 48 | Mopper, per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans the thumbnail cache only* |
-| Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks |
+| Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks, then *Not counted* (Caution) naming any known folder that is on no listed drive, e.g. AppData on a `\\server\share` path |
 | Checklist | 830 wide | *Windows-managed storage* line, then the two fixed groups |
 | Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". In build 2 it is enabled only for the thumbnail cache: *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution, then "Freed 440 MB on C:" |
 
 Below about 1100 px wide the left column collapses into a strip above the
 list (small tank, free space, drive chips, *Drive details*, which opens the
-largest list and other drives in place).
+largest list and other drives in place). The *Not counted* note stays in the
+strip without opening the details.
 
 The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 "Program Files (x86)" fits beside it at Segoe UI 13 px.

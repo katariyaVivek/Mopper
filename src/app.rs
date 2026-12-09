@@ -122,10 +122,14 @@ enum CleanClick {
 enum CleanState {
     Idle,
     Confirm,
-    /// The cleaner thread, and the files it has deleted so far (logged as it
-    /// goes, so they are known even if it stops partway).
-    Running(std::thread::JoinHandle<Vec<(usize, Result<Receipt, String>)>>, Arc<Mutex<Vec<(String, u64)>>>),
+    /// The cleaner thread, and for each finding it was given the files it
+    /// has deleted so far (logged as it goes, so they are known even if it
+    /// stops partway).
+    Running(std::thread::JoinHandle<Vec<(usize, Result<Receipt, String>)>>, Vec<(usize, DeleteLog)>),
 }
+
+/// Files deleted so far, with their sizes, as the cleaner logs them.
+type DeleteLog = Arc<Mutex<Vec<(String, u64)>>>;
 
 /// The last cleaning, for the dock.
 struct Cleaned {
@@ -163,15 +167,21 @@ pub struct MopperApp {
     outcome: Vec<Option<Result<Receipt, String>>>,
     clean_state: CleanState,
     last_clean: Option<Cleaned>,
+    /// Known folders on no listed drive, which Mopper never reads.
+    unlisted: Vec<(&'static str, PathBuf)>,
 }
 
 impl MopperApp {
     pub fn new(cc: &eframe::CreationContext<'_>, scan: Scan) -> Self {
         setup_style(&cc.egui_ctx);
         let _ = crate::UI_CTX.set(cc.egui_ctx.clone());
+        Self::with(scan, KnownDirs::from_env())
+    }
+
+    fn with(scan: Scan, dirs: KnownDirs) -> Self {
         MopperApp {
             scan,
-            dirs: KnownDirs::from_env(),
+            dirs,
             drives: vec![],
             findings: vec![],
             checked: vec![],
@@ -191,6 +201,7 @@ impl MopperApp {
             outcome: vec![],
             clean_state: CleanState::Idle,
             last_clean: None,
+            unlisted: vec![],
         }
     }
 
@@ -247,6 +258,7 @@ impl MopperApp {
                         d.status = DriveStatus::Done(seconds);
                     }
                 }
+                ScanEvent::Unlisted(u) => self.unlisted = u,
                 ScanEvent::Done => {
                     self.auto_done = true;
                     self.phase = "Scan complete".into();
@@ -301,17 +313,21 @@ impl MopperApp {
         }
         let dirs = self.dirs.clone();
         let ctx = crate::UI_CTX.get().cloned();
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let done = log.clone();
+        let logs: Vec<(usize, DeleteLog)> = jobs.iter().map(|j| (j.0, DeleteLog::default())).collect();
+        let theirs: Vec<DeleteLog> = logs.iter().map(|l| l.1.clone()).collect();
         let spawned = std::thread::Builder::new().name("mopper-clean".into()).spawn(move || {
-            let out = jobs.into_iter().map(|(i, f, root)| (i, clean::clean_logged(&f, &dirs, &root, &done).map_err(|e| e.text()))).collect();
+            let out = jobs
+                .into_iter()
+                .zip(theirs)
+                .map(|((i, f, root), done)| (i, clean::clean_logged(&f, &dirs, &root, &done).map_err(|e| e.text())))
+                .collect();
             if let Some(c) = ctx {
                 c.request_repaint();
             }
             out
         });
         match spawned {
-            Ok(handle) => self.clean_state = CleanState::Running(handle, log),
+            Ok(handle) => self.clean_state = CleanState::Running(handle, logs),
             Err(e) => {
                 self.clean_state = CleanState::Idle;
                 self.last_clean = Some(Cleaned {
@@ -327,10 +343,9 @@ impl MopperApp {
     }
 
     fn finish_cleaning(&mut self) {
-        let CleanState::Running(h, log) = std::mem::replace(&mut self.clean_state, CleanState::Idle) else { return };
+        let CleanState::Running(h, logs) = std::mem::replace(&mut self.clean_state, CleanState::Idle) else { return };
         let Ok(results) = h.join() else {
-            let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            self.last_clean = Some(stopped_partway(self.drive_sel, &done));
+            self.after_stop(&logs);
             return;
         };
         let mut sum = Cleaned { drive: self.drive_sel, deleted: 0, left_files: 0, problems: 0, refused: None, stopped: false };
@@ -360,6 +375,32 @@ impl MopperApp {
             self.outcome[i] = Some(res);
         }
         self.last_clean = Some(sum);
+    }
+
+    /// The cleaner thread stopped partway (it panicked). Each finding it was
+    /// given loses exactly the files logged as deleted, is unticked so a
+    /// second click can't act on stale numbers, and says it stopped. The
+    /// dock says the same. Nothing else is assumed.
+    fn after_stop(&mut self, logs: &[(usize, DeleteLog)]) {
+        let mut all = Vec::new();
+        for (i, log) in logs {
+            let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let d = self.drive_of(&self.findings[*i]);
+            let f = &mut self.findings[*i];
+            let r = Receipt::stopped_partway(f.bytes, done.clone());
+            let gone = |name: &str| r.deleted.iter().any(|x| x.0 == name);
+            f.bytes = f.bytes.saturating_sub(r.deleted_bytes);
+            f.files = f.files.saturating_sub(r.deleted_files);
+            f.seen.retain(|s| !gone(&s.0));
+            f.inside.retain(|s| !gone(&s.0));
+            self.checked[*i] = false;
+            if let Some(dr) = self.drives.get_mut(d) {
+                dr.info.free = dr.info.free.saturating_add(r.deleted_bytes);
+            }
+            self.outcome[*i] = Some(Ok(r));
+            all.extend(done);
+        }
+        self.last_clean = Some(stopped_partway(self.drive_sel, &all));
     }
 
     fn managed(&self) -> Vec<Managed> {
@@ -713,6 +754,36 @@ impl MopperApp {
         ui.label(RichText::new(cap).size(12.0).color(MIST));
         ui.add_space(16.0);
         self.other_drives(ui, c);
+        self.unlisted_note(ui);
+    }
+
+    /// Known folders Mopper can't reach through any drive listed here, e.g.
+    /// AppData redirected to `\\server\share`. Without this they would be
+    /// missing from the list with no word why.
+    fn unlisted_note(&self, ui: &mut Ui) {
+        if self.unlisted.is_empty() {
+            return;
+        }
+        let names: Vec<&str> = self.unlisted.iter().map(|u| u.0).collect();
+        let names = match names.as_slice() {
+            [one] => one.to_string(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+            [] => String::new(),
+        };
+        ui.add_space(12.0);
+        ui.label(RichText::new(format!("Not counted: {names}")).size(13.0).color(CAUTION));
+        ui.add_space(2.0);
+        let one = self.unlisted.len() == 1;
+        for (name, path) in &self.unlisted {
+            let at = if one { format!("It's at {}.", path.display()) } else { format!("{name} is at {}.", path.display()) };
+            small_wrapped(ui, &at, 0.0);
+        }
+        let why = if one {
+            "That isn't on any drive listed here, so Mopper doesn't read it: nothing there is counted or cleaned."
+        } else {
+            "Those aren't on any drive listed here, so Mopper doesn't read them: nothing there is counted or cleaned."
+        };
+        small_wrapped(ui, why, 0.0);
     }
 
     /// The tank: Windows' measured occupancy (solid) and the level after the
@@ -890,6 +961,8 @@ impl MopperApp {
                 });
             });
         }
+        // Shown without opening the details: it explains what the list lacks.
+        self.unlisted_note(ui);
         ui.add_space(8.0);
         let r = ui.available_rect_before_wrap();
         ui.painter().line_segment([Pos2::new(r.min.x - 16.0, r.min.y), Pos2::new(r.max.x + 6.0, r.min.y)], Stroke::new(1.0, SHORE));
@@ -1205,6 +1278,7 @@ impl MopperApp {
 /// The one-line consequence on a closed row. Must stay short (decision 8).
 fn row_line(f: &Finding, outcome: Option<&Result<Receipt, String>>) -> String {
     match outcome {
+        Some(Ok(r)) if r.stopped => return format!("Stopped partway: {} deleted. Open for why.", fmt_bytes(r.deleted_bytes)),
         Some(Ok(r)) if r.left().0 == 0 => return format!("Cleaned: {} deleted.", fmt_bytes(r.deleted_bytes)),
         Some(Ok(r)) => return format!("Cleaned: {} deleted. {} was left; open for why.", fmt_bytes(r.deleted_bytes), fmt_bytes(r.left().1)),
         Some(Err(_)) => return "Not cleaned. Open for why.".into(),
@@ -1272,10 +1346,17 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
             return;
         }
     };
-    ui.label(RichText::new("What happened").size(12.0).color(MIST));
+    if r.stopped {
+        ui.label(RichText::new("Cleaning stopped partway").size(12.0).color(CAUTION));
+    } else {
+        ui.label(RichText::new("What happened").size(12.0).color(MIST));
+    }
     ui.add_space(4.0);
     receipt_line(ui, &format!("Deleted · {}", files_text(r.deleted_files)), &fmt_bytes(r.deleted_bytes), true);
-    receipt_line(ui, &format!("Left, in use · {}", r.in_use.len()), &fmt_bytes(r.in_use_bytes()), false);
+    // After a stop, what was left is unknown, so no "left" line is shown.
+    if !r.stopped {
+        receipt_line(ui, &format!("Left, in use · {}", r.in_use.len()), &fmt_bytes(r.in_use_bytes()), false);
+    }
     for (label, v) in [("Left, Windows refused · ", &r.denied), ("Left, changed since the scan · ", &r.changed)] {
         if !v.is_empty() {
             receipt_line(ui, &format!("{label}{}", v.len()), &fmt_bytes(v.iter().map(|x| x.1).sum()), false);
@@ -1597,4 +1678,143 @@ fn setup_style(ctx: &egui::Context) {
         s.visuals.widgets.hovered.bg_fill = OUTLINE;
         s.visuals.widgets.active.bg_fill = OUTLINE;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clean::tests::{dont_stop, listing, rel, scanned, setup, stop_after};
+    use crate::scanner::Progress;
+    use std::sync::atomic::AtomicBool;
+
+    /// The window's state without eframe: one internal drive at `root`
+    /// holding `f`, ticked, as after a scan.
+    fn app_with(dirs: KnownDirs, root: PathBuf, f: Finding) -> MopperApp {
+        let (mut app, _events) = bare_app(dirs);
+        app.drives.push(DriveState { info: test_drive(&root), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0) });
+        app.order[f.group as usize].push(0);
+        app.checked.push(true);
+        app.outcome.push(None);
+        app.findings.push(f);
+        app
+    }
+
+    /// The window's state with no drives yet, and the sender the scanner
+    /// thread would use.
+    fn bare_app(dirs: KnownDirs) -> (MopperApp, std::sync::mpsc::Sender<ScanEvent>) {
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, _commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        (MopperApp::with(scan, dirs), events_tx)
+    }
+
+    fn test_drive(root: &std::path::Path) -> Drive {
+        Drive { root: root.into(), label: "Test".into(), kind: DriveKind::Internal, total: 1 << 30, free: 1 << 20, recycle_bin: 0, bus: None, hotplug: None }
+    }
+
+    /// AppData redirected to a share with no drive letter: the scanner says
+    /// so before reading anything, and both layouts of the window show it
+    /// next to the drives.
+    #[test]
+    fn the_window_names_folders_on_no_listed_drive() {
+        let share = PathBuf::from(r"\\fileserver\profiles\zzq\AppData\Roaming");
+        let dirs = KnownDirs { appdata: Some(share.clone()), local_appdata: Some(r"C:\Users\zzq\AppData\Local".into()), ..Default::default() };
+        let (mut cx, rx) = crate::scanner::tests::ctx(dirs.clone());
+        let drives = vec![test_drive(std::path::Path::new(r"C:\"))];
+        crate::scanner::before_consent(&mut cx, &drives);
+        let sent: Vec<ScanEvent> = rx.try_iter().collect();
+        eprintln!("UNLISTED: scanner sent {sent:?}; known folders it will read: {:?}", cx.dirs);
+        let (mut app, tx) = bare_app(dirs);
+        tx.send(ScanEvent::Drives(drives)).unwrap();
+        sent.into_iter().for_each(|e| tx.send(e).unwrap());
+        app.drain_events();
+        let wide = painted(|ui| app.left_column(ui, &mut Clicks::default()));
+        let narrow = painted(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+        eprintln!("UNLISTED: wide layout: {wide:?}");
+        eprintln!("UNLISTED: narrow layout: {narrow:?}");
+        assert!(cx.dirs.appdata.is_none(), "the share is never read");
+        for t in [&wide, &narrow] {
+            assert!(t.iter().any(|s| s == r"Not counted: AppData\Roaming"), "{t:?}");
+            assert!(t.iter().any(|s| s == r"It's at \\fileserver\profiles\zzq\AppData\Roaming."), "{t:?}");
+            assert!(t.iter().any(|s| s.starts_with("That isn't on any drive listed here")), "{t:?}");
+        }
+        // Nothing to say when every known folder is on a listed drive.
+        let (mut quiet, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(std::path::Path::new(r"C:\"))])).unwrap();
+        quiet.drain_events();
+        assert!(!painted(|ui| quiet.left_column(ui, &mut Clicks::default())).iter().any(|s| s.starts_with("Not counted")));
+    }
+
+    /// Every piece of text egui would paint for `draw`, in order.
+    fn painted(draw: impl FnMut(&mut Ui)) -> Vec<String> {
+        fn texts(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1200.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, draw);
+        // No renderer here to upload the font textures to.
+        out.textures_delta.clear();
+        let mut v = Vec::new();
+        out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
+        v
+    }
+
+    /// The window's own path when the cleaner thread panics after its first
+    /// deletion: the Clean click starts the real thread, the frame loop's
+    /// join sees the panic, and the dock, row and receipt are painted by
+    /// egui. They must say what was deleted, untick the row, and not offer
+    /// to clean the stale numbers again.
+    #[test]
+    fn the_window_reports_a_cleaner_that_stopped_partway() {
+        let (base, dirs, ex) = setup("ui-stop");
+        for n in ["thumbcache_16.db", "thumbcache_32.db", "thumbcache_48.db"] {
+            fs_write(&ex.join(n), 100);
+        }
+        let f = scanned(vec![ex.clone()]);
+        let mut app = app_with(dirs, base.clone(), f);
+        let before = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        stop_after(&ex, 1);
+        app.start_cleaning();
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+            assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.finish_cleaning();
+        dont_stop(&ex);
+        let on_disk = listing(&ex);
+        let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        let row = row_line(&app.findings[0], app.outcome[0].as_ref());
+        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:"));
+        let f = &app.findings[0];
+        eprintln!("UI STOP: build: {}; folder {}", if cfg!(debug_assertions) { "debug" } else { "release" }, rel(&ex));
+        eprintln!("UI STOP: dock before: {before:?}");
+        eprintln!("UI STOP: dock after: {dock:?}");
+        eprintln!("UI STOP: row: {row:?}; ticked: {}; finding now {} B, {} file(s), seen {:?}", app.checked[0], f.bytes, f.files, f.seen);
+        eprintln!("UI STOP: receipt: {receipt:?}");
+        eprintln!("UI STOP: on disk {on_disk:?}");
+        assert!(before.iter().any(|t| t == "Clean 300 B now"), "{before:?}");
+        assert_eq!(on_disk.len(), 2);
+        assert!(dock.iter().any(|t| t == "Cleaning stopped partway"), "{dock:?}");
+        assert!(dock.iter().any(|t| t.starts_with("Deleted before it stopped: 1 file (100 B).")), "{dock:?}");
+        assert!(dock.iter().any(|t| t == "Nothing selected"), "the stale row must not stay ticked: {dock:?}");
+        assert!(!app.checked[0]);
+        assert_eq!(row, "Stopped partway: 100 B deleted. Open for why.");
+        assert_eq!((f.bytes, f.files, f.seen.len()), (200, 2, 2));
+        assert!(f.seen.iter().all(|s| on_disk.iter().any(|d| d.0 == s.0)), "seen = what is still on disk");
+        assert!(receipt.iter().any(|t| t == "Cleaning stopped partway"), "{receipt:?}");
+        assert!(receipt.iter().any(|t| t.starts_with("Cleaning stopped partway. Above is what Mopper logged")), "{receipt:?}");
+        assert!(!receipt.iter().any(|t| t.starts_with("Left, in use")), "nothing is claimed about what was left: {receipt:?}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn fs_write(p: &std::path::Path, len: usize) {
+        std::fs::write(p, vec![0u8; len]).unwrap();
+    }
 }

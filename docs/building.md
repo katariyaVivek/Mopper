@@ -65,16 +65,24 @@ swap the folder for a link just before it is held, and swap a file after it
 was listed (bigger, a hard or symbolic link to an outside file, a same-size
 replacement); they inject a listing error, a file-details error and a panic
 after one deletion, and print the dock text the user would see. Drive tests
-print how each bus type is classified and trace which folders are listed
-before and after the user opts in to a drive; on Windows one prints the
-runner's own drives.
+print how each bus type is classified (unknown, iSCSI, Fibre Channel, VHD
+and unrecognised buses wait) and trace which folders are listed before and
+after the user opts in to a drive; on Windows one prints the runner's own
+drives with their bus and hot-plug answer. A UI test paints the window's
+*Not counted* note for an AppData on a `\\server\share` path. Real USB,
+Thunderbolt and FireWire drives have not been tried: on a PC that has one,
+`mopper --report out.txt` lists every drive with its bus, hot-plug answer and
+whether it waits for *Scan*.
 
 CI (`.github/workflows/windows.yml`) runs every test on `windows-latest`
 with `--nocapture`, so each test's observed result is in the log, along with
 the `rustc` version and the `.exe` size in bytes. Test output names temporary
-folders relative to `%TEMP%`. A second job, `size`, builds the build-1
-commit (2857afb), this commit with `panic = "abort"` and this commit as
-shipped (`panic = "unwind"`) on the same runner and prints each `.exe` size.
+folders relative to `%TEMP%`; the test step also redacts the runner's user
+folder name on the way to the log and fails if the raw output contained it.
+A second job, `size`, builds the build-1 commit (2857afb), this commit with
+`panic = "abort"`, this commit as shipped (`panic = "unwind"`) and this
+commit without the `wgpu` renderer both ways (`--no-default-features`) on
+the same runner, and prints each `.exe` size.
 CI uploads `mopper.exe` and `packaging/README.txt`, which tells whoever
 downloads it what the build deletes and that cleanup hasn't yet been run on
 a real PC (kept 14 days). The runner's scan report stays on the runner and
@@ -97,7 +105,9 @@ layout, point the environment at a fake drive:
 process RSS every second (Linux; memory experiments only).
 
 `MOPPER_RENDERER`, `WGPU_BACKEND` and `MOPPER_ADAPTER` choose how the window
-is drawn (memory experiment, see `docs/performance.md`).
+is drawn (memory experiment, see `docs/performance.md`). The wgpu renderer
+is the default-on Cargo feature `wgpu`; `cargo build --release
+--no-default-features` builds with OpenGL only.
 
 `MOPPER_THREADS`, `MOPPER_PRIORITY` and `MOPPER_DRIVES` are test-only scan
 settings (see `docs/performance.md`); they work on Windows too.

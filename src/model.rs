@@ -64,8 +64,10 @@ pub struct Finding {
     /// at the moment of cleaning, so it never reaches files outside it.
     pub scope: Scope,
     /// For scopes that name files (`Scope::only_files`): each file the scan
-    /// measured, with its size then. Cleanup deletes only these, and only
-    /// while they are no bigger, so it never deletes more than was shown.
+    /// measured, with its size then. Cleanup deletes only files with these
+    /// names, and only while they are no bigger, so it never deletes more
+    /// bytes than were shown. It goes by name and size, not by version: a
+    /// file replaced under the same name and no bigger is deleted.
     pub seen: Vec<(String, u64)>,
 }
 
@@ -112,6 +114,11 @@ pub struct Drive {
     pub total: u64,
     pub free: u64,
     pub recycle_bin: u64,
+    /// For drives Windows calls fixed: the bus it reported
+    /// (`STORAGE_BUS_TYPE`) and whether the device can be unplugged while
+    /// running. `None` when Windows didn't say, or for other drives.
+    pub bus: Option<i32>,
+    pub hotplug: Option<bool>,
 }
 
 /// A folder in the size tree. Small children are folded into `other_bytes`
@@ -159,6 +166,9 @@ pub enum ScanEvent {
     InstalledApps(Vec<crate::platform::InstalledApp>),
     /// A drive's Recycle Bin, measured once the user opted in to the drive.
     RecycleBin { drive: usize, bytes: u64 },
+    /// Known folders on none of the listed drives (e.g. a `\\server\share`
+    /// path). Mopper never reads them; the window says so.
+    Unlisted(Vec<(&'static str, std::path::PathBuf)>),
     Done,
 }
 

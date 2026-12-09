@@ -18,6 +18,7 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
     let mut drives: Vec<Drive> = Vec::new();
     let mut drive_lines = Vec::new();
     let mut apps = 0;
+    let mut unlisted = Vec::new();
     let mut peak_mem = 0;
     let tune = scanner::Tuning::from_env();
     // A line every 5 s shows stalls (e.g. another app holding the disk).
@@ -76,6 +77,7 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
                     unreadable,
                 ));
             }
+            ScanEvent::Unlisted(u) => unlisted = u,
             ScanEvent::Done => break,
             _ => {}
         }
@@ -111,7 +113,24 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
         // Only internal drives are read without asking (decision 7); the
         // report never opts in, so other drives show volume details only.
         let bin = if d.kind == DriveKind::Internal { fmt_bytes(d.recycle_bin) } else { "not read (not scanned)".into() };
-        let _ = writeln!(s, "  {} {:?} {} total, {} free, Recycle Bin {}", d.root.display(), d.kind, fmt_bytes(d.total), fmt_bytes(d.free), bin);
+        // What Windows said about the bus, so a real USB, Thunderbolt or
+        // FireWire drive's classification can be checked from the report.
+        let how = match (d.bus, d.hotplug) {
+            (None, None) => String::new(),
+            (b, hp) => format!(" ({}, {})", crate::platform::bus_name(b), match hp {
+                Some(true) => "can be unplugged while running",
+                Some(false) => "can't be unplugged while running",
+                None => "unplug answer not reported",
+            }),
+        };
+        let wait = if d.kind == DriveKind::Internal { "" } else { ", waits until you click Scan" };
+        let _ = writeln!(s, "  {} {:?}{how}{wait} {} total, {} free, Recycle Bin {}", d.root.display(), d.kind, fmt_bytes(d.total), fmt_bytes(d.free), bin);
+    }
+    if !unlisted.is_empty() {
+        let _ = writeln!(s, "\nNot read (on no drive listed above, e.g. a network share without a drive letter):");
+        for (name, p) in &unlisted {
+            let _ = writeln!(s, "  {name}: {}", p.display());
+        }
     }
     let _ = writeln!(s, "\nDrive walks:");
     for l in drive_lines {

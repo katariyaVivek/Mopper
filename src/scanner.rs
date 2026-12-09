@@ -47,12 +47,12 @@ impl Drop for Scan {
 
 type Repaint = Arc<dyn Fn() + Send + Sync>;
 
-struct Ctx {
+pub(crate) struct Ctx {
     tx: Mutex<Sender<ScanEvent>>,
     repaint: Repaint,
     cancel: Arc<AtomicBool>,
     progress: Arc<Progress>,
-    dirs: KnownDirs,
+    pub(crate) dirs: KnownDirs,
 }
 
 impl Ctx {
@@ -168,10 +168,17 @@ fn run(mut cx: Ctx, commands: Receiver<Command>) {
 }
 
 /// Narrow the known folders to internal drives and return the full set.
-fn before_consent(cx: &mut Ctx, drives: &[Drive]) -> KnownDirs {
+/// Folders on no listed drive can never be opted in to, so the user is told
+/// they aren't read rather than left to wonder (no folder is opened here).
+pub(crate) fn before_consent(cx: &mut Ctx, drives: &[Drive]) -> KnownDirs {
     let internal: Vec<PathBuf> = drives.iter().filter(|d| d.kind == DriveKind::Internal).map(|d| d.root.clone()).collect();
     let all = std::mem::take(&mut cx.dirs);
     cx.dirs = all.only_on(&internal);
+    let roots: Vec<PathBuf> = drives.iter().map(|d| d.root.clone()).collect();
+    let off = all.outside(&roots);
+    if !off.is_empty() {
+        cx.send(ScanEvent::Unlisted(off));
+    }
     all
 }
 
@@ -541,11 +548,11 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
-    fn ctx(dirs: KnownDirs) -> (Ctx, Receiver<ScanEvent>) {
+    pub(crate) fn ctx(dirs: KnownDirs) -> (Ctx, Receiver<ScanEvent>) {
         let (tx, rx) = channel();
         let cx = Ctx {
             tx: Mutex::new(tx),
@@ -596,6 +603,7 @@ mod tests {
                 ScanEvent::Phase(p) => format!("Phase({p:?})"),
                 ScanEvent::InstalledApps(a) => format!("InstalledApps({})", a.len()),
                 ScanEvent::Drives(d) => format!("Drives({})", d.len()),
+                ScanEvent::Unlisted(u) => format!("Unlisted({:?})", u.iter().map(|x| x.0).collect::<Vec<_>>()),
                 ScanEvent::Done => "Done".into(),
             })
             .collect()
@@ -617,7 +625,7 @@ mod tests {
         fs::write(local.join("ZzqConsentApp").join("Data").join("f.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
         fs::create_dir_all(int.join("Windows")).unwrap();
         fs::write(int.join("Windows").join("w.bin"), b"internal").unwrap();
-        let drive = |root: &PathBuf, kind| Drive { root: root.clone(), label: String::new(), kind, total: 0, free: 0, recycle_bin: 0 };
+        let drive = |root: &PathBuf, kind| Drive { root: root.clone(), label: String::new(), kind, total: 0, free: 0, recycle_bin: 0, bus: None, hotplug: None };
         let drives = vec![drive(&int, DriveKind::Internal), drive(&ext, DriveKind::Removable)];
         let (mut cx, rx) = ctx(KnownDirs { local_appdata: Some(local.clone()), windir: Some(int.join("Windows")), ..Default::default() });
         let listed = |root: &Path| -> Vec<String> {
@@ -636,18 +644,20 @@ mod tests {
         walk_drive(&cx, 0, &drives[0]);
         let before: Vec<ScanEvent> = rx.try_iter().collect();
         let (ext_before, int_before) = (listed(&ext), listed(&int));
-        eprintln!("CONSENT fixture: internal drive %TEMP%\\mopper-consent-N\\int, USB drive ...\\ext holding AppData\\Local");
-        eprintln!("CONSENT before ScanDrive: known folders kept = {:?}", cx.dirs);
-        eprintln!("CONSENT before ScanDrive: events {:?}", summary(&before));
-        eprintln!("CONSENT before ScanDrive: folders listed on the internal drive: {int_before:?}");
-        eprintln!("CONSENT before ScanDrive: folders listed on the USB drive: {ext_before:?}");
+        // Every line goes through rel_text: no runner folder names in CI logs.
+        let say = |s: String| eprintln!("{}", crate::clean::tests::rel_text(&s));
+        say("CONSENT fixture: internal drive %TEMP%\\mopper-consent-N\\int, USB drive ...\\ext holding AppData\\Local".into());
+        say(format!("CONSENT before ScanDrive: known folders kept = {:?}", cx.dirs));
+        say(format!("CONSENT before ScanDrive: events {:?}", summary(&before)));
+        say(format!("CONSENT before ScanDrive: folders listed on the internal drive: {int_before:?}"));
+        say(format!("CONSENT before ScanDrive: folders listed on the USB drive: {ext_before:?}"));
 
         // The user clicks Scan for the USB drive.
         opted_in(&mut cx, &all, 1, &drives[1]);
         let after: Vec<ScanEvent> = rx.try_iter().collect();
         let ext_after = listed(&ext);
-        eprintln!("CONSENT after ScanDrive(1): events {:?}", summary(&after));
-        eprintln!("CONSENT after ScanDrive(1): folders listed on the USB drive: {ext_after:?}");
+        say(format!("CONSENT after ScanDrive(1): events {:?}", summary(&after)));
+        say(format!("CONSENT after ScanDrive(1): folders listed on the USB drive: {ext_after:?}"));
         fs::remove_dir_all(&base).unwrap();
 
         assert!(ext_before.is_empty(), "nothing on the USB drive is listed before consent");

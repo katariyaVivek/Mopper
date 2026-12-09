@@ -62,6 +62,13 @@ fn main() -> eframe::Result<()> {
 /// Memory experiment (docs/performance.md): `MOPPER_RENDERER=wgpu` draws with
 /// wgpu instead of OpenGL; `WGPU_BACKEND=dx12|vulkan|gl` picks its API and
 /// `MOPPER_ADAPTER=cpu` picks a software adapter (WARP on Windows).
+/// Without the `wgpu` feature only OpenGL is built in.
+#[cfg(not(feature = "wgpu"))]
+fn choose_renderer(options: &mut eframe::NativeOptions) {
+    options.renderer = eframe::Renderer::Glow;
+}
+
+#[cfg(feature = "wgpu")]
 fn choose_renderer(options: &mut eframe::NativeOptions) {
     use eframe::egui_wgpu::{wgpu, WgpuSetup, WgpuSetupCreateNew};
     if !std::env::var("MOPPER_RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("wgpu")) {
