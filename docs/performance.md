@@ -117,6 +117,29 @@ rustc 1.100.1, same settings except `panic`:
   comparable with the rows above): first finding 0.122 s, peak memory seen
   24.4 MB, 612 installed programs read.
 
+### Executable size by renderer (2026-12-09, CI)
+
+Built by the `size` job of run 48243120868 (commit b0d6810) on one
+`windows-latest` runner, rustc 1.100.1. "OpenGL only" is
+`--no-default-features`, which leaves out the `wgpu` renderer:
+
+| Build | `mopper.exe` bytes | MiB |
+|---|---|---|
+| 2857afb (build 1 code, both renderers, `panic = "abort"`) | 10,092,032 | 9.62 |
+| b0d6810, both renderers, `panic = "abort"` | 10,122,240 | 9.65 |
+| b0d6810 as shipped, both renderers, `panic = "unwind"` | 12,829,184 | 12.23 |
+| b0d6810, OpenGL only, `panic = "unwind"` | 6,616,064 | 6.31 |
+| b0d6810, OpenGL only, `panic = "abort"` | 5,535,232 | 5.28 |
+
+- The wgpu renderer costs 6,213,120 bytes with unwinding and 4,587,008
+  with `abort`. Unwinding costs 2,706,944 bytes with both renderers and
+  1,080,832 with OpenGL only.
+- So OpenGL only with unwinding (6.6 MB) meets the < 10 MB target and keeps
+  the "stopped partway" report. Whether OpenGL is also the lighter renderer
+  in memory is not known: that needs `docs/memory-test-prompt.md` on a real
+  PC (a CI runner has no GPU, so its OpenGL is not the one users get).
+  Removing wgpu is the owner's call.
+
 ### 2026-12-05 test, round 2: adaptive pace (owner's AIO)
 
 | Run | Mode | Pace (full / input / writes / forced) | C: walk |
