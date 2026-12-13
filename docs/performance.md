@@ -140,6 +140,30 @@ Built by the `size` job of run 48243120868 (commit b0d6810) on one
   PC (a CI runner has no GPU, so its OpenGL is not the one users get).
   Removing wgpu is the owner's call.
 
+### Executable size after the proposed cleanup, Scan again and Retry as administrator (2026-12-13, CI)
+
+Built by the `size` job of run 49154129790 (commit d9894fb) on one
+`windows-latest` runner, rustc 1.100.1. Since b0d6810 (table above) this
+adds the cleanup built for decision 25 (switched off, but compiled in),
+the Recycle Bin through `IFileOperation`, *Scan again* and *Retry as
+administrator*:
+
+| Build | `mopper.exe` bytes | MiB | Change from b0d6810 |
+|---|---|---|---|
+| 2857afb (build 1 code, both renderers, `panic = "abort"`) | 10,092,032 | 9.62 | — |
+| d9894fb, both renderers, `panic = "abort"` | 10,216,448 | 9.74 | +94,208 |
+| d9894fb as shipped, both renderers, `panic = "unwind"` | 12,995,072 | 12.39 | +165,888 |
+| d9894fb, OpenGL only, `panic = "unwind"` | 6,783,488 | 6.47 | +167,424 |
+| d9894fb, OpenGL only, `panic = "abort"` | 5,630,976 | 5.37 | +95,744 |
+
+- All of that work costs about 0.1–0.17 MB. Unwinding still costs about
+  2.8 MB with both renderers, and the wgpu renderer about 6.2 MB. OpenGL
+  only with unwinding (6.5 MiB) still meets the < 10 MB target. Removing
+  wgpu is still the owner's call.
+- The same run's headless smoke scan of the runner (not a user PC): first
+  finding 0.146 s, whole scan 347 s, peak memory seen 24.5 MB (run
+  49150216214, commit bd0fc36: 0.084 s, 333 s, 24.6 MB; runners vary).
+
 ### 2026-12-05 test, round 2: adaptive pace (owner's AIO)
 
 | Run | Mode | Pace (full / input / writes / forced) | C: walk |
