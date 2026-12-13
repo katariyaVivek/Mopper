@@ -38,7 +38,8 @@ just those folders: Windows asks first, then a second copy of Mopper
 running as administrator only lists them and reports their sizes. It
 deletes and writes nothing. On the CI runner this has been tested without
 the prompt (the tests run as administrator there); the prompt itself has
-not yet been tried on a real PC.
+not yet been tried on a real PC. The procedure is
+docs/retry-test-prompt.md in the repository.
 
 Drives
 ------

@@ -211,7 +211,7 @@ writes no file. If you decline, nothing changes and the note says so.
   administrator, so the pipe, both process checks and the `runas` start
   are tested there without a prompt. The prompt itself, and a standard
   Mopper talking to a helper running as administrator, haven't been run on
-  a real PC.
+  a real PC: `docs/retry-test-prompt.md` is the procedure.
 
 Everything else is still read-only. Apart from that one cleanup, Mopper only
 reads folder listings, reads the installed-programs and Store-app lists from

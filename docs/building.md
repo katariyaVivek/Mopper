@@ -104,7 +104,7 @@ so Mopper gets no answer (`RETRY WRONG PARENT`). When the tests run as
 administrator, as on CI, one goes through the real `runas` start, which
 Windows then allows without a prompt (`RETRY RUNAS` says which case ran).
 The prompt itself, and a standard Mopper talking to a helper running as
-administrator, need a real PC.
+administrator, need a real PC: `docs/retry-test-prompt.md`.
 
 Under `cargo test` every rule built to be cleaned can be cleaned
 (`Rule::may_clean` is on in tests), so the cleanup that waits for decision 25
