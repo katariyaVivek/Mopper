@@ -56,7 +56,7 @@ the frame, so drawing code only reads state.
 |------|------|
 | `main.rs` | Window setup, fonts (uses Windows' own Segoe UI when present). |
 | `app.rs` | The whole UI: one screen (header, tank and largest folders, managed storage, the two groups, dock). |
-| `model.rs` | Types shared by scanner and UI (`Finding`, `DirNode`, `Drive`, `ScanEvent`) and formatting helpers. |
+| `model.rs` | Types shared by scanner and UI (`Finding`, `DirNode`, `Drive`, `ScanEvent`) and formatting helpers. Sizes are written as Windows writes them, three significant digits, rounded before the precision is chosen ("100 GB", not "100.0 GB"; "0.98 TB", not "1000 GB"). The window uses `amount`, which puts a no-break space between number and unit so wrapped text never splits an amount; `fmt_bytes` (plain space) is for the report. |
 | `walk.rs` | Parallel directory walker. Windows: `FindFirstFileExW` with `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`. |
 | `scanner.rs` | Runs the scan phases on a background thread and streams `ScanEvent`s to the UI; then does what the window asks (`Command::ScanDrive`, `Command::Rescan`) until Mopper closes. `serve` takes the drive list and known folders as functions, read afresh for each scan, so tests run a real scanner thread over a test folder. |
 | `rules.rs` | Catalog of known cache and temp locations, with consequence and evidence text, a stable `id` and the per-rule `cleanup` switch. `covers()` is the one file test shared by the scan and cleanup. |

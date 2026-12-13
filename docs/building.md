@@ -56,6 +56,17 @@ cargo test
 Tests run on Linux too: Windows-specific calls have non-Windows fallbacks, and
 path logic is string-based so Windows paths behave the same everywhere.
 
+A layout test draws the whole window headless in five states (as scanned;
+asking to clean; after cleaning, with refusals and a receipt open; a
+leftover open with personal data kept and included; stopped partway with a
+row Mopper never cleans open) at widths from 860 to 1920 points, heights 560
+and 900, and 100–200% display scaling (350 frames). It fails if any amount
+is elided, runs past its panel or the window, or is split across lines, or
+if any text in the header or dock leaves its bar or overlaps another. It
+prints the least room left beside an amount. On Windows it uses Segoe UI
+from the system, as the app does; on Linux egui's own fonts, so the
+Windows CI run is the one that matches what people see.
+
 Some cleanup tests run only on Windows, because they need NTFS: junctions
 made with `mklink /J` at the Explorer folder and each folder above it, a file
 held open without delete sharing, a read-only file (attributes printed

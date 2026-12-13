@@ -613,6 +613,14 @@ impl MopperApp {
 
 impl eframe::App for MopperApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl MopperApp {
+    /// One frame of the window. Separate from `ui` so tests can draw it
+    /// without eframe.
+    fn draw(&mut self, ui: &mut Ui) {
         self.drain_events();
         if let CleanState::Running(h, _) = &self.clean_state {
             if h.is_finished() {
@@ -839,9 +847,9 @@ impl MopperApp {
             "Cleaning…".to_string()
         } else if confirm {
             match (now, rec) {
-                (n, 0) => format!("Delete {} for good", fmt_bytes(n)),
-                (0, r) => format!("Recycle {}", fmt_bytes(r)),
-                (n, r) => format!("Delete {} · Recycle {}", fmt_bytes(n), fmt_bytes(r)),
+                (n, 0) => format!("Delete {} for good", amount(n)),
+                (0, r) => format!("Recycle {}", amount(r)),
+                (n, r) => format!("Delete {} · Recycle {}", amount(n), amount(r)),
             }
         } else {
             match (now, rec) {
@@ -849,13 +857,13 @@ impl MopperApp {
                 // Ticked, but nothing this build cleans: the button names the
                 // disposition and stays off (decision 14).
                 (0, 0) => match (sel.now, sel.rec) {
-                    (n, 0) => format!("Free ~{} now", fmt_bytes(n)),
-                    (0, r) => format!("Recycle {}", fmt_bytes(r)),
-                    (n, r) => format!("Free ~{} now · Recycle {}", fmt_bytes(n), fmt_bytes(r)),
+                    (n, 0) => format!("Free ~{} now", amount(n)),
+                    (0, r) => format!("Recycle {}", amount(r)),
+                    (n, r) => format!("Free ~{} now · Recycle {}", amount(n), amount(r)),
                 },
-                (n, 0) => format!("Clean {} now", fmt_bytes(n)),
-                (0, r) => format!("Recycle {}", fmt_bytes(r)),
-                (n, r) => format!("Free {} now · Recycle {}", fmt_bytes(n), fmt_bytes(r)),
+                (n, 0) => format!("Clean {} now", amount(n)),
+                (0, r) => format!("Recycle {}", amount(r)),
+                (n, r) => format!("Free {} now · Recycle {}", amount(n), amount(r)),
             }
         };
         let enabled = !running && now + rec > 0;
@@ -919,18 +927,18 @@ impl MopperApp {
             let warn = match (now, rec) {
                 (_, 0) => vec!["Can't be undone".to_string(), "never more than shown".into(), "rebuilt when needed".into()],
                 (0, _) => vec!["You can restore it from the Recycle Bin".to_string(), "a full Bin deletes its oldest items".into()],
-                (n, r) => vec![format!("{} can't be undone", fmt_bytes(n)), format!("{} can be restored from the Bin", fmt_bytes(r))],
+                (n, r) => vec![format!("{} can't be undone", amount(n)), format!("{} can be restored from the Bin", amount(r))],
             };
-            (format!("{} selected on {letter}", fmt_bytes(now + rec)), warn, true)
+            (format!("{} selected on {letter}", amount(now + rec)), warn, true)
         } else if running {
             let (d, r) = self.progress();
             let so_far = match (d, r) {
                 (0, 0) => "Starting…".to_string(),
-                (d, 0) => format!("Deleted {} so far", fmt_bytes(d)),
-                (0, r) => format!("Recycled {} so far", fmt_bytes(r)),
-                (d, r) => format!("Deleted {} · recycled {} so far", fmt_bytes(d), fmt_bytes(r)),
+                (d, 0) => format!("Deleted {} so far", amount(d)),
+                (0, r) => format!("Recycled {} so far", amount(r)),
+                (d, r) => format!("Deleted {} · recycled {} so far", amount(d), amount(r)),
             };
-            (format!("Cleaning {} on {letter}", fmt_bytes(now + rec)), vec![so_far], false)
+            (format!("Cleaning {} on {letter}", amount(now + rec)), vec![so_far], false)
         } else if let Some(l) = done {
             let (a, b) = result_lines(l, &letter, free);
             (a, b, false)
@@ -938,11 +946,11 @@ impl MopperApp {
             (format!("Nothing selected on {letter}"), vec!["Tick what you want cleaned".to_string()], false)
         } else {
             // What clicking would do, not what is merely ticked.
-            let mut parts = vec![format!("{letter} would have about {} free", fmt_bytes(free + now))];
+            let mut parts = vec![format!("{letter} would have about {} free", amount(free + now))];
             if rec > 0 {
-                parts.push(format!("{} more after you empty the Bin", fmt_bytes(rec)));
+                parts.push(format!("{} more after you empty the Bin", amount(rec)));
             }
-            (format!("{} selected on {letter}", fmt_bytes(sel.all())), parts, false)
+            (format!("{} selected on {letter}", amount(sel.all())), parts, false)
         };
         let primary = p.layout_no_wrap(primary, FontId::new(15.0, semi()), FOAM);
         let sec_color = if caution { CAUTION } else { MIST };
@@ -957,7 +965,7 @@ impl MopperApp {
         let note = if confirm || running || done.is_some() {
             None
         } else if sel.later() > 0 && sel.can() > 0 {
-            Some(format!("{} · the other {} stays", LATER_SHORT, fmt_bytes(sel.later())))
+            Some(format!("{} · the other {} stays", LATER_SHORT, amount(sel.later())))
         } else if sel.later() > 0 {
             Some(LATER_SHORT.to_string())
         } else {
@@ -985,8 +993,8 @@ impl MopperApp {
         };
         let now = self.selection().can_now;
         ui.spacing_mut().item_spacing.y = 0.0;
-        ui.label(RichText::new(format!("{} free", fmt_bytes(d.info.free))).size(28.0).family(semi()).color(FOAM));
-        let after = if now > 0 { format!("about {} after cleaning", fmt_bytes(d.info.free + now)) } else { " ".into() };
+        ui.label(RichText::new(format!("{} free", amount(d.info.free))).size(28.0).family(semi()).color(FOAM));
+        let after = if now > 0 { format!("about {} after cleaning", amount(d.info.free + now)) } else { " ".into() };
         ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
         ui.add_space(14.0);
 
@@ -1003,9 +1011,9 @@ impl MopperApp {
         legend(ui);
         let px = 316.0 * now as f32 / d.info.total.max(1) as f32;
         let cap = if now > 0 && px < 1.0 {
-            format!("{} · a {} change is too small to draw", d.letter(), fmt_bytes(now))
+            format!("{} · a {} change is too small to draw", d.letter(), amount(now))
         } else {
-            format!("{} · {} capacity", d.letter(), fmt_bytes(d.info.total))
+            format!("{} · {} capacity", d.letter(), amount(d.info.total))
         };
         ui.add_space(2.0);
         ui.label(RichText::new(cap).size(12.0).color(MIST));
@@ -1160,7 +1168,7 @@ impl MopperApp {
             let label = if d.info.label.is_empty() { kind_name(d.info.kind).to_string() } else { d.info.label.clone() };
             let job = two_tone(&d.letter(), &format!("  {label}"), 15.0, 13.0);
             p.galley(Pos2::new(x, rect.min.y + 4.0), p.layout_job(job), FOAM);
-            let sub = format!("{} free of {}", fmt_bytes(d.info.free), fmt_bytes(d.info.total));
+            let sub = format!("{} free of {}", amount(d.info.free), amount(d.info.total));
             p.text(Pos2::new(x, rect.min.y + 32.0), Align2::LEFT_CENTER, sub, FontId::proportional(13.0), MIST);
             if d.status == DriveStatus::NotScanned {
                 let r = Rect::from_min_size(Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0), Vec2::new(48.0, 24.0));
@@ -1188,8 +1196,8 @@ impl MopperApp {
             ui.add_space(8.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(format!("{} free", fmt_bytes(d.info.free))).size(28.0).family(semi()).color(FOAM));
-                let after = if now > 0 { format!("about {} after cleaning · {}", fmt_bytes(d.info.free + now), d.letter()) } else { d.letter() };
+                ui.label(RichText::new(format!("{} free", amount(d.info.free))).size(28.0).family(semi()).color(FOAM));
+                let after = if now > 0 { format!("about {} after cleaning · {}", amount(d.info.free + now), d.letter()) } else { d.letter() };
                 ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1198,7 +1206,7 @@ impl MopperApp {
                     c.details = true;
                 }
                 for (i, dr) in self.drives.iter().enumerate().rev() {
-                    let txt = if i == self.drive_sel { format!("{} {} free", dr.letter(), fmt_bytes(dr.info.free)) } else { format!("{} {}", dr.letter(), fmt_bytes(dr.info.free)) };
+                    let txt = if i == self.drive_sel { format!("{} {} free", dr.letter(), amount(dr.info.free)) } else { format!("{} {}", dr.letter(), amount(dr.info.free)) };
                     if chip(ui, &txt, i == self.drive_sel) {
                         c.drive = Some(i);
                     }
@@ -1262,7 +1270,7 @@ impl MopperApp {
             };
             let w = rect.width() - 16.0 - SIZE_COL - 40.0;
             p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &preview, 13.0, MIST, w, false), MIST);
-            size_text(p, rect, &fmt_bytes(measured), FOAM);
+            size_text(p, rect, &amount(measured), FOAM);
             disclosure(p, rect, self.managed_open);
             if resp.clicked() {
                 c.managed = true;
@@ -1290,7 +1298,7 @@ impl MopperApp {
                 let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - lg.size().x, rect.center().y - lg.size().y / 2.0), lg.size());
                 p.galley(Pos2::new(rect.min.x + 200.0, rect.center().y - cg.size().y / 2.0), cg, MIST);
                 p.galley(lr.min, lg, SHALLOWS);
-                let size = m.bytes.map(fmt_bytes).unwrap_or_else(|| "not measured".into());
+                let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
                 size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
                 let r = ui.interact(lr.expand(4.0), ui.scope_id().with(("act", m.name)), Sense::click());
                 if r.hovered() {
@@ -1346,7 +1354,7 @@ impl MopperApp {
         let w = rect.width() - 50.0 - SIZE_COL - 52.0;
         p.galley(Pos2::new(rect.min.x + 50.0, rect.min.y + 30.0), trunc(p, sub, 13.0, MIST, w, false), MIST);
         if !idx.is_empty() {
-            size_text(p, rect, &fmt_bytes(total), FOAM);
+            size_text(p, rect, &amount(total), FOAM);
         }
 
         if idx.is_empty() {
@@ -1384,9 +1392,9 @@ impl MopperApp {
             let text = if more {
                 "Show fewer".to_string()
             } else if g == Group::CachesTemp {
-                format!("Show {} more · {} of {} selected", hidden.0, fmt_bytes(hidden.2), fmt_bytes(hidden.1))
+                format!("Show {} more · {} of {} selected", hidden.0, amount(hidden.2), amount(hidden.1))
             } else {
-                format!("Show {} more · {}", hidden.0, fmt_bytes(hidden.1))
+                format!("Show {} more · {}", hidden.0, amount(hidden.1))
             };
             ui.horizontal(|ui| {
                 ui.set_height(36.0);
@@ -1436,7 +1444,7 @@ impl MopperApp {
             p.galley(Pos2::new(rect.min.x + cons_dx, rect.center().y - g.size().y / 2.0), g, MIST);
         }
         // A lower bound when part of it couldn't be read (decision 20).
-        let size = if f.unreadable > 0 { format!("≥ {}", fmt_bytes(self.reclaimable(i))) } else { fmt_bytes(self.reclaimable(i)) };
+        let size = if f.unreadable > 0 { format!("≥\u{a0}{}", amount(self.reclaimable(i))) } else { amount(self.reclaimable(i)) };
         size_text(p, rect, &size, FOAM);
         disclosure(p, rect, open);
         let resp = if cut { resp.on_hover_text(&f.title) } else { resp };
@@ -1484,7 +1492,7 @@ impl MopperApp {
                         bullet(ui, &format!("{}. Newest file Mopper found was changed {}.", files_text(f.files), fmt_age(f.newest)));
                     }
                     if !f.inside.is_empty() {
-                        let parts: Vec<String> = f.inside.iter().take(3).map(|(n, b)| format!("{n} {}", fmt_bytes(*b))).collect();
+                        let parts: Vec<String> = f.inside.iter().take(3).map(|(n, b)| format!("{n} {}", amount(*b))).collect();
                         bullet(ui, &format!("Largest inside: {}.", parts.join(", ")));
                     }
                     if f.rebuilt {
@@ -1501,9 +1509,9 @@ impl MopperApp {
                         if !f.personal.is_empty() {
                             let verb = if self.open_kept { "hide" } else { "show" };
                             let summary = match (kept, included) {
-                                (k, 0) => format!("{} kept · {}", self.kept_label(i).unwrap_or_else(|| "Personal data".into()), fmt_bytes(k)),
-                                (0, n) => format!("Personal data included · {}", fmt_bytes(n)),
-                                (k, n) => format!("Personal data · {} kept, {} included", fmt_bytes(k), fmt_bytes(n)),
+                                (k, 0) => format!("{} kept · {}", self.kept_label(i).unwrap_or_else(|| "Personal data".into()), amount(k)),
+                                (0, n) => format!("Personal data included · {}", amount(n)),
+                                (k, n) => format!("Personal data · {} kept, {} included", amount(k), amount(n)),
                             };
                             if link_color(ui, &format!("{summary} · {verb}"), 13.0, FOAM) {
                                 c.kept = true;
@@ -1526,7 +1534,7 @@ impl MopperApp {
                             let inc = self.include_personal.contains(&(i, k));
                             ui.horizontal(|ui| {
                                 let state = if inc { "to the Recycle Bin" } else { "kept" };
-                                ui.label(RichText::new(format!("{} · {} · {state}", pd.label, fmt_bytes(pd.bytes))).size(12.0).color(if inc { CAUTION } else { FOAM }));
+                                ui.label(RichText::new(format!("{} · {} · {state}", pd.label, amount(pd.bytes))).size(12.0).color(if inc { CAUTION } else { FOAM }));
                                 if f.cleanable() && self.outcome[i].is_none() && link(ui, if inc { "Keep it" } else { "Include it" }, 12.0) {
                                     c.personal = Some((i, k));
                                 }
@@ -1584,16 +1592,16 @@ fn cleaned_line(r: &Receipt) -> String {
     let (d, rc) = (r.deleted.bytes, r.recycled.bytes);
     let what = match (d, rc) {
         (0, 0) if r.deleted.is_empty() && r.recycled.is_empty() => "nothing was removed".to_string(),
-        (_, 0) if r.recycled.is_empty() => format!("{} deleted", fmt_bytes(d)),
-        (0, _) if r.deleted.is_empty() => format!("{} moved to the Recycle Bin", fmt_bytes(rc)),
-        _ => format!("{} deleted, {} recycled", fmt_bytes(d), fmt_bytes(rc)),
+        (_, 0) if r.recycled.is_empty() => format!("{} deleted", amount(d)),
+        (0, _) if r.deleted.is_empty() => format!("{} moved to the Recycle Bin", amount(rc)),
+        _ => format!("{} deleted, {} recycled", amount(d), amount(rc)),
     };
     if r.stopped {
         return format!("Stopped partway: {what}. Open for why.");
     }
     let (left, left_bytes) = r.left();
     if left > 0 {
-        format!("Cleaned: {what}. {} was left; open for why.", fmt_bytes(left_bytes))
+        format!("Cleaned: {what}. {} was left; open for why.", amount(left_bytes))
     } else if d + rc == 0 && !r.problems.is_empty() {
         format!("Cleaned: {what}. Open for why.")
     } else {
@@ -1613,7 +1621,7 @@ fn opened_sentence(f: &Finding, kept: u64, kept_label: Option<&str>) -> String {
         Group::Leftovers => {
             let mut s = String::from("No installed app matched this folder. Recycling it could reset an app that still uses it; you can restore it from the Recycle Bin.");
             if let (true, Some(l)) = (kept > 0, kept_label) {
-                s.push_str(&format!(" Mopper keeps the {} of {}.", fmt_bytes(kept), l.to_lowercase()));
+                s.push_str(&format!(" Mopper keeps the {} of {}.", amount(kept), l.to_lowercase()));
             }
             s
         }
@@ -1632,11 +1640,11 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, c: &mut Clicks
     if f.selectable() {
         // Permanent deletion is named before the click, not after (decision 24).
         for (k, v) in [("Deleted for good", now), ("To the Recycle Bin", rec), ("Kept", kept)] {
-            receipt_line(ui, k, &fmt_bytes(v), false);
+            receipt_line(ui, k, &amount(v), false);
         }
         receipt_rule(ui);
     }
-    let total = if f.unreadable > 0 { format!("≥ {}", fmt_bytes(f.bytes)) } else { fmt_bytes(f.bytes) };
+    let total = if f.unreadable > 0 { format!("≥\u{a0}{}", amount(f.bytes)) } else { amount(f.bytes) };
     receipt_line(ui, "Total", &total, true);
     ui.add_space(6.0);
     let mut notes: Vec<String> = Vec::new();
@@ -1689,27 +1697,27 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
     }
     ui.add_space(4.0);
     if !r.deleted.is_empty() || r.recycled.is_empty() {
-        receipt_line(ui, &format!("Deleted · {}", files_text(r.deleted.files)), &fmt_bytes(r.deleted.bytes), true);
+        receipt_line(ui, &format!("Deleted · {}", files_text(r.deleted.files)), &amount(r.deleted.bytes), true);
     }
     if !r.recycled.is_empty() {
-        receipt_line(ui, &format!("Recycled · {}", files_text(r.recycled.files)), &fmt_bytes(r.recycled.bytes), true);
+        receipt_line(ui, &format!("Recycled · {}", files_text(r.recycled.files)), &amount(r.recycled.bytes), true);
     }
     if !r.kept.is_empty() {
-        receipt_line(ui, "Kept", &fmt_bytes(r.kept.bytes), false);
+        receipt_line(ui, "Kept", &amount(r.kept.bytes), false);
     }
     // After a stop, what was left is unknown, so no "left" line is shown.
     if !r.stopped {
-        receipt_line(ui, &format!("Left, in use · {}", r.in_use.count), &fmt_bytes(r.in_use.bytes), false);
+        receipt_line(ui, &format!("Left, in use · {}", r.in_use.count), &amount(r.in_use.bytes), false);
         for (label, t) in [("Left, Windows refused · ", &r.denied), ("Left, changed since the scan · ", &r.changed), ("Left, the Bin can't take it · ", &r.no_bin)] {
             if !t.is_empty() {
-                receipt_line(ui, &format!("{label}{}", t.count), &fmt_bytes(t.bytes), false);
+                receipt_line(ui, &format!("{label}{}", t.count), &amount(t.bytes), false);
             }
         }
     }
     receipt_rule(ui);
-    receipt_line(ui, "The scan measured", &fmt_bytes(r.measured), false);
+    receipt_line(ui, "The scan measured", &amount(r.measured), false);
     if let Some(g) = r.free_gained() {
-        let v = if g >= 0 { format!("+{}", fmt_bytes(g as u64)) } else { format!("−{}", fmt_bytes(g.unsigned_abs())) };
+        let v = if g >= 0 { format!("+{}", amount(g as u64)) } else { format!("−{}", amount(g.unsigned_abs())) };
         receipt_line(ui, &format!("{letter} free space"), &v, false);
     }
     ui.add_space(6.0);
@@ -1756,18 +1764,18 @@ fn result_lines(l: &Cleaned, letter: &str, free: u64) -> (String, Vec<String>) {
     let head = match (l.deleted, l.recycled) {
         _ if l.stopped => "Cleaning stopped partway".to_string(),
         (0, 0) => "Nothing was cleaned".to_string(),
-        (d, 0) => format!("Freed {} on {letter}", fmt_bytes(d)),
-        (0, r) => format!("Moved {} to the Recycle Bin", fmt_bytes(r)),
-        (d, r) => format!("Freed {} · recycled {} on {letter}", fmt_bytes(d), fmt_bytes(r)),
+        (d, 0) => format!("Freed {} on {letter}", amount(d)),
+        (0, r) => format!("Moved {} to the Recycle Bin", amount(r)),
+        (d, r) => format!("Freed {} · recycled {} on {letter}", amount(d), amount(r)),
     };
     let mut parts = Vec::new();
     if l.stopped {
         let mut done = Vec::new();
         if l.deleted > 0 {
-            done.push(format!("deleted {}", fmt_bytes(l.deleted)));
+            done.push(format!("deleted {}", amount(l.deleted)));
         }
         if l.recycled > 0 {
-            done.push(format!("recycled {}", fmt_bytes(l.recycled)));
+            done.push(format!("recycled {}", amount(l.recycled)));
         }
         let done = if done.is_empty() { "nothing logged".to_string() } else { done.join(", ") };
         parts.push(format!("Before it stopped: {done}. Scan again to see what's left"));
@@ -1779,7 +1787,7 @@ fn result_lines(l: &Cleaned, letter: &str, free: u64) -> (String, Vec<String>) {
     if l.left > 0 {
         parts.push(if l.left == 1 { "1 file was left".to_string() } else { format!("{} files were left", fmt_count(l.left)) });
     }
-    parts.push(format!("{letter} now has {} free", fmt_bytes(free)));
+    parts.push(format!("{letter} now has {} free", amount(free)));
     if l.recycled > 0 {
         parts.push("empty the Bin to free the rest".into());
     }
@@ -1887,7 +1895,7 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
         };
         p.add(Shape::convex_polygon(pts, MIST, Stroke::NONE));
     }
-    let size = format!("{}{}", if partial { "≥ " } else { "" }, fmt_bytes(bytes));
+    let size = format!("{}{}", if partial { "≥\u{a0}" } else { "" }, amount(bytes));
     let fs = if depth == 0 { 13.0 } else { 12.0 };
     let sg = p.layout_no_wrap(size, FontId::proportional(fs), MIST);
     let name_x = x + 16.0;
@@ -2131,7 +2139,13 @@ mod tests {
         out.textures_delta.clear();
         let mut v = Vec::new();
         out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-        v
+        // Amounts use a no-break space (`amount`); tests compare plain text.
+        v.into_iter().map(|t| sp(&t)).collect()
+    }
+
+    /// `s` with no-break spaces as plain spaces.
+    pub(crate) fn sp(s: &str) -> String {
+        s.replace('\u{a0}', " ")
     }
 
     /// The window's own path when the cleaner thread panics after its first
@@ -2174,7 +2188,7 @@ mod tests {
         assert!(dock.iter().any(|t| t == "Before it stopped: deleted 100 B. Scan again to see what's left"), "{dock:?}");
         assert!(dock.iter().any(|t| t == "Nothing selected"), "the stale row must not stay ticked: {dock:?}");
         assert!(!app.checked[0]);
-        assert_eq!(row, "Stopped partway: 100 B deleted. Open for why.");
+        assert_eq!(sp(&row), "Stopped partway: 100 B deleted. Open for why.");
         assert_eq!((f.bytes, f.files, f.seen.len()), (200, 2, 2));
         assert!(f.seen.iter().all(|s| on_disk.iter().any(|d| d.0 == s.0)), "seen = what is still on disk");
         assert!(receipt.iter().any(|t| t == "Cleaning stopped partway"), "{receipt:?}");
@@ -2232,7 +2246,7 @@ mod tests {
         assert!(asking.iter().any(|t| t.starts_with("You can restore it from the Recycle Bin")), "{asking:?}");
         assert!(dock.iter().any(|t| t == "Moved 150 B to the Recycle Bin"), "{dock:?}");
         assert!(dock.iter().any(|t| t.contains("empty the Bin to free the rest")), "{dock:?}");
-        assert_eq!(row, "Cleaned: 150 B moved to the Recycle Bin.");
+        assert_eq!(sp(&row), "Cleaned: 150 B moved to the Recycle Bin.");
         assert!(receipt.iter().any(|t| t == "Recycled · 3 files"), "{receipt:?}");
         assert!(receipt.iter().any(|t| t.starts_with("Recycled files still take up space")), "{receipt:?}");
         assert!(!lo.exists(), "everything went, as one folder");
@@ -2295,6 +2309,249 @@ mod tests {
 
     fn fs_write(p: &std::path::Path, len: usize) {
         std::fs::write(p, vec![0u8; len]).unwrap();
+    }
+
+    // ------------------------------------------------------ layout tests --
+
+    const GB: u64 = 1024 * 1024 * 1024;
+    const MB_: u64 = 1024 * 1024;
+
+    fn node(name: &str, bytes: u64) -> DirNode {
+        DirNode { name: name.into(), bytes, files: 1000, ..Default::default() }
+    }
+
+    /// A full window: a big drive, other drives that wait or are done, long
+    /// names, every kind of row, personal data, a row Mopper never cleans,
+    /// lower bounds, and the widest amounts `fmt_bytes` writes.
+    fn showcase() -> MopperApp {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let c = PathBuf::from(r"C:\");
+        let mut cd = test_drive(&c);
+        cd.label = "Windows".into();
+        (cd.total, cd.free, cd.recycle_bin) = (1_999_000_000_000, 123_456_789_012, 4_567_890_123);
+        let mut tree = node(r"C:\", 1_700 * GB);
+        tree.children = vec![
+            node("Users", 999 * GB),
+            node("Program Files (x86) and an unusually long folder name that must not push sizes away", 123 * GB),
+            node("Windows", 45 * GB),
+            node("ProgramData", 12 * GB + 900 * MB_),
+            node("Windows.old", 27 * GB),
+            node("$Recycle.Bin", 4 * GB),
+        ];
+        tree.children[0].children = vec![node("zzq", 998 * GB)];
+        tree.unreadable = 3;
+        tree.files = 9_876_543;
+        app.drives.push(DriveState { info: cd, tree, root_files: vec![("pagefile.sys".into(), 34 * GB), ("hiberfil.sys".into(), 12 * GB + 700 * MB_)], status: DriveStatus::Done(62.3) });
+        let mut d = test_drive(std::path::Path::new(r"D:\"));
+        (d.label, d.total, d.free) = ("Games and other big things".into(), 4_000_000_000_000, 3_999_000_000_000);
+        app.drives.push(DriveState { info: d, tree: node(r"D:\", 999 * GB), root_files: vec![], status: DriveStatus::Done(301.0) });
+        let mut e = test_drive(std::path::Path::new(r"E:\"));
+        (e.label, e.kind) = ("A long USB drive label".into(), DriveKind::Removable);
+        app.drives.push(DriveState { info: e, tree: DirNode::default(), root_files: vec![], status: DriveStatus::NotScanned });
+        let mut n = test_drive(std::path::Path::new(r"Z:\"));
+        n.kind = DriveKind::Network;
+        app.drives.push(DriveState { info: n, tree: DirNode::default(), root_files: vec![], status: DriveStatus::NotScanned });
+
+        let local = PathBuf::from(r"C:\Users\zzq\AppData\Local");
+        let add = |app: &mut MopperApp, mut f: Finding, bytes: u64| {
+            f.bytes = bytes;
+            f.files = 12_345;
+            f.consequence = crate::rules::by_id(f.rule.unwrap()).map(|r| r.consequence.to_string()).unwrap_or_default();
+            app.checked.push(f.default_selected());
+            app.outcome.push(None);
+            app.order[f.group as usize].push(app.findings.len());
+            app.findings.push(f);
+        };
+        let ff = crate::clean::tests::finding_for;
+        add(&mut app, ff(vec![local.join(r"Microsoft\Windows\Explorer")], "thumbnails"), 452 * MB_);
+        add(&mut app, ff(vec![local.join("Temp")], "user-temp"), 999 * GB);
+        let mut chrome = ff(vec![local.join(r"Google\Chrome\User Data\Default\Cache")], "chromium");
+        chrome.unreadable = 2;
+        add(&mut app, chrome, 99 * GB + 900 * MB_);
+        add(&mut app, ff(vec![PathBuf::from(r"C:\Windows\Temp")], "windows-temp"), 3 * GB);
+        add(&mut app, ff(vec![local.join("CrashDumps")], "crash-dumps"), 999 * MB_);
+        let mut lo = ff(vec![PathBuf::from(r"C:\Users\zzq\AppData\Roaming\Zzq Very Long Application Name Corporation")], "leftover");
+        lo.group = Group::Leftovers;
+        lo.title = "Zzq Very Long Application Name Corporation Professional Edition 2026".into();
+        lo.app = lo.title.clone();
+        lo.confidence = Confidence::Possible;
+        lo.personal = vec![
+            PersonalData { label: "Saved games".into(), path: lo.paths[0].join("Saves"), bytes: 99 * GB },
+            PersonalData { label: "Documents".into(), path: lo.paths[0].join("Docs"), bytes: 999 * MB_ },
+        ];
+        add(&mut app, lo, 999 * GB);
+        let mut lo2 = ff(vec![PathBuf::from(r"C:\ProgramData\Qzx")], "leftover");
+        lo2.group = Group::Leftovers;
+        lo2.title = "Qzx".into();
+        add(&mut app, lo2, 1023);
+        app.apps_loaded = true;
+        app.auto_done = true;
+        app.scans_running = 0;
+        app.phase = "Scan complete".into();
+        app
+    }
+
+    /// A receipt with something in every line.
+    fn busy_receipt() -> Receipt {
+        let mut r = Receipt { measured: 999 * GB, free_before: Some(1), free_after: Some(2), ..Default::default() };
+        r.deleted.add_many("Cache".into(), 99 * GB + 900 * MB_, 99_999);
+        r.recycled.add_many("old folder".into(), 999 * GB, 123_456);
+        r.in_use.add("data_0".into(), 999 * MB_);
+        r.denied.add("locked.bin".into(), 12 * MB_);
+        r.changed.add("new.tmp".into(), 1023);
+        r.no_bin.add("huge.iso".into(), 99 * GB);
+        r.kept.add_many("Saves".into(), 99 * GB, 0);
+        r.problems = vec!["Some folder was left: Windows didn't let Mopper open it (Access is denied. (os error 5)).".into()];
+        r
+    }
+
+    /// The states the dock and rows can be in, each drawn at every size.
+    fn layout_states() -> Vec<(&'static str, MopperApp)> {
+        let mut v = vec![("idle", showcase())];
+        let mut a = showcase();
+        a.checked.iter_mut().zip(&a.findings).for_each(|(c, f)| *c = f.selectable());
+        a.clean_state = CleanState::Confirm;
+        v.push(("confirm", a));
+        let mut a = showcase();
+        a.last_clean = Some(Cleaned { drive: 0, deleted: 99 * GB + 900 * MB_, recycled: 999 * GB, left: 12_345, problems: 12, refused: 3, stopped: false });
+        a.outcome[1] = Some(Ok(busy_receipt()));
+        a.outcome[2] = Some(Err(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() }.text()));
+        a.outcome[5] = Some(Ok(busy_receipt()));
+        a.open_row = Some(1);
+        v.push(("after cleaning", a));
+        let mut a = showcase();
+        a.open_row = Some(5);
+        a.open_kept = true;
+        a.include_personal.insert((5, 1));
+        v.push(("leftover opened", a));
+        let mut a = showcase();
+        a.last_clean = Some(Cleaned { drive: 0, deleted: 999 * GB, stopped: true, ..Default::default() });
+        a.open_row = Some(3);
+        v.push(("stopped, Windows temp opened", a));
+        v
+    }
+
+    struct Placed {
+        text: String,
+        rect: Rect,
+        clip: Rect,
+        elided: bool,
+        rows: Vec<String>,
+    }
+
+    fn placed(out: &egui::FullOutput) -> Vec<Placed> {
+        fn walk(s: &egui::Shape, clip: Rect, v: &mut Vec<Placed>) {
+            match s {
+                egui::Shape::Text(t) if !t.galley.text().trim().is_empty() => v.push(Placed {
+                    text: t.galley.text().to_string(),
+                    rect: t.visual_bounding_rect(),
+                    clip,
+                    elided: t.galley.elided,
+                    rows: t.galley.rows.iter().map(|r| r.glyphs.iter().map(|g| g.chr).collect()).collect(),
+                }),
+                egui::Shape::Vec(list) => list.iter().for_each(|s| walk(s, clip, v)),
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        out.shapes.iter().for_each(|c| walk(&c.shape, c.clip_rect, &mut v));
+        v
+    }
+
+    /// Whether `s` shows an amount ("452 MB", "≥ 1.2 GB", "1023 B").
+    fn has_size(s: &str) -> bool {
+        let c: Vec<char> = s.chars().collect();
+        (1..c.len()).any(|i| {
+            c[i - 1].is_ascii_digit()
+                && (c[i] == ' ' || c[i] == '\u{a0}')
+                && ["B", "KB", "MB", "GB", "TB"].iter().any(|u| {
+                    let u: Vec<char> = u.chars().collect();
+                    c.get(i + 1..i + 1 + u.len()) == Some(&u[..]) && !c.get(i + 1 + u.len()).is_some_and(|n| n.is_alphanumeric())
+                })
+        })
+    }
+
+    /// Every state drawn at window widths from the minimum (860) to 1920
+    /// points, heights 560 and 900, at 100–200% display scaling: no amount
+    /// is elided, cut by its panel or the window, or split across lines,
+    /// and the header and dock texts fit their bar without overlapping.
+    #[test]
+    fn layout_never_cuts_an_amount_at_any_size_or_scaling() {
+        let mut problems: Vec<String> = Vec::new();
+        let (mut frames, mut sizes) = (0, 0);
+        let mut tightest = (f32::MAX, String::new());
+        for (state, mut app) in layout_states() {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            for ppp in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                for w in [860.0f32, 960.0, 1099.0, 1100.0, 1280.0, 1536.0, 1920.0] {
+                    for h in [560.0f32, 900.0] {
+                        let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))), ..Default::default() };
+                        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+                        out.textures_delta.clear();
+                        // Settle: layout that depends on the last frame's sizes.
+                        let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                        out.textures_delta.clear();
+                        frames += 1;
+                        let at = format!("{state} at {w}x{h} pt, {:.0}%", ppp * 100.0);
+                        let texts = placed(&out);
+                        let header = |p: &Placed| p.clip.max.y <= 48.5;
+                        let dock = |p: &Placed| p.clip.min.y >= h - 68.5;
+                        for t in &texts {
+                            let fixed = header(t) || dock(t);
+                            if has_size(&t.text) {
+                                sizes += 1;
+                                if t.elided {
+                                    problems.push(format!("{at}: amount elided: {:?}", t.text));
+                                }
+                                if t.rect.min.x < t.clip.min.x - 0.5 || t.rect.max.x > t.clip.max.x + 0.5 || t.rect.max.x > w + 0.5 {
+                                    problems.push(format!("{at}: amount cut at the side: {:?} at {:?} in {:?}", t.text, t.rect, t.clip));
+                                }
+                                for pair in t.rows.windows(2) {
+                                    let end = pair[0].trim_end();
+                                    let next = pair[1].trim_start();
+                                    let unit = ["B", "KB", "MB", "GB", "TB"].iter().any(|u| next == *u || next.starts_with(&format!("{u} ")) || next.starts_with(&format!("{u}.")) || next.starts_with(&format!("{u},")));
+                                    if end.ends_with(|c: char| c.is_ascii_digit()) && unit {
+                                        problems.push(format!("{at}: amount split across lines: {:?}", t.text));
+                                    }
+                                }
+                                if t.clip.width() > 0.0 {
+                                    tightest = tightest.clone().min_by_room(t.clip.max.x - t.rect.max.x, &format!("{at}: {:?}", t.text));
+                                }
+                            }
+                            if fixed && !(t.clip.expand(0.5).contains_rect(t.rect) && t.rect.max.x <= w + 0.5) {
+                                problems.push(format!("{at}: bar text doesn't fit: {:?} at {:?} in {:?}", t.text, t.rect, t.clip));
+                            }
+                        }
+                        for bar in [&header as &dyn Fn(&Placed) -> bool, &dock] {
+                            let in_bar: Vec<&Placed> = texts.iter().filter(|t| bar(t)).collect();
+                            for (i, a) in in_bar.iter().enumerate() {
+                                for b in &in_bar[i + 1..] {
+                                    if a.rect.shrink(0.5).intersects(b.rect.shrink(0.5)) {
+                                        problems.push(format!("{at}: {:?} overlaps {:?}", a.text, b.text));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("LAYOUT: {frames} frames, {sizes} amounts checked; least room beside an amount: {:.1} pt ({}); problems: {}", tightest.0, tightest.1, problems.len());
+        for p in problems.iter().take(40) {
+            eprintln!("LAYOUT PROBLEM: {p}");
+        }
+        assert!(problems.is_empty(), "{} layout problems", problems.len());
+    }
+
+    trait MinByRoom {
+        fn min_by_room(self, room: f32, what: &str) -> Self;
+    }
+    impl MinByRoom for (f32, String) {
+        fn min_by_room(self, room: f32, what: &str) -> Self {
+            if room < self.0 { (room, what.to_string()) } else { self }
+        }
     }
 
     /// Drains scanner events until nothing is being scanned.

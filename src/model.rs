@@ -199,22 +199,38 @@ pub enum ScanEvent {
     Restarted,
 }
 
+/// A size as Windows writes it: three significant digits ("452 MB",
+/// "12.0 GB", "1.50 KB", "0.98 TB"), rounded before the precision is chosen
+/// so 99.99 GB reads "100 GB", not "100.0 GB". For text files and logs; the
+/// window uses `amount`.
 pub fn fmt_bytes(b: u64) -> String {
+    size_with(b, ' ')
+}
+
+/// `fmt_bytes` for the window: a no-break space keeps the number and unit
+/// on one line wherever text wraps.
+pub fn amount(b: u64) -> String {
+    size_with(b, '\u{a0}')
+}
+
+fn size_with(b: u64, sep: char) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if b < 1000 {
+        return format!("{b}{sep}B");
+    }
     let mut v = b as f64;
     let mut u = 0;
-    while v >= 1000.0 && u < UNITS.len() - 1 {
+    // Promote once it would round to four digits ("1000 GB").
+    while v >= 999.5 && u < UNITS.len() - 1 {
         v /= 1024.0;
         u += 1;
     }
-    if u == 0 {
-        format!("{b} B")
-    } else if v >= 100.0 {
-        format!("{v:.0} {}", UNITS[u])
-    } else if v >= 10.0 {
-        format!("{v:.1} {}", UNITS[u])
+    if v >= 99.95 {
+        format!("{v:.0}{sep}{}", UNITS[u])
+    } else if v >= 9.995 {
+        format!("{v:.1}{sep}{}", UNITS[u])
     } else {
-        format!("{v:.2} {}", UNITS[u])
+        format!("{v:.2}{sep}{}", UNITS[u])
     }
 }
 
@@ -260,6 +276,16 @@ mod tests {
         assert_eq!(fmt_bytes(512), "512 B");
         assert_eq!(fmt_bytes(12 * 1024 * 1024 * 1024), "12.0 GB");
         assert_eq!(fmt_bytes(1536), "1.50 KB");
+        assert_eq!(fmt_bytes(999), "999 B");
+        assert_eq!(fmt_bytes(1000), "0.98 KB");
+        let gb = 1024u64 * 1024 * 1024;
+        // Rounded first: never "100.0", "10.00" or "1000".
+        assert_eq!(fmt_bytes(gb * 9999 / 100), "100 GB");
+        assert_eq!(fmt_bytes(gb * 9999 / 1000), "10.0 GB");
+        assert_eq!(fmt_bytes(gb * 9997 / 10), "0.98 TB");
+        assert_eq!(fmt_bytes(gb * 999), "999 GB");
+        assert_eq!(fmt_bytes(u64::MAX), "16777216 TB");
+        assert_eq!(amount(452 * 1024 * 1024), "452\u{a0}MB");
         assert_eq!(fmt_count(1234567), "1,234,567");
         assert_eq!(fmt_count(12), "12");
     }

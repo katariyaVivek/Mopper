@@ -383,7 +383,7 @@ fn caches(cx: &Ctx) -> Claimed {
             evidence.push(format!(
                 "Files changed in the last {} days are left alone: {} of them right now.",
                 k.m.scope.min_age_days,
-                fmt_bytes(s.too_new)
+                amount(s.too_new)
             ));
         }
         cx.send(ScanEvent::Finding(Finding {
@@ -497,7 +497,7 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
             format!("Found in {}.", c.place),
         ];
         if in_caches > 0 {
-            evidence.push(format!("{} of cache inside it is listed under Caches & temporary files instead.", fmt_bytes(in_caches)));
+            evidence.push(format!("{} of cache inside it is listed under Caches & temporary files instead.", amount(in_caches)));
         }
         let is_program = program_dirs.iter().any(|p| p.as_ref().is_some_and(|p| is_within(&c.path, p)));
         let consequence = if is_program {
