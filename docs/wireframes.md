@@ -23,10 +23,10 @@ cannot recur.
 
 | Region | Size | Shows |
 |---|---|---|
-| Header | 48 | Mopper, per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans the thumbnail cache only* |
+| Header | 48 | Mopper, *Scan again* (a link, once nothing is being scanned or cleaned), per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans the thumbnail cache only* |
 | Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks, then *Not counted* (Caution) naming any known folder that is on no listed drive, e.g. AppData on a `\\server\share` path |
 | Checklist | 830 wide | *Windows-managed storage* line, then the two fixed groups |
-| Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". In build 2 it is enabled only for the thumbnail cache: *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:". With decision 25 (built, off): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest". Parts that don't fit are dropped whole; amounts are never cut. |
+| Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". In build 2 it is enabled only for the thumbnail cache: *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:" with *Scan again* beside the button. With decision 25 (built, off): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest". Parts that don't fit are dropped whole; amounts are never cut. |
 
 Below about 1100 px wide the left column collapses into a strip above the
 list (small tank, free space, drive chips, *Drive details*, which opens the

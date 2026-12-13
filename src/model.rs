@@ -194,6 +194,9 @@ pub enum ScanEvent {
     /// path). Mopper never reads them; the window says so.
     Unlisted(Vec<(&'static str, std::path::PathBuf)>),
     Done,
+    /// *Scan again* has started: everything sent before this belongs to the
+    /// previous scan.
+    Restarted,
 }
 
 pub fn fmt_bytes(b: u64) -> String {

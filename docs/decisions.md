@@ -166,6 +166,8 @@ Before that, Mopper reads only the drive's size, free space, name and bus
 type (Windows volume queries, no folder is opened). Known folders on no
 listed drive, e.g. AppData on a network path (`\\server\share`) without a
 drive letter, are never read; the window says *Not counted* and names them.
+*Scan again* asks again: a drive you clicked *Scan* for waits for another
+click, because Mopper can't tell from its letter that it is the same drive.
 None of this has been checked with real USB, Thunderbolt or FireWire
 hardware yet: `mopper --report` prints each drive's bus and hot-plug answer
 so it can be.

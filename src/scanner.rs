@@ -21,6 +21,9 @@ const MB: u64 = 1024 * 1024;
 
 pub enum Command {
     ScanDrive(usize),
+    /// Start over: list the drives and known folders again and scan as at
+    /// start. Drives that wait for *Scan* wait again (decision 7).
+    Rescan,
 }
 
 /// Live progress of the drive walk, read by the UI every frame.
@@ -75,7 +78,7 @@ pub fn start(repaint: Repaint) -> Scan {
         repaint,
         cancel: cancel.clone(),
         progress: progress.clone(),
-        dirs: KnownDirs::from_env(),
+        dirs: KnownDirs::default(),
     };
     std::thread::Builder::new()
         .name("mopper-scan".into())
@@ -116,7 +119,14 @@ impl Tuning {
     }
 }
 
-fn run(mut cx: Ctx, commands: Receiver<Command>) {
+fn run(cx: Ctx, commands: Receiver<Command>) {
+    serve(cx, commands, platform::drives, KnownDirs::from_env);
+}
+
+/// Scans, then does what the window asks until Mopper closes. `list_drives`
+/// and `known` are read afresh for every scan, the first and each *Scan
+/// again*; tests pass their own.
+pub(crate) fn serve(mut cx: Ctx, commands: Receiver<Command>, list_drives: impl Fn() -> Vec<Drive>, known: impl Fn() -> KnownDirs) {
     let tune = Tuning::from_env();
     pace::init_thread();
     pace::start_monitor(tune.mode);
@@ -127,26 +137,7 @@ fn run(mut cx: Ctx, commands: Receiver<Command>) {
         .build()
         .expect("thread pool");
 
-    let drives = platform::drives();
-    cx.send(ScanEvent::Drives(drives.clone()));
-    // Known folders on a USB or network drive, or on a \\server\share
-    // path, are not read until the user opts in to that drive (decision 7).
-    let all_dirs = before_consent(&mut cx, &drives);
-
-    pace::set_active(true);
-    pool.install(|| {
-        targeted(&cx);
-        if cx.cancelled() {
-            return;
-        }
-        for (i, d) in drives.iter().enumerate() {
-            if d.kind == DriveKind::Internal && tune.wants(d) && !cx.cancelled() {
-                walk_drive(&cx, i, d);
-            }
-        }
-        pace::set_active(false);
-        cx.send(ScanEvent::Done);
-    });
+    let (mut drives, mut all_dirs) = first_pass(&mut cx, &pool, &tune, list_drives(), known());
     // Removable and network drives are scanned only when asked (decision 7A).
     loop {
         if cx.cancelled() {
@@ -158,13 +149,48 @@ fn run(mut cx: Ctx, commands: Receiver<Command>) {
                     pace::set_active(true);
                     pool.install(|| opted_in(&mut cx, &all_dirs, i, d));
                     pace::set_active(false);
-                    cx.send(ScanEvent::Done);
                 }
+                // Sent even for a drive that isn't listed, so the window
+                // never waits for a scan that won't happen.
+                cx.send(ScanEvent::Done);
+            }
+            Ok(Command::Rescan) => {
+                // Everything sent before this belongs to the last scan.
+                cx.send(ScanEvent::Restarted);
+                (drives, all_dirs) = first_pass(&mut cx, &pool, &tune, list_drives(), known());
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+}
+
+/// What every scan does without being asked: caches and leftovers in the
+/// known folders on internal drives, then each internal drive. Returns the
+/// drives and all known folders, for drives the user opts in to later.
+fn first_pass(cx: &mut Ctx, pool: &rayon::ThreadPool, tune: &Tuning, drives: Vec<Drive>, known: KnownDirs) -> (Vec<Drive>, KnownDirs) {
+    cx.dirs = known;
+    cx.send(ScanEvent::Drives(drives.clone()));
+    // Known folders on a USB or network drive, or on a \\server\share
+    // path, are not read until the user opts in to that drive (decision 7).
+    let all_dirs = before_consent(cx, &drives);
+
+    let cx: &Ctx = cx;
+    pace::set_active(true);
+    pool.install(|| {
+        targeted(cx);
+        if cx.cancelled() {
+            return;
+        }
+        for (i, d) in drives.iter().enumerate() {
+            if d.kind == DriveKind::Internal && tune.wants(d) && !cx.cancelled() {
+                walk_drive(cx, i, d);
+            }
+        }
+        pace::set_active(false);
+        cx.send(ScanEvent::Done);
+    });
+    (drives, all_dirs)
 }
 
 /// Narrow the known folders to internal drives and return the full set.
@@ -619,6 +645,71 @@ pub(crate) mod tests {
         assert_eq!(shown, 2_619_392, "bytes shown across all rows for this folder");
     }
 
+    /// A real scanner thread, as `start` makes one, but over `drives` and
+    /// `dirs` instead of this machine's. Dropping the `Scan` stops it.
+    pub(crate) fn serving(drives: Vec<Drive>, dirs: KnownDirs) -> (Scan, std::thread::JoinHandle<()>) {
+        let (cx, events) = ctx(KnownDirs::default());
+        let (commands, cmd_rx) = channel();
+        let scan = Scan { events, commands, cancel: cx.cancel.clone(), progress: cx.progress.clone() };
+        let h = std::thread::spawn(move || serve(cx, cmd_rx, move || drives.clone(), move || dirs.clone()));
+        (scan, h)
+    }
+
+    /// Events until the next `Done`.
+    pub(crate) fn until_done(rx: &Receiver<ScanEvent>) -> Vec<ScanEvent> {
+        let start = Instant::now();
+        let mut v = Vec::new();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(60), "no Done after {:?}", summary(&v));
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(ScanEvent::Done) => return v,
+                Ok(e) => v.push(e),
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn thumbs(events: &[ScanEvent]) -> Vec<u64> {
+        events.iter().filter_map(|e| match e {
+            ScanEvent::Finding(f) if f.rule == Some("thumbnails") => Some(f.bytes),
+            _ => None,
+        }).collect()
+    }
+
+    /// *Scan again*: the scanner says it restarted before anything else,
+    /// lists the drives afresh and measures what is on disk now; a drive
+    /// command for a drive it doesn't have still ends with Done.
+    #[test]
+    fn scan_again_starts_over_with_what_is_on_disk_now() {
+        let base = std::env::temp_dir().join(format!("mopper-rescan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let explorer = local.join("Microsoft").join("Windows").join("Explorer");
+        fs::create_dir_all(&explorer).unwrap();
+        fs::write(explorer.join("thumbcache_32.db"), vec![0u8; 2 * MB as usize]).unwrap();
+        let drive = Drive { root: base.clone(), label: String::new(), kind: DriveKind::Internal, total: 0, free: 0, recycle_bin: 0, bus: None, hotplug: None };
+        let (scan, h) = serving(vec![drive], KnownDirs { local_appdata: Some(local.clone()), ..Default::default() });
+        let first = until_done(&scan.events);
+        fs::write(explorer.join("thumbcache_48.db"), vec![0u8; MB as usize]).unwrap();
+        scan.commands.send(Command::Rescan).unwrap();
+        let second = until_done(&scan.events);
+        scan.commands.send(Command::ScanDrive(7)).unwrap();
+        let missing = until_done(&scan.events);
+        // The drive's path is the test folder's: not printed (public CI logs).
+        let shown = |v: &[ScanEvent]| -> Vec<String> { summary(v).into_iter().map(|e| e.replace(&base.display().to_string(), "<test drive>")).collect() };
+        let (a, b) = (shown(&first), shown(&second));
+        eprintln!("RESCAN: first scan {a:?}");
+        eprintln!("RESCAN: after Scan again {b:?}; thumbnail bytes {:?} then {:?}; unknown drive sent {:?}", thumbs(&first), thumbs(&second), summary(&missing));
+        drop(scan);
+        h.join().unwrap();
+        fs::remove_dir_all(&base).unwrap();
+        assert_eq!(thumbs(&first), vec![2 * MB]);
+        assert_eq!(b[..2], ["Restarted".to_string(), "Drives(1)".into()]);
+        assert_eq!(thumbs(&second), vec![3 * MB]);
+        assert!(b.iter().any(|e| e == "DriveDone { drive: 0 }"), "{b:?}");
+        assert!(missing.is_empty(), "{:?}", summary(&missing));
+    }
+
     fn summary(events: &[ScanEvent]) -> Vec<String> {
         events
             .iter()
@@ -633,6 +724,7 @@ pub(crate) mod tests {
                 ScanEvent::Drives(d) => format!("Drives({})", d.len()),
                 ScanEvent::Unlisted(u) => format!("Unlisted({:?})", u.iter().map(|x| x.0).collect::<Vec<_>>()),
                 ScanEvent::Done => "Done".into(),
+                ScanEvent::Restarted => "Restarted".into(),
             })
             .collect()
     }

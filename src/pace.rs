@@ -145,8 +145,14 @@ pub fn decide(mode: Mode, idle_ms: Option<u64>, disk_write: Option<f64>, d: &mut
     }
 }
 
-/// Starts the monitor thread. It sleeps (parked) while no scan is running.
+/// Starts the monitor thread, once per process: a second scanner thread
+/// (tests) uses the same one. It sleeps (parked) while no scan is running.
 pub fn start_monitor(mode: Mode) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| spawn_monitor(mode));
+}
+
+fn spawn_monitor(mode: Mode) {
     STATE.store(decide(mode, None, None, &mut DiskHot::default()), Relaxed);
     let spawned = std::thread::Builder::new().name("mopper-pace".into()).spawn(move || {
         let mut disk = platform::OtherWrites::open();

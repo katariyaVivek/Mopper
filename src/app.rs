@@ -110,6 +110,7 @@ struct Clicks {
     personal: Option<(usize, usize)>,
     details: bool,
     clean: Option<CleanClick>,
+    scan_again: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -208,6 +209,24 @@ pub struct MopperApp {
     last_clean: Option<Cleaned>,
     /// Known folders on no listed drive, which Mopper never reads.
     unlisted: Vec<(&'static str, PathBuf)>,
+    /// Scans not yet finished: the first pass, then each drive the user
+    /// opted in to. *Scan again* waits for none.
+    scans_running: u32,
+    /// *Scan again* was clicked and the scanner hasn't started over yet:
+    /// what it sends until then belongs to the last scan and is dropped.
+    restarting: bool,
+    /// The drive that was selected before *Scan again*, chosen again once
+    /// the new drive list arrives.
+    reselect: Option<PathBuf>,
+}
+
+/// Wakes the window, for the scanner thread.
+pub fn repaint_window() -> std::sync::Arc<dyn Fn() + Send + Sync> {
+    std::sync::Arc::new(|| {
+        if let Some(ctx) = crate::UI_CTX.get() {
+            ctx.request_repaint();
+        }
+    })
 }
 
 impl MopperApp {
@@ -242,11 +261,57 @@ impl MopperApp {
             clean_state: CleanState::Idle,
             last_clean: None,
             unlisted: vec![],
+            scans_running: 1,
+            restarting: false,
+            reselect: None,
+        }
+    }
+
+    /// Nothing is being scanned or cleaned, so a new scan can start.
+    fn can_scan_again(&self) -> bool {
+        self.scans_running == 0 && !self.restarting && matches!(self.clean_state, CleanState::Idle)
+    }
+
+    /// Starts the scan over. Everything the window knows from the last scan
+    /// is dropped: rows, sizes, drives, what cleaning did and what was
+    /// included. Drives that wait for *Scan* wait again (decision 7): a
+    /// drive letter alone doesn't say it is the same drive.
+    fn scan_again(&mut self) {
+        if !self.can_scan_again() {
+            return;
+        }
+        self.reselect = self.drives.get(self.drive_sel).map(|d| d.info.root.clone());
+        self.drives.clear();
+        self.findings.clear();
+        self.checked.clear();
+        self.order = [vec![], vec![]];
+        self.apps.clear();
+        self.apps_loaded = false;
+        self.phase = "Starting".into();
+        self.auto_done = false;
+        self.open_row = None;
+        self.open_kept = false;
+        self.include_personal.clear();
+        self.open_folder.clear();
+        self.show_more = [false, false];
+        self.outcome.clear();
+        self.last_clean = None;
+        self.unlisted.clear();
+        self.scans_running = 1;
+        match self.scan.commands.send(Command::Rescan) {
+            Ok(()) => self.restarting = true,
+            // The scanner thread has stopped (it only does when Mopper
+            // closes, or if it failed): start a new one.
+            Err(_) => self.scan = crate::scanner::start(repaint_window()),
         }
     }
 
     fn drain_events(&mut self) {
         while let Ok(e) = self.scan.events.try_recv() {
+            if self.restarting {
+                self.restarting = !matches!(e, ScanEvent::Restarted);
+                continue;
+            }
             match e {
                 ScanEvent::Drives(ds) => {
                     self.drives = ds
@@ -258,6 +323,9 @@ impl MopperApp {
                             info,
                         })
                         .collect();
+                    if let Some(root) = self.reselect.take() {
+                        self.drive_sel = self.drives.iter().position(|d| d.info.root == root).unwrap_or(0);
+                    }
                 }
                 ScanEvent::Phase(p) => self.phase = p,
                 ScanEvent::Finding(f) => {
@@ -301,8 +369,11 @@ impl MopperApp {
                 ScanEvent::Unlisted(u) => self.unlisted = u,
                 ScanEvent::Done => {
                     self.auto_done = true;
+                    self.scans_running = self.scans_running.saturating_sub(1);
                     self.phase = "Scan complete".into();
                 }
+                // Only expected while restarting, where it is handled above.
+                ScanEvent::Restarted => {}
             }
         }
     }
@@ -567,7 +638,7 @@ impl eframe::App for MopperApp {
             .exact_size(48.0)
             .show_separator_line(false)
             .frame(Frame::new().fill(ABYSS).inner_margin(Margin::symmetric(16, 0)).stroke(Stroke::new(1.0, SHORE)))
-            .show(ui, |ui| self.header(ui));
+            .show(ui, |ui| self.header(ui, &mut c));
         egui::Panel::bottom("dock")
             .resizable(false)
             .exact_size(68.0)
@@ -668,18 +739,23 @@ impl MopperApp {
         }
         if let Some(d) = c.scan_drive {
             if let Some(s) = self.drives.get_mut(d) {
-                s.status = DriveStatus::Queued;
-                let _ = self.scan.commands.send(Command::ScanDrive(d));
+                if self.scan.commands.send(Command::ScanDrive(d)).is_ok() {
+                    s.status = DriveStatus::Queued;
+                    self.scans_running += 1;
+                }
             }
         }
         if c.details {
             self.details_open = !self.details_open;
         }
+        if c.scan_again {
+            self.scan_again();
+        }
     }
 
     // ------------------------------------------------------------ header --
 
-    fn header(&self, ui: &mut Ui) {
+    fn header(&self, ui: &mut Ui, c: &mut Clicks) {
         let rect = ui.max_rect();
         let p = ui.painter();
         let y = rect.center().y;
@@ -687,15 +763,27 @@ impl MopperApp {
         let mark = Rect::from_min_size(Pos2::new(rect.min.x, y - 9.0), Vec2::new(14.0, 18.0));
         p.rect_filled(Rect::from_min_max(Pos2::new(mark.min.x, mark.center().y), mark.max), 3.0, WATER);
         p.rect_stroke(mark, 3.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
-        p.text(Pos2::new(rect.min.x + 24.0, y), Align2::LEFT_CENTER, "Mopper", FontId::new(15.0, semi()), FOAM);
+        let name = p.text(Pos2::new(rect.min.x + 24.0, y), Align2::LEFT_CENTER, "Mopper", FontId::new(15.0, semi()), FOAM);
 
         let pill_text = if crate::rules::DECISION_25 { "Cleans only when you confirm" } else { "Cleans the thumbnail cache only" };
         let g = p.layout_no_wrap(pill_text.into(), FontId::proportional(12.0), MIST);
         let pill = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 20.0, y - 11.0), Vec2::new(g.size().x + 20.0, 22.0));
         p.rect_stroke(pill, 11.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
         p.galley(Pos2::new(pill.min.x + 10.0, y - g.size().y / 2.0), g, MIST);
-        let status = self.status_line();
-        p.text(Pos2::new(pill.min.x - 12.0, y), Align2::RIGHT_CENTER, status, FontId::proportional(13.0), MIST);
+        let sg = p.layout_no_wrap(self.status_line(), FontId::proportional(13.0), MIST);
+        let status_x = pill.min.x - 12.0 - sg.size().x;
+        p.galley(Pos2::new(status_x, y - sg.size().y / 2.0), sg, MIST);
+        if self.can_scan_again() {
+            let lg = p.layout_no_wrap("Scan again".into(), FontId::proportional(13.0), SHALLOWS);
+            let lr = Rect::from_min_size(Pos2::new(status_x - 16.0 - lg.size().x, y - lg.size().y / 2.0), lg.size());
+            // Only where it fits beside the name.
+            if lr.min.x >= name.max.x + 24.0 {
+                p.galley(lr.min, lg, SHALLOWS);
+                if ui.interact(lr.expand(4.0), ui.scope_id().with("scan-again"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    c.scan_again = true;
+                }
+            }
+        }
         ui.interact(pill, ui.scope_id().with("ro"), Sense::hover())
             .on_hover_text(if crate::rules::DECISION_25 {
                 "Mopper deletes for good only caches the app or Windows rebuilds. Everything else it cleans goes to the Recycle Bin, and your own files inside a leftover stay where they are. Nothing is cleaned until you confirm in the bar at the bottom."
@@ -802,12 +890,29 @@ impl MopperApp {
             }
             right_edge = cb.min.x;
         }
+        // The result stays until the selection changes.
+        let done = self.last_clean.as_ref().filter(|l| l.drive == self.drive_sel && !running);
+        // After cleaning, the numbers on screen are what's left of the last
+        // scan; Scan again measures afresh.
+        if done.is_some() && !confirm {
+            let can = self.can_scan_again();
+            let sg = p.layout_no_wrap("Scan again".into(), FontId::proportional(15.0), if can { FOAM } else { MIST });
+            let sb = Rect::from_min_size(Pos2::new(right_edge - 12.0 - sg.size().x - 32.0, y - 22.0), Vec2::new(sg.size().x + 32.0, 44.0));
+            p.rect_stroke(sb, 8.0, Stroke::new(1.0, if can { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
+            p.galley(sb.center() - sg.size() / 2.0, sg, MIST);
+            let r = ui.interact(sb, ui.scope_id().with("scan-again"), if can { Sense::click() } else { Sense::hover() });
+            if can {
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    c.scan_again = true;
+                }
+            } else {
+                r.on_hover_text("Available once the scan that's running finishes.");
+            }
+            right_edge = sb.min.x;
+        }
         // Everything left of the buttons must fit beside them: lower-priority
         // parts are dropped whole, never cut, so no amount is ever hidden.
         let room = (right_edge - 16.0 - rect.min.x).max(0.0);
-
-        // The result stays until the selection changes.
-        let done = self.last_clean.as_ref().filter(|l| l.drive == self.drive_sel && !running);
         let (primary, secondary, caution) = if confirm {
             // The question names what can't be undone, in Caution, where it
             // can't be crowded out (decision 24).
@@ -2190,5 +2295,130 @@ mod tests {
 
     fn fs_write(p: &std::path::Path, len: usize) {
         std::fs::write(p, vec![0u8; len]).unwrap();
+    }
+
+    /// Drains scanner events until nothing is being scanned.
+    fn pump(app: &mut MopperApp) {
+        let start = Instant::now();
+        loop {
+            app.drain_events();
+            if app.scans_running == 0 && !app.restarting {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "scan never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The window's whole path with a real scanner thread: scan, clean the
+    /// thumbnail cache, then Scan again measures what is on disk now and
+    /// forgets what cleaning did.
+    #[test]
+    fn scan_again_after_cleaning_shows_what_is_on_disk_now() {
+        let (base, dirs, ex) = setup("ui-rescan");
+        let mb = 1024 * 1024;
+        fs_write(&ex.join("thumbcache_32.db"), 2 * mb);
+        settle();
+        let drive = test_drive(&base);
+        let (scan, h) = crate::scanner::tests::serving(vec![drive], dirs.clone());
+        let mut app = MopperApp::with(scan, dirs);
+        pump(&mut app);
+        let header = painted(|ui| app.header(ui, &mut Clicks::default()));
+        let i = app.findings.iter().position(|f| f.rule == Some("thumbnails")).expect("thumbnail row");
+        assert_eq!(app.findings[i].bytes, 2 * mb as u64);
+        assert!(header.iter().any(|t| t == "Scan again"), "{header:?}");
+        app.checked = vec![false; app.findings.len()];
+        app.checked[i] = true;
+        app.start_cleaning();
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+            assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.finish_cleaning();
+        let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        fs_write(&ex.join("thumbcache_48.db"), mb);
+        app.apply(Clicks { scan_again: true, ..Default::default() });
+        let cleared = (app.findings.len(), app.drives.len(), app.last_clean.is_none(), app.restarting);
+        pump(&mut app);
+        let j = app.findings.iter().position(|f| f.rule == Some("thumbnails")).expect("thumbnail row after Scan again");
+        eprintln!(
+            "UI RESCAN: dock after cleaning {dock:?}; on click (rows, drives, result cleared, waiting for restart) {cleared:?}; after: {} B, outcome {:?}, ticked {}",
+            app.findings[j].bytes,
+            app.outcome[j].is_some(),
+            app.checked[j]
+        );
+        assert!(dock.iter().any(|t| t == "Scan again"), "{dock:?}");
+        assert_eq!(cleared, (0, 0, true, true));
+        assert_eq!(app.findings[j].bytes, mb as u64);
+        assert!(app.outcome.iter().all(Option::is_none) && app.last_clean.is_none());
+        assert_eq!(app.checked[j], app.findings[j].default_selected());
+        drop(app);
+        h.join().unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Scan again waits for scans and cleaning in progress, drops what the
+    /// last scan sent after the click, and selects the same drive again.
+    #[test]
+    fn scan_again_drops_the_last_scans_events_and_keeps_the_drive() {
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let mut app = MopperApp::with(scan, KnownDirs::default());
+        let (c, d) = (PathBuf::from(r"C:\"), PathBuf::from(r"D:\"));
+        let row = |p: &std::path::Path, bytes| {
+            let mut f = crate::clean::tests::finding_for(vec![p.join("Cache")], "thumbnails");
+            f.bytes = bytes;
+            f
+        };
+        let mut d_usb = test_drive(&d);
+        d_usb.kind = DriveKind::Removable;
+        events_tx.send(ScanEvent::Drives(vec![test_drive(&c), d_usb])).unwrap();
+        events_tx.send(ScanEvent::Finding(row(&c, 100))).unwrap();
+        assert!(!app.can_scan_again(), "before the first scan ends");
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert!(app.can_scan_again());
+        // The user scans the USB drive: Scan again waits for it.
+        app.apply(Clicks { scan_drive: Some(1), drive: Some(1), ..Default::default() });
+        let header = painted(|ui| app.header(ui, &mut Clicks::default()));
+        assert!(!app.can_scan_again() && !header.iter().any(|t| t == "Scan again"), "{header:?}");
+        app.apply(Clicks { scan_again: true, ..Default::default() });
+        assert!(!app.restarting, "a click while a scan runs does nothing");
+        events_tx.send(ScanEvent::Finding(row(&d, 200))).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.clean_state = CleanState::Confirm;
+        assert!(!app.can_scan_again(), "while a clean is being confirmed");
+        app.clean_state = CleanState::Idle;
+        app.apply(Clicks { scan_again: true, ..Default::default() });
+        // Sent by the last scan after the click, before the scanner saw it.
+        events_tx.send(ScanEvent::Finding(row(&c, 999))).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        // The new scan: the USB drive is now the only one, and waits again.
+        events_tx.send(ScanEvent::Restarted).unwrap();
+        events_tx.send(ScanEvent::Drives(vec![{
+            let mut u = test_drive(&d);
+            u.kind = DriveKind::Removable;
+            u
+        }]))
+        .unwrap();
+        events_tx.send(ScanEvent::Finding(row(&c, 300))).unwrap();
+        app.drain_events();
+        let sent: Vec<String> = commands_rx.try_iter().map(|c| match c {
+            Command::ScanDrive(i) => format!("ScanDrive({i})"),
+            Command::Rescan => "Rescan".into(),
+        }).collect();
+        let sizes: Vec<u64> = app.findings.iter().map(|f| f.bytes).collect();
+        eprintln!("RESCAN EVENTS: commands {sent:?}; rows after {sizes:?}; drive {} of {}; still scanning {}", app.drive_sel, app.drives.len(), app.scans_running);
+        assert_eq!(sent, vec!["ScanDrive(1)".to_string(), "Rescan".into()]);
+        assert_eq!(sizes, vec![300]);
+        assert_eq!((app.drive_sel, app.drives[0].info.root.clone()), (0, d));
+        assert!(matches!(app.drives[0].status, DriveStatus::NotScanned));
+        assert_eq!(app.scans_running, 1);
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert!(app.can_scan_again());
     }
 }

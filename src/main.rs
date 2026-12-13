@@ -42,11 +42,7 @@ fn main() -> eframe::Result<()> {
     }
     // Start scanning before the window is even created: the first findings
     // are often ready by the time the first frame is drawn (decision 6A).
-    let scan = scanner::start(std::sync::Arc::new(|| {
-        if let Some(ctx) = UI_CTX.get() {
-            ctx.request_repaint();
-        }
-    }));
+    let scan = scanner::start(app::repaint_window());
     let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Mopper")
