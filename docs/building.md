@@ -56,11 +56,13 @@ cargo test
 Tests run on Linux too: Windows-specific calls have non-Windows fallbacks, and
 path logic is string-based so Windows paths behave the same everywhere.
 
-A layout test draws the whole window headless in five states (as scanned;
+A layout test draws the whole window headless in seven states (as scanned;
 asking to clean; after cleaning, with refusals and a receipt open; a
 leftover open with personal data kept and included; stopped partway with a
-row Mopper never cleans open) at widths from 860 to 1920 points, heights 560
-and 900, and 100–200% display scaling (350 frames). It fails if any amount
+row Mopper never cleans open; *Retry as administrator* offered with that
+row open; the longest note after retrying, with drive details open) at
+widths from 860 to 1920 points, heights 560 and 900, and 100–200% display
+scaling (490 frames). It fails if any amount
 is elided, runs past its panel or the window, or is split across lines, or
 if any text in the header or dock leaves its bar or overlaps another. It
 prints the least room left beside an amount. On Windows it uses Segoe UI
@@ -85,6 +87,24 @@ drives with their bus and hot-plug answer. A UI test paints the window's
 Thunderbolt and FireWire drives have not been tried: on a PC that has one,
 `mopper --report out.txt` lists every drive with its bus, hot-plug answer and
 whether it waits for *Scan*.
+
+*Retry as administrator* (decision 20) is tested in three layers. On both
+platforms: the request and answer format survives a round trip and refuses
+malformed input (wrong header, count or flag, too many folders, an
+over-long or relative path, a cut-short answer); only Mopper's pipe names
+are accepted; the helper measures like the scan and says when it couldn't
+list a folder; the window asks for each refused folder once (only on
+drives and in rows Mopper never cleans), changes nothing when permission
+is declined, isn't offered while a scan, a clean or a confirmation is under
+way, adds what was measured to the tree and to the row, and keeps "≥" on a
+folder an administrator was refused too. On Windows only: Mopper starts the
+test `.exe` as an ordinary helper process over a real pipe (log line
+`RETRY PIPE`), and a helper told the wrong parent process refuses the pipe
+so Mopper gets no answer (`RETRY WRONG PARENT`). When the tests run as
+administrator, as on CI, one goes through the real `runas` start, which
+Windows then allows without a prompt (`RETRY RUNAS` says which case ran).
+The prompt itself, and a standard Mopper talking to a helper running as
+administrator, need a real PC.
 
 Under `cargo test` every rule built to be cleaned can be cleaned
 (`Rule::may_clean` is on in tests), so the cleanup that waits for decision 25

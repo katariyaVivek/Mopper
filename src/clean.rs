@@ -1143,6 +1143,7 @@ pub(crate) mod tests {
             measured_at: 0,
             unreadable: 0,
             exclude: vec![],
+            denied: vec![],
         }
     }
 

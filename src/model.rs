@@ -80,6 +80,9 @@ pub struct Finding {
     /// leftover that have a row of their own. Personal data (`personal`) is
     /// left alone too.
     pub exclude: Vec<PathBuf>,
+    /// Folders inside that Windows refused to list at all (access denied),
+    /// which *Retry as administrator* can measure (decision 20).
+    pub denied: Vec<PathBuf>,
 }
 
 /// The part of a finding's folders that was measured.
@@ -186,7 +189,9 @@ pub enum ScanEvent {
     DriveRootFiles { drive: usize, files: Vec<(String, u64)>, bytes: u64 },
     /// Counts are carried here because the shared counters are reset as
     /// soon as the next drive starts.
-    DriveDone { drive: usize, seconds: f32, files: u64, dirs: u64, bytes: u64, unreadable: u64 },
+    /// `denied`: folders Windows refused to list at all (access denied), for
+    /// *Retry as administrator*.
+    DriveDone { drive: usize, seconds: f32, files: u64, dirs: u64, bytes: u64, unreadable: u64, denied: Vec<std::path::PathBuf> },
     InstalledApps(Vec<crate::platform::InstalledApp>),
     /// A drive's Recycle Bin, measured once the user opted in to the drive.
     RecycleBin { drive: usize, bytes: u64 },

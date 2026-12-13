@@ -42,6 +42,11 @@ pub struct Walker<'a> {
     /// Only files last changed before this Unix time are counted in `bytes`
     /// (0 = count everything). Used for "older than 7 days" temp rules.
     pub older_than: u64,
+    /// Where to note folders Windows refused to list at all (access
+    /// denied), for *Retry as administrator* (decision 20). Nothing in them
+    /// was counted, so measuring them as administrator adds without
+    /// counting anything twice. `None`: don't note them.
+    pub denied: Option<&'a std::sync::Mutex<Vec<PathBuf>>>,
 }
 
 const BIG_FILES: usize = 5;
@@ -55,7 +60,9 @@ impl Walker<'_> {
         let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
         let mut files = 0u64;
         let mut big: Vec<(String, u64)> = Vec::new();
+        let mut seen = 0u64;
         let res = list_dir(path, &mut |e: Entry| {
+            seen += 1;
             // Links are never followed, and a link to a file holds nothing
             // itself: neither is counted, and cleanup never touches either.
             if e.is_link {
@@ -81,10 +88,13 @@ impl Walker<'_> {
                 big.push((e.name, e.size));
             }
         });
-        if res.is_err() {
+        if let Err(e) = res {
             node.denied = true;
             node.unreadable = 1;
             self.counters.denied.fetch_add(1, Relaxed);
+            if let (Some(d), true) = (self.denied, seen == 0 && e.kind() == std::io::ErrorKind::PermissionDenied) {
+                d.lock().unwrap_or_else(|p| p.into_inner()).push(path.to_path_buf());
+            }
         }
         node.files = files;
         self.counters.files.fetch_add(files, Relaxed);
@@ -266,7 +276,7 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
-        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1000, older_than: 0 };
+        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1000, older_than: 0, denied: None };
         let n = w.walk(&dir, "root".into());
         assert_eq!(n.bytes, 250_007);
         assert_eq!(n.files, 4);
@@ -304,7 +314,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 0, older_than: now - 7 * 86_400 };
+        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 0, older_than: now - 7 * 86_400, denied: None };
         let n = w.walk(&dir, "t".into());
         eprintln!("AGE: creation times known here: {birth_known}; counted {} B in {} file(s); left out as too new {} B", n.bytes, n.files, counters.too_new.load(Relaxed));
         let expected = match (cfg!(windows), birth_known) {

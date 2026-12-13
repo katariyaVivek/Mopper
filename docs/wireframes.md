@@ -44,7 +44,15 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   The level animates once (300 ms) when it changes; nothing animates at idle.
 - **Largest on C:** independent folder figures by file size (not
   occupancy), expanding in place one level at a time (Users → profiles).
-  Lower bounds show "≥" with the number of unreadable folders.
+  Lower bounds show "≥" with the number of unreadable folders. When Windows
+  refused folders outright, the list ends with a *Retry as administrator*
+  link (13 px) and a 12 px Mist note: "Measures only the folders Windows
+  refused. Windows asks first; Mopper changes nothing." While it measures,
+  both are replaced by "Measuring as administrator…"; afterwards a note
+  says what was added ("Measured 2 folders as administrator: 14.0 GB more.")
+  and how many folders Windows still refused, or that permission wasn't
+  given. A row Mopper never cleans with refused folders inside points there
+  from its receipt.
 - **Rows.** 40 px minimum: checkbox, title (15 px), consequence (13 px,
   never truncated: the row grows to two lines instead), size in a fixed 112 px right-aligned column,
   disclosure arrow. Checkmarks are neutral; confidence is shown by the group

@@ -66,15 +66,16 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
                     d.recycle_bin = bytes;
                 }
             }
-            ScanEvent::DriveDone { drive, seconds, files, dirs, bytes, unreadable } => {
+            ScanEvent::DriveDone { drive, seconds, files, dirs, bytes, unreadable, denied } => {
                 drive_lines.push(format!(
-                    "{}  {:.2} s  {} files  {} folders  {}  ({} folders not readable)",
+                    "{}  {:.2} s  {} files  {} folders  {}  ({} folders not readable, {} of them access denied)",
                     drives.get(drive).map(|d| d.root.display().to_string()).unwrap_or_default(),
                     seconds,
                     fmt_count(files),
                     fmt_count(dirs),
                     fmt_bytes(bytes),
                     unreadable,
+                    denied.len(),
                 ));
             }
             ScanEvent::Unlisted(u) => unlisted = u,

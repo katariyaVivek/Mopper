@@ -30,6 +30,16 @@ What has and has not been checked
   in this build (DECISION_25 = false in src/rules.rs) until the owner
   decides. In this build those rows can be ticked to preview them only.
 
+Folders Windows won't let Mopper read
+-------------------------------------
+Sizes that include such folders are marked as "at least" (the window shows
+a >= sign). Under the largest folders, "Retry as administrator" measures
+just those folders: Windows asks first, then a second copy of Mopper
+running as administrator only lists them and reports their sizes. It
+deletes and writes nothing. On the CI runner this has been tested without
+the prompt (the tests run as administrator there); the prompt itself has
+not yet been tried on a real PC.
+
 Drives
 ------
 Mopper scans the drive Windows runs from and other internal drives when it

@@ -3,6 +3,7 @@
 
 mod app;
 mod clean;
+mod elevated;
 #[cfg(feature = "heap-stats")]
 mod heapstats;
 mod knowledge;
@@ -28,6 +29,12 @@ fn main() -> eframe::Result<()> {
     #[cfg(feature = "heap-stats")]
     heapstats::start_logger();
     let args: Vec<String> = std::env::args().collect();
+    // The read-only helper Retry as administrator starts (src/elevated.rs):
+    // it measures what it is asked over the pipe, answers and exits. No
+    // window, no scan.
+    if args.get(1).map(String::as_str) == Some("--measure-as-admin") {
+        std::process::exit(elevated::helper_main(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("--report") {
         let out = args.get(2).cloned().unwrap_or_else(|| "mopper-report.txt".into());
         if let Err(e) = report::run(&out) {

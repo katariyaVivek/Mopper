@@ -251,6 +251,8 @@ pub(crate) struct Sized {
     pub(crate) seen: Vec<(String, u64)>,
     /// Folders that couldn't be listed (so `bytes` is a lower bound).
     pub(crate) unreadable: u32,
+    /// Of those, the ones refused outright (access denied).
+    pub(crate) denied: Vec<PathBuf>,
 }
 
 /// How a cache rule measures its folders.
@@ -274,7 +276,7 @@ fn older_than(scope: Scope) -> u64 {
 /// Count only the named files directly inside each folder (e.g. Explorer's
 /// thumbcache_*.db), never the rest of the folder.
 pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
-    let mut s = Sized { bytes: 0, files: 0, newest: 0, inside: Vec::new(), per_path: Vec::new(), too_new: 0, seen: Vec::new(), unreadable: 0 };
+    let mut s = Sized { bytes: 0, files: 0, newest: 0, inside: Vec::new(), per_path: Vec::new(), too_new: 0, seen: Vec::new(), unreadable: 0, denied: Vec::new() };
     let cutoff = older_than(scope);
     for p in paths {
         let mut here = 0;
@@ -311,7 +313,8 @@ pub(crate) fn measure_paths(paths: &[PathBuf], scope: Scope, cancel: &std::sync:
         return size_files(paths, scope);
     }
     let scratch = Counters::default();
-    let w = Walker { cancel, counters: &scratch, keep_min: MB, older_than: older_than(scope) };
+    let denied = Mutex::new(Vec::new());
+    let w = Walker { cancel, counters: &scratch, keep_min: MB, older_than: older_than(scope), denied: Some(&denied) };
     let nodes: Vec<DirNode> = paths.par_iter().map(|p| w.walk(p, short_label(p))).collect();
     let mut inside: Vec<(String, u64)> = if nodes.len() == 1 {
         let n = &nodes[0];
@@ -333,6 +336,7 @@ pub(crate) fn measure_paths(paths: &[PathBuf], scope: Scope, cancel: &std::sync:
         too_new: scratch.too_new.load(Relaxed),
         seen: Vec::new(),
         unreadable: nodes.iter().map(|n| n.unreadable).sum(),
+        denied: denied.into_inner().unwrap_or_else(|p| p.into_inner()),
     }
 }
 
@@ -408,6 +412,7 @@ fn caches(cx: &Ctx) -> Claimed {
             measured_at,
             unreadable: s.unreadable,
             exclude: vec![],
+            denied: s.denied,
         }));
     };
 
@@ -476,7 +481,8 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
             return;
         }
         let scratch = Counters::default();
-        let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: 0, older_than: 0 };
+        let denied = Mutex::new(Vec::new());
+        let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: 0, older_than: 0, denied: Some(&denied) };
         let measured_at = now_unix();
         let tree = w.walk(&c.path, c.name.clone());
         // Only caches with a row of their own are taken out; a cache too
@@ -533,6 +539,7 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
             measured_at,
             unreadable: tree.unreadable,
             exclude: listed_caches.iter().map(|x| x.0.clone()).collect(),
+            denied: denied.into_inner().unwrap_or_else(|p| p.into_inner()),
         }));
     });
 }
@@ -579,7 +586,8 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
     pr.counters.bytes.fetch_add(root_bytes, Relaxed);
     cx.send(ScanEvent::DriveRootFiles { drive: i, files, bytes: root_bytes });
 
-    let w = Walker { cancel: &cx.cancel, counters: &pr.counters, keep_min: MB, older_than: 0 };
+    let denied = Mutex::new(Vec::new());
+    let w = Walker { cancel: &cx.cancel, counters: &pr.counters, keep_min: MB, older_than: 0, denied: Some(&denied) };
     dirs.par_iter().for_each(|name| {
         let node = w.walk(&d.root.join(name), name.clone());
         if !cx.cancelled() {
@@ -596,6 +604,7 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
             dirs: c.dirs.load(Relaxed),
             bytes: c.bytes.load(Relaxed),
             unreadable: c.denied.load(Relaxed),
+            denied: denied.into_inner().unwrap_or_else(|p| p.into_inner()),
         });
     }
 }

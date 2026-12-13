@@ -24,7 +24,7 @@ question number from the planning chat so we can refer back to it.
 | 17 | Screen structure | **One screen** (owner: "Mopper is simple"). No sidebar, tabs, pages or Back button; everything opens in place. Replaces the sidebar proposal. |
 | 18 | Windows tools build 1 may open | **(B) The matching Windows tool, when you click it**: Explorer, the Recycle Bin, Storage settings, System Protection, power options. Opening a tool is not a write; Mopper itself still changes nothing. |
 | 19 | History in later builds | **(B) Opt-in, stored only on this PC, sizes per app/category, no file names**, with "Forget history". Lets Mopper say "Zoom cache grew 6 GB since Nov 27". Not in build 1. |
-| 20 | Folders Mopper can't read | **(B) Show "at least" numbers and offer "Retry as administrator"** for just the unreadable folders, read-only. Declining UAC keeps the partial view. |
+| 20 | Folders Mopper can't read | **(B) Show "at least" numbers and offer "Retry as administrator"** for just the unreadable folders, read-only. Declining UAC keeps the partial view. Built: see *Retry as administrator, as built* below. |
 | 21 | Public release | **(C) Stay private for now.** No code signing yet; builds come from CI artifacts. |
 | 22 | `--report` file | **(B) Keep writing the report file, but never overwrite an existing file.** |
 | 23 | Scan speed vs the PC | **(B) Adaptive.** Scan at normal priority while the PC is idle; drop to Windows background mode while you type or click (last 2 s) or while another app writes more than 20 MB/s to disk. Memory priority stays low throughout. The status line says when the scan is going slower and why. Chosen after the 2026-12-05 test: background mode made C: 3.3× slower (38 s vs 11.5 s) with no noticeable benefit on an idle PC. |
@@ -172,10 +172,52 @@ None of this has been checked with real USB, Thunderbolt or FireWire
 hardware yet: `mopper --report` prints each drive's bus and hot-plug answer
 so it can be.
 
+*Retry as administrator*, as built (decision 20): a folder Windows refuses
+to list at all counts as nothing, and the sizes that include it are shown
+as "≥". Under *Largest on C:* Mopper then offers *Retry as administrator*
+("Measures only the folders Windows refused. Windows asks first; Mopper
+changes nothing."). Clicking it brings up Windows' usual administrator
+prompt. If you agree, Windows starts a second copy of Mopper as
+administrator that lists only those folders, the same way the scan does
+(links not followed, a row's age limit applied), sends back sizes and
+counts but no file names, and exits. It opens nothing for writing and
+writes no file. If you decline, nothing changes and the note says so.
+
+- Which folders: those on a scanned drive that Windows refused before
+  listing anything, and those inside rows Mopper never cleans (Windows'
+  temporary files, Windows Update downloads). Not those inside rows Mopper
+  cleans or would clean: cleaning runs without administrator rights and
+  can't reach them, so those rows keep the size cleaning can touch. A
+  folder Windows stopped listing partway isn't retried, because adding the
+  rest would count some of it twice. Each folder is asked for once (once
+  per age limit).
+- Some folders belong to Windows alone (System Volume Information): an
+  administrator is refused them too. They keep their "≥", and the note
+  says how many folders Windows still refused.
+- Not offered while a scan, a clean or a confirmation is under way, when
+  Mopper already runs as administrator (nothing more could be read), or
+  off Windows. *Scan again* and *Clean* wait until it has finished.
+- How the two copies talk: over a named pipe that Mopper creates before it
+  starts the helper, as the only copy allowed, refusing other computers, so
+  no other program can stand in for either end. Mopper sends nothing until
+  the program connected is the one Windows started for it. The helper
+  sends nothing until the pipe belongs to the Mopper that started it (its
+  process ID is on the helper's command line), and it lets Mopper identify
+  but not act as it. A malformed request (wrong header, too many folders,
+  an over-long or relative path) is refused. If the helper doesn't connect
+  within a minute, or stops without answering, the note says Mopper
+  couldn't measure.
+- What hasn't been checked: the Windows CI runner runs the tests as
+  administrator, so the pipe, both process checks and the `runas` start
+  are tested there without a prompt. The prompt itself, and a standard
+  Mopper talking to a helper running as administrator, haven't been run on
+  a real PC.
+
 Everything else is still read-only. Apart from that one cleanup, Mopper only
 reads folder listings, reads the installed-programs and Store-app lists from
-the registry, lists Start menu shortcuts, and opens File Explorer or a
-Windows settings page when you click it (decision 18). The proposed
+the registry, lists Start menu shortcuts, opens File Explorer or a Windows
+settings page when you click it (decision 18), and, when you click *Retry
+as administrator* and Windows agrees, runs the read-only helper above. The proposed
 cleanup (decision 25) would also list running programs when you confirm, to
 check that nothing using the files is open; the thumbnail cache doesn't
 need that, so this build never does it.

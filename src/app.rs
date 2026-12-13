@@ -7,6 +7,7 @@
 //! new page. Layout, palette and copy rules are in docs/wireframes.md.
 
 use crate::clean::{self, Receipt};
+use crate::elevated;
 use crate::knowledge;
 use crate::model::*;
 use crate::platform::{self, is_within, InstalledApp, KnownDirs, WinTool};
@@ -60,7 +61,25 @@ struct DriveState {
     tree: DirNode,
     root_files: Vec<(String, u64)>,
     status: DriveStatus,
+    /// Folders Windows refused outright on this drive, for *Retry as
+    /// administrator* (decision 20).
+    denied: Vec<PathBuf>,
 }
+
+/// One folder *Retry as administrator* measures, and what its size counts
+/// toward.
+struct RetryJob {
+    job: elevated::Job,
+    targets: Vec<RetryTarget>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RetryTarget {
+    Drive(usize),
+    Finding(usize),
+}
+
+type RetryResult = Result<Vec<elevated::Measured>, elevated::Failure>;
 
 impl DriveState {
     fn letter(&self) -> String {
@@ -111,6 +130,7 @@ struct Clicks {
     details: bool,
     clean: Option<CleanClick>,
     scan_again: bool,
+    retry: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -218,6 +238,15 @@ pub struct MopperApp {
     /// The drive that was selected before *Scan again*, chosen again once
     /// the new drive list arrives.
     reselect: Option<PathBuf>,
+    /// *Retry as administrator* can help here (Windows, not already
+    /// administrator).
+    can_elevate: bool,
+    /// *Retry as administrator* in progress, and what it measures.
+    retry: Option<(std::thread::JoinHandle<RetryResult>, Vec<RetryJob>)>,
+    /// What the last retry did, in words.
+    retry_note: Option<String>,
+    /// How to measure as administrator: `elevated::retry`; tests swap it.
+    retry_fn: fn(&[elevated::Job]) -> RetryResult,
 }
 
 /// Wakes the window, for the scanner thread.
@@ -264,12 +293,133 @@ impl MopperApp {
             scans_running: 1,
             restarting: false,
             reselect: None,
+            can_elevate: elevated::available(),
+            retry: None,
+            retry_note: None,
+            retry_fn: elevated::retry,
         }
     }
 
     /// Nothing is being scanned or cleaned, so a new scan can start.
     fn can_scan_again(&self) -> bool {
-        self.scans_running == 0 && !self.restarting && matches!(self.clean_state, CleanState::Idle)
+        self.scans_running == 0 && !self.restarting && matches!(self.clean_state, CleanState::Idle) && self.retry.is_none()
+    }
+
+    /// The folders *Retry as administrator* measures (decision 20): every
+    /// folder Windows refused outright, on the scanned drives and in rows
+    /// Mopper never cleans. A row Mopper cleans keeps the size it can clean:
+    /// it cleans without administrator rights, so what only an
+    /// administrator can read wouldn't be cleaned; its receipt says so.
+    fn retry_jobs(&self) -> Vec<RetryJob> {
+        let mut v: Vec<RetryJob> = Vec::new();
+        let mut add = |path: &PathBuf, older_than: u64, t: RetryTarget| match v.iter_mut().find(|j| j.job.path == *path && j.job.older_than == older_than) {
+            Some(j) => j.targets.push(t),
+            None => v.push(RetryJob { job: elevated::Job { path: path.clone(), older_than }, targets: vec![t] }),
+        };
+        for (i, d) in self.drives.iter().enumerate() {
+            d.denied.iter().for_each(|p| add(p, 0, RetryTarget::Drive(i)));
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        for (i, f) in self.findings.iter().enumerate().filter(|(_, f)| f.hold().is_some()) {
+            let older_than = if f.scope.min_age_days == 0 { 0 } else { now.saturating_sub(f.scope.min_age_days as u64 * 86_400) };
+            f.denied.iter().for_each(|p| add(p, older_than, RetryTarget::Finding(i)));
+        }
+        v
+    }
+
+    /// Nothing else is running and there is something to measure.
+    fn can_retry(&self) -> bool {
+        self.can_elevate
+            && self.retry.is_none()
+            && self.scans_running == 0
+            && !self.restarting
+            && matches!(self.clean_state, CleanState::Idle)
+            && (self.drives.iter().any(|d| !d.denied.is_empty()) || self.findings.iter().any(|f| f.hold().is_some() && !f.denied.is_empty()))
+    }
+
+    fn start_retry(&mut self) {
+        if !self.can_retry() {
+            return;
+        }
+        let jobs = self.retry_jobs();
+        let list: Vec<elevated::Job> = jobs.iter().map(|j| j.job.clone()).collect();
+        let measure = self.retry_fn;
+        let ctx = crate::UI_CTX.get().cloned();
+        let spawned = std::thread::Builder::new().name("mopper-retry".into()).spawn(move || {
+            let r = measure(&list);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+            r
+        });
+        match spawned {
+            Ok(h) => {
+                self.retry = Some((h, jobs));
+                self.retry_note = None;
+            }
+            Err(e) => self.retry_note = Some(format!("Mopper couldn't start measuring ({e}). Sizes marked ≥ are still at least that.")),
+        }
+    }
+
+    fn finish_retry(&mut self) {
+        let Some((h, jobs)) = self.retry.take() else { return };
+        let result = h.join().unwrap_or_else(|_| Err(elevated::Failure::Failed("it stopped unexpectedly".into())));
+        self.retry_note = Some(match result {
+            Ok(results) if results.len() == jobs.len() => self.apply_retry(&jobs, &results),
+            Ok(_) => "Mopper couldn't measure as administrator: the answer didn't match the question. Sizes marked ≥ are still at least that.".into(),
+            Err(elevated::Failure::Declined) => "Windows didn't get permission, so nothing was measured. Sizes marked ≥ are still at least that.".into(),
+            Err(elevated::Failure::Failed(e)) => format!("Mopper couldn't measure as administrator: {e}. Sizes marked ≥ are still at least that."),
+        });
+    }
+
+    /// Adds what the administrator could read: to the drive's folders and
+    /// to rows Mopper never cleans. Returns what to tell the user.
+    fn apply_retry(&mut self, jobs: &[RetryJob], results: &[elevated::Measured]) -> String {
+        // A folder can be asked for twice, with different age limits (a row
+        // counting only old files, and its drive counting everything). The
+        // note counts each folder once, as its drive counts it.
+        let on_drive = |j: &RetryJob| j.targets.iter().any(|t| matches!(t, RetryTarget::Drive(_)));
+        let drive_paths: std::collections::HashSet<&PathBuf> = jobs.iter().filter(|j| on_drive(j)).map(|j| &j.job.path).collect();
+        // `read`: folders an administrator could list. `still`: folders even
+        // an administrator couldn't (some are SYSTEM's alone), the asked-for
+        // folder itself or folders inside it.
+        let (mut read, mut added, mut still) = (0u64, 0u64, 0u64);
+        for (j, m) in jobs.iter().zip(results) {
+            if on_drive(j) || !drive_paths.contains(&j.job.path) {
+                let got = m.listed || m.files > 0;
+                read += got as u64;
+                added += m.bytes;
+                still += m.unreadable.max(!got as u32) as u64;
+            }
+            for t in &j.targets {
+                match *t {
+                    RetryTarget::Drive(i) => {
+                        if let Some(d) = self.drives.get_mut(i) {
+                            add_measured(&mut d.tree, &d.info.root, &j.job.path, m);
+                            d.denied.retain(|p| *p != j.job.path);
+                        }
+                    }
+                    RetryTarget::Finding(i) => {
+                        if let Some(f) = self.findings.get_mut(i) {
+                            f.bytes += m.bytes;
+                            f.files += m.files;
+                            f.newest = f.newest.max(m.newest);
+                            f.unreadable = (f.unreadable + m.unreadable).saturating_sub(1);
+                            f.denied.retain(|p| *p != j.job.path);
+                        }
+                    }
+                }
+            }
+        }
+        let refused = plural(still, "folder", "folders");
+        if read == 0 {
+            return format!("Even as administrator, Windows didn't let Mopper read {refused}, so nothing more was measured.");
+        }
+        let mut note = format!("Measured {} as administrator: {} more.", plural(read, "folder", "folders"), amount(added));
+        if still > 0 {
+            note.push_str(&format!(" Even then, Windows didn't let Mopper read {refused}, so sizes marked ≥ may still be larger."));
+        }
+        note
     }
 
     /// Starts the scan over. Everything the window knows from the last scan
@@ -297,6 +447,7 @@ impl MopperApp {
         self.outcome.clear();
         self.last_clean = None;
         self.unlisted.clear();
+        self.retry_note = None;
         self.scans_running = 1;
         match self.scan.commands.send(Command::Rescan) {
             Ok(()) => self.restarting = true,
@@ -321,6 +472,7 @@ impl MopperApp {
                             tree: DirNode { name: info.root.display().to_string(), ..Default::default() },
                             root_files: vec![],
                             info,
+                            denied: vec![],
                         })
                         .collect();
                     if let Some(root) = self.reselect.take() {
@@ -361,9 +513,10 @@ impl MopperApp {
                         d.info.recycle_bin = bytes;
                     }
                 }
-                ScanEvent::DriveDone { drive, seconds, .. } => {
+                ScanEvent::DriveDone { drive, seconds, denied, .. } => {
                     if let Some(d) = self.drives.get_mut(drive) {
                         d.status = DriveStatus::Done(seconds);
+                        d.denied = denied;
                     }
                 }
                 ScanEvent::Unlisted(u) => self.unlisted = u,
@@ -631,6 +784,13 @@ impl MopperApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
         }
+        if let Some((h, _)) = &self.retry {
+            if h.is_finished() {
+                self.finish_retry();
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+        }
         // Repaint only while a drive is being walked (for the file counter);
         // otherwise only scan events and input wake the window.
         if self.scan.progress.drive.load(Relaxed) != usize::MAX {
@@ -690,7 +850,7 @@ impl MopperApp {
             self.last_clean = None;
         }
         match c.clean {
-            Some(CleanClick::Ask) if matches!(self.clean_state, CleanState::Idle) => self.clean_state = CleanState::Confirm,
+            Some(CleanClick::Ask) if matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() => self.clean_state = CleanState::Confirm,
             Some(CleanClick::Cancel) if matches!(self.clean_state, CleanState::Confirm) => self.clean_state = CleanState::Idle,
             Some(CleanClick::Confirm) if matches!(self.clean_state, CleanState::Confirm) && !selection_changed => self.start_cleaning(),
             _ => {}
@@ -758,6 +918,9 @@ impl MopperApp {
         }
         if c.scan_again {
             self.scan_again();
+        }
+        if c.retry {
+            self.start_retry();
         }
     }
 
@@ -866,7 +1029,7 @@ impl MopperApp {
                 (n, r) => format!("Free {} now · Recycle {}", amount(n), amount(r)),
             }
         };
-        let enabled = !running && now + rec > 0;
+        let enabled = !running && now + rec > 0 && self.retry.is_none();
         let p = ui.painter().clone();
         let g = p.layout_no_wrap(label, FontId::new(15.0, semi()), if enabled { FOAM } else { MIST });
         let b = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 40.0, y - 22.0), Vec2::new(g.size().x + 40.0, 44.0));
@@ -1106,6 +1269,26 @@ impl MopperApp {
             if open {
                 self.folder_detail(ui, d, &path, c, 1);
             }
+        }
+        self.retry_block(ui, c);
+    }
+
+    /// Folders Windows didn't let Mopper read (decision 20): offer to
+    /// measure just those as administrator, and say what came of it.
+    fn retry_block(&self, ui: &mut Ui, c: &mut Clicks) {
+        if self.retry.is_some() {
+            ui.add_space(6.0);
+            small_wrapped(ui, "Measuring as administrator…", 0.0);
+        } else if self.can_retry() {
+            ui.add_space(6.0);
+            if link(ui, "Retry as administrator", 13.0) {
+                c.retry = true;
+            }
+            small_wrapped(ui, "Measures only the folders Windows refused. Windows asks first; Mopper changes nothing.", 0.0);
+        }
+        if let Some(n) = &self.retry_note {
+            ui.add_space(4.0);
+            small_wrapped(ui, n, 0.0);
         }
     }
 
@@ -1550,7 +1733,7 @@ impl MopperApp {
                     ui.set_width(200.0);
                     match &self.outcome[i] {
                         Some(o) => what_happened(ui, o, &self.drives.get(self.drive_of(f)).map(|d| d.letter()).unwrap_or_default()),
-                        None => receipt(ui, f, self.reclaimable(i), kept, c),
+                        None => receipt(ui, f, self.reclaimable(i), kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
                     }
                 });
             });
@@ -1630,7 +1813,8 @@ fn opened_sentence(f: &Finding, kept: u64, kept_label: Option<&str>) -> String {
 
 // ------------------------------------------------------------ painting --
 
-fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, c: &mut Clicks) {
+/// `retry`: *Retry as administrator* can measure what this row couldn't read.
+fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c: &mut Clicks) {
     let (now, rec) = match f.action {
         Action::DeleteNow => (reclaimable, 0),
         Action::Recycle => (0, reclaimable),
@@ -1654,6 +1838,9 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, c: &mut Clicks
             plural(f.unreadable as u64, "folder", "folders"),
             if f.cleanable() { " and won't be cleaned" } else { "" }
         ));
+        if retry {
+            notes.push("Retry as administrator, under the largest folders, can measure them.".into());
+        }
     }
     let rule = f.rule.and_then(crate::rules::by_id);
     if f.cleanable() {
@@ -1932,6 +2119,53 @@ fn note_row(ui: &mut Ui, text: &str) {
     ui.painter().text(Pos2::new(r.min.x + 50.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(13.0), MIST);
 }
 
+/// Adds a folder measured as administrator to a drive's tree: to every
+/// folder above it that the tree has; then as that folder's own entry when
+/// it is big enough and directly inside one the tree has, or else as files
+/// there. Each folder on the way loses the one unreadable folder this was
+/// and gains whatever an administrator couldn't read either.
+fn add_measured(tree: &mut DirNode, root: &std::path::Path, path: &std::path::Path, m: &elevated::Measured) {
+    const KEEP: u64 = 1024 * 1024;
+    let Ok(rel) = path.strip_prefix(root) else { return };
+    let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    if parts.is_empty() {
+        return;
+    }
+    fn go(node: &mut DirNode, parts: &[String], m: &elevated::Measured) {
+        node.bytes += m.bytes;
+        node.files += m.files;
+        node.cloud_bytes += m.cloud_bytes;
+        node.newest = node.newest.max(m.newest);
+        node.unreadable = (node.unreadable + m.unreadable).saturating_sub(1);
+        let Some((first, rest)) = parts.split_first() else {
+            // This is the folder itself: what's inside isn't broken down. A
+            // folder an administrator couldn't list either stays marked.
+            node.other_bytes += m.bytes;
+            node.denied &= !m.listed;
+            return;
+        };
+        if let Some(child) = node.children.iter_mut().find(|c| c.name.eq_ignore_ascii_case(first)) {
+            go(child, rest, m);
+        } else if rest.is_empty() && m.bytes >= KEEP {
+            node.children.push(DirNode {
+                name: first.clone(),
+                bytes: m.bytes,
+                files: m.files,
+                cloud_bytes: m.cloud_bytes,
+                newest: m.newest,
+                other_bytes: m.bytes,
+                unreadable: m.unreadable,
+                denied: !m.listed,
+                ..Default::default()
+            });
+        } else {
+            node.other_bytes += m.bytes;
+        }
+        node.children.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    }
+    go(tree, &parts, m);
+}
+
 fn small_note(ui: &mut Ui, text: &str, indent: f32) {
     ui.horizontal(|ui| {
         ui.add_space(indent);
@@ -2068,7 +2302,7 @@ mod tests {
     /// holding `f`, ticked, as after a scan.
     fn app_with(dirs: KnownDirs, root: PathBuf, f: Finding) -> MopperApp {
         let (mut app, _events) = bare_app(dirs);
-        app.drives.push(DriveState { info: test_drive(&root), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0) });
+        app.drives.push(DriveState { info: test_drive(&root), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0), denied: vec![] });
         app.order[f.group as usize].push(0);
         app.checked.push(true);
         app.outcome.push(None);
@@ -2269,7 +2503,7 @@ mod tests {
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
         app.apply(Clicks { clean: Some(CleanClick::Ask), ..Default::default() });
         app.start_cleaning();
-        let receipt = painted(|ui| receipt(ui, &app.findings[0], 100, 0, &mut Clicks::default()));
+        let receipt = painted(|ui| receipt(ui, &app.findings[0], 100, 0, false, &mut Clicks::default()));
         eprintln!("UI LATER: dock {dock:?}; receipt {receipt:?}");
         assert!(dock.iter().any(|t| t == "Free ~100 B now"), "{dock:?}");
         assert!(dock.iter().any(|t| t == LATER_SHORT), "{dock:?}");
@@ -2341,16 +2575,16 @@ mod tests {
         tree.children[0].children = vec![node("zzq", 998 * GB)];
         tree.unreadable = 3;
         tree.files = 9_876_543;
-        app.drives.push(DriveState { info: cd, tree, root_files: vec![("pagefile.sys".into(), 34 * GB), ("hiberfil.sys".into(), 12 * GB + 700 * MB_)], status: DriveStatus::Done(62.3) });
+        app.drives.push(DriveState { info: cd, tree, root_files: vec![("pagefile.sys".into(), 34 * GB), ("hiberfil.sys".into(), 12 * GB + 700 * MB_)], status: DriveStatus::Done(62.3), denied: vec![] });
         let mut d = test_drive(std::path::Path::new(r"D:\"));
         (d.label, d.total, d.free) = ("Games and other big things".into(), 4_000_000_000_000, 3_999_000_000_000);
-        app.drives.push(DriveState { info: d, tree: node(r"D:\", 999 * GB), root_files: vec![], status: DriveStatus::Done(301.0) });
+        app.drives.push(DriveState { info: d, tree: node(r"D:\", 999 * GB), root_files: vec![], status: DriveStatus::Done(301.0), denied: vec![] });
         let mut e = test_drive(std::path::Path::new(r"E:\"));
         (e.label, e.kind) = ("A long USB drive label".into(), DriveKind::Removable);
-        app.drives.push(DriveState { info: e, tree: DirNode::default(), root_files: vec![], status: DriveStatus::NotScanned });
+        app.drives.push(DriveState { info: e, tree: DirNode::default(), root_files: vec![], status: DriveStatus::NotScanned, denied: vec![] });
         let mut n = test_drive(std::path::Path::new(r"Z:\"));
         n.kind = DriveKind::Network;
-        app.drives.push(DriveState { info: n, tree: DirNode::default(), root_files: vec![], status: DriveStatus::NotScanned });
+        app.drives.push(DriveState { info: n, tree: DirNode::default(), root_files: vec![], status: DriveStatus::NotScanned, denied: vec![] });
 
         let local = PathBuf::from(r"C:\Users\zzq\AppData\Local");
         let add = |app: &mut MopperApp, mut f: Finding, bytes: u64| {
@@ -2428,6 +2662,17 @@ mod tests {
         a.last_clean = Some(Cleaned { drive: 0, deleted: 999 * GB, stopped: true, ..Default::default() });
         a.open_row = Some(3);
         v.push(("stopped, Windows temp opened", a));
+        let mut a = showcase();
+        a.can_elevate = true;
+        a.drives[0].denied = vec![PathBuf::from(r"C:\System Volume Information")];
+        a.findings[3].denied = vec![PathBuf::from(r"C:\Windows\Temp\locked")];
+        a.findings[3].unreadable = 1;
+        a.open_row = Some(3);
+        v.push(("retry offered, Windows temp opened", a));
+        let mut a = showcase();
+        a.retry_note = Some(format!("Measured 1,234 folders as administrator: {} more. Even then, Windows didn't let Mopper read 12 folders, so sizes marked ≥ may still be larger.", amount(999 * GB)));
+        a.details_open = true;
+        v.push(("after retrying, drive details open", a));
         v
     }
 
@@ -2552,6 +2797,211 @@ mod tests {
         fn min_by_room(self, room: f32, what: &str) -> Self {
             if room < self.0 { (room, what.to_string()) } else { self }
         }
+    }
+
+    // ------------------------------------------------ retry as administrator --
+
+    fn measured(bytes: u64, files: u64, unreadable: u32) -> elevated::Measured {
+        elevated::Measured { bytes, files, cloud_bytes: 0, newest: 1, unreadable, listed: true }
+    }
+
+    /// A folder even an administrator couldn't list.
+    fn refused() -> elevated::Measured {
+        elevated::Measured { unreadable: 1, listed: false, ..Default::default() }
+    }
+
+    /// Sizes measured as administrator land where they belong: a top-level
+    /// folder the scan couldn't open, a big one directly inside a folder
+    /// the tree has (its own entry), and a small one deeper down (counted
+    /// as files of the nearest folder the tree has). A folder that even an
+    /// administrator can't list stays marked as not read.
+    #[test]
+    fn a_folder_measured_as_administrator_adds_up_the_tree() {
+        let root = std::env::temp_dir().join("zzq-drive");
+        let mut tree = node("root", 100 * GB);
+        tree.other_bytes = 10 * GB;
+        tree.unreadable = 4;
+        let mut windows = node("Windows", 90 * GB);
+        (windows.other_bytes, windows.unreadable) = (10 * GB, 2);
+        windows.children = vec![node("System32", 80 * GB)];
+        let mut svi = node("System Volume Information", 0);
+        (svi.files, svi.denied, svi.unreadable) = (0, true, 1);
+        let mut recovery = node("Recovery", 0);
+        (recovery.files, recovery.denied, recovery.unreadable) = (0, true, 1);
+        tree.children = vec![windows, svi, recovery];
+        add_measured(&mut tree, &root, &root.join("Recovery"), &measured(12 * GB, 40, 0));
+        add_measured(&mut tree, &root, &root.join("System Volume Information"), &refused());
+        add_measured(&mut tree, &root, &root.join("Windows").join("Big"), &measured(5 * GB, 9, 1));
+        add_measured(&mut tree, &root, &root.join("Windows").join("Temp").join("X"), &measured(100 * 1024, 3, 0));
+        let w = tree.child("Windows").unwrap();
+        let r = tree.child("Recovery").unwrap();
+        let s = tree.child("System Volume Information").unwrap();
+        eprintln!(
+            "RETRY TREE: drive {} B, {} unreadable; Windows {} B ({:?}), files there {} B; Recovery {} B, still denied {}; SVI {} B, still denied {}",
+            tree.bytes,
+            tree.unreadable,
+            w.bytes,
+            w.children.iter().map(|c| (c.name.as_str(), c.bytes, c.unreadable)).collect::<Vec<_>>(),
+            w.other_bytes,
+            r.bytes,
+            r.denied,
+            s.bytes,
+            s.denied
+        );
+        assert_eq!(tree.bytes, 117 * GB + 100 * 1024);
+        assert_eq!(tree.unreadable, 2, "only what an administrator couldn't read either");
+        assert_eq!(tree.children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Windows", "Recovery", "System Volume Information"]);
+        assert_eq!((w.bytes, w.unreadable, w.other_bytes), (95 * GB + 100 * 1024, 1, 10 * GB + 100 * 1024));
+        assert_eq!(w.children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["System32", "Big"]);
+        assert_eq!((r.bytes, r.other_bytes, r.files, r.unreadable, r.denied), (12 * GB, 12 * GB, 40, 0, false));
+        assert_eq!((s.bytes, s.files, s.unreadable, s.denied), (0, 0, 1, true));
+        // Not on this drive: nothing changes.
+        let before = tree.bytes;
+        add_measured(&mut tree, &root.join("elsewhere"), &std::env::temp_dir().join("other"), &measured(GB, 1, 0));
+        assert_eq!(tree.bytes, before);
+    }
+
+    /// A drive with a folder Windows refused, a row Mopper never cleans and
+    /// a row it cleans, each with a refused folder inside.
+    fn retry_app() -> (MopperApp, PathBuf) {
+        let root = std::env::temp_dir().join("zzq-retry-drive");
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let locked = root.join("Windows").join("Temp").join("locked");
+        let mut tree = node("root", 10 * GB);
+        (tree.other_bytes, tree.unreadable) = (10 * GB, 3);
+        let refused_node = |name: &str| {
+            let mut n = node(name, 0);
+            (n.files, n.denied, n.unreadable) = (0, true, 1);
+            n
+        };
+        tree.children = vec![refused_node("System Volume Information"), refused_node("Recovery")];
+        let denied = vec![root.join("System Volume Information"), root.join("Recovery"), locked.clone()];
+        app.drives.push(DriveState { info: test_drive(&root), tree, root_files: vec![], status: DriveStatus::Done(1.0), denied });
+        let ff = crate::clean::tests::finding_for;
+        let mut wt = ff(vec![root.join("Windows").join("Temp")], "windows-temp");
+        (wt.bytes, wt.unreadable, wt.denied) = (3 * GB, 1, vec![locked]);
+        let mut ut = ff(vec![root.join("Users").join("Temp")], "user-temp");
+        (ut.bytes, ut.unreadable, ut.denied) = (GB, 1, vec![root.join("Users").join("Temp").join("installer")]);
+        for f in [wt, ut] {
+            app.checked.push(f.default_selected());
+            app.outcome.push(None);
+            app.order[f.group as usize].push(app.findings.len());
+            app.findings.push(f);
+        }
+        (app.scans_running, app.auto_done, app.can_elevate) = (0, true, true);
+        (app, root)
+    }
+
+    /// As on a real PC: System Volume Information is SYSTEM's alone, so an
+    /// administrator is refused it too.
+    fn fake_allowed(jobs: &[elevated::Job]) -> RetryResult {
+        Ok(jobs
+            .iter()
+            .map(|j| match j.path.file_name().and_then(|n| n.to_str()) {
+                Some("System Volume Information") => refused(),
+                Some("Recovery") => measured(12 * GB, 40, 0),
+                _ => measured(2 * GB, 7, 1),
+            })
+            .collect())
+    }
+
+    fn fake_all_refused(jobs: &[elevated::Job]) -> RetryResult {
+        Ok(jobs.iter().map(|_| refused()).collect())
+    }
+
+    fn fake_declined(_: &[elevated::Job]) -> RetryResult {
+        Err(elevated::Failure::Declined)
+    }
+
+    fn finish(app: &mut MopperApp) {
+        let start = Instant::now();
+        while app.retry.as_ref().is_some_and(|(h, _)| !h.is_finished()) {
+            assert!(start.elapsed() < Duration::from_secs(10), "retry never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.finish_retry();
+    }
+
+    /// Decision 20 in the window: only refused folders are asked for (each
+    /// once), declining changes nothing, nothing else runs meanwhile, and
+    /// the drive and the row Mopper never cleans get the sizes, while the
+    /// row Mopper cleans keeps the size it can clean.
+    #[test]
+    fn retry_as_administrator_measures_only_refused_folders() {
+        let (mut app, root) = retry_app();
+        let jobs: Vec<(PathBuf, Vec<RetryTarget>)> = app.retry_jobs().into_iter().map(|j| (j.job.path, j.targets)).collect();
+        let largest = |app: &MopperApp| painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default()));
+        let offered = largest(&app);
+        // The row counts only files older than its age limit, the drive
+        // everything: the same folder is measured both ways.
+        assert!(app.findings[0].scope.min_age_days > 0);
+        let locked = root.join("Windows").join("Temp").join("locked");
+        assert_eq!(
+            jobs,
+            vec![
+                (root.join("System Volume Information"), vec![RetryTarget::Drive(0)]),
+                (root.join("Recovery"), vec![RetryTarget::Drive(0)]),
+                (locked.clone(), vec![RetryTarget::Drive(0)]),
+                (locked, vec![RetryTarget::Finding(0)]),
+            ]
+        );
+        assert!(offered.iter().any(|t| t == "Retry as administrator"), "{offered:?}");
+
+        app.retry_fn = fake_declined;
+        app.apply(Clicks { retry: true, ..Default::default() });
+        finish(&mut app);
+        let declined = app.retry_note.clone().unwrap();
+        assert_eq!((app.drives[0].tree.bytes, app.findings[0].bytes), (10 * GB, 3 * GB));
+        assert_eq!(declined, "Windows didn't get permission, so nothing was measured. Sizes marked ≥ are still at least that.");
+
+        // Windows refuses every folder even to an administrator: nothing
+        // changes but the note, and nothing is offered again.
+        let mut none = retry_app().0;
+        none.retry_fn = fake_all_refused;
+        none.apply(Clicks { retry: true, ..Default::default() });
+        finish(&mut none);
+        let (t, f) = (&none.drives[0].tree, &none.findings[0]);
+        assert_eq!((t.bytes, t.unreadable, f.bytes, f.unreadable), (10 * GB, 3, 3 * GB, 1));
+        assert!(t.children.iter().all(|c| c.denied));
+        assert_eq!(none.retry_note.as_deref(), Some("Even as administrator, Windows didn't let Mopper read 3 folders, so nothing more was measured."));
+        assert!(!none.can_retry());
+
+        for (what, busy) in [("a clean being confirmed", 0), ("a scan running", 1)] {
+            let mut a = retry_app().0;
+            if busy == 0 {
+                a.clean_state = CleanState::Confirm;
+            } else {
+                a.scans_running = 1;
+            }
+            assert!(!a.can_retry(), "not offered with {what}");
+        }
+
+        app.retry_fn = fake_allowed;
+        app.apply(Clicks { retry: true, ..Default::default() });
+        let during = largest(&app);
+        let (no_rescan, no_clean_ask) = (!app.can_scan_again(), {
+            app.apply(Clicks { clean: Some(CleanClick::Ask), ..Default::default() });
+            matches!(app.clean_state, CleanState::Idle)
+        });
+        finish(&mut app);
+        let after = largest(&app);
+        let (t, wt, ut) = (&app.drives[0].tree, &app.findings[0], &app.findings[1]);
+        eprintln!("RETRY UI: offered {offered:?}");
+        eprintln!("RETRY UI: declined: {declined}");
+        eprintln!("RETRY UI: while measuring {during:?}");
+        eprintln!("RETRY UI: after {after:?}");
+        eprintln!("RETRY UI: drive {} B, {} unreadable; never-cleaned row {} B, {} unreadable; cleaned row {} B, {} unreadable", t.bytes, t.unreadable, wt.bytes, wt.unreadable, ut.bytes, ut.unreadable);
+        assert!(during.iter().any(|t| t == "Measuring as administrator…") && no_rescan && no_clean_ask, "{during:?}");
+        assert_eq!((t.bytes, t.unreadable), (24 * GB, 2));
+        assert_eq!(t.child("Recovery").map(|s| (s.bytes, s.denied)), Some((12 * GB, false)));
+        assert_eq!(t.child("System Volume Information").map(|s| (s.bytes, s.denied)), Some((0, true)));
+        assert_eq!((wt.bytes, wt.files, wt.unreadable, wt.denied.len()), (5 * GB, 7, 1, 0));
+        assert_eq!((ut.bytes, ut.unreadable, ut.denied.len()), (GB, 1, 1), "a row Mopper cleans keeps what it can clean");
+        let note = "Measured 2 folders as administrator: 14.0 GB more. Even then, Windows didn't let Mopper read 2 folders, so sizes marked ≥ may still be larger.";
+        assert_eq!(app.retry_note.as_deref().map(sp), Some(note.to_string()));
+        assert!(after.iter().any(|t| t == note), "{after:?}");
+        assert!(!after.iter().any(|t| t == "Retry as administrator"), "nothing left to ask for");
+        assert!(after.iter().any(|t| t == "Recovery") && after.iter().any(|t| t == "12.0 GB"), "{after:?}");
     }
 
     /// Drains scanner events until nothing is being scanned.

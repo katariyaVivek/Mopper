@@ -24,6 +24,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_SystemInformation",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Diagnostics_ToolHelp",
+    # Retry as administrator (src/elevated.rs): the pipe to the helper, the
+    # consent prompt (ShellExecuteExW needs the registry types) and the
+    # window to put that prompt over.
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 # Only for the Recycle Bin: the shell's IFileOperation and the progress
 # callback that stops any item Windows can't recycle (src/platform.rs).
