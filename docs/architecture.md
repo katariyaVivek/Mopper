@@ -15,20 +15,32 @@ Water, on one screen (decisions 16 and 17). The full layout, palette and
 copy rules are in `docs/wireframes.md`. In code, `app.rs` draws:
 
 - **Header** (48 px): per-drive scan status and the *Cleans the thumbnail
-  cache only* pill.
+  cache only* pill (*Cleans only when you confirm* once decision 25 is on).
 - **Left column** (300 px): free space, the tank, *Largest on C:* beside it
   (opens in place, one level at a time), other drives as small tanks.
 - **Checklist**: *Windows-managed storage* (no checkboxes; buttons open the
   matching Windows tool, decision 18), then the two fixed groups. Rows grow
   to fit their consequence; a size is never cut or pushed off-screen.
 - **Dock** (68 px): selection, projected free space, and the button. It is
-  enabled only when something this build can clean is ticked (decision 24):
-  *Clean 452 MB now* → *Cancel* / *Delete 452 MB for good* with "Can't be
-  undone · never more than shown · Explorer rebuilds it" → after cleaning, "Freed 440 MB on
-  C:" and what was left. If the cleaner stops partway, the dock says
-  "Cleaning stopped partway" and what it deleted before stopping. Changing
-  the selection withdraws the question. Otherwise the button is disabled and
-  names the disposition ("Free ~8.6 GB now · Recycle 1.12 GB").
+  enabled only when something this build can clean is ticked (decision 24;
+  `Rule::may_clean`): *Clean 452 MB now* → *Cancel* / *Delete 452 MB for
+  good* with "Can't be undone · never more than shown · rebuilt when needed"
+  in Caution on the second line → after cleaning, "Freed 440 MB on C:" and
+  what was left. With recycling (decision 25, built but off) the button reads
+  *Recycle 1.2 GB* or *Free 452 MB now · Recycle 1.2 GB*, the question names
+  what can and can't be undone, and the result says the Bin must be emptied
+  to free the space. While cleaning, the second line shows what has been
+  deleted and recycled so far. If the cleaner stops partway, the dock says
+  "Cleaning stopped partway" and what it logged before stopping. Changing
+  the selection withdraws the question. When only rows a later build will
+  clean are ticked, the button is disabled and names the disposition ("Free
+  ~8.6 GB now · Recycle 1.12 GB"). Text left of the buttons is measured:
+  lower-priority parts of the second line, and the note, are dropped whole
+  when they don't fit; no amount is ever cut.
+- **Rows** Mopper never cleans (a rule with a `hold` reason: Windows temp
+  and Update downloads need an administrator; Spotify) have no checkbox and
+  show the reason, with a link to Storage settings where it cleans them. A
+  size with unreadable folders inside is shown as "≥" (decision 20).
 - Below ~1100 px wide the left column becomes a strip above the list.
 
 Clicks are collected in a `Clicks` struct while drawing and applied after
@@ -44,13 +56,13 @@ the frame, so drawing code only reads state.
 | `walk.rs` | Parallel directory walker. Windows: `FindFirstFileExW` with `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`. |
 | `scanner.rs` | Runs the scan phases on a background thread and streams `ScanEvent`s to the UI. |
 | `rules.rs` | Catalog of known cache and temp locations, with consequence and evidence text, a stable `id` and the per-rule `cleanup` switch. `covers()` is the one file test shared by the scan and cleanup. |
-| `clean.rs` | The only code that deletes (decision 24). Re-checks the rule; refuses if the folder or any folder above it (LOCALAPPDATA included) is a link (`Refused::Linked`, which says a deliberate setup such as AppData moved to another drive is refused too); on Windows holds the folder open (no delete sharing) and checks with `GetFinalPathNameByHandleW` that it really is that folder. Then, for each file the scan measured (`Finding::seen`) that still passes `covers()`: opens it with delete access and only read sharing (no one else can write, rename or delete it while it is open), reads size, link count and attributes from that handle, checks its final path again, and deletes it through the same handle (`FileDispositionInfoEx`, POSIX semantics, falling back to `FileDispositionInfo`). A file that is bigger than measured, no longer a plain file, a hard link, in use, read-only or refused by Windows is left and listed in the `Receipt`. A same-name file no bigger than measured is deleted: the byte cap holds, the file's identity is not checked. A folder listing or file details that fail partway are reported, not skipped silently. Each deletion is logged as it happens, so a cleaner that stops partway still reports what it deleted. Runs on its own thread. |
+| `clean.rs` | The only code that deletes or recycles (decisions 10, 24; 25 proposed). Per finding: checks the rule (`Rule::may_clean`, scope, disposition) and that the folder is still where the rule points (Chromium caches and leftovers are found again; a leftover must still match no installed app or shortcut); refuses while a program that uses the data runs (`Rule::close_first`, a known Chromium app's programs, or for a leftover any program started from inside it), listing programs with `platform::running_processes` (only for a rule that closes an app first or that recycles; if the list can't be read, `Refused::CantCheckRunning` and nothing is touched); folders a running program was started from are left. Whole cache folders are deleted file by file through checked handles, only files created and changed before `Finding::measured_at`, within a byte budget equal to what the button showed; every subfolder is held open while Mopper works in it. Recycling uses `platform::Recycler` (the shell's `IFileOperation`, no UI, a progress sink that stops any item Windows can't recycle): a folder goes as one item only when fully read and unchanged, with no links or cloud-only files; otherwise Mopper goes in. Leftovers keep their personal data (unless included) and caches with their own row. Each deletion and recycled item is logged as it happens (`Log`); the `Receipt` counts items, files and bytes deleted, recycled, kept and left (in use, refused, changed, no room in the Bin). For the thumbnail cache (decision 24): Re-checks the rule; refuses if the folder or any folder above it (LOCALAPPDATA included) is a link (`Refused::Linked`, which says a deliberate setup such as AppData moved to another drive is refused too); on Windows holds the folder open (no delete sharing) and checks with `GetFinalPathNameByHandleW` that it really is that folder. Then, for each file the scan measured (`Finding::seen`) that still passes `covers()`: opens it with delete access and only read sharing (no one else can write, rename or delete it while it is open), reads size, link count and attributes from that handle, checks its final path again, and deletes it through the same handle (`FileDispositionInfoEx`, POSIX semantics, falling back to `FileDispositionInfo`). A file that is bigger than measured, no longer a plain file, a hard link, in use, read-only or refused by Windows is left and listed in the `Receipt`. A same-name file no bigger than measured is deleted: the byte cap holds, the file's identity is not checked. A folder listing or file details that fail partway are reported, not skipped silently. Each deletion is logged as it happens, so a cleaner that stops partway still reports what it deleted. Runs on its own thread. |
 | `leftovers.rs` | Finds folders that look like they belong to apps that are no longer installed. Ownership is checked against installed programs, Store apps and Start menu shortcuts. |
 | `knowledge.rs` | Explains any folder you click: Windows folders, installed apps, user folders, unknowns. |
 | `pace.rs` | Decision 23: when scanner threads run at normal priority and when they drop to background mode. |
 | `heapstats.rs` | Experiment-only heap counter (`--features heap-stats`). |
 | `report.rs` | `mopper --report <file>`: the same scan without a window; writes timings and findings to a text file. |
-| `platform.rs` | OS calls: drives, free space, installed apps (registry, Store packages), Recycle Bin size, memory use, background I/O priority, opening Explorer and Windows settings pages (`WinTool`). `fixed_disk_kind` decides whether a "fixed" drive is internal (bus type and hot-plug, decision 7); `KnownDirs::only_on` keeps the known folders on given drives. Non-Windows stubs exist so the code builds and tests on Linux. |
+| `platform.rs` | OS calls: drives, free space, installed apps (registry, Store packages), running programs (Toolhelp snapshot and `QueryFullProcessImageNameW`; `/proc` on Linux), the Recycle Bin (`Recycler`; its size), memory use, background I/O priority, opening Explorer and Windows settings pages (`WinTool`). `fixed_disk_kind` decides whether a "fixed" drive is internal (bus type and hot-plug, decision 7); `KnownDirs::only_on` keeps the known folders on given drives. Non-Windows stubs exist so the code builds and tests on Linux. |
 
 ## Scan phases
 
@@ -122,7 +134,8 @@ number of files (millions).
 ## Accuracy notes
 
 * Junctions and symbolic links are not followed, so nothing is counted twice
-  through a link. Cloud tags (OneDrive) are followed.
+  through a link, and links themselves count for nothing. Cloud tags
+  (OneDrive) are followed.
 * OneDrive "online-only" files are listed separately as cloud bytes: they have
   a size but use no space on this PC.
 * NTFS hard links are counted once per link. This mainly affects
@@ -135,7 +148,10 @@ number of files (millions).
   showed. It goes by name and size, not version: a file replaced under the
   same name and no bigger is deleted (`clean.rs`, "What this does not
   bind"). Rules with
-  an age limit report the newer bytes they left out; a file whose timestamp
-  can't be read never counts as old.
+  an age limit report the newer bytes they left out; a file whose change
+  time can't be read never counts as old, and a file counts as old only if
+  it was also created before the limit (`rules::covers`). Whole-folder
+  scopes are measured by `scanner::measure_paths`, which cleanup's tests use
+  too.
 * A cache too small for its own row (under 1 MB) stays counted in the app
   leftover around it, so its bytes always appear somewhere.

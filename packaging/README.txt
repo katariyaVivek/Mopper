@@ -24,6 +24,11 @@ What has and has not been checked
   recorded, treat cleanup as untested on real PCs.
 - The switch that enables it is `cleanup: true` on the "Thumbnail and icon
   cache" rule in src/rules.rs.
+- Cleaning other caches, temporary files, crash dumps, error reports and
+  app leftovers (some deleted, most sent to the Recycle Bin) is built and
+  tested, including through the runner's real Recycle Bin, but switched OFF
+  in this build (DECISION_25 = false in src/rules.rs) until the owner
+  decides. In this build those rows can be ticked to preview them only.
 
 Drives
 ------

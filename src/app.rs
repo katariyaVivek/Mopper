@@ -106,6 +106,8 @@ struct Clicks {
     drive: Option<usize>,
     scan_drive: Option<usize>,
     kept: bool,
+    /// Include or keep one piece of personal data: (finding, which).
+    personal: Option<(usize, usize)>,
     details: bool,
     clean: Option<CleanClick>,
 }
@@ -118,28 +120,62 @@ enum CleanClick {
 }
 
 /// Cleaning happens in place, in the dock (decision 17): a first click asks,
-/// a second click deletes. Changing the selection cancels the question.
+/// a second click cleans. Changing the selection cancels the question.
 enum CleanState {
     Idle,
     Confirm,
-    /// The cleaner thread, and for each finding it was given the files it
-    /// has deleted so far (logged as it goes, so they are known even if it
-    /// stops partway).
-    Running(std::thread::JoinHandle<Vec<(usize, Result<Receipt, String>)>>, Vec<(usize, DeleteLog)>),
+    /// The cleaner thread, and for each finding it was given what it has
+    /// deleted and recycled so far (logged as it goes, so it is known even if
+    /// it stops partway).
+    Running(std::thread::JoinHandle<CleanResult>, Vec<(usize, CleanLog)>),
 }
 
-/// Files deleted so far, with their sizes, as the cleaner logs them.
-type DeleteLog = Arc<Mutex<Vec<(String, u64)>>>;
+/// What the cleaner has done so far for one finding, as it logs it.
+type CleanLog = Arc<Mutex<clean::Log>>;
+
+/// What the cleaner thread hands back.
+struct CleanResult {
+    outcomes: Vec<(usize, Result<Receipt, String>)>,
+    /// The drive's Recycle Bin, read again after something was recycled.
+    bin: Option<u64>,
+}
+
+/// What is ticked on the selected drive, by disposition (decision 10):
+/// everything ticked, and the part this build cleans when you click.
+#[derive(Default, Clone, Copy)]
+struct Sel {
+    now: u64,
+    rec: u64,
+    can_now: u64,
+    can_rec: u64,
+}
+
+impl Sel {
+    fn all(&self) -> u64 {
+        self.now + self.rec
+    }
+    fn can(&self) -> u64 {
+        self.can_now + self.can_rec
+    }
+    /// Ticked, but not cleaned by this build.
+    fn later(&self) -> u64 {
+        self.all() - self.can()
+    }
+}
 
 /// The last cleaning, for the dock.
+#[derive(Default)]
 struct Cleaned {
     drive: usize,
     deleted: u64,
-    /// Files left in place for any reason (in use, refused, new or grown).
-    left_files: usize,
+    recycled: u64,
+    /// Files and folders left in place for any reason (in use, refused,
+    /// changed, no room in the Bin).
+    left: u64,
     problems: usize,
-    refused: Option<String>,
-    /// The cleaner stopped partway; `deleted` is what it logged before that.
+    /// Findings Mopper refused to clean (nothing was cleaned there).
+    refused: usize,
+    /// The cleaner stopped partway; the totals are what it logged before that.
     stopped: bool,
 }
 
@@ -158,6 +194,9 @@ pub struct MopperApp {
     drive_sel: usize,
     open_row: Option<usize>,
     open_kept: bool,
+    /// Personal data you chose to include in cleaning: (finding, which).
+    /// Everything else in `personal` is kept (decision 13).
+    include_personal: std::collections::HashSet<(usize, usize)>,
     open_folder: Vec<String>,
     managed_open: bool,
     directions: Option<&'static str>,
@@ -193,6 +232,7 @@ impl MopperApp {
             drive_sel: 0,
             open_row: None,
             open_kept: false,
+            include_personal: Default::default(),
             open_folder: vec![],
             managed_open: false,
             directions: None,
@@ -278,20 +318,46 @@ impl MopperApp {
         self.order[g as usize].iter().copied().filter(|&i| self.drive_of(&self.findings[i]) == self.drive_sel).collect()
     }
 
-    /// (free now, recycle, kept) for the ticked findings on the selected drive.
-    fn selection(&self) -> (u64, u64, u64) {
-        let (mut now, mut rec, mut kept) = (0, 0, 0);
+    /// The ticked findings on the selected drive.
+    fn selection(&self) -> Sel {
+        let mut s = Sel::default();
         for (i, f) in self.findings.iter().enumerate() {
-            if !self.checked[i] || self.drive_of(f) != self.drive_sel {
+            if !self.checked[i] || !f.selectable() || self.drive_of(f) != self.drive_sel {
                 continue;
             }
-            match f.action {
-                Action::DeleteNow => now += f.reclaimable(),
-                Action::Recycle => rec += f.reclaimable(),
+            let (all, can) = match f.action {
+                Action::DeleteNow => (&mut s.now, &mut s.can_now),
+                Action::Recycle => (&mut s.rec, &mut s.can_rec),
+            };
+            *all += self.reclaimable(i);
+            if f.cleanable() {
+                *can += self.reclaimable(i);
             }
-            kept += f.personal.iter().map(|p| p.bytes).sum::<u64>();
         }
-        (now, rec, kept)
+        s
+    }
+
+    /// Personal data in finding `i` that stays where it is.
+    fn kept(&self, i: usize) -> u64 {
+        self.findings[i].personal.iter().enumerate().filter(|(k, _)| !self.include_personal.contains(&(i, *k))).map(|(_, p)| p.bytes).sum()
+    }
+
+    /// What cleaning finding `i` would touch: all of it except kept data.
+    fn reclaimable(&self, i: usize) -> u64 {
+        self.findings[i].bytes.saturating_sub(self.kept(i))
+    }
+
+    /// Finding `i` as it will be cleaned: personal data you included is no
+    /// longer listed as kept, so it goes with the rest.
+    fn to_clean(&self, i: usize) -> Finding {
+        let mut f = self.findings[i].clone();
+        let mut k = 0;
+        f.personal.retain(|_| {
+            let keep = !self.include_personal.contains(&(i, k));
+            k += 1;
+            keep
+        });
+        f
     }
 
     /// Ticked findings on the selected drive that this build can clean.
@@ -301,106 +367,129 @@ impl MopperApp {
             .collect()
     }
 
+    /// What finding `i` keeps, in words: the one kind of personal data
+    /// kept, or "Personal data" for several. None when nothing is kept.
+    fn kept_label(&self, i: usize) -> Option<String> {
+        let mut labels = self.findings[i].personal.iter().enumerate().filter(|(k, _)| !self.include_personal.contains(&(i, *k))).map(|(_, p)| p.label.as_str());
+        let first = labels.next()?;
+        Some(if labels.all(|l| l == first) { first.to_string() } else { "Personal data".into() })
+    }
+
     fn start_cleaning(&mut self) {
-        let jobs: Vec<(usize, Finding, PathBuf)> = self
-            .cleanable_selection()
-            .into_iter()
-            .map(|i| (i, self.findings[i].clone(), self.drives[self.drive_sel].info.root.clone()))
-            .collect();
+        let jobs: Vec<(usize, Finding)> = self.cleanable_selection().into_iter().map(|i| (i, self.to_clean(i))).collect();
+        let Some(root) = self.drives.get(self.drive_sel).map(|d| d.info.root.clone()) else { return };
         if jobs.is_empty() {
             self.clean_state = CleanState::Idle;
             return;
         }
         let dirs = self.dirs.clone();
         let ctx = crate::UI_CTX.get().cloned();
-        let logs: Vec<(usize, DeleteLog)> = jobs.iter().map(|j| (j.0, DeleteLog::default())).collect();
-        let theirs: Vec<DeleteLog> = logs.iter().map(|l| l.1.clone()).collect();
+        let logs: Vec<(usize, CleanLog)> = jobs.iter().map(|j| (j.0, CleanLog::default())).collect();
+        let theirs: Vec<CleanLog> = logs.iter().map(|l| l.1.clone()).collect();
         let spawned = std::thread::Builder::new().name("mopper-clean".into()).spawn(move || {
-            let out = jobs
-                .into_iter()
-                .zip(theirs)
-                .map(|((i, f, root), done)| (i, clean::clean_logged(&f, &dirs, &root, &done).map_err(|e| e.text())))
-                .collect();
+            let outcomes: Vec<(usize, Result<Receipt, String>)> =
+                jobs.into_iter().zip(theirs).map(|((i, f), log)| (i, clean::clean_logged(&f, &dirs, &root, &log).map_err(|e| e.text()))).collect();
+            let recycled = outcomes.iter().any(|(_, r)| r.as_ref().is_ok_and(|r| !r.recycled.is_empty()));
+            let bin = recycled.then(|| platform::recycle_bin(&root));
             if let Some(c) = ctx {
                 c.request_repaint();
             }
-            out
+            CleanResult { outcomes, bin }
         });
         match spawned {
             Ok(handle) => self.clean_state = CleanState::Running(handle, logs),
             Err(e) => {
                 self.clean_state = CleanState::Idle;
-                self.last_clean = Some(Cleaned {
-                    drive: self.drive_sel,
-                    deleted: 0,
-                    left_files: 0,
-                    problems: 0,
-                    refused: Some(format!("Mopper couldn't start cleaning ({e}).")),
-                    stopped: false,
-                });
+                self.last_clean = Some(Cleaned { drive: self.drive_sel, refused: 1, ..Default::default() });
+                if let Some(&(i, _)) = logs.first() {
+                    self.outcome[i] = Some(Err(format!("Mopper couldn't start cleaning ({e}). Nothing was cleaned.")));
+                }
             }
         }
     }
 
     fn finish_cleaning(&mut self) {
         let CleanState::Running(h, logs) = std::mem::replace(&mut self.clean_state, CleanState::Idle) else { return };
-        let Ok(results) = h.join() else {
+        let Ok(result) = h.join() else {
             self.after_stop(&logs);
             return;
         };
-        let mut sum = Cleaned { drive: self.drive_sel, deleted: 0, left_files: 0, problems: 0, refused: None, stopped: false };
-        for (i, res) in results {
+        let mut sum = Cleaned { drive: self.drive_sel, ..Default::default() };
+        for (i, res) in result.outcomes {
             match &res {
                 Ok(r) => {
-                    let d = self.drive_of(&self.findings[i]);
-                    let f = &mut self.findings[i];
-                    f.bytes = f.bytes.saturating_sub(r.deleted_bytes);
-                    f.files = f.files.saturating_sub(r.deleted_files);
-                    f.seen.retain(|s| !r.deleted.iter().any(|d| d.0 == s.0));
-                    f.inside = r.in_use.iter().chain(&r.denied).chain(&r.changed).take(6).cloned().collect();
-                    self.checked[i] = false;
+                    let d = self.after_clean(i, r);
                     if let Some(dr) = self.drives.get_mut(d) {
                         // Move by the measured change, so the tank and "free" stay
                         // consistent with the reading taken at scan time.
-                        let gained = r.free_gained().unwrap_or(r.deleted_bytes as i64);
+                        // Recycling frees nothing until the Bin is emptied.
+                        let gained = r.free_gained().unwrap_or(r.deleted.bytes as i64);
                         dr.info.free = (dr.info.free as i64 + gained).max(0) as u64;
                     }
                     sum.drive = d;
-                    sum.deleted += r.deleted_bytes;
-                    sum.left_files += r.left().0;
+                    sum.deleted += r.deleted.bytes;
+                    sum.recycled += r.recycled.bytes;
+                    sum.left += r.left().0;
                     sum.problems += r.problems.len();
                 }
-                Err(e) => sum.refused = Some(e.clone()),
+                Err(_) => sum.refused += 1,
             }
             self.outcome[i] = Some(res);
+        }
+        if let (Some(b), Some(dr)) = (result.bin, self.drives.get_mut(sum.drive)) {
+            dr.info.recycle_bin = b;
         }
         self.last_clean = Some(sum);
     }
 
+    /// A finding after cleaning: it loses exactly what was deleted or
+    /// recycled, keeps its place (decision 12), and is unticked so a second
+    /// click can't act on stale numbers. Returns its drive.
+    fn after_clean(&mut self, i: usize, r: &Receipt) -> usize {
+        let d = self.drive_of(&self.findings[i]);
+        let f = &mut self.findings[i];
+        f.bytes = f.bytes.saturating_sub(r.deleted.bytes + r.recycled.bytes);
+        f.files = f.files.saturating_sub(r.deleted.files + r.recycled.files);
+        let gone = |name: &str| r.deleted.has(name) || r.recycled.has(name);
+        f.seen.retain(|s| !gone(&s.0));
+        // Personal data that was included and is now gone is no longer here.
+        f.personal.retain(|p| std::fs::symlink_metadata(&p.path).is_ok());
+        self.include_personal.retain(|(j, _)| *j != i);
+        if r.stopped {
+            f.inside.retain(|s| !gone(&s.0));
+        } else {
+            f.inside = [&r.in_use, &r.denied, &r.changed, &r.no_bin].iter().flat_map(|t| t.names.iter().take(6)).take(6).cloned().collect();
+        }
+        self.checked[i] = false;
+        d
+    }
+
     /// The cleaner thread stopped partway (it panicked). Each finding it was
-    /// given loses exactly the files logged as deleted, is unticked so a
-    /// second click can't act on stale numbers, and says it stopped. The
-    /// dock says the same. Nothing else is assumed.
-    fn after_stop(&mut self, logs: &[(usize, DeleteLog)]) {
-        let mut all = Vec::new();
+    /// given loses exactly what was logged as deleted or recycled and says it
+    /// stopped. The dock says the same. Nothing else is assumed.
+    fn after_stop(&mut self, logs: &[(usize, CleanLog)]) {
+        let mut sum = Cleaned { drive: self.drive_sel, stopped: true, ..Default::default() };
         for (i, log) in logs {
             let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let d = self.drive_of(&self.findings[*i]);
-            let f = &mut self.findings[*i];
-            let r = Receipt::stopped_partway(f.bytes, done.clone());
-            let gone = |name: &str| r.deleted.iter().any(|x| x.0 == name);
-            f.bytes = f.bytes.saturating_sub(r.deleted_bytes);
-            f.files = f.files.saturating_sub(r.deleted_files);
-            f.seen.retain(|s| !gone(&s.0));
-            f.inside.retain(|s| !gone(&s.0));
-            self.checked[*i] = false;
+            let r = Receipt::stopped_partway(self.findings[*i].bytes, done);
+            let d = self.after_clean(*i, &r);
             if let Some(dr) = self.drives.get_mut(d) {
-                dr.info.free = dr.info.free.saturating_add(r.deleted_bytes);
+                dr.info.free = dr.info.free.saturating_add(r.deleted.bytes);
             }
+            sum.deleted += r.deleted.bytes;
+            sum.recycled += r.recycled.bytes;
             self.outcome[*i] = Some(Ok(r));
-            all.extend(done);
         }
-        self.last_clean = Some(stopped_partway(self.drive_sel, &all));
+        self.last_clean = Some(sum);
+    }
+
+    /// What the cleaner has logged so far, for the dock while it runs.
+    fn progress(&self) -> (u64, u64) {
+        let CleanState::Running(_, logs) = &self.clean_state else { return (0, 0) };
+        logs.iter().fold((0, 0), |(d, r), (_, l)| {
+            let l = l.lock().unwrap_or_else(|p| p.into_inner());
+            (d + l.deleted.bytes, r + l.recycled.bytes)
+        })
     }
 
     fn managed(&self) -> Vec<Managed> {
@@ -458,7 +547,9 @@ impl eframe::App for MopperApp {
             if h.is_finished() {
                 self.finish_cleaning();
             } else {
-                ui.ctx().request_repaint_after(Duration::from_millis(50));
+                // Often enough for the progress line; the thread also wakes
+                // the window when it ends.
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
         }
         // Repaint only while a drive is being walked (for the file counter);
@@ -511,7 +602,8 @@ impl eframe::App for MopperApp {
 impl MopperApp {
     fn apply(&mut self, c: Clicks) {
         // The question names an amount; any change to what it covers withdraws it.
-        let selection_changed = c.toggle_check.is_some() || c.group_box.is_some() || c.drive.is_some_and(|d| d != self.drive_sel);
+        let selection_changed =
+            c.toggle_check.is_some() || c.group_box.is_some() || c.personal.is_some() || c.drive.is_some_and(|d| d != self.drive_sel);
         if selection_changed && matches!(self.clean_state, CleanState::Confirm) {
             self.clean_state = CleanState::Idle;
         }
@@ -525,7 +617,8 @@ impl MopperApp {
             _ => {}
         }
         if let Some(i) = c.toggle_check {
-            self.checked[i] = !self.checked[i];
+            // What Mopper never cleans can't be selected.
+            self.checked[i] = !self.checked[i] && self.findings[i].selectable();
         }
         if let Some(i) = c.toggle_open {
             self.open_row = if self.open_row == Some(i) { None } else { Some(i) };
@@ -533,6 +626,11 @@ impl MopperApp {
         }
         if c.kept {
             self.open_kept = !self.open_kept;
+        }
+        if let Some(pk) = c.personal {
+            if !self.include_personal.remove(&pk) && self.findings[pk.0].cleanable() {
+                self.include_personal.insert(pk);
+            }
         }
         if let Some(g) = c.group_box {
             // The group box ticks verified, recommended items only.
@@ -591,7 +689,7 @@ impl MopperApp {
         p.rect_stroke(mark, 3.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
         p.text(Pos2::new(rect.min.x + 24.0, y), Align2::LEFT_CENTER, "Mopper", FontId::new(15.0, semi()), FOAM);
 
-        let pill_text = "Cleans the thumbnail cache only";
+        let pill_text = if crate::rules::DECISION_25 { "Cleans only when you confirm" } else { "Cleans the thumbnail cache only" };
         let g = p.layout_no_wrap(pill_text.into(), FontId::proportional(12.0), MIST);
         let pill = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 20.0, y - 11.0), Vec2::new(g.size().x + 20.0, 22.0));
         p.rect_stroke(pill, 11.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
@@ -599,7 +697,11 @@ impl MopperApp {
         let status = self.status_line();
         p.text(Pos2::new(pill.min.x - 12.0, y), Align2::RIGHT_CENTER, status, FontId::proportional(13.0), MIST);
         ui.interact(pill, ui.scope_id().with("ro"), Sense::hover())
-            .on_hover_text("This build deletes only File Explorer's thumbnail and icon cache, and only after you confirm. Everything else is read-only.");
+            .on_hover_text(if crate::rules::DECISION_25 {
+                "Mopper deletes for good only caches the app or Windows rebuilds. Everything else it cleans goes to the Recycle Bin, and your own files inside a leftover stay where they are. Nothing is cleaned until you confirm in the bar at the bottom."
+            } else {
+                "This build deletes only File Explorer's thumbnail and icon cache, and only after you confirm. Everything else is read-only."
+            });
     }
 
     fn status_line(&self) -> String {
@@ -639,27 +741,36 @@ impl MopperApp {
         let y = rect.center().y;
         let letter = self.drives.get(self.drive_sel).map(|d| d.letter()).unwrap_or_default();
         let free = self.drives.get(self.drive_sel).map(|d| d.info.free).unwrap_or(0);
-        let (now, rec, _) = self.selection();
-        let can: u64 = self.cleanable_selection().iter().map(|&i| self.findings[i].reclaimable()).sum();
-        let later = (now + rec).saturating_sub(can);
+        let sel = self.selection();
+        // What the button cleans, by disposition.
+        let (now, rec) = (sel.can_now, sel.can_rec);
         let running = matches!(self.clean_state, CleanState::Running(..));
         let confirm = matches!(self.clean_state, CleanState::Confirm);
 
-        let (label, enabled) = if running {
-            ("Cleaning…".to_string(), false)
+        let label = if running {
+            "Cleaning…".to_string()
         } else if confirm {
-            (format!("Delete {} for good", fmt_bytes(can)), true)
-        } else if can > 0 {
-            (format!("Clean {} now", fmt_bytes(can)), true)
-        } else if now + rec == 0 {
-            ("Nothing selected".to_string(), false)
-        } else if rec == 0 {
-            (format!("Free ~{} now", fmt_bytes(now)), false)
-        } else if now == 0 {
-            (format!("Recycle {}", fmt_bytes(rec)), false)
+            match (now, rec) {
+                (n, 0) => format!("Delete {} for good", fmt_bytes(n)),
+                (0, r) => format!("Recycle {}", fmt_bytes(r)),
+                (n, r) => format!("Delete {} · Recycle {}", fmt_bytes(n), fmt_bytes(r)),
+            }
         } else {
-            (format!("Free ~{} now · Recycle {}", fmt_bytes(now), fmt_bytes(rec)), false)
+            match (now, rec) {
+                (0, 0) if sel.all() == 0 => "Nothing selected".to_string(),
+                // Ticked, but nothing this build cleans: the button names the
+                // disposition and stays off (decision 14).
+                (0, 0) => match (sel.now, sel.rec) {
+                    (n, 0) => format!("Free ~{} now", fmt_bytes(n)),
+                    (0, r) => format!("Recycle {}", fmt_bytes(r)),
+                    (n, r) => format!("Free ~{} now · Recycle {}", fmt_bytes(n), fmt_bytes(r)),
+                },
+                (n, 0) => format!("Clean {} now", fmt_bytes(n)),
+                (0, r) => format!("Recycle {}", fmt_bytes(r)),
+                (n, r) => format!("Free {} now · Recycle {}", fmt_bytes(n), fmt_bytes(r)),
+            }
         };
+        let enabled = !running && now + rec > 0;
         let p = ui.painter().clone();
         let g = p.layout_no_wrap(label, FontId::new(15.0, semi()), if enabled { FOAM } else { MIST });
         let b = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 40.0, y - 22.0), Vec2::new(g.size().x + 40.0, 44.0));
@@ -672,13 +783,15 @@ impl MopperApp {
         let r = ui.interact(b, ui.scope_id().with("clean"), if enabled { Sense::click() } else { Sense::hover() });
         let r = if enabled {
             r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else if sel.later() > 0 && !running {
+            r.on_hover_text(LATER_BUILD)
         } else {
-            r.on_hover_text("This build cleans only File Explorer's thumbnail and icon cache. Cleaning other items comes in a later build.")
+            r
         };
         if r.clicked() {
             c.clean = Some(if confirm { CleanClick::Confirm } else { CleanClick::Ask });
         }
-        let mut note_x = b.min.x - 16.0;
+        let mut right_edge = b.min.x;
         if confirm {
             let cg = p.layout_no_wrap("Cancel".into(), FontId::proportional(15.0), FOAM);
             let cb = Rect::from_min_size(Pos2::new(b.min.x - 12.0 - cg.size().x - 32.0, y - 22.0), Vec2::new(cg.size().x + 32.0, 44.0));
@@ -687,36 +800,75 @@ impl MopperApp {
             if ui.interact(cb, ui.scope_id().with("cancel"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 c.clean = Some(CleanClick::Cancel);
             }
-            note_x = cb.min.x - 16.0;
+            right_edge = cb.min.x;
         }
-        let note = if running {
-            "Deleting the selected cache files…".to_string()
-        } else if confirm {
-            "Can't be undone · never more than shown · Explorer rebuilds it".to_string()
-        } else if can > 0 && later > 0 {
-            format!("This build cleans only the thumbnail cache · the other {} stays", fmt_bytes(later))
-        } else if can > 0 {
-            "Deleted for good · File Explorer rebuilds it".to_string()
-        } else {
-            "This build cleans only the thumbnail cache".to_string()
-        };
-        let note_color = if confirm { CAUTION } else { MIST };
-        p.text(Pos2::new(note_x, y), Align2::RIGHT_CENTER, note, FontId::proportional(12.0), note_color);
+        // Everything left of the buttons must fit beside them: lower-priority
+        // parts are dropped whole, never cut, so no amount is ever hidden.
+        let room = (right_edge - 16.0 - rect.min.x).max(0.0);
 
         // The result stays until the selection changes.
         let done = self.last_clean.as_ref().filter(|l| l.drive == self.drive_sel && !running);
-        let (primary, secondary) = if let Some(l) = done {
-            result_lines(l, &letter, free)
+        let (primary, secondary, caution) = if confirm {
+            // The question names what can't be undone, in Caution, where it
+            // can't be crowded out (decision 24).
+            let warn = match (now, rec) {
+                (_, 0) => vec!["Can't be undone".to_string(), "never more than shown".into(), "rebuilt when needed".into()],
+                (0, _) => vec!["You can restore it from the Recycle Bin".to_string(), "a full Bin deletes its oldest items".into()],
+                (n, r) => vec![format!("{} can't be undone", fmt_bytes(n)), format!("{} can be restored from the Bin", fmt_bytes(r))],
+            };
+            (format!("{} selected on {letter}", fmt_bytes(now + rec)), warn, true)
+        } else if running {
+            let (d, r) = self.progress();
+            let so_far = match (d, r) {
+                (0, 0) => "Starting…".to_string(),
+                (d, 0) => format!("Deleted {} so far", fmt_bytes(d)),
+                (0, r) => format!("Recycled {} so far", fmt_bytes(r)),
+                (d, r) => format!("Deleted {} · recycled {} so far", fmt_bytes(d), fmt_bytes(r)),
+            };
+            (format!("Cleaning {} on {letter}", fmt_bytes(now + rec)), vec![so_far], false)
+        } else if let Some(l) = done {
+            let (a, b) = result_lines(l, &letter, free);
+            (a, b, false)
+        } else if sel.all() == 0 {
+            (format!("Nothing selected on {letter}"), vec!["Tick what you want cleaned".to_string()], false)
         } else {
-            let primary = if now + rec == 0 { format!("Nothing selected on {letter}") } else { format!("{} selected on {letter}", fmt_bytes(now + rec)) };
-            let mut secondary = format!("{letter} would have about {} free", fmt_bytes(free + now));
+            // What clicking would do, not what is merely ticked.
+            let mut parts = vec![format!("{letter} would have about {} free", fmt_bytes(free + now))];
             if rec > 0 {
-                secondary.push_str(&format!(" · {} more after you empty the Bin", fmt_bytes(rec)));
+                parts.push(format!("{} more after you empty the Bin", fmt_bytes(rec)));
             }
-            (primary, secondary)
+            (format!("{} selected on {letter}", fmt_bytes(sel.all())), parts, false)
         };
-        p.text(Pos2::new(rect.min.x, y - 9.0), Align2::LEFT_CENTER, primary, FontId::new(15.0, semi()), FOAM);
-        p.text(Pos2::new(rect.min.x, y + 11.0), Align2::LEFT_CENTER, secondary, FontId::proportional(13.0), MIST);
+        let primary = p.layout_no_wrap(primary, FontId::new(15.0, semi()), FOAM);
+        let sec_color = if caution { CAUTION } else { MIST };
+        let secondary = fit_parts(&p, &secondary, 13.0, sec_color, room);
+        let left_w = primary.size().x.max(secondary.as_ref().map_or(0.0, |g| g.size().x));
+        p.galley(Pos2::new(rect.min.x, y - 9.0 - primary.size().y / 2.0), primary, FOAM);
+        if let Some(g) = secondary {
+            p.galley(Pos2::new(rect.min.x, y + 11.0 - g.size().y / 2.0), g, sec_color);
+        }
+
+        // A note beside the button, only when there's room for all of it.
+        let note = if confirm || running || done.is_some() {
+            None
+        } else if sel.later() > 0 && sel.can() > 0 {
+            Some(format!("{} · the other {} stays", LATER_SHORT, fmt_bytes(sel.later())))
+        } else if sel.later() > 0 {
+            Some(LATER_SHORT.to_string())
+        } else {
+            match (now, rec) {
+                (0, 0) => None,
+                (_, 0) => Some("Deleted for good · rebuilt when needed".into()),
+                (0, _) => Some("To the Recycle Bin · frees space once emptied".into()),
+                _ => Some("Caches deleted for good · the rest recycled".into()),
+            }
+        };
+        if let Some(n) = note {
+            let ng = p.layout_no_wrap(n, FontId::proportional(12.0), MIST);
+            if left_w + 24.0 + ng.size().x <= room {
+                p.galley(Pos2::new(right_edge - 16.0 - ng.size().x, y - ng.size().y / 2.0), ng, MIST);
+            }
+        }
     }
 
     // ------------------------------------------------------- left column --
@@ -726,7 +878,7 @@ impl MopperApp {
             ui.label(RichText::new("Looking for drives…").color(MIST));
             return;
         };
-        let (now, _, _) = self.selection();
+        let now = self.selection().can_now;
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.label(RichText::new(format!("{} free", fmt_bytes(d.info.free))).size(28.0).family(semi()).color(FOAM));
         let after = if now > 0 { format!("about {} after cleaning", fmt_bytes(d.info.free + now)) } else { " ".into() };
@@ -924,7 +1076,7 @@ impl MopperApp {
 
     fn narrow_strip(&self, ui: &mut Ui, c: &mut Clicks) {
         let Some(d) = self.drives.get(self.drive_sel) else { return };
-        let (now, _, _) = self.selection();
+        let now = self.selection().can_now;
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::new(44.0, 68.0), Sense::hover());
             mini_tank(ui.painter(), r, d);
@@ -1060,7 +1212,7 @@ impl MopperApp {
 
     fn group(&self, ui: &mut Ui, g: Group, c: &mut Clicks, narrow: bool) {
         let idx = self.on_drive(g);
-        let total: u64 = idx.iter().map(|&i| self.findings[i].reclaimable()).sum();
+        let total: u64 = idx.iter().map(|&i| self.reclaimable(i)).sum();
         let (name, sub, stripe) = match g {
             Group::CachesTemp => ("Caches & temporary files", "Verified caches are selected. The group box ticks verified items only.", SAFE),
             Group::Leftovers => (
@@ -1113,9 +1265,9 @@ impl MopperApp {
             };
             if !more && first_size < SMALL_ROW {
                 hidden.0 += 1;
-                hidden.1 += f.reclaimable();
+                hidden.1 += self.reclaimable(i);
                 if self.checked[i] {
-                    hidden.2 += f.reclaimable();
+                    hidden.2 += self.reclaimable(i);
                 }
                 continue;
             }
@@ -1155,7 +1307,7 @@ impl MopperApp {
         let cons_dx = 50.0 + title_w + 12.0;
         let cons_w = width - 40.0 - SIZE_COL - 12.0 - cons_dx;
         let cons = (cons_w > 60.0).then(|| {
-            let mut job = LayoutJob::single_section(row_line(f, self.outcome[i].as_ref()), TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
+            let mut job = LayoutJob::single_section(row_line(f, self.outcome[i].as_ref(), self.kept_label(i).as_deref()), TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
             job.wrap.max_width = cons_w;
             ui.fonts_mut(|fo| fo.layout_job(job))
         });
@@ -1168,18 +1320,23 @@ impl MopperApp {
             p.rect_filled(rect, 0.0, DEEP);
         }
         let b = Rect::from_center_size(Pos2::new(rect.min.x + 29.0, rect.center().y), Vec2::splat(18.0));
-        checkbox(p, b, if self.checked[i] { 2 } else { 0 });
+        let can = f.selectable();
+        if can {
+            checkbox(p, b, if self.checked[i] { 2 } else { 0 });
+        }
         let tg = trunc(p, &f.title, 15.0, FOAM, title_w, false);
         let cut = tg.elided;
         p.galley(Pos2::new(rect.min.x + 50.0, rect.center().y - tg.size().y / 2.0), tg, FOAM);
         if let Some(g) = cons {
             p.galley(Pos2::new(rect.min.x + cons_dx, rect.center().y - g.size().y / 2.0), g, MIST);
         }
-        size_text(p, rect, &fmt_bytes(f.reclaimable()), FOAM);
+        // A lower bound when part of it couldn't be read (decision 20).
+        let size = if f.unreadable > 0 { format!("≥ {}", fmt_bytes(self.reclaimable(i))) } else { fmt_bytes(self.reclaimable(i)) };
+        size_text(p, rect, &size, FOAM);
         disclosure(p, rect, open);
         let resp = if cut { resp.on_hover_text(&f.title) } else { resp };
-        let cb = ui.interact(b.expand(8.0), ui.scope_id().with(("cb", i)), Sense::click());
-        if cb.clicked() {
+        let cb = ui.interact(b.expand(8.0), ui.scope_id().with(("cb", i)), if can { Sense::click() } else { Sense::hover() });
+        if can && cb.clicked() {
             c.toggle_check = Some(i);
         } else if resp.clicked() {
             c.toggle_open = Some(i);
@@ -1193,7 +1350,8 @@ impl MopperApp {
     /// amounts end on the size column's edge.
     fn opened(&self, ui: &mut Ui, i: usize, c: &mut Clicks) {
         let f = &self.findings[i];
-        let kept: u64 = f.personal.iter().map(|p| p.bytes).sum();
+        let kept = self.kept(i);
+        let included: u64 = f.personal.iter().map(|p| p.bytes).sum::<u64>() - kept;
         Frame::new().fill(CURRENT).inner_margin(Margin { left: 50, right: 40, top: 4, bottom: 16 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
@@ -1209,7 +1367,7 @@ impl MopperApp {
                         });
                         ui.add_space(4.0);
                     }
-                    ui.add(egui::Label::new(RichText::new(opened_sentence(f)).size(15.0).color(FOAM)).wrap());
+                    ui.add(egui::Label::new(RichText::new(opened_sentence(f, kept, self.kept_label(i).as_deref())).size(15.0).color(FOAM)).wrap());
                     ui.add_space(8.0);
                     ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
                     for e in &f.evidence {
@@ -1235,10 +1393,14 @@ impl MopperApp {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if kept > 0 {
-                            let label = if f.personal.len() == 1 { f.personal[0].label.clone() } else { "Personal data".into() };
+                        if !f.personal.is_empty() {
                             let verb = if self.open_kept { "hide" } else { "show" };
-                            if link_color(ui, &format!("{label} kept · {} · {verb}", fmt_bytes(kept)), 13.0, FOAM) {
+                            let summary = match (kept, included) {
+                                (k, 0) => format!("{} kept · {}", self.kept_label(i).unwrap_or_else(|| "Personal data".into()), fmt_bytes(k)),
+                                (0, n) => format!("Personal data included · {}", fmt_bytes(n)),
+                                (k, n) => format!("Personal data · {} kept, {} included", fmt_bytes(k), fmt_bytes(n)),
+                            };
+                            if link_color(ui, &format!("{summary} · {verb}"), 13.0, FOAM) {
                                 c.kept = true;
                             }
                         }
@@ -1248,11 +1410,21 @@ impl MopperApp {
                             }
                         });
                     });
-                    if self.open_kept {
-                        ui.label(RichText::new("This may be your only copy. Mopper leaves it in place unless you select it on purpose.").size(12.0).color(MIST));
-                        for pd in &f.personal {
+                    if self.open_kept && !f.personal.is_empty() {
+                        let why = if f.cleanable() {
+                            "This may be your only copy. Mopper leaves it in place unless you include it here; then it goes to the Recycle Bin with the rest."
+                        } else {
+                            "This may be your only copy. Mopper leaves it in place."
+                        };
+                        ui.add(egui::Label::new(RichText::new(why).size(12.0).color(MIST)).wrap());
+                        for (k, pd) in f.personal.iter().enumerate() {
+                            let inc = self.include_personal.contains(&(i, k));
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{} · {}", pd.label, fmt_bytes(pd.bytes))).size(12.0).color(FOAM));
+                                let state = if inc { "to the Recycle Bin" } else { "kept" };
+                                ui.label(RichText::new(format!("{} · {} · {state}", pd.label, fmt_bytes(pd.bytes))).size(12.0).color(if inc { CAUTION } else { FOAM }));
+                                if f.cleanable() && self.outcome[i].is_none() && link(ui, if inc { "Keep it" } else { "Include it" }, 12.0) {
+                                    c.personal = Some((i, k));
+                                }
                                 if link(ui, "Show", 12.0) {
                                     c.explorer = Some(pd.path.clone());
                                 }
@@ -1265,7 +1437,7 @@ impl MopperApp {
                     ui.set_width(200.0);
                     match &self.outcome[i] {
                         Some(o) => what_happened(ui, o, &self.drives.get(self.drive_of(f)).map(|d| d.letter()).unwrap_or_default()),
-                        None => receipt(ui, f, kept),
+                        None => receipt(ui, f, self.reclaimable(i), kept, c),
                     }
                 });
             });
@@ -1275,35 +1447,68 @@ impl MopperApp {
 
 // ------------------------------------------------------------- copy --
 
+/// Why a ticked row isn't cleaned by this build (decisions 24 and 25).
+const LATER_BUILD: &str = if crate::rules::DECISION_25 {
+    "Mopper doesn't clean some of what's ticked yet. Open those rows for why."
+} else {
+    "This build cleans only File Explorer's thumbnail and icon cache. Cleaning other items comes in a later build."
+};
+const LATER_SHORT: &str = if crate::rules::DECISION_25 { "Some of this isn't cleaned yet" } else { "This build cleans only the thumbnail cache" };
+
 /// The one-line consequence on a closed row. Must stay short (decision 8).
-fn row_line(f: &Finding, outcome: Option<&Result<Receipt, String>>) -> String {
+fn row_line(f: &Finding, outcome: Option<&Result<Receipt, String>>, kept_label: Option<&str>) -> String {
     match outcome {
-        Some(Ok(r)) if r.stopped => return format!("Stopped partway: {} deleted. Open for why.", fmt_bytes(r.deleted_bytes)),
-        Some(Ok(r)) if r.left().0 == 0 => return format!("Cleaned: {} deleted.", fmt_bytes(r.deleted_bytes)),
-        Some(Ok(r)) => return format!("Cleaned: {} deleted. {} was left; open for why.", fmt_bytes(r.deleted_bytes), fmt_bytes(r.left().1)),
+        Some(Ok(r)) => return cleaned_line(r),
         Some(Err(_)) => return "Not cleaned. Open for why.".into(),
         None => {}
     }
+    if let Some(why) = f.hold() {
+        return first_sentence(why);
+    }
     if f.group == Group::Leftovers {
-        return match f.personal.first() {
-            Some(p) => format!("No installed app matched. {} is kept.", p.label),
+        return match kept_label {
+            Some(l) => format!("No installed app matched. {l} is kept."),
             None => "No installed app matched this folder.".into(),
         };
     }
-    let first = f.consequence.split(". ").next().unwrap_or(&f.consequence);
-    let first = first.trim_end_matches('.');
+    first_sentence(&f.consequence)
+}
+
+/// A cleaned row's line: what happened, then what was left.
+fn cleaned_line(r: &Receipt) -> String {
+    let (d, rc) = (r.deleted.bytes, r.recycled.bytes);
+    let what = match (d, rc) {
+        (0, 0) if r.deleted.is_empty() && r.recycled.is_empty() => "nothing was removed".to_string(),
+        (_, 0) if r.recycled.is_empty() => format!("{} deleted", fmt_bytes(d)),
+        (0, _) if r.deleted.is_empty() => format!("{} moved to the Recycle Bin", fmt_bytes(rc)),
+        _ => format!("{} deleted, {} recycled", fmt_bytes(d), fmt_bytes(rc)),
+    };
+    if r.stopped {
+        return format!("Stopped partway: {what}. Open for why.");
+    }
+    let (left, left_bytes) = r.left();
+    if left > 0 {
+        format!("Cleaned: {what}. {} was left; open for why.", fmt_bytes(left_bytes))
+    } else if d + rc == 0 && !r.problems.is_empty() {
+        format!("Cleaned: {what}. Open for why.")
+    } else {
+        format!("Cleaned: {what}.")
+    }
+}
+
+fn first_sentence(text: &str) -> String {
+    let first = text.split(". ").next().unwrap_or(text).trim_end_matches('.');
     format!("{first}.")
 }
 
 /// The opened row's lead sentence: what was observed, then what could happen.
-fn opened_sentence(f: &Finding) -> String {
+fn opened_sentence(f: &Finding, kept: u64, kept_label: Option<&str>) -> String {
     match f.group {
         Group::CachesTemp => f.consequence.clone(),
         Group::Leftovers => {
             let mut s = String::from("No installed app matched this folder. Recycling it could reset an app that still uses it; you can restore it from the Recycle Bin.");
-            let kept: u64 = f.personal.iter().map(|p| p.bytes).sum();
-            if kept > 0 {
-                s.push_str(&format!(" Mopper keeps the {} of {}.", fmt_bytes(kept), f.personal[0].label.to_lowercase()));
+            if let (true, Some(l)) = (kept > 0, kept_label) {
+                s.push_str(&format!(" Mopper keeps the {} of {}.", fmt_bytes(kept), l.to_lowercase()));
             }
             s
         }
@@ -1312,26 +1517,52 @@ fn opened_sentence(f: &Finding) -> String {
 
 // ------------------------------------------------------------ painting --
 
-fn receipt(ui: &mut Ui, f: &Finding, kept: u64) {
+fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, c: &mut Clicks) {
     let (now, rec) = match f.action {
-        Action::DeleteNow => (f.reclaimable(), 0),
-        Action::Recycle => (0, f.reclaimable()),
+        Action::DeleteNow => (reclaimable, 0),
+        Action::Recycle => (0, reclaimable),
     };
-    ui.label(RichText::new("If you clean it").size(12.0).color(MIST));
+    ui.label(RichText::new(if f.selectable() { "If you clean it" } else { "What's here" }).size(12.0).color(MIST));
     ui.add_space(4.0);
-    // Permanent deletion is named before the click, not after (decision 24).
-    for (k, v) in [("Deleted for good", now), ("To the Recycle Bin", rec), ("Kept", kept)] {
-        receipt_line(ui, k, &fmt_bytes(v), false);
+    if f.selectable() {
+        // Permanent deletion is named before the click, not after (decision 24).
+        for (k, v) in [("Deleted for good", now), ("To the Recycle Bin", rec), ("Kept", kept)] {
+            receipt_line(ui, k, &fmt_bytes(v), false);
+        }
+        receipt_rule(ui);
     }
-    receipt_rule(ui);
-    receipt_line(ui, "Total", &fmt_bytes(f.bytes), true);
+    let total = if f.unreadable > 0 { format!("≥ {}", fmt_bytes(f.bytes)) } else { fmt_bytes(f.bytes) };
+    receipt_line(ui, "Total", &total, true);
     ui.add_space(6.0);
-    let note = if f.cleanable() {
-        "You can clean this now: tick it and use the button below."
+    let mut notes: Vec<String> = Vec::new();
+    if f.unreadable > 0 {
+        notes.push(format!(
+            "At least this much: Windows didn't let Mopper read {} inside, so they aren't counted{}.",
+            plural(f.unreadable as u64, "folder", "folders"),
+            if f.cleanable() { " and won't be cleaned" } else { "" }
+        ));
+    }
+    let rule = f.rule.and_then(crate::rules::by_id);
+    if f.cleanable() {
+        notes.push(match f.action {
+            Action::DeleteNow => "Tick it and use the button below. Only what's shown here is deleted.".into(),
+            Action::Recycle => "Tick it and use the button below. You can restore it from the Recycle Bin.".into(),
+        });
+        if let Some(r) = rule.filter(|r| !r.close_first.is_empty()) {
+            notes.push(format!("Close {} first: Mopper won't clean this while it's running.", r.app));
+        }
+    } else if let Some(h) = f.hold() {
+        notes.push(h.into());
     } else {
-        "Cleaning this comes in a later build."
-    };
-    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(MIST)).wrap());
+        notes.push("Cleaning this comes in a later build.".into());
+    }
+    for n in notes {
+        ui.add(egui::Label::new(RichText::new(n).size(12.0).color(MIST)).wrap());
+        ui.add_space(4.0);
+    }
+    if rule.is_some_and(|r| r.hold == crate::rules::ADMIN_ONLY) && link(ui, WinTool::StorageSettings.label(), 12.0) {
+        c.tool = Some(WinTool::StorageSettings);
+    }
 }
 
 /// The receipt after cleaning: what actually happened, next to what the
@@ -1340,7 +1571,7 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
     let r = match o {
         Ok(r) => r,
         Err(why) => {
-            ui.label(RichText::new("Nothing was deleted").size(12.0).color(CAUTION));
+            ui.label(RichText::new("Nothing was cleaned").size(12.0).color(CAUTION));
             ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(why).size(12.0).color(FOAM)).wrap());
             return;
@@ -1352,14 +1583,22 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
         ui.label(RichText::new("What happened").size(12.0).color(MIST));
     }
     ui.add_space(4.0);
-    receipt_line(ui, &format!("Deleted · {}", files_text(r.deleted_files)), &fmt_bytes(r.deleted_bytes), true);
+    if !r.deleted.is_empty() || r.recycled.is_empty() {
+        receipt_line(ui, &format!("Deleted · {}", files_text(r.deleted.files)), &fmt_bytes(r.deleted.bytes), true);
+    }
+    if !r.recycled.is_empty() {
+        receipt_line(ui, &format!("Recycled · {}", files_text(r.recycled.files)), &fmt_bytes(r.recycled.bytes), true);
+    }
+    if !r.kept.is_empty() {
+        receipt_line(ui, "Kept", &fmt_bytes(r.kept.bytes), false);
+    }
     // After a stop, what was left is unknown, so no "left" line is shown.
     if !r.stopped {
-        receipt_line(ui, &format!("Left, in use · {}", r.in_use.len()), &fmt_bytes(r.in_use_bytes()), false);
-    }
-    for (label, v) in [("Left, Windows refused · ", &r.denied), ("Left, changed since the scan · ", &r.changed)] {
-        if !v.is_empty() {
-            receipt_line(ui, &format!("{label}{}", v.len()), &fmt_bytes(v.iter().map(|x| x.1).sum()), false);
+        receipt_line(ui, &format!("Left, in use · {}", r.in_use.count), &fmt_bytes(r.in_use.bytes), false);
+        for (label, t) in [("Left, Windows refused · ", &r.denied), ("Left, changed since the scan · ", &r.changed), ("Left, the Bin can't take it · ", &r.no_bin)] {
+            if !t.is_empty() {
+                receipt_line(ui, &format!("{label}{}", t.count), &fmt_bytes(t.bytes), false);
+            }
         }
     }
     receipt_rule(ui);
@@ -1370,16 +1609,22 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
     }
     ui.add_space(6.0);
     let mut notes: Vec<String> = Vec::new();
+    if !r.recycled.is_empty() {
+        notes.push("Recycled files still take up space until the Recycle Bin is emptied. Until then you can restore them from there.".into());
+    }
     if !r.in_use.is_empty() {
-        notes.push("File Explorer or another program had some of these open, so they were left. They usually free up after a restart; then scan and clean again.".into());
+        notes.push("Another program had some of these open, so they were left. They usually free up after a restart; then scan and clean again.".into());
     }
     if !r.denied.is_empty() {
-        notes.push("Windows refused to delete some files. They may still be in use, protected by permissions, or already being deleted; Mopper can't tell which and doesn't change permissions.".into());
+        notes.push("Windows refused some of these. They may still be in use, protected by permissions, or already being deleted; Mopper can't tell which and doesn't change permissions.".into());
     }
     if !r.changed.is_empty() {
-        notes.push("Some files were new, bigger, or no longer plain files when Mopper checked them, so they were left: Mopper never deletes more than it showed you. Scan again to include them.".into());
+        notes.push("Some files were new, bigger, or no longer plain files when Mopper checked them, so they were left: Mopper never cleans more than it showed you. Scan again to include them.".into());
     }
-    if r.free_gained().is_some_and(|g| (g - r.deleted_bytes as i64).unsigned_abs() > 64 * 1024 * 1024) {
+    if !r.no_bin.is_empty() {
+        notes.push("Windows can't put some of these in the Recycle Bin: they're bigger than the Bin allows, or the Bin is turned off for this drive. Mopper left them rather than delete them for good.".into());
+    }
+    if r.free_gained().is_some_and(|g| (g - r.deleted.bytes as i64).unsigned_abs() > 64 * 1024 * 1024) {
         notes.push("Free space changed by a different amount than Mopper deleted, usually because other programs were writing to the drive at the same time.".into());
     }
     notes.extend(r.problems.iter().take(3).cloned());
@@ -1393,53 +1638,72 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
 }
 
 fn files_text(n: u64) -> String {
-    if n == 1 { "1 file".into() } else { format!("{} files", fmt_count(n)) }
+    plural(n, "file", "files")
 }
 
-/// The dock's result when the cleaner thread stopped partway: exactly what it
-/// logged as deleted, and that Mopper doesn't know what happened after.
-fn stopped_partway(drive: usize, done: &[(String, u64)]) -> Cleaned {
-    let bytes: u64 = done.iter().map(|d| d.1).sum();
-    Cleaned {
-        drive,
-        deleted: bytes,
-        left_files: 0,
-        problems: 0,
-        refused: Some(format!(
-            "Deleted before it stopped: {} ({}). Mopper can't tell what happened after that; scan again to see what's left.",
-            files_text(done.len() as u64),
-            fmt_bytes(bytes)
-        )),
-        stopped: true,
-    }
+fn plural(n: u64, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{} {many}", fmt_count(n)) }
 }
 
 /// The dock's two lines after cleaning: what happened first (decision 8).
-fn result_lines(l: &Cleaned, letter: &str, free: u64) -> (String, String) {
-    if let Some(why) = &l.refused {
-        let head = if l.stopped {
-            "Cleaning stopped partway".to_string()
-        } else if l.deleted > 0 {
-            format!("Freed {} on {letter}", fmt_bytes(l.deleted))
-        } else {
-            "Nothing was deleted".to_string()
-        };
-        return (head, why.clone());
+/// The second line is parts in order of importance, joined while they fit.
+fn result_lines(l: &Cleaned, letter: &str, free: u64) -> (String, Vec<String>) {
+    let head = match (l.deleted, l.recycled) {
+        _ if l.stopped => "Cleaning stopped partway".to_string(),
+        (0, 0) => "Nothing was cleaned".to_string(),
+        (d, 0) => format!("Freed {} on {letter}", fmt_bytes(d)),
+        (0, r) => format!("Moved {} to the Recycle Bin", fmt_bytes(r)),
+        (d, r) => format!("Freed {} · recycled {} on {letter}", fmt_bytes(d), fmt_bytes(r)),
+    };
+    let mut parts = Vec::new();
+    if l.stopped {
+        let mut done = Vec::new();
+        if l.deleted > 0 {
+            done.push(format!("deleted {}", fmt_bytes(l.deleted)));
+        }
+        if l.recycled > 0 {
+            done.push(format!("recycled {}", fmt_bytes(l.recycled)));
+        }
+        let done = if done.is_empty() { "nothing logged".to_string() } else { done.join(", ") };
+        parts.push(format!("Before it stopped: {done}. Scan again to see what's left"));
+        return (head, parts);
     }
-    let mut s2 = format!("{letter} now has {} free", fmt_bytes(free));
-    if l.left_files > 0 {
-        s2 = format!("{} file{} left · {s2}", l.left_files, if l.left_files == 1 { " was" } else { "s were" });
+    if l.refused > 0 {
+        parts.push(if l.refused == 1 { "1 item wasn't cleaned: open it for why".to_string() } else { format!("{} items weren't cleaned: open them for why", l.refused) });
     }
-    if l.problems > 0 {
-        s2.push_str(" · some files couldn't be deleted, see the row");
+    if l.left > 0 {
+        parts.push(if l.left == 1 { "1 file was left".to_string() } else { format!("{} files were left", fmt_count(l.left)) });
     }
-    (format!("Freed {} on {letter}", fmt_bytes(l.deleted)), s2)
+    parts.push(format!("{letter} now has {} free", fmt_bytes(free)));
+    if l.recycled > 0 {
+        parts.push("empty the Bin to free the rest".into());
+    }
+    if l.problems > 0 && l.left == 0 {
+        parts.push("open the rows for details".into());
+    }
+    (head, parts)
 }
 
-/// Tests only: the dock's lines after the cleaner stopped partway.
+/// Joins `parts` with " · " while they fit in `max_w`; the first is always
+/// shown. Parts are dropped whole, never cut.
+fn fit_parts(p: &egui::Painter, parts: &[String], size: f32, color: Color32, max_w: f32) -> Option<Arc<egui::Galley>> {
+    let mut text = parts.first()?.clone();
+    for part in &parts[1..] {
+        let longer = format!("{text} · {part}");
+        if p.layout_no_wrap(longer.clone(), FontId::proportional(size), color).size().x > max_w {
+            break;
+        }
+        text = longer;
+    }
+    Some(p.layout_no_wrap(text, FontId::proportional(size), color))
+}
+
+/// Tests only: the dock's lines after the cleaner stopped partway, having
+/// logged `log`.
 #[cfg(test)]
-pub(crate) fn dock_after_stop(done: &[(String, u64)]) -> (String, String) {
-    result_lines(&stopped_partway(0, done), "C:", 0)
+pub(crate) fn dock_after_stop(log: &clean::Log) -> (String, Vec<String>) {
+    let l = Cleaned { deleted: log.deleted.bytes, recycled: log.recycled.bytes, stopped: true, ..Default::default() };
+    result_lines(&l, "C:", 0)
 }
 
 fn receipt_rule(ui: &mut Ui) {
@@ -1683,7 +1947,7 @@ fn setup_style(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clean::tests::{dont_stop, listing, rel, scanned, setup, stop_after};
+    use crate::clean::tests::{dont_stop, leftover, leftover_setup, listing, rel, scanned, settle, setup, stop_after, tree, write};
     use crate::scanner::Progress;
     use std::sync::atomic::AtomicBool;
 
@@ -1790,7 +2054,7 @@ mod tests {
         dont_stop(&ex);
         let on_disk = listing(&ex);
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
-        let row = row_line(&app.findings[0], app.outcome[0].as_ref());
+        let row = row_line(&app.findings[0], app.outcome[0].as_ref(), None);
         let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:"));
         let f = &app.findings[0];
         eprintln!("UI STOP: build: {}; folder {}", if cfg!(debug_assertions) { "debug" } else { "release" }, rel(&ex));
@@ -1802,7 +2066,7 @@ mod tests {
         assert!(before.iter().any(|t| t == "Clean 300 B now"), "{before:?}");
         assert_eq!(on_disk.len(), 2);
         assert!(dock.iter().any(|t| t == "Cleaning stopped partway"), "{dock:?}");
-        assert!(dock.iter().any(|t| t.starts_with("Deleted before it stopped: 1 file (100 B).")), "{dock:?}");
+        assert!(dock.iter().any(|t| t == "Before it stopped: deleted 100 B. Scan again to see what's left"), "{dock:?}");
         assert!(dock.iter().any(|t| t == "Nothing selected"), "the stale row must not stay ticked: {dock:?}");
         assert!(!app.checked[0]);
         assert_eq!(row, "Stopped partway: 100 B deleted. Open for why.");
@@ -1811,6 +2075,116 @@ mod tests {
         assert!(receipt.iter().any(|t| t == "Cleaning stopped partway"), "{receipt:?}");
         assert!(receipt.iter().any(|t| t.starts_with("Cleaning stopped partway. Above is what Mopper logged")), "{receipt:?}");
         assert!(!receipt.iter().any(|t| t.starts_with("Left, in use")), "nothing is claimed about what was left: {receipt:?}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Runs the window's own cleaner thread to the end, as the frame loop
+    /// would.
+    fn clean_now(app: &mut MopperApp) {
+        app.apply(Clicks { clean: Some(CleanClick::Ask), ..Default::default() });
+        app.apply(Clicks { clean: Some(CleanClick::Confirm), ..Default::default() });
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running(..)), "cleaning didn't start");
+            assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.finish_cleaning();
+    }
+
+    /// A leftover with saved games inside: kept unless you include them; the
+    /// dock and receipt say what went to the Recycle Bin and that it frees
+    /// space only once the Bin is emptied.
+    #[test]
+    fn the_window_recycles_a_leftover_and_keeps_or_includes_personal_data() {
+        let (base, dirs, roaming) = leftover_setup("ui-leftover");
+        let lo = roaming.join("Qzxvwkju");
+        write(&lo.join("cache").join("c.bin"), 100);
+        write(&lo.join("Saves").join("slot1.sav"), 40);
+        write(&lo.join("top.cfg"), 10);
+        settle();
+        let saves = crate::model::PersonalData { label: "Saved progress".into(), path: lo.join("Saves"), bytes: 40 };
+        let f = leftover(&lo, vec![saves]);
+        let mut app = app_with(dirs, base.clone(), f);
+        let kept = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        let row_kept = row_line(&app.findings[0], None, app.kept_label(0).as_deref());
+        app.apply(Clicks { personal: Some((0, 0)), ..Default::default() });
+        let included = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        app.apply(Clicks { clean: Some(CleanClick::Ask), ..Default::default() });
+        let asking = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        app.apply(Clicks { clean: Some(CleanClick::Cancel), ..Default::default() });
+        clean_now(&mut app);
+        let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        let row = row_line(&app.findings[0], app.outcome[0].as_ref(), app.kept_label(0).as_deref());
+        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:"));
+        eprintln!("UI LEFTOVER: dock with saves kept {kept:?}; row {row_kept:?}");
+        eprintln!("UI LEFTOVER: dock with saves included {included:?}; asking {asking:?}");
+        eprintln!("UI LEFTOVER: after: dock {dock:?}; row {row:?}; receipt {receipt:?}; folder now {:?}", tree(&lo));
+        assert!(kept.iter().any(|t| t == "Recycle 110 B"), "{kept:?}");
+        assert_eq!(row_kept, "No installed app matched. Saved progress is kept.");
+        assert!(included.iter().any(|t| t == "Recycle 150 B"), "{included:?}");
+        assert!(asking.iter().any(|t| t == "Recycle 150 B") && asking.iter().any(|t| t == "Cancel"), "{asking:?}");
+        assert!(asking.iter().any(|t| t.starts_with("You can restore it from the Recycle Bin")), "{asking:?}");
+        assert!(dock.iter().any(|t| t == "Moved 150 B to the Recycle Bin"), "{dock:?}");
+        assert!(dock.iter().any(|t| t.contains("empty the Bin to free the rest")), "{dock:?}");
+        assert_eq!(row, "Cleaned: 150 B moved to the Recycle Bin.");
+        assert!(receipt.iter().any(|t| t == "Recycled · 3 files"), "{receipt:?}");
+        assert!(receipt.iter().any(|t| t.starts_with("Recycled files still take up space")), "{receipt:?}");
+        assert!(!lo.exists(), "everything went, as one folder");
+        assert!(app.findings[0].personal.is_empty() && app.include_personal.is_empty());
+        assert!(!app.checked[0]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A row a later build will clean (in this build, everything but the
+    /// thumbnail cache until the owner confirms decision 25) can be ticked to
+    /// preview it; the button names the disposition but stays off and says
+    /// why, and a click on it does nothing.
+    #[test]
+    fn a_row_for_a_later_build_can_be_previewed_but_not_cleaned() {
+        let (base, dirs, ex) = setup("ui-later");
+        fs_write(&ex.join("thumbcache_32.db"), 100);
+        let mut f = scanned(vec![ex.clone()]);
+        f.rule = None; // cleaned by no rule this build turns on
+        let mut app = app_with(dirs, base.clone(), f);
+        let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        app.apply(Clicks { clean: Some(CleanClick::Ask), ..Default::default() });
+        app.start_cleaning();
+        let receipt = painted(|ui| receipt(ui, &app.findings[0], 100, 0, &mut Clicks::default()));
+        eprintln!("UI LATER: dock {dock:?}; receipt {receipt:?}");
+        assert!(dock.iter().any(|t| t == "Free ~100 B now"), "{dock:?}");
+        assert!(dock.iter().any(|t| t == LATER_SHORT), "{dock:?}");
+        assert!(matches!(app.clean_state, CleanState::Idle), "nothing to clean, so nothing started");
+        assert!(receipt.iter().any(|t| t == "Cleaning this comes in a later build."), "{receipt:?}");
+        assert!(ex.join("thumbcache_32.db").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A finding Mopper doesn't clean has no checkbox, can't be selected,
+    /// and says why, with the Windows tool that can clean it.
+    #[test]
+    fn a_row_mopper_doesnt_clean_cant_be_selected_and_says_why() {
+        let (base, mut dirs, _) = setup("ui-hold");
+        let wintemp = base.join("Windows").join("Temp");
+        write(&wintemp.join("old.log"), 10);
+        dirs.windir = Some(base.join("Windows"));
+        let mut f = crate::clean::tests::finding_for(vec![wintemp.clone()], "windows-temp");
+        f.bytes = 10;
+        let (mut app, tx) = bare_app(dirs);
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        tx.send(ScanEvent::Finding(f)).unwrap();
+        app.drain_events();
+        let ticked_at_start = app.checked[0];
+        app.apply(Clicks { toggle_check: Some(0), ..Default::default() });
+        let row = row_line(&app.findings[0], None, None);
+        let opened = painted(|ui| app.opened(ui, 0, &mut Clicks::default()));
+        let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        eprintln!("{}", crate::clean::tests::rel_text(&format!("UI HOLD: ticked at start {ticked_at_start}, after a click {}; row {row:?}; opened {opened:?}; dock {dock:?}", app.checked[0])));
+        assert!(!ticked_at_start && !app.checked[0]);
+        assert_eq!(row, "Only an administrator can delete these files, so Mopper leaves them.");
+        assert!(opened.iter().any(|t| t == crate::rules::ADMIN_ONLY), "{opened:?}");
+        assert!(opened.iter().any(|t| t == "Open Storage settings"), "{opened:?}");
+        assert!(dock.iter().any(|t| t == "Nothing selected"), "{dock:?}");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

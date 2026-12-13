@@ -27,7 +27,8 @@ On a Windows machine with Rust installed, plain `cargo build --release` works to
 ## Run it on Windows
 
 Double-click `mopper.exe`. It starts scanning immediately and stops when you
-close it. It never writes to your drives.
+close it. It changes nothing on your drives unless you confirm cleaning the
+thumbnail cache in the dock (decision 24).
 
 Windows SmartScreen may warn that the app is from an unknown publisher,
 because the build isn't code-signed yet. Choose **More info › Run anyway**.
@@ -73,6 +74,28 @@ drives with their bus and hot-plug answer. A UI test paints the window's
 Thunderbolt and FireWire drives have not been tried: on a PC that has one,
 `mopper --report out.txt` lists every drive with its bus, hot-plug answer and
 whether it waits for *Scan*.
+
+Under `cargo test` every rule built to be cleaned can be cleaned
+(`Rule::may_clean` is on in tests), so the cleanup that waits for decision 25
+is tested as well. The shipped program keeps `rules::DECISION_25 = false` and
+cleans the thumbnail cache only; a rules test checks that. Those tests
+delete a whole cache folder but only files older than the scan, and never
+more than the scan showed. They recycle a leftover folder as one item, and
+around personal data and links inside it. They refuse a leftover that an
+installed app or a Start-menu shortcut now claims, and refuse while the
+app that uses a cache, or a program started from inside a leftover, is
+running (on Linux a copy of `sleep`; on Windows a copy of the test `.exe`
+itself, which waits in the ignored `zz_wait_helper` test). A temp folder a
+running program was started from is left, and only temp files older than a
+week, by both modified and created time, are recycled. On Windows the
+recycling goes through the runner's real Recycle Bin (`IFileOperation`),
+and one test holds a file open without delete sharing and expects it left
+as *in use*. On Linux a test Recycle Bin (a `zz-test-bin` folder) stands in,
+and a name containing `zzq-too-big-for-the-bin` plays a file too big for
+the Bin, which must be left, not deleted. Where Linux records when a file
+was created, tests can't set it, so there the age test expects no temp file
+to count as old; Windows can set it, and the test expects the old ones
+recycled (its log line `TEMP AGE` says which case ran).
 
 CI (`.github/workflows/windows.yml`) runs every test on `windows-latest`
 with `--nocapture`, so each test's observed result is in the log, along with

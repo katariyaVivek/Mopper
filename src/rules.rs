@@ -2,6 +2,7 @@
 //! temporary files). Every entry carries the consequence and evidence text the
 //! inspector shows, so the explanation is reviewed together with the rule.
 
+use crate::model::Action;
 use crate::platform::KnownDirs;
 use crate::walk::list_dir;
 use std::path::{Path, PathBuf};
@@ -11,22 +12,64 @@ pub struct Rule {
     pub id: &'static str,
     pub title: &'static str,
     pub app: &'static str,
-    /// `%VAR%\a\b`; a `*` component matches every subfolder.
+    /// `%VAR%\a\b`; a `*` component matches every subfolder. Empty for the
+    /// rules that only authorise cleanup of findings made elsewhere
+    /// (Chromium caches, app leftovers).
     pub patterns: &'static [&'static str],
     pub consequence: &'static str,
     pub evidence: &'static str,
     /// Ticked by default. False for verified items someone may still want.
     pub preselect: bool,
-    /// The app or Windows recreates this data on its own.
+    /// The app or Windows recreates this data on its own. Decides what
+    /// cleanup does (decision 10): rebuilt data is deleted for good, anything
+    /// else goes to the Recycle Bin. See [`Rule::action`].
     pub rebuilt: bool,
     /// Count only files older than this many days (0 = all).
     pub min_age_days: u32,
     /// When set, count only files directly in the folder whose lowercase
     /// name starts with one of these prefixes; nothing else is touched.
     pub only_files: &'static [&'static str],
-    /// This build may delete what the rule measures (decision 24). The
-    /// per-rule switch: only reviewed rules with a fixture test turn it on.
+    /// Built, reviewed and tested for cleanup. Whether this build cleans it
+    /// is [`Rule::may_clean`]: decision 24 cleans the thumbnail cache only;
+    /// the rest waits for the owner's decision 25 ([`DECISION_25`]).
     pub cleanup: bool,
+    /// Programs (lowercase `.exe` names) that use this data. Cleanup is
+    /// refused while one of them is running, so nothing is pulled from under
+    /// an open app.
+    pub close_first: &'static [&'static str],
+    /// Why Mopper doesn't clean this, shown when `cleanup` is off.
+    pub hold: &'static str,
+}
+
+/// Shown for rules whose files only an administrator can delete. Windows'
+/// own Storage settings clean them (decision 18 lets Mopper open it).
+pub const ADMIN_ONLY: &str = "Only an administrator can delete these files, so Mopper leaves them. Windows cleans them itself: Storage settings › Temporary files.";
+
+/// Decision 25, proposed and **not yet confirmed by the owner**: clean every
+/// rule whose `cleanup` switch is on, as `docs/decisions.md` describes under
+/// *Proposed: decision 25*. Until the owner confirms it, this build cleans
+/// only the thumbnail cache (decision 24): the other rules are built and
+/// tested (`cargo test` runs with them on) and their rows say cleaning them
+/// comes in a later build. Turning this on is the owner's decision
+/// (CLAUDE.md), not a code change to make on one's own.
+pub const DECISION_25: bool = false;
+
+impl Rule {
+    /// What cleanup does with what this rule measures (decision 10).
+    pub fn action(&self) -> Action {
+        if self.rebuilt { Action::DeleteNow } else { Action::Recycle }
+    }
+
+    /// Whether this build cleans what the rule measures. Tests run with
+    /// decision 25's rules on, so the cleaner is tested for all of them.
+    pub fn may_clean(&self) -> bool {
+        self.may_clean_when(DECISION_25 || cfg!(test))
+    }
+
+    /// [`Rule::may_clean`], with decision 25 confirmed or not.
+    pub fn may_clean_when(&self, decision_25: bool) -> bool {
+        self.cleanup && (decision_25 || self.id == "thumbnails")
+    }
 }
 
 const BASE: Rule = Rule {
@@ -41,6 +84,8 @@ const BASE: Rule = Rule {
     min_age_days: 0,
     only_files: &[],
     cleanup: false,
+    close_first: &[],
+    hold: "",
 };
 
 pub const RULES: &[Rule] = &[
@@ -50,9 +95,10 @@ pub const RULES: &[Rule] = &[
         app: "Windows and your apps",
         patterns: &[r"%TEMP%"],
         consequence: "Short-lived working files apps left behind. Only files older than 7 days are counted; files an app is still using are skipped.",
-        evidence: "This is your user TEMP folder, the location Windows gives every app for temporary files.",
+        evidence: "This is your user TEMP folder, the location Windows gives every app for temporary files. Windows' own Disk Cleanup also removes files here that haven't changed for a week.",
         rebuilt: false,
         min_age_days: 7,
+        cleanup: true,
         ..BASE
     },
     Rule {
@@ -64,6 +110,7 @@ pub const RULES: &[Rule] = &[
         evidence: "This is the system TEMP folder inside the Windows folder.",
         rebuilt: false,
         min_age_days: 7,
+        hold: ADMIN_ONLY,
         ..BASE
     },
     Rule {
@@ -74,6 +121,7 @@ pub const RULES: &[Rule] = &[
         consequence: "Windows may download these again. Removing them does not uninstall any update. Only files older than 7 days are counted, so an update downloading now is left alone.",
         evidence: "Windows Update stores downloaded update packages in this folder.",
         min_age_days: 7,
+        hold: ADMIN_ONLY,
         ..BASE
     },
     Rule {
@@ -83,6 +131,7 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Microsoft\Windows\INetCache"],
         consequence: "Cached web content used by Windows components and older apps. It downloads again when needed.",
         evidence: "This is the Windows Internet cache (INetCache) in your profile.",
+        cleanup: true,
         ..BASE
     },
     Rule {
@@ -105,6 +154,7 @@ pub const RULES: &[Rule] = &[
         evidence: "Windows Error Reporting writes per-user crash dumps to this folder.",
         preselect: false,
         rebuilt: false,
+        cleanup: true,
         ..BASE
     },
     Rule {
@@ -121,6 +171,7 @@ pub const RULES: &[Rule] = &[
         evidence: "Windows Error Reporting archives and queues reports in these folders.",
         preselect: false,
         rebuilt: false,
+        cleanup: true,
         ..BASE
     },
     Rule {
@@ -130,6 +181,7 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\D3DSCache"],
         consequence: "Games and apps rebuild shaders the next time they run. Expect slightly longer loading or brief stutter the first time.",
         evidence: "DirectX stores compiled shaders in D3DSCache.",
+        cleanup: true,
         ..BASE
     },
     Rule {
@@ -144,6 +196,7 @@ pub const RULES: &[Rule] = &[
         ],
         consequence: "Games rebuild these shaders the next time they run. Expect slightly longer loading or brief stutter the first time.",
         evidence: "The NVIDIA driver keeps compiled shaders in these folders.",
+        cleanup: true,
         ..BASE
     },
     Rule {
@@ -158,6 +211,7 @@ pub const RULES: &[Rule] = &[
         ],
         consequence: "Games rebuild these shaders the next time they run. Expect slightly longer loading or brief stutter the first time.",
         evidence: "The AMD driver keeps compiled shaders in these folders.",
+        cleanup: true,
         ..BASE
     },
     Rule {
@@ -167,6 +221,7 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Intel\ShaderCache"],
         consequence: "Apps and games rebuild these shaders the next time they run.",
         evidence: "The Intel graphics driver keeps compiled shaders in this folder.",
+        cleanup: true,
         ..BASE
     },
     Rule {
@@ -176,6 +231,8 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%PROGRAMFILES(X86)%\Steam\steamapps\shadercache"],
         consequence: "Steam downloads or rebuilds shaders for each game when you next play it. Your games and saves are not affected.",
         evidence: "Steam stores per-game shader pre-caches in steamapps\\shadercache.",
+        cleanup: true,
+        close_first: &["steam.exe", "steamwebhelper.exe"],
         ..BASE
     },
     Rule {
@@ -185,6 +242,8 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Steam\htmlcache", r"%PROGRAMFILES(X86)%\Steam\appcache\httpcache"],
         consequence: "Store pages and images load again from the internet. Mopper doesn't know whether Steam's built-in store pages will ask you to sign in again.",
         evidence: "Steam's built-in browser caches web content in these folders.",
+        cleanup: true,
+        close_first: &["steam.exe", "steamwebhelper.exe"],
         ..BASE
     },
     Rule {
@@ -194,6 +253,8 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Mozilla\Firefox\Profiles\*\cache2"],
         consequence: "Websites load their images and scripts again. Your bookmarks, passwords, history and logins are stored elsewhere and are not affected.",
         evidence: "Firefox keeps its disk cache in the cache2 folder of each profile under Local AppData.",
+        cleanup: true,
+        close_first: &["firefox.exe"],
         ..BASE
     },
     Rule {
@@ -206,6 +267,8 @@ pub const RULES: &[Rule] = &[
         ],
         consequence: "Websites load their images and scripts again. Your bookmarks, passwords and logins are not affected.",
         evidence: "Opera keeps its disk cache in this folder under Local AppData.",
+        cleanup: true,
+        close_first: &["opera.exe"],
         ..BASE
     },
     Rule {
@@ -215,6 +278,7 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Spotify\Data"],
         consequence: "Songs you played recently stream again from the internet. Downloaded playlists may need to download again.",
         evidence: "Spotify stores its streaming cache in this folder.",
+        hold: "Mopper can't tell whether this folder also holds songs you downloaded for offline listening, so it doesn't clean it. Spotify can clear its own cache: Settings › Storage.",
         ..BASE
     },
     Rule {
@@ -224,6 +288,41 @@ pub const RULES: &[Rule] = &[
         patterns: &[r"%LOCALAPPDATA%\Packages\*\AC\INetCache", r"%LOCALAPPDATA%\Packages\*\TempState"],
         consequence: "Store apps download web content again and recreate temporary files when needed.",
         evidence: "Each Store app has its own INetCache and TempState folder inside its package folder.",
+        cleanup: true,
+        ..BASE
+    },
+    // The next three measure nothing themselves: they say what cleanup may do
+    // with findings the scan makes elsewhere, so every cleanable finding
+    // still comes from a rule whose `cleanup` switch is on.
+    Rule {
+        id: "chromium",
+        title: "Chromium cache (known app)",
+        app: "Chromium-based apps",
+        consequence: "Caches a Chromium-based app Mopper knows by name rebuilds on its own.",
+        evidence: "Found by `find_chromium_caches`; the app is in its list of known apps.",
+        cleanup: true,
+        ..BASE
+    },
+    Rule {
+        id: "chromium-layout",
+        title: "Chromium cache (unknown app)",
+        app: "Chromium-based apps",
+        consequence: "Folders laid out like Chromium's caches, in an app Mopper doesn't know by name.",
+        evidence: "Found by `find_chromium_caches`; only the folder layout says what it is.",
+        preselect: false,
+        rebuilt: false,
+        cleanup: true,
+        ..BASE
+    },
+    Rule {
+        id: "leftover",
+        title: "App leftover",
+        app: "Uninstalled apps",
+        consequence: "A folder no installed app matched.",
+        evidence: "Found by `leftovers::candidates`; no installed program, Store app or Start menu shortcut matched it.",
+        preselect: false,
+        rebuilt: false,
+        cleanup: true,
         ..BASE
     },
 ];
@@ -234,11 +333,15 @@ pub fn by_id(id: &str) -> Option<&'static Rule> {
 
 /// The one test for "does this rule cover this file", shared by the scan
 /// (what Mopper measures) and cleanup (what Mopper deletes), so the two can
-/// never disagree. `older_than` is a Unix time, 0 for no age limit.
-pub fn covers(only_files: &[&str], older_than: u64, name: &str, mtime: u64) -> bool {
-    // An unknown timestamp (0: unreadable or before 1970) is never taken as
-    // "old enough".
-    if older_than != 0 && (mtime == 0 || mtime >= older_than) {
+/// never disagree. `older_than` is a Unix time, 0 for no age limit. A file is
+/// old enough only if it was both last changed and created before then:
+/// unpacking an archive keeps the files' old change times, and an installer
+/// running from a temporary folder must not look old because of that.
+pub fn covers(only_files: &[&str], older_than: u64, name: &str, mtime: u64, ctime: u64) -> bool {
+    // An unknown change time (0: unreadable or before 1970) is never taken as
+    // "old enough". An unknown creation time (0) is: some Linux file systems
+    // don't record one; Windows always does.
+    if older_than != 0 && (mtime == 0 || mtime >= older_than || ctime >= older_than) {
         return false;
     }
     if only_files.is_empty() {
@@ -358,6 +461,35 @@ fn visit(root: &Path, dir: &Path, depth: u32, budget: &mut usize, out: &mut Vec<
     }
 }
 
+/// Chromium-based apps Mopper knows by name: where their data sits under
+/// AppData (first one or two folder names, lowercase), the name shown, and
+/// the programs that must be closed before their caches are cleaned.
+const KNOWN_CHROMIUM: &[(&str, &str, &[&str])] = &[
+    ("google\\chrome", "Google Chrome", &["chrome.exe"]),
+    ("google\\chrome beta", "Google Chrome Beta", &["chrome.exe"]),
+    ("microsoft\\edge", "Microsoft Edge", &["msedge.exe"]),
+    ("microsoft\\teams", "Microsoft Teams (classic)", &["teams.exe"]),
+    ("bravesoftware\\brave-browser", "Brave", &["brave.exe"]),
+    ("vivaldi\\user data", "Vivaldi", &["vivaldi.exe"]),
+    ("opera software\\opera stable", "Opera", &["opera.exe"]),
+    ("opera software\\opera gx stable", "Opera GX", &["opera.exe"]),
+    ("code\\cache", "Visual Studio Code", &["code.exe"]),
+    ("code", "Visual Studio Code", &["code.exe"]),
+    ("discord", "Discord", &["discord.exe"]),
+    ("slack", "Slack", &["slack.exe"]),
+    ("spotify", "Spotify", &["spotify.exe"]),
+    ("whatsapp", "WhatsApp", &["whatsapp.exe"]),
+    ("obsidian", "Obsidian", &["obsidian.exe"]),
+    ("notion", "Notion", &["notion.exe"]),
+    ("figma", "Figma", &["figma.exe", "figma_agent.exe"]),
+    ("zoom", "Zoom", &["zoom.exe"]),
+];
+
+/// Programs to close before cleaning a known Chromium app's caches.
+pub fn chromium_exes(app: &str) -> &'static [&'static str] {
+    KNOWN_CHROMIUM.iter().find(|k| k.1 == app).map_or(&[], |k| k.2)
+}
+
 /// Friendly app name from where the cache sits under AppData, and whether
 /// it is one of the apps Mopper knows.
 pub fn app_name_for(root: &Path, dir: &Path) -> (String, bool) {
@@ -366,25 +498,7 @@ pub fn app_name_for(root: &Path, dir: &Path) -> (String, bool) {
         .map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
     let key = rel.iter().take(2).map(|s| s.to_lowercase()).collect::<Vec<_>>().join("\\");
-    const KNOWN: &[(&str, &str)] = &[
-        ("google\\chrome", "Google Chrome"),
-        ("google\\chrome beta", "Google Chrome Beta"),
-        ("microsoft\\edge", "Microsoft Edge"),
-        ("microsoft\\teams", "Microsoft Teams (classic)"),
-        ("bravesoftware\\brave-browser", "Brave"),
-        ("vivaldi\\user data", "Vivaldi"),
-        ("code\\cache", "Visual Studio Code"),
-        ("code", "Visual Studio Code"),
-        ("discord", "Discord"),
-        ("slack", "Slack"),
-        ("spotify", "Spotify"),
-        ("whatsapp", "WhatsApp"),
-        ("obsidian", "Obsidian"),
-        ("notion", "Notion"),
-        ("figma", "Figma"),
-        ("zoom", "Zoom"),
-    ];
-    for (k, v) in KNOWN {
+    for (k, v, _) in KNOWN_CHROMIUM {
         if key == *k || key.starts_with(&format!("{k}\\")) || rel.first().is_some_and(|f| f.eq_ignore_ascii_case(k)) {
             return (v.to_string(), true);
         }
@@ -444,13 +558,29 @@ mod tests {
         let yes = ["thumbcache_32.db", "THUMBCACHE_IDX.DB", "iconcache_16.db"];
         let no = ["thumbcache_32.db.bak", "notes.db", "ExplorerStartupLog.etl", "iconcache.txt", "my thumbcache_1.db"];
         for n in yes {
-            assert!(covers(r.only_files, 0, n, 0), "{n}");
+            assert!(covers(r.only_files, 0, n, 0, 0), "{n}");
         }
         for n in no {
-            assert!(!covers(r.only_files, 0, n, 0), "{n}");
+            assert!(!covers(r.only_files, 0, n, 0, 0), "{n}");
         }
-        // Only the thumbnail rule may clean in this build.
-        assert_eq!(RULES.iter().filter(|r| r.cleanup).count(), 1);
+        // Until the owner confirms decision 25, only decision 24's rule.
+        let now: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(DECISION_25)).map(|r| r.id).collect();
+        if !DECISION_25 {
+            assert_eq!(now, vec!["thumbnails"]);
+        }
+        // What decision 25 would clean is exactly what it proposes.
+        let mut cleanable: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(true)).map(|r| r.id).collect();
+        cleanable.sort();
+        let mut agreed = vec![
+            "user-temp", "inetcache", "thumbnails", "crash-dumps", "error-reports", "d3d-shaders", "nvidia-shaders", "amd-shaders",
+            "intel-shaders", "steam-shaders", "steam-web", "firefox", "opera", "store-app-caches", "chromium", "chromium-layout", "leftover",
+        ];
+        agreed.sort();
+        assert_eq!(cleanable, agreed);
+        // Every rule Mopper doesn't clean says why.
+        for r in RULES.iter().filter(|r| !r.cleanup) {
+            assert!(!r.hold.is_empty(), "{} has no reason for not cleaning", r.id);
+        }
         let ids: std::collections::HashSet<_> = RULES.iter().map(|r| r.id).collect();
         assert_eq!(ids.len(), RULES.len(), "rule ids are unique");
         assert!(!ids.contains(""));
@@ -459,8 +589,8 @@ mod tests {
     #[test]
     fn an_unknown_timestamp_is_never_old_enough() {
         // 0 is what an unreadable or pre-1970 timestamp becomes.
-        assert!(!covers(&[], 1000, "a.tmp", 0), "a file with no known age passed a 7-day limit");
-        assert!(covers(&[], 0, "a.tmp", 0), "no age limit: still counted");
+        assert!(!covers(&[], 1000, "a.tmp", 0, 0), "a file with no known age passed a 7-day limit");
+        assert!(covers(&[], 0, "a.tmp", 0, 0), "no age limit: still counted");
     }
 
     #[test]
@@ -493,8 +623,11 @@ mod tests {
 
     #[test]
     fn age_limit_skips_new_files() {
-        assert!(covers(&[], 1000, "a.tmp", 999));
-        assert!(!covers(&[], 1000, "a.tmp", 1000));
-        assert!(covers(&[], 0, "a.tmp", u64::MAX));
+        assert!(covers(&[], 1000, "a.tmp", 999, 0));
+        assert!(!covers(&[], 1000, "a.tmp", 1000, 0));
+        assert!(covers(&[], 0, "a.tmp", u64::MAX, u64::MAX));
+        // Old change time, but created recently (unpacked from an archive).
+        assert!(!covers(&[], 1000, "a.tmp", 999, 1000), "a newly created file passed the age limit");
+        assert!(covers(&[], 1000, "a.tmp", 999, 999));
     }
 }

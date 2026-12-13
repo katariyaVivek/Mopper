@@ -375,7 +375,7 @@ _Claude verified the scan-order claim (`src/scanner.rs:104-109`: leftovers finis
 4. Test scan speed vs stutter, narrow widths, high DPI and idle repaint on Windows.
 5. Reproducible, signed release; cleanup and history only after your decisions.
 
-### Your decisions (open)
+### Your decisions (all answered since: decisions 18–22)
 
 1. Which Windows tools may build 1 open? A: Explorer only, with directions for the rest. B: item-specific Windows tools you click (Codex and Claude recommend). C: Explorer plus Storage Settings only.
 2. What history may later builds keep? A: none. B: opt-in, local, per app/category sizes, no file names (recommended). C: opt-in folder-level history with paths.

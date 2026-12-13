@@ -31,8 +31,9 @@ question number from the planning chat so we can refer back to it.
 | 24 | Build 2: first real cleanup | **(A) Fix the trust problems first, then clean one rule end to end.** Chosen 2026-12-08 after a five-model review. Fixed while still read-only: caches found only by folder layout are *unverified*, unticked and would be recycled; sizes are recorded per folder, so a leftover around a cache is never counted twice; "you stay signed in" is no longer promised as fact; leftover ownership also checks Store apps and Start menu shortcuts, and says portable apps can't be ruled out; generic folder names ("Data", "Updates"…) are never leftovers; Windows Update downloads and temp files count only files older than 7 days, and the newer bytes left out are shown. Then **the thumbnail and icon cache is the only thing build 2 deletes**: permanently, after a second click in the dock that says it can't be undone, using the exact file test the scan used, re-checked at that moment. Files File Explorer has open are left and reported. The receipt shows what was deleted, what was left, what the scan measured and how the drive's free space changed. |
 | — | Project docs | `CLAUDE.md` and `docs/` are kept up to date in the same change as the code. |
 
-Items agreed in the Claude vs Codex debate but not yet confirmed by you are
-listed at the end of `docs/debate.md`.
+The questions the Claude vs Codex debate left open (end of `docs/debate.md`)
+have all been answered: decisions 18–22. Decision 25 is proposed, not taken:
+see *Proposed: decision 25* below.
 
 ## What build 2 changes, and what it doesn't
 
@@ -59,6 +60,98 @@ because it can't be sure where the files really are. (Tightened after the
 Explorer cache: `docs/cleanup-test-prompt.md`; the CI download's README says
 so.)
 
+## Proposed: decision 25 (waiting for the owner)
+
+On 2026-12-13, without a PC to test on, the owner wrote: "Finish, fix
+whatever you can. You have my full Permission to do everything necessary …
+don't make assumptions, don't fake things, just build right." CLAUDE.md asks
+for an explicit decision before Mopper cleans anything beyond the thumbnail
+cache, so that message is not recorded here as one. Instead the cleanup
+below is **built and tested but switched off**: `rules::DECISION_25` is
+`false`, and this build still cleans only the thumbnail cache (decision 24).
+Rows it would clean can be ticked to preview them, as in build 2, and say
+"Cleaning this comes in a later build". `cargo test` runs with the switch on,
+so every path below is tested, on Linux and on the Windows CI runner. To
+confirm decision 25, set `DECISION_25 = true` and record it in the table
+above and in CLAUDE.md.
+
+What it would clean, after you tick rows, click the button and confirm a
+second time in the dock (which names what can't be undone):
+
+**Deleted for good** (the app or Windows rebuilds it; decision 10): the
+thumbnail and icon cache (as now), the legacy Internet cache, the DirectX,
+NVIDIA, AMD and Intel shader caches, Steam's shader pre-cache and web cache,
+the Firefox and Opera caches, Store apps' web caches and temporary state,
+and the caches of Chromium-based apps Mopper knows by name.
+
+**To the Recycle Bin** (you can restore it): your temporary files older
+than 7 days, crash dumps, error reports, caches that only look like
+Chromium's (unverified, never ticked for you) and app leftovers (possible,
+never ticked for you).
+
+**Never cleaned**, with no checkbox and the reason on the row (already so in
+this build): Windows' own temporary files and Windows Update downloads (only
+an administrator can delete them; the row links to Storage settings, which
+cleans them) and Spotify's cache (Mopper can't tell it from songs downloaded
+for offline listening).
+
+At the moment you confirm, for each row Mopper would check again:
+
+- it comes from a rule that may be cleaned, with that rule's scope and
+  disposition, and the folder is still where the rule points on this PC
+  (a Chromium cache is found again the same way; a leftover is found again
+  and still matches no installed program, Store app or Start menu shortcut);
+- neither the folder nor any folder above it is a link (junction or
+  symbolic link); on Windows it is held open so it can't be moved or
+  swapped while Mopper works, and Windows confirms where it really is; each
+  subfolder is held the same way while Mopper works inside it;
+- the app that uses it isn't running (Steam, Firefox, Opera, a known
+  Chromium app's own programs; for a leftover, any program started from
+  inside it). If one is, nothing in that row is cleaned and the row names
+  the program to close. Mopper never closes programs;
+- only files created and last changed before the scan measured them are
+  touched, and never more bytes than the button showed. A folder inside the
+  temporary files that a running program was started from (an installer,
+  say) is left whole.
+
+Links are never followed or removed, cloud-only (OneDrive) files are never
+touched, and anything Windows refuses (in use, read-only, permissions) is
+left and reported, never forced: Mopper never changes permissions or
+attributes.
+
+Deleting for good works as it does for the thumbnail cache: each file is
+opened so no other program can change, rename or delete it, checked through
+that handle (a plain file with one name, still in that folder, no bigger and
+no newer than measured) and deleted through it.
+
+Recycling goes through Windows' own Recycle Bin, as File Explorer does, with
+no Windows dialogs (the shell's `IFileOperation`). Before Windows removes
+each item it says whether it can recycle it; when it can't (bigger than the
+Bin allows, or the Bin is turned off for that drive) Mopper stops that item,
+so nothing meant for the Bin is deleted for good: it is left and reported as
+"the Bin can't take it". A folder goes to the Bin as one item only after
+Mopper has read all of it and found nothing unreadable, no links, no
+cloud-only files, nothing newer than the scan and nothing more than
+measured; otherwise Mopper goes inside and does the same for each item.
+What Windows reports is checked against the disk. Recycling frees no space
+until the Bin is emptied, and a full Bin makes Windows delete its oldest
+items to make room: the dock says both, and Mopper reads the Bin's size
+again afterwards.
+
+A leftover's personal data (saved games, profiles, documents, backups,
+media you made) is kept unless you open the row and include it on purpose
+(decision 13); then it goes to the Recycle Bin with the rest. A cache inside
+a leftover that has its own row is left to that row.
+
+The receipt on each row shows what was deleted, what was recycled, what was
+kept, what was left and why, what the scan measured, and how the drive's
+free space changed. If cleaning stops partway, it shows what Mopper logged
+before it stopped and nothing more.
+
+What it can't tell: Windows doesn't say where a program was started from
+when it runs as another user or is protected, so "running from inside a
+leftover" covers your own programs only. None of it has run on a real PC.
+
 Drive consent (decision 7), as built: only internal drives are read when
 Mopper opens. A "fixed" drive counts as internal only if Windows reports a
 bus that sits inside the PC (SATA, ATA, SAS, SCSI, RAID, Storage Spaces, a
@@ -80,7 +173,15 @@ so it can be.
 Everything else is still read-only. Apart from that one cleanup, Mopper only
 reads folder listings, reads the installed-programs and Store-app lists from
 the registry, lists Start menu shortcuts, and opens File Explorer or a
-Windows settings page when you click it (decision 18).
+Windows settings page when you click it (decision 18). The proposed
+cleanup (decision 25) would also list running programs when you confirm, to
+check that nothing using the files is open; the thumbnail cache doesn't
+need that, so this build never does it.
+
+"Older than 7 days" (temporary files, Windows Update downloads) means
+created *and* last changed more than 7 days ago: unpacking an archive keeps
+its files' old change times, so an installer unpacked today is new. Links
+are never counted, in rules or on the drive.
 
 Rules for any future cleanup, agreed in the same review: execution must use
 the finding's `Scope`, never just its root path; a leftover folder is never

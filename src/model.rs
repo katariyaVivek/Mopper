@@ -69,6 +69,17 @@ pub struct Finding {
     /// bytes than were shown. It goes by name and size, not by version: a
     /// file replaced under the same name and no bigger is deleted.
     pub seen: Vec<(String, u64)>,
+    /// Unix time (seconds) just before the scan began measuring this
+    /// finding. Cleanup of whole folders only touches files created and last
+    /// changed before it, and never more bytes in total than `bytes`.
+    pub measured_at: u64,
+    /// Folders inside that couldn't be listed. Non-zero means `bytes` is a
+    /// lower bound ("at least").
+    pub unreadable: u32,
+    /// Folders inside `paths` that cleanup leaves alone: caches inside a
+    /// leftover that have a row of their own. Personal data (`personal`) is
+    /// left alone too.
+    pub exclude: Vec<PathBuf>,
 }
 
 /// The part of a finding's folders that was measured.
@@ -82,12 +93,25 @@ pub struct Scope {
 }
 
 impl Finding {
-    /// This build can clean it (decision 24: the thumbnail cache only).
+    /// This build can clean it: it comes from a rule this build cleans
+    /// (`Rule::may_clean`), with the disposition that rule allows.
     pub fn cleanable(&self) -> bool {
-        self.rule.and_then(crate::rules::by_id).is_some_and(|r| r.cleanup) && self.action == Action::DeleteNow
+        self.rule.and_then(crate::rules::by_id).is_some_and(|r| r.may_clean() && r.action() == self.action)
     }
+    /// Why Mopper never cleans this, when its rule says so (e.g. only an
+    /// administrator can). Such a row has no checkbox.
+    pub fn hold(&self) -> Option<&'static str> {
+        self.rule.and_then(crate::rules::by_id).map(|r| r.hold).filter(|h| !h.is_empty())
+    }
+    /// Can be ticked: everything except what Mopper never cleans. A row a
+    /// later build will clean can be ticked to preview it (decision 14).
+    pub fn selectable(&self) -> bool {
+        self.hold().is_none()
+    }
+    /// Ticked when found: verified, recommended, and not something Mopper
+    /// never cleans.
     pub fn default_selected(&self) -> bool {
-        self.confidence == Confidence::Verified && self.preselect
+        self.confidence == Confidence::Verified && self.preselect && self.selectable()
     }
     /// Bytes cleanup would touch, excluding personal data Mopper keeps.
     pub fn reclaimable(&self) -> u64 {

@@ -17,6 +17,9 @@ pub struct Entry {
     pub is_link: bool,
     pub size: u64,
     pub mtime: u64,
+    /// Creation time, Unix seconds (0 = unknown). Comes with the listing on
+    /// Windows, so it costs no extra system call.
+    pub ctime: u64,
     /// Cloud-only placeholder: listed with a size but not stored on this PC.
     pub cloud: bool,
 }
@@ -53,14 +56,16 @@ impl Walker<'_> {
         let mut files = 0u64;
         let mut big: Vec<(String, u64)> = Vec::new();
         let res = list_dir(path, &mut |e: Entry| {
+            // Links are never followed, and a link to a file holds nothing
+            // itself: neither is counted, and cleanup never touches either.
+            if e.is_link {
+                return;
+            }
             if e.is_dir {
-                if e.is_link {
-                    return;
-                }
                 subdirs.push((path.join(&e.name), e.name));
                 return;
             }
-            if !crate::rules::covers(&[], self.older_than, &e.name, e.mtime) {
+            if !crate::rules::covers(&[], self.older_than, &e.name, e.mtime, e.ctime) {
                 self.counters.too_new.fetch_add(e.size, Relaxed);
                 return;
             }
@@ -185,12 +190,15 @@ pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
                     != 0;
                 let ft = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
                     | data.ftLastWriteTime.dwLowDateTime as u64;
+                let ct = ((data.ftCreationTime.dwHighDateTime as u64) << 32)
+                    | data.ftCreationTime.dwLowDateTime as u64;
                 f(Entry {
                     name: String::from_utf16_lossy(name16),
                     is_dir,
                     is_link,
                     size: ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64,
                     mtime: filetime_to_unix(ft),
+                    ctime: filetime_to_unix(ct),
                     cloud,
                 });
             }
@@ -216,20 +224,16 @@ pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
         let Ok(e) = e else { continue };
         let Ok(ft) = e.file_type() else { continue };
         let name = e.file_name().to_string_lossy().into_owned();
-        let (size, mtime) = if ft.is_file() {
+        let secs = |t: std::io::Result<std::time::SystemTime>| {
+            t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
+        };
+        let (size, mtime, ctime) = if ft.is_file() {
             match e.metadata() {
-                Ok(m) => (
-                    m.len(),
-                    m.modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0),
-                ),
-                Err(_) => (0, 0),
+                Ok(m) => (m.len(), secs(m.modified()), secs(m.created())),
+                Err(_) => (0, 0, 0),
             }
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
         f(Entry {
             name,
@@ -237,6 +241,7 @@ pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
             is_link: ft.is_symlink(),
             size,
             mtime,
+            ctime,
             cloud: false,
         });
     }
@@ -273,25 +278,41 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// "Old" means last changed and created before the limit. A file
+    /// unpacked today with an old change time (as archives keep them) is new.
     #[test]
     fn counts_only_old_files_when_asked() {
         let dir = std::env::temp_dir().join(format!("mopper-age-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let ten_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
         fs::write(dir.join("new.tmp"), vec![0u8; 300]).unwrap();
+        // Changed ten days ago, created now: what unpacking an archive does.
+        fs::write(dir.join("unpacked.tmp"), vec![0u8; 50]).unwrap();
+        fs::File::options().write(true).open(dir.join("unpacked.tmp")).unwrap().set_modified(ten_days_ago).unwrap();
+        // Changed and created ten days ago. Only Windows lets a program set
+        // a creation time; elsewhere this is one more unpacked file.
         fs::write(dir.join("old.tmp"), vec![0u8; 700]).unwrap();
-        let ten_days = std::time::Duration::from_secs(10 * 86_400);
         let old = fs::File::options().write(true).open(dir.join("old.tmp")).unwrap();
-        old.set_modified(std::time::SystemTime::now() - ten_days).unwrap();
+        let times = fs::FileTimes::new().set_modified(ten_days_ago);
+        #[cfg(windows)]
+        let times = std::os::windows::fs::FileTimesExt::set_created(times, ten_days_ago);
+        old.set_times(times).unwrap();
         drop(old);
+        let birth_known = fs::metadata(dir.join("unpacked.tmp")).and_then(|m| m.created()).is_ok();
 
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let w = Walker { cancel: &cancel, counters: &counters, keep_min: 0, older_than: now - 7 * 86_400 };
         let n = w.walk(&dir, "t".into());
-        assert_eq!((n.bytes, n.files), (700, 1), "only the 10-day-old file counts");
-        assert_eq!(counters.too_new.load(Relaxed), 300, "the new file is reported as left out");
+        eprintln!("AGE: creation times known here: {birth_known}; counted {} B in {} file(s); left out as too new {} B", n.bytes, n.files, counters.too_new.load(Relaxed));
+        let expected = match (cfg!(windows), birth_known) {
+            (true, _) => ((700, 1), 350),
+            (false, true) => ((0, 0), 1050),
+            (false, false) => ((750, 2), 300),
+        };
+        assert_eq!(((n.bytes, n.files), counters.too_new.load(Relaxed)), expected);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

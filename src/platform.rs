@@ -13,6 +13,30 @@ pub struct InstalledApp {
     pub source: AppSource,
 }
 
+/// A running program, for "close it first" checks. Read only.
+#[derive(Clone, Debug)]
+pub struct Proc {
+    /// The program's file name, e.g. `firefox.exe`.
+    pub name: String,
+    /// Where it was started from, when Windows lets Mopper ask.
+    pub path: Option<PathBuf>,
+}
+
+/// What happened when Mopper asked Windows to move one item to the Recycle
+/// Bin.
+#[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Recycled {
+    Done,
+    /// Windows said it couldn't recycle the item (too big for the Bin, or the
+    /// Bin is turned off for the drive), so Mopper stopped it: left in place.
+    NoBin,
+    /// Windows reported the item gone but not in the Bin. Mopper's check
+    /// before each item exists so this can't happen; it is reported if it does.
+    DeletedForGood,
+    Failed(std::io::Error),
+}
+
 /// Where Mopper learned that an app is on this PC.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AppSource {
@@ -614,6 +638,173 @@ mod win {
         }
     }
 
+    /// Every running program, with where it was started from when Windows
+    /// allows the question (other users' and protected processes don't say).
+    pub fn running_processes() -> std::io::Result<Vec<Proc>> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+        use windows_sys::Win32::System::Threading::*;
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut out = Vec::new();
+            let mut more = Process32FirstW(snap, &mut e) != 0;
+            while more {
+                let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                let name = String::from_utf16_lossy(&e.szExeFile[..n]);
+                let mut path = None;
+                if e.th32ProcessID != 0 {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
+                    if !h.is_null() {
+                        let mut buf = vec![0u16; 32_768];
+                        let mut len = buf.len() as u32;
+                        if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0 {
+                            path = Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])));
+                        }
+                        CloseHandle(h);
+                    }
+                }
+                out.push(Proc { name, path });
+                more = Process32NextW(snap, &mut e) != 0;
+            }
+            CloseHandle(snap);
+            Ok(out)
+        }
+    }
+
+    /// Moves items to the Recycle Bin through the shell, the way File
+    /// Explorer does, with no dialogs. Holds the shell's COM apartment open on
+    /// this thread for as long as it lives, so it is created once per
+    /// cleaning and isn't sent to another thread.
+    pub struct Recycler {
+        _not_send: std::marker::PhantomData<*const ()>,
+    }
+
+    impl Recycler {
+        pub fn new() -> std::io::Result<Recycler> {
+            use windows::Win32::System::Com::*;
+            // The shell's file operations need a single-threaded apartment.
+            let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+            if init.is_err() {
+                return Err(hresult_error(init));
+            }
+            Ok(Recycler { _not_send: std::marker::PhantomData })
+        }
+
+        /// Before Windows removes the item it says whether it can recycle it
+        /// (`TSF_DELETE_RECYCLE_IF_POSSIBLE`); when it can't — too big for
+        /// the Bin, or the Bin is turned off for the drive — the callback
+        /// stops the operation, so the item stays where it is instead of
+        /// being deleted for good. One item per operation, so stopping one
+        /// never stops another.
+        pub fn recycle(&self, path: &Path) -> Recycled {
+            use std::sync::{Arc, Mutex};
+            use windows::core::{implement, Ref, HRESULT, HSTRING, PCWSTR};
+            use windows::Win32::Foundation::E_ABORT;
+            use windows::Win32::System::Com::*;
+            use windows::Win32::UI::Shell::*;
+
+            #[derive(Default)]
+            struct State {
+                /// Windows said it can't recycle the item; Mopper stopped it.
+                no_bin: bool,
+                /// What Windows reported after trying: result, and whether
+                /// the item now exists in the Recycle Bin.
+                after: Option<(HRESULT, bool)>,
+            }
+
+            #[implement(IFileOperationProgressSink)]
+            struct Sink(Arc<Mutex<State>>);
+
+            #[allow(non_snake_case)]
+            impl IFileOperationProgressSink_Impl for Sink_Impl {
+                fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> windows::core::Result<()> {
+                    if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+                        self.0.lock().unwrap_or_else(|p| p.into_inner()).no_bin = true;
+                        return Err(E_ABORT.into());
+                    }
+                    Ok(())
+                }
+                fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, hr: HRESULT, in_bin: Ref<IShellItem>) -> windows::core::Result<()> {
+                    self.0.lock().unwrap_or_else(|p| p.into_inner()).after = Some((hr, !in_bin.is_null()));
+                    Ok(())
+                }
+                fn StartOperations(&self) -> windows::core::Result<()> { Ok(()) }
+                fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> { Ok(()) }
+                fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+                fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+                fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+                fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+                fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+                fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+                fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+                fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+                fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> { Ok(()) }
+                fn ResetTimer(&self) -> windows::core::Result<()> { Ok(()) }
+                fn PauseTimer(&self) -> windows::core::Result<()> { Ok(()) }
+                fn ResumeTimer(&self) -> windows::core::Result<()> { Ok(()) }
+            }
+
+            let state = Arc::new(Mutex::new(State::default()));
+            let result: windows::core::Result<bool> = (|| unsafe {
+                let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+                // No dialogs of any kind; recycle rather than delete. The
+                // callback, not a dialog, decides what happens to an item
+                // Windows can't recycle.
+                op.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD)?;
+                let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
+                let sink: IFileOperationProgressSink = Sink(state.clone()).into();
+                op.DeleteItem(&item, &sink)?;
+                let performed = op.PerformOperations();
+                let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false);
+                performed.map(|_| aborted).or_else(|e| if aborted { Ok(true) } else { Err(e) })
+            })();
+            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.no_bin {
+                return Recycled::NoBin;
+            }
+            // The shell's own codes for "can't recycle this".
+            let no_bin = |hr: HRESULT| [COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND].contains(&hr);
+            match (result, st.after) {
+                (Err(e), _) if no_bin(e.code()) => Recycled::NoBin,
+                (Err(e), _) => Recycled::Failed(hresult_error(e.code())),
+                (Ok(_), Some((hr, _))) if no_bin(hr) => Recycled::NoBin,
+                (Ok(_), Some((hr, _))) if hr.is_err() => Recycled::Failed(hresult_error(hr)),
+                (Ok(_), Some((_, true))) => Recycled::Done,
+                (Ok(_), Some((_, false))) => Recycled::DeletedForGood,
+                (Ok(true), None) => Recycled::Failed(std::io::Error::other("Windows stopped the operation before it started")),
+                (Ok(false), None) => Recycled::Failed(std::io::Error::other("Windows didn't report what happened to it")),
+            }
+        }
+    }
+
+    impl Drop for Recycler {
+        fn drop(&mut self) {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+
+    /// A Windows error code as an `io::Error`; Win32 codes keep their number
+    /// (so "in use" and "access denied" are recognised), and so do the
+    /// shell's copy-engine codes for the same things. Others keep their hex.
+    fn hresult_error(hr: windows::core::HRESULT) -> std::io::Error {
+        use windows::Win32::UI::Shell::*;
+        let v = hr.0 as u32;
+        if v >> 16 == 0x8007 {
+            std::io::Error::from_raw_os_error((v & 0xFFFF) as i32)
+        } else if hr == COPYENGINE_E_SHARING_VIOLATION_SRC {
+            std::io::Error::from_raw_os_error(32) // ERROR_SHARING_VIOLATION
+        } else if hr == COPYENGINE_E_ACCESS_DENIED_SRC || hr == COPYENGINE_E_REQUIRES_ELEVATION {
+            std::io::Error::from_raw_os_error(5) // ERROR_ACCESS_DENIED
+        } else {
+            std::io::Error::other(format!("{} (0x{v:08X})", hr.message().trim()))
+        }
+    }
+
     pub fn show_in_explorer(path: &Path) {
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("explorer.exe")
@@ -623,7 +814,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{drives, free_space, input_idle_ms, installed_apps, low_memory_priority, memory_used, recycle_bin, set_background, show_in_explorer, OtherWrites};
+pub use win::{Recycler, drives, free_space, input_idle_ms, installed_apps, low_memory_priority, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
 
 // ------------------------------------------------------------ elsewhere --
 
@@ -678,6 +869,68 @@ pub fn installed_apps() -> Vec<InstalledApp> {
             }
         })
         .collect()
+}
+
+/// Running programs from /proc (development and tests on Linux).
+#[cfg(not(windows))]
+pub fn running_processes() -> std::io::Result<Vec<Proc>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc")?.flatten() {
+        let pid = e.file_name();
+        if !pid.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = std::fs::read_link(e.path().join("exe")).ok();
+        let name = match path.as_ref().and_then(|p| p.file_name()) {
+            Some(n) => n.to_string_lossy().into_owned(),
+            None => std::fs::read_to_string(e.path().join("comm")).map(|s| s.trim().to_string()).unwrap_or_default(),
+        };
+        out.push(Proc { name, path });
+    }
+    Ok(out)
+}
+
+/// Tests only: the Linux stand-in for the Recycle Bin is a folder with this
+/// name in the nearest folder above the item that has one (each test makes
+/// its own), and an item whose name contains [`TEST_NO_BIN`] is one Windows
+/// would refuse to recycle.
+#[cfg(all(test, not(windows)))]
+pub(crate) const TEST_BIN: &str = "zz-test-bin";
+#[cfg(all(test, not(windows)))]
+pub(crate) const TEST_NO_BIN: &str = "zzq-too-big-for-the-bin";
+
+/// Linux has no Recycle Bin Mopper uses. Tests move items into a folder
+/// instead, by rename, as Windows does on the same drive.
+#[cfg(not(windows))]
+pub struct Recycler;
+
+#[cfg(not(windows))]
+impl Recycler {
+    pub fn new() -> std::io::Result<Recycler> {
+        Ok(Recycler)
+    }
+
+    pub fn recycle(&self, path: &Path) -> Recycled {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            if path.to_string_lossy().contains(TEST_NO_BIN) {
+                return Recycled::NoBin;
+            }
+            let bin = path.ancestors().skip(1).map(|a| a.join(TEST_BIN)).find(|b| b.is_dir());
+            if let Some(bin) = bin {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let to = bin.join(format!("{}-{name}", N.fetch_add(1, Ordering::Relaxed)));
+                return match std::fs::rename(path, to) {
+                    Ok(()) => Recycled::Done,
+                    Err(e) => Recycled::Failed(e),
+                };
+            }
+        }
+        let _ = path;
+        Recycled::Failed(std::io::Error::new(std::io::ErrorKind::Unsupported, "Mopper only recycles on Windows"))
+    }
 }
 
 #[cfg(not(windows))]
