@@ -705,8 +705,12 @@ pub(crate) mod tests {
         scan.commands.send(Command::ScanDrive(7)).unwrap();
         let missing = until_done(&scan.events);
         // The drive's path is the test folder's: not printed (public CI logs).
-        let shown = |v: &[ScanEvent]| -> Vec<String> { summary(v).into_iter().map(|e| e.replace(&base.display().to_string(), "<test drive>")).collect() };
+        // `summary` writes phases unescaped, so Windows' backslashes match.
+        let path = base.display().to_string();
+        let shown = |v: &[ScanEvent]| -> Vec<String> { summary(v).into_iter().map(|e| e.replace(&path, "<test drive>")).collect() };
         let (a, b) = (shown(&first), shown(&second));
+        assert!(a.iter().chain(&b).all(|e| !e.contains(&path)), "the test folder's path would be printed");
+        assert!(a.iter().any(|e| e.contains("<test drive>")), "{a:?}");
         eprintln!("RESCAN: first scan {a:?}");
         eprintln!("RESCAN: after Scan again {b:?}; thumbnail bytes {:?} then {:?}; unknown drive sent {:?}", thumbs(&first), thumbs(&second), summary(&missing));
         drop(scan);
@@ -728,7 +732,7 @@ pub(crate) mod tests {
                 ScanEvent::DriveDone { drive, .. } => format!("DriveDone {{ drive: {drive} }}"),
                 ScanEvent::DriveChild { drive, node } => format!("DriveChild {{ drive: {drive}, {:?} }}", node.name),
                 ScanEvent::DriveRootFiles { drive, .. } => format!("DriveRootFiles {{ drive: {drive} }}"),
-                ScanEvent::Phase(p) => format!("Phase({p:?})"),
+                ScanEvent::Phase(p) => format!("Phase(\"{p}\")"),
                 ScanEvent::InstalledApps(a) => format!("InstalledApps({})", a.len()),
                 ScanEvent::Drives(d) => format!("Drives({})", d.len()),
                 ScanEvent::Unlisted(u) => format!("Unlisted({:?})", u.iter().map(|x| x.0).collect::<Vec<_>>()),
