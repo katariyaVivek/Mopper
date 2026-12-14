@@ -30,6 +30,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_UI_WindowsAndMessaging",
+    # The date history entries are shown with ("since Nov 27"), in this PC's
+    # time zone (src/history.rs).
+    "Win32_System_Time",
 ] }
 # Only for the Recycle Bin: the shell's IFileOperation and the progress
 # callback that stops any item Windows can't recycle (src/platform.rs).

@@ -1,0 +1,690 @@
+//! Opt-in history (decision 19). When you turn it on, Mopper keeps the sizes
+//! it measured, per app cache, per standard folder and per drive, in one small
+//! file on this PC, so a later scan can say what grew: "Zoom cache grew 6 GB
+//! since Nov 27". After a cleaning it also notes how much was left, so a later
+//! scan can say how much came back.
+//!
+//! It keeps no file or folder names. An entry's name is one of Mopper's own
+//! catalog names (`rule:thumbnails`, `chromium:Google Chrome`), a standard
+//! folder (`dir:downloads`) or a drive letter (`used:C:`); caches Mopper found
+//! only by folder layout and app leftovers, whose names come from folders on
+//! the disk, are never kept.
+//!
+//! Off until you turn it on: the file exists only while history is on, and
+//! *Forget history* deletes it. This module is the only code that writes it,
+//! and it writes nothing else (CLAUDE.md).
+
+use crate::model::{DirNode, Finding};
+use crate::platform::{self, is_within, rel_comps, KnownDirs};
+use std::collections::HashMap;
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+/// The file, in [`folder`].
+pub const FILE: &str = "history.txt";
+/// Written first, then renamed over [`FILE`], so a crash never leaves half a
+/// file.
+const TEMP: &str = "history.tmp";
+const HEADER: &str = "mopper-history 1";
+/// Days of sizes kept; the oldest days go first.
+const KEEP_DAYS: usize = 60;
+/// Nothing older than this is kept.
+const KEEP_SECS: u64 = 366 * 86_400;
+/// Mopper's own file stays far below this; a bigger one isn't Mopper's and
+/// isn't read.
+const MAX_FILE: u64 = 1 << 20;
+/// Growth worth a line of its own under *What grew*.
+pub const WORTH_SAYING: u64 = 100 * 1024 * 1024;
+
+/// A calendar date (year, month, day) for a Unix time, in this PC's time zone.
+pub type Cal = fn(u64) -> Option<(i32, u32, u32)>;
+
+/// One size Mopper measured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub at: u64,
+    pub key: String,
+    /// What was measured, so only like is compared with like: the rule's
+    /// definition (a later Mopper may count a cache differently), the
+    /// drive's capacity, or the drive a standard folder is on.
+    pub basis: u64,
+    pub bytes: u64,
+}
+
+/// A cleaning, so a later scan can say how much came back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cleaned {
+    pub at: u64,
+    pub key: String,
+    pub basis: u64,
+    /// What the scan measured before cleaning.
+    pub before: u64,
+    /// What was left once Mopper had cleaned.
+    pub left: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct History {
+    /// When history was turned on.
+    pub since: u64,
+    pub sizes: Vec<Size>,
+    pub cleaned: Vec<Cleaned>,
+}
+
+/// What Mopper found where the history file would be.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Loaded {
+    /// No file: history is off.
+    Off,
+    On(History),
+    /// A file Mopper can't read (damaged, too big, a link, or written by a
+    /// newer Mopper), with why. Left exactly as it is; *Forget history*
+    /// deletes it.
+    Unreadable(String),
+}
+
+/// A size this scan measured, with what the window calls it.
+#[derive(Clone, Debug)]
+pub struct Current {
+    pub size: Size,
+    pub label: String,
+    /// Index into the window's drive list.
+    pub drive: usize,
+}
+
+/// What changed since an earlier scan, for one entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub key: String,
+    pub label: String,
+    pub drive: usize,
+    /// The size then: the earliest kept, or what was left after the last
+    /// cleaning if that came later.
+    pub then: u64,
+    pub now: u64,
+    /// When `then` was measured.
+    pub since: u64,
+    /// `then` is what was left after Mopper cleaned it; this is what was
+    /// there before.
+    pub cleaned_from: Option<u64>,
+}
+
+impl Change {
+    pub fn grew(&self) -> u64 {
+        self.now.saturating_sub(self.then)
+    }
+}
+
+/// A drive as the window has it, for [`measured`].
+pub struct DriveView<'a> {
+    /// "C:".
+    pub letter: String,
+    pub root: &'a Path,
+    pub total: u64,
+    pub free: u64,
+    pub tree: &'a DirNode,
+    /// Walked to the end, so its folder sizes are complete.
+    pub scanned: bool,
+}
+
+/// Where the file lives: `%LOCALAPPDATA%\Mopper`. None when Windows gave no
+/// local app data folder (Mopper then can't keep history).
+pub fn folder(dirs: &KnownDirs) -> Option<PathBuf> {
+    dirs.local_appdata.as_ref().map(|l| l.join("Mopper"))
+}
+
+/// What is there now. Reads only: never creates, changes or follows a link.
+pub fn load(dir: &Path) -> Loaded {
+    match folder_state(dir) {
+        Ok(true) => {}
+        Ok(false) => return Loaded::Off,
+        Err(e) => return Loaded::Unreadable(e.to_string()),
+    }
+    let path = dir.join(FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Loaded::Off,
+        Err(e) => return Loaded::Unreadable(format!("Windows didn't let Mopper read it ({e})")),
+    };
+    if !meta.is_file() {
+        return Loaded::Unreadable("it isn't a plain file".into());
+    }
+    if meta.len() > MAX_FILE {
+        return Loaded::Unreadable("it's far bigger than Mopper ever makes it".into());
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse(&text).map_or_else(Loaded::Unreadable, Loaded::On),
+        Err(e) => Loaded::Unreadable(format!("Windows didn't let Mopper read it ({e})")),
+    }
+}
+
+/// Writes the history: a new file next to the old one, then renamed over it.
+/// Creates Mopper's folder if it isn't there; never writes through a link.
+pub fn save(dir: &Path, h: &History) -> io::Result<()> {
+    if !folder_state(dir)? {
+        std::fs::create_dir(dir)?;
+    }
+    let tmp = dir.join(TEMP);
+    remove_if_there(&tmp)?;
+    {
+        // create_new: fails rather than write into anything already there.
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(text(h).as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, dir.join(FILE))
+}
+
+/// *Forget history*: deletes the file (and Mopper's folder, if nothing else
+/// is in it). History is off afterwards.
+pub fn forget(dir: &Path) -> io::Result<()> {
+    if !folder_state(dir)? {
+        return Ok(());
+    }
+    remove_if_there(&dir.join(FILE))?;
+    remove_if_there(&dir.join(TEMP))?;
+    // Only succeeds if the folder is empty: anything else in it stays.
+    let _ = std::fs::remove_dir(dir);
+    Ok(())
+}
+
+/// Whether Mopper's folder is there. An error if something other than a
+/// plain folder is in its place: Mopper never reads or writes through a link.
+fn folder_state(dir: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => Err(io::Error::other(format!(
+            "{} is a link to another place, and Mopper doesn't read or write through links",
+            dir.display()
+        ))),
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::other(format!("{} isn't a folder", dir.display()))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_if_there(p: &Path) -> io::Result<()> {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Names never hold a tab or a line break, so each entry stays one line.
+fn valid_key(k: &str) -> bool {
+    !k.is_empty() && !k.contains(['\t', '\n', '\r'])
+}
+
+fn parse(text: &str) -> Result<History, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some(HEADER) {
+        return Err("it was written by a newer Mopper, or it's damaged".into());
+    }
+    let mut h = History::default();
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        let num = |i: usize| f.get(i).and_then(|s| s.parse::<u64>().ok());
+        match (f[0], f.len()) {
+            ("on", 2) => {
+                if let Some(t) = num(1) {
+                    h.since = t;
+                }
+            }
+            ("s", 5) => {
+                if let (Some(at), Some(basis), Some(bytes)) = (num(1), num(2), num(3)) {
+                    if valid_key(f[4]) {
+                        h.sizes.push(Size { at, key: f[4].into(), basis, bytes });
+                    }
+                }
+            }
+            ("c", 6) => {
+                if let (Some(at), Some(basis), Some(before), Some(left)) = (num(1), num(2), num(3), num(4)) {
+                    if valid_key(f[5]) {
+                        h.cleaned.push(Cleaned { at, key: f[5].into(), basis, before, left });
+                    }
+                }
+            }
+            // A line this Mopper doesn't know is skipped (and not written
+            // back): the header's version guards real format changes.
+            _ => {}
+        }
+    }
+    Ok(h)
+}
+
+fn text(h: &History) -> String {
+    let mut s = format!("{HEADER}\non\t{}\n", h.since);
+    for x in h.sizes.iter().filter(|x| valid_key(&x.key)) {
+        s.push_str(&format!("s\t{}\t{}\t{}\t{}\n", x.at, x.basis, x.bytes, x.key));
+    }
+    for c in h.cleaned.iter().filter(|c| valid_key(&c.key)) {
+        s.push_str(&format!("c\t{}\t{}\t{}\t{}\t{}\n", c.at, c.basis, c.before, c.left, c.key));
+    }
+    s
+}
+
+/// Days since 1970-01-01 for a calendar date (proleptic Gregorian).
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y as i64 - 1 } else { y as i64 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The calendar date in UTC, for tests and as a fallback.
+pub fn utc_date(unix: u64) -> Option<(i32, u32, u32)> {
+    let z = (unix / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = (yoe + era * 400 + i64::from(m <= 2)) as i32;
+    Some((y, m, d))
+}
+
+/// The calendar date on this PC.
+pub fn local_date(unix: u64) -> Option<(i32, u32, u32)> {
+    platform::local_date(unix).or_else(|| utc_date(unix))
+}
+
+/// Calendar days, worked out once per distinct time (a scan's entries
+/// share one).
+struct Days {
+    cal: Cal,
+    memo: HashMap<u64, i64>,
+}
+
+impl Days {
+    fn new(cal: Cal) -> Self {
+        Days { cal, memo: HashMap::new() }
+    }
+    fn of(&mut self, at: u64) -> i64 {
+        let cal = self.cal;
+        *self.memo.entry(at).or_insert_with(|| cal(at).map_or((at / 86_400) as i64, |(y, m, d)| days_from_civil(y, m, d)))
+    }
+}
+
+/// "Nov 27", or "Nov 27, 2025" when it isn't this year.
+pub fn date_text(at: u64, now: u64, cal: Cal) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let Some((y, m, d)) = cal(at) else { return "an earlier day".into() };
+    let month = MONTHS[(m.clamp(1, 12) - 1) as usize];
+    if cal(now).is_some_and(|n| n.0 == y) {
+        format!("{month} {d}")
+    } else {
+        format!("{month} {d}, {y}")
+    }
+}
+
+impl History {
+    pub fn new(now: u64) -> Self {
+        History { since: now, ..Default::default() }
+    }
+
+    /// Adds this scan's sizes. A size measured earlier the same day is
+    /// replaced, so scanning twice a day keeps one entry.
+    pub fn record(&mut self, now: u64, cal: Cal, items: impl IntoIterator<Item = Size>) {
+        let mut days = Days::new(cal);
+        let today = days.of(now);
+        for s in items {
+            if !valid_key(&s.key) {
+                continue;
+            }
+            self.sizes.retain(|o| !(o.key == s.key && days.of(o.at) == today));
+            self.sizes.push(Size { at: now, ..s });
+        }
+        self.prune(now, &mut days);
+    }
+
+    /// Notes a cleaning (one per entry per day: the last).
+    pub fn record_cleaned(&mut self, now: u64, cal: Cal, c: Cleaned) {
+        if !valid_key(&c.key) {
+            return;
+        }
+        let mut days = Days::new(cal);
+        let today = days.of(now);
+        self.cleaned.retain(|o| !(o.key == c.key && days.of(o.at) == today));
+        self.cleaned.push(Cleaned { at: now, ..c });
+        self.prune(now, &mut days);
+    }
+
+    fn prune(&mut self, now: u64, days: &mut Days) {
+        // Entries "from the future" mean the clock was wrong when they were
+        // written; they could never be compared, so they go.
+        let keep = |at: u64| at.saturating_add(KEEP_SECS) >= now && at <= now.saturating_add(86_400);
+        self.sizes.retain(|s| keep(s.at));
+        self.cleaned.retain(|c| keep(c.at));
+        let mut ds: Vec<i64> = self.sizes.iter().map(|s| days.of(s.at)).collect();
+        ds.sort_unstable();
+        ds.dedup();
+        if ds.len() > KEEP_DAYS {
+            let first = ds[ds.len() - KEEP_DAYS];
+            self.sizes.retain(|s| days.of(s.at) >= first);
+            self.cleaned.retain(|c| days.of(c.at) >= first);
+        }
+    }
+
+    /// What changed for each of this scan's sizes, compared with the same
+    /// measurement on an earlier day: the earliest kept, or what was left
+    /// after the last cleaning if that came later. Biggest growth first.
+    /// Entries with nothing to compare with are left out.
+    pub fn changes(&self, current: &[Current], now: u64, cal: Cal) -> Vec<Change> {
+        let mut days = Days::new(cal);
+        let today = days.of(now);
+        let mut out = Vec::new();
+        for c in current {
+            let k = &c.size;
+            let first = self.sizes.iter().filter(|s| s.key == k.key && s.basis == k.basis && days.of(s.at) < today).min_by_key(|s| s.at);
+            let clean = self.cleaned.iter().filter(|x| x.key == k.key && x.basis == k.basis && days.of(x.at) < today).max_by_key(|x| x.at);
+            let (then, since, cleaned_from) = match (first, clean) {
+                (f, Some(cl)) if f.is_none_or(|f| cl.at >= f.at) => (cl.left, cl.at, Some(cl.before)),
+                (Some(f), _) => (f.bytes, f.at, None),
+                _ => continue,
+            };
+            out.push(Change { key: k.key.clone(), label: c.label.clone(), drive: c.drive, then, now: k.bytes, since, cleaned_from });
+        }
+        out.sort_by(|a, b| b.grew().cmp(&a.grew()).then(b.now.cmp(&a.now)));
+        out
+    }
+}
+
+/// 64-bit FNV-1a: stable across Rust versions, unlike the standard hasher.
+fn fnv(parts: &[&str]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in parts {
+        for b in p.bytes().chain([0u8]) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// The history name of a finding and what it measured, when history may
+/// keep it: findings from Mopper's catalog only. Leftovers and caches known
+/// only by folder layout are named after folders, so they're never kept.
+pub fn key_of(f: &Finding) -> Option<(String, u64)> {
+    let id = f.rule?;
+    let r = crate::rules::by_id(id)?;
+    if id == "chromium" {
+        let mut parts = vec!["chromium"];
+        parts.extend(crate::rules::CHROMIUM_CACHE_DIRS);
+        return Some((format!("chromium:{}", f.app), fnv(&parts)));
+    }
+    if r.patterns.is_empty() {
+        return None;
+    }
+    let age = r.min_age_days.to_string();
+    let mut parts = vec![id, age.as_str()];
+    parts.extend(r.patterns);
+    parts.push("|");
+    parts.extend(r.only_files);
+    Some((format!("rule:{id}"), fnv(&parts)))
+}
+
+/// Standard folders history keeps a size for: (name, what the window calls
+/// it, where it is).
+fn standard_folders(dirs: &KnownDirs) -> Vec<(&'static str, &'static str, PathBuf)> {
+    let mut v = Vec::new();
+    if let Some(home) = &dirs.userprofile {
+        for (k, label, sub) in [
+            ("downloads", "Your Downloads folder", "Downloads"),
+            ("desktop", "Your Desktop", "Desktop"),
+            ("documents", "Your Documents folder", "Documents"),
+            ("pictures", "Your Pictures folder", "Pictures"),
+            ("videos", "Your Videos folder", "Videos"),
+            ("music", "Your Music folder", "Music"),
+        ] {
+            v.push((k, label, home.join(sub)));
+        }
+    }
+    let more = [
+        ("appdata-local", "Apps' data (AppData\\Local)", &dirs.local_appdata),
+        ("appdata-roaming", "Apps' settings (AppData\\Roaming)", &dirs.appdata),
+        ("programdata", "ProgramData", &dirs.programdata),
+        ("program-files", "Program Files", &dirs.program_files),
+        ("program-files-x86", "Program Files (x86)", &dirs.program_files_x86),
+        ("windows", "Windows folder", &dirs.windir),
+    ];
+    for (k, label, p) in more {
+        if let Some(p) = p {
+            v.push((k, label, p.clone()));
+        }
+    }
+    v
+}
+
+/// A drive letter like "C:", never a folder name (the Linux dev build
+/// scans folders).
+fn drive_letter(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// The sizes this scan measured that history keeps: catalog findings and,
+/// for each drive in `drives_to_keep` that was walked to the end, its used
+/// space and standard folders. Only complete measurements: a size with an
+/// unreadable folder inside is a lower bound, and comparing lower bounds
+/// would call newly readable bytes growth.
+pub fn measured(findings: Option<&[Finding]>, drives: &[DriveView], drives_to_keep: &[usize], dirs: &KnownDirs, now: u64) -> Vec<Current> {
+    let mut out = Vec::new();
+    let drive_of = |p: &Path| drives.iter().position(|d| is_within(p, d.root)).unwrap_or(0);
+    for f in findings.unwrap_or_default() {
+        if f.unreadable > 0 {
+            continue;
+        }
+        if let Some((key, basis)) = key_of(f) {
+            if out.iter().any(|c: &Current| c.size.key == key) {
+                continue;
+            }
+            out.push(Current { size: Size { at: now, key, basis, bytes: f.bytes }, label: f.title.clone(), drive: drive_of(&f.paths[0]) });
+        }
+    }
+    let folders = standard_folders(dirs);
+    for &i in drives_to_keep {
+        let Some(d) = drives.get(i) else { continue };
+        if !d.scanned || !drive_letter(&d.letter) {
+            continue;
+        }
+        let basis = d.letter.as_bytes()[0].to_ascii_uppercase() as u64;
+        out.push(Current {
+            size: Size { at: now, key: format!("used:{}", d.letter), basis: d.total, bytes: d.total.saturating_sub(d.free) },
+            label: format!("Used space on {}", d.letter),
+            drive: i,
+        });
+        for (k, label, path) in &folders {
+            if !is_within(path, d.root) {
+                continue;
+            }
+            let mut node = Some(d.tree);
+            for part in rel_comps(path, d.root) {
+                node = node.and_then(|n| n.child(&part));
+            }
+            // Under 1 MB folders are folded into their parent, so a missing
+            // folder has no size of its own to keep.
+            if let Some(n) = node.filter(|n| n.unreadable == 0 && !n.denied) {
+                out.push(Current { size: Size { at: now, key: format!("dir:{k}"), basis, bytes: n.bytes }, label: (*label).into(), drive: i });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: u64 = 86_400;
+    /// Noon UTC, so whole days either side stay on their own dates.
+    const NOW: u64 = 20_000 * DAY + DAY / 2;
+
+    fn size(at: u64, key: &str, bytes: u64) -> Size {
+        Size { at, key: key.into(), basis: 7, bytes }
+    }
+    fn cur(key: &str, bytes: u64) -> Current {
+        Current { size: size(NOW, key, bytes), label: key.into(), drive: 0 }
+    }
+
+    #[test]
+    fn dates_round_trip_and_read_well() {
+        for t in [0, 951_782_400, 1_709_164_800, NOW, 4_102_444_800] {
+            let (y, m, d) = utc_date(t).unwrap();
+            assert_eq!(days_from_civil(y, m, d), (t / DAY) as i64, "{t}");
+        }
+        assert_eq!(utc_date(1_764_201_600), Some((2025, 11, 27)));
+        assert_eq!(date_text(1_764_201_600, 1_764_201_600 + 10 * DAY, utc_date), "Nov 27");
+        assert_eq!(date_text(1_764_201_600, 1_764_201_600 + 60 * DAY, utc_date), "Nov 27, 2025");
+    }
+
+    #[test]
+    fn grew_since_the_earliest_day_or_since_the_last_cleaning() {
+        let mut h = History::new(NOW - 30 * DAY);
+        h.record(NOW - 20 * DAY, utc_date, [size(0, "rule:zoom", 1 << 30)]);
+        h.record(NOW - 10 * DAY, utc_date, [size(0, "rule:zoom", 4 << 30), size(0, "used:C:", 100 << 30)]);
+        let ch = h.changes(&[cur("rule:zoom", 7 << 30), cur("used:C:", 90 << 30), cur("rule:new", 5)], NOW, utc_date);
+        // Earliest day kept, biggest growth first; nothing earlier to compare
+        // a new entry with.
+        assert_eq!(ch.len(), 2);
+        assert_eq!((ch[0].key.as_str(), ch[0].then, ch[0].since, ch[0].grew()), ("rule:zoom", 1 << 30, NOW - 20 * DAY, 6 << 30));
+        assert_eq!((ch[1].key.as_str(), ch[1].grew()), ("used:C:", 0));
+
+        // A cleaning after the earliest size becomes the starting point.
+        h.record_cleaned(NOW - 5 * DAY, utc_date, Cleaned { at: 0, key: "rule:zoom".into(), basis: 7, before: 5 << 30, left: 1 << 20 });
+        let ch = h.changes(&[cur("rule:zoom", 2 << 30)], NOW, utc_date);
+        assert_eq!((ch[0].then, ch[0].since, ch[0].cleaned_from), (1 << 20, NOW - 5 * DAY, Some(5 << 30)));
+    }
+
+    #[test]
+    fn only_like_is_compared_with_like_and_never_with_today() {
+        let mut h = History::new(NOW);
+        h.record(NOW - 3 * DAY, utc_date, [size(0, "rule:a", 1)]);
+        h.record(NOW - 60, utc_date, [size(0, "rule:b", 1)]);
+        let mut other = cur("rule:a", 9);
+        other.size.basis = 8;
+        // Another basis (the rule counts differently now): not compared.
+        // Measured earlier today: not compared either.
+        assert!(h.changes(&[other, cur("rule:b", 9)], NOW, utc_date).is_empty());
+        // Same day again: replaced, not added.
+        h.record(NOW, utc_date, [size(0, "rule:b", 2)]);
+        assert_eq!(h.sizes.iter().filter(|s| s.key == "rule:b").count(), 1);
+    }
+
+    #[test]
+    fn keeps_sixty_days_and_drops_the_oldest() {
+        let mut h = History::new(0);
+        for k in 0..70 {
+            h.record(NOW - (69 - k) * DAY, utc_date, [size(0, "rule:a", k)]);
+        }
+        assert_eq!(h.sizes.len(), KEEP_DAYS);
+        assert_eq!(h.sizes.iter().map(|s| s.at).min(), Some(NOW - 59 * DAY));
+        // A year-old entry and one from the future go too.
+        h.sizes.push(size(NOW - 400 * DAY, "rule:b", 1));
+        h.sizes.push(size(NOW + 3 * DAY, "rule:b", 1));
+        h.record(NOW, utc_date, []);
+        assert!(h.sizes.iter().all(|s| s.key == "rule:a"));
+    }
+
+    #[test]
+    fn the_file_round_trips_and_forget_deletes_only_mopper_s_file() {
+        let base = std::env::temp_dir().join(format!("mopper-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = base.join("Mopper");
+        assert_eq!(load(&dir), Loaded::Off);
+        let mut h = History::new(NOW);
+        h.record(NOW, utc_date, [size(0, "chromium:Google Chrome", 123), size(0, "bad\tkey", 1)]);
+        h.record_cleaned(NOW, utc_date, Cleaned { at: 0, key: "rule:a".into(), basis: 1, before: 9, left: 2 });
+        save(&dir, &h).unwrap();
+        // The bad name never reaches the file.
+        h.sizes.retain(|s| valid_key(&s.key));
+        assert_eq!(load(&dir), Loaded::On(h.clone()));
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(text.starts_with("mopper-history 1\non\t"), "{text}");
+        assert!(!dir.join(TEMP).exists());
+
+        // A file from a newer Mopper is left alone.
+        std::fs::write(dir.join(FILE), "mopper-history 2\n").unwrap();
+        assert!(matches!(load(&dir), Loaded::Unreadable(_)));
+
+        // Forget: the file and the empty folder go; with another file in the
+        // folder, only Mopper's file goes.
+        std::fs::write(dir.join("keep.txt"), "x").unwrap();
+        forget(&dir).unwrap();
+        assert!(!dir.join(FILE).exists() && dir.join("keep.txt").exists());
+        std::fs::remove_file(dir.join("keep.txt")).unwrap();
+        forget(&dir).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(load(&dir), Loaded::Off);
+
+        // Never through a link.
+        #[cfg(unix)]
+        {
+            let elsewhere = base.join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+            assert!(save(&dir, &h).is_err());
+            assert!(forget(&dir).is_err());
+            assert!(matches!(load(&dir), Loaded::Unreadable(_)));
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn keeps_no_names_from_the_disk() {
+        use crate::model::{Action, Confidence, Group, Scope};
+        let f = |rule: &'static str, app: &str, title: &str| Finding {
+            group: Group::CachesTemp,
+            title: title.into(),
+            app: app.into(),
+            paths: vec![PathBuf::from("/x")],
+            bytes: 5,
+            files: 1,
+            newest: 0,
+            confidence: Confidence::Verified,
+            action: Action::DeleteNow,
+            consequence: String::new(),
+            evidence: vec![],
+            personal: vec![],
+            inside: vec![],
+            preselect: true,
+            rebuilt: true,
+            rule: Some(rule),
+            scope: Scope::default(),
+            seen: vec![],
+            measured_at: 0,
+            unreadable: 0,
+            exclude: vec![],
+            denied: vec![],
+        };
+        assert_eq!(key_of(&f("thumbnails", "Windows", "Thumbnail and icon cache")).unwrap().0, "rule:thumbnails");
+        assert_eq!(key_of(&f("chromium", "Google Chrome", "Google Chrome cache")).unwrap().0, "chromium:Google Chrome");
+        assert_eq!(key_of(&f("chromium-layout", "SecretProject", "SecretProject cache")), None);
+        assert_eq!(key_of(&f("leftover", "In AppData", "My Tax Files")), None);
+        // A rule's basis changes when what it counts changes.
+        assert_ne!(key_of(&f("user-temp", "", "")).unwrap().1, key_of(&f("windows-temp", "", "")).unwrap().1);
+
+        // Drives: the letter and standard folders, never a folder's own name.
+        let mut tree = DirNode { name: "/d".into(), ..Default::default() };
+        let mut users = DirNode { name: "Users".into(), ..Default::default() };
+        let mut me = DirNode { name: "me".into(), ..Default::default() };
+        me.children.push(DirNode { name: "Downloads".into(), bytes: 300, ..Default::default() });
+        me.children.push(DirNode { name: "Videos".into(), bytes: 900, unreadable: 1, ..Default::default() });
+        users.children.push(me);
+        tree.children.push(users);
+        let dirs = KnownDirs { userprofile: Some(PathBuf::from("/d/Users/me")), ..Default::default() };
+        let view = |letter: &str| DriveView { letter: letter.into(), root: Path::new("/d"), total: 1000, free: 400, tree: &tree, scanned: true };
+        let got = measured(None, &[view("D:")], &[0], &dirs, NOW);
+        let keys: Vec<&str> = got.iter().map(|c| c.size.key.as_str()).collect();
+        // Videos had an unreadable folder: a lower bound isn't kept.
+        assert_eq!(keys, ["used:D:", "dir:downloads"]);
+        assert_eq!(got[0].size.bytes, 600);
+        assert!(measured(None, &[view("mydisk")], &[0], &dirs, NOW).is_empty());
+    }
+}

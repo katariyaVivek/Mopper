@@ -6,6 +6,7 @@ mod clean;
 mod elevated;
 #[cfg(feature = "heap-stats")]
 mod heapstats;
+mod history;
 mod knowledge;
 mod leftovers;
 mod model;

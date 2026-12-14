@@ -40,6 +40,9 @@ const NEVER_LEFTOVER: &[&str] = &[
     "crash reports", "crashreports", "user", "users", "default", "app", "apps", "bin", "lib",
     "tools", "local", "roaming", "locallow", "storage", "files", "media", "assets", "resources",
     "profiles", "extensions", "addons", "cache2", "temporary files", "setup", "install",
+    // Mopper itself: its own folder holds the opt-in history (decision 19),
+    // and Mopper is never listed among installed apps.
+    "mopper",
 ];
 
 #[derive(Debug, Clone)]

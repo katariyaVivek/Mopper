@@ -23,7 +23,7 @@ question number from the planning chat so we can refer back to it.
 | 16 | Visual direction | **Water** (16C): deep navy, the selected drive drawn as a tank whose level drops when you clean. Palette and type in `docs/wireframes.md`. |
 | 17 | Screen structure | **One screen** (owner: "Mopper is simple"). No sidebar, tabs, pages or Back button; everything opens in place. Replaces the sidebar proposal. |
 | 18 | Windows tools build 1 may open | **(B) The matching Windows tool, when you click it**: Explorer, the Recycle Bin, Storage settings, System Protection, power options. Opening a tool is not a write; Mopper itself still changes nothing. |
-| 19 | History in later builds | **(B) Opt-in, stored only on this PC, sizes per app/category, no file names**, with "Forget history". Lets Mopper say "Zoom cache grew 6 GB since Nov 27". Not in build 1. |
+| 19 | History in later builds | **(B) Opt-in, stored only on this PC, sizes per app/category, no file names**, with "Forget history". Lets Mopper say "Zoom cache grew 6 GB since Nov 27". Not in build 1. Built on 2026-12-14, when the owner asked for it ("build the opt in history"): see *History, as built*. |
 | 20 | Folders Mopper can't read | **(B) Show "at least" numbers and offer "Retry as administrator"** for just the unreadable folders, read-only. Declining UAC keeps the partial view. Built: see *Retry as administrator, as built* below. |
 | 21 | Public release | **(C) Stay private for now.** No code signing yet; builds come from CI artifacts. |
 | 22 | `--report` file | **(B) Keep writing the report file, but never overwrite an existing file.** |
@@ -215,7 +215,8 @@ writes no file. If you decline, nothing changes and the note says so.
   a real PC: `docs/retry-test-prompt.md` is the procedure.
 
 Everything else is still read-only. Apart from cleaning what you confirm,
-Mopper only reads folder listings, reads the installed-programs and
+and the history file once you turn history on (*History, as built*), Mopper
+only reads folder listings, reads the installed-programs and
 Store-app lists from the registry, lists Start menu shortcuts, opens File
 Explorer or a Windows settings page when you click it (decision 18), and,
 when you click *Retry as administrator* and Windows agrees, runs the
@@ -237,3 +238,48 @@ so.
 The one file Mopper can write is the report you ask for with
 `mopper --report <file>`, and it refuses to replace a file that already
 exists (decision 22).
+
+## History, as built (decision 19)
+
+Asked for on 2026-12-14 ("build the opt in history"). Off until you click
+*Turn on history* at the foot of the list, which says first what would be
+kept and where. That click creates the file; until then Mopper writes
+nothing for history.
+
+- **Where.** One file, `%LOCALAPPDATA%\Mopper\history.txt`, on this PC
+  only. Nothing is sent anywhere. Mopper writes a new copy next to it and
+  renames it over the old one, so a crash never leaves half a file; it
+  never writes or reads through a link, and a file it can't read (damaged,
+  from a newer Mopper, over 1 MB) is left exactly as it is. `src/history.rs`
+  is the only code that writes it.
+- **What.** Sizes, each with the time it was measured: each cache or
+  temporary-files row from Mopper's own catalog (by the rule's name, or
+  "chromium:Google Chrome" for a Chromium app Mopper knows by name), each
+  scanned drive's used space ("used:C:"), and standard folders that were
+  1 MB or more: your Downloads, Desktop, Documents, Pictures, Videos and
+  Music, AppData Local and Roaming, ProgramData, Program Files (both) and
+  the Windows folder. After a cleaning, how much a row had and how much was
+  left. **No file or folder names**: app leftovers and caches Mopper only
+  recognised by their layout are named after folders on your disk, so they
+  are never kept. Only complete measurements are kept: a size with a folder
+  Windows wouldn't let Mopper read is a lower bound, and comparing lower
+  bounds would call newly readable bytes growth.
+- **How long.** One entry per thing per day (scanning again the same day
+  replaces it), up to 60 days of scans, nothing older than a year.
+- **What it says.** When a scan finishes, each size is compared with the
+  same measurement on an earlier day: the earliest kept, or, if Mopper
+  cleaned it since, what was left after that cleaning. Only like is
+  compared with like: a rule whose definition changed in a newer Mopper, a
+  drive whose capacity changed, or a folder now on another drive starts
+  afresh. *What grew* at the top of the list (collapsed, information only,
+  no checkboxes, decision 12) lists what grew by 100 MB or more on the
+  selected drive, biggest first, worked out once when the scan finished:
+  "Your Downloads folder · 2.1 GB on Nov 27, 14.0 GB now · +11.9 GB". An
+  opened row says the same in its evidence ("On Nov 27 this was 1.0 GB: it
+  grew 6.0 GB since", or "Mopper cleaned this on Dec 14, from 2.0 GB down
+  to 0 B. This scan measured 1.8 GB.").
+- **Forget history** deletes the file (and Mopper's folder if nothing else
+  is in it), and history is off.
+- What hasn't been checked: dates use this PC's time zone
+  (`SystemTimeToTzSpecificLocalTime`), tested only on CI's Windows runner;
+  nothing of history has run on a real PC yet.

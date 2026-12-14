@@ -158,6 +158,11 @@ layout, point the environment at a fake drive:
 | `MOPPER_FAKE_APPS` | Installed apps: `Name\|Publisher\|InstallLocation;…` |
 | `MOPPER_DEMO_TOTAL`, `MOPPER_DEMO_FREE` | Drive size and free space in bytes. |
 
+History (decision 19), once turned on in the window, is kept in
+`$LOCALAPPDATA/Mopper/history.txt`; without `LOCALAPPDATA` the window says
+history isn't available. Used space and standard folders are kept only for
+a drive with a letter (`C:`), so on Linux only catalog rows are kept.
+
 `cargo run --release --features heap-stats` logs Mopper's own heap and the
 process RSS every second (Linux; memory experiments only).
 

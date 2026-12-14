@@ -25,7 +25,18 @@ more bytes than the button showed. For the thumbnail cache it goes by name
 and size: a file replaced after the scan by another of the same name and
 no bigger is deleted. Windows' own temporary files, Windows Update
 downloads and Spotify's cache are never cleaned. Everything else in Mopper
-only reads.
+only reads, apart from the history file below once you turn it on.
+
+History (off until you turn it on)
+----------------------------------
+"Turn on history", at the bottom of the list, keeps the sizes Mopper
+measures in one small file on this PC:
+%LOCALAPPDATA%\Mopper\history.txt. It holds sizes per cache row, per
+standard folder (Downloads, Documents and so on) and per drive, never file
+or folder names. A later scan on another day then says what grew ("What
+grew" at the top of the list) and, after a cleaning, how much came back.
+"Forget history" deletes the file and turns history off. Not yet tried on a
+real PC.
 
 What has and has not been checked
 ---------------------------------

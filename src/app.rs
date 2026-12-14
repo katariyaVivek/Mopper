@@ -8,6 +8,7 @@
 
 use crate::clean::{self, Receipt};
 use crate::elevated;
+use crate::history;
 use crate::knowledge;
 use crate::model::*;
 use crate::platform::{self, is_within, InstalledApp, KnownDirs, WinTool};
@@ -131,6 +132,9 @@ struct Clicks {
     clean: Option<CleanClick>,
     scan_again: bool,
     retry: bool,
+    history_on: bool,
+    history_forget: bool,
+    history_open: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -182,6 +186,25 @@ impl Sel {
     fn later(&self) -> u64 {
         self.all() - self.can()
     }
+}
+
+/// Opt-in history (decision 19): where its file lives, what is in it, and
+/// what this scan found changed.
+struct HistoryState {
+    /// `%LOCALAPPDATA%\Mopper`; None when Windows gave no such folder.
+    dir: Option<PathBuf>,
+    state: history::Loaded,
+    /// What changed since earlier days, worked out as each part of this scan
+    /// was kept, biggest growth first. Never re-sorted (decision 12).
+    changes: Vec<history::Change>,
+    /// This scan's findings are in the history.
+    findings_kept: bool,
+    /// The drives of this scan whose sizes are in the history.
+    drives_kept: Vec<usize>,
+    /// What went wrong last, or that history was forgotten.
+    note: Option<String>,
+    /// *What grew* is open.
+    open: bool,
 }
 
 /// The last cleaning, for the dock.
@@ -247,6 +270,10 @@ pub struct MopperApp {
     retry_note: Option<String>,
     /// How to measure as administrator: `elevated::retry`; tests swap it.
     retry_fn: fn(&[elevated::Job]) -> RetryResult,
+    history: HistoryState,
+    /// The time now and a time's calendar date on this PC; tests fix both.
+    clock: fn() -> u64,
+    cal: history::Cal,
 }
 
 /// Wakes the window, for the scanner thread.
@@ -266,6 +293,8 @@ impl MopperApp {
     }
 
     fn with(scan: Scan, dirs: KnownDirs) -> Self {
+        let history_dir = history::folder(&dirs);
+        let history_state = history_dir.as_deref().map_or(history::Loaded::Off, history::load);
         MopperApp {
             scan,
             dirs,
@@ -297,6 +326,17 @@ impl MopperApp {
             retry: None,
             retry_note: None,
             retry_fn: elevated::retry,
+            history: HistoryState {
+                dir: history_dir,
+                state: history_state,
+                changes: vec![],
+                findings_kept: false,
+                drives_kept: vec![],
+                note: None,
+                open: false,
+            },
+            clock: || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            cal: history::local_date,
         }
     }
 
@@ -448,6 +488,11 @@ impl MopperApp {
         self.last_clean = None;
         self.unlisted.clear();
         self.retry_note = None;
+        self.history.changes.clear();
+        self.history.findings_kept = false;
+        self.history.drives_kept.clear();
+        self.history.open = false;
+        self.history.note = None;
         self.scans_running = 1;
         match self.scan.commands.send(Command::Rescan) {
             Ok(()) => self.restarting = true,
@@ -524,6 +569,7 @@ impl MopperApp {
                     self.auto_done = true;
                     self.scans_running = self.scans_running.saturating_sub(1);
                     self.phase = "Scan complete".into();
+                    self.remember();
                 }
                 // Only expected while restarting, where it is handled above.
                 ScanEvent::Restarted => {}
@@ -639,9 +685,11 @@ impl MopperApp {
             return;
         };
         let mut sum = Cleaned { drive: self.drive_sel, ..Default::default() };
+        let mut cleaned = Vec::new();
         for (i, res) in result.outcomes {
             match &res {
                 Ok(r) => {
+                    cleaned.push((i, self.findings[i].bytes));
                     let d = self.after_clean(i, r);
                     if let Some(dr) = self.drives.get_mut(d) {
                         // Move by the measured change, so the tank and "free" stay
@@ -664,6 +712,7 @@ impl MopperApp {
             dr.info.recycle_bin = b;
         }
         self.last_clean = Some(sum);
+        self.remember_cleaned(&cleaned);
     }
 
     /// A finding after cleaning: it loses exactly what was deleted or
@@ -693,6 +742,7 @@ impl MopperApp {
     /// stopped. The dock says the same. Nothing else is assumed.
     fn after_stop(&mut self, logs: &[(usize, CleanLog)]) {
         let mut sum = Cleaned { drive: self.drive_sel, stopped: true, ..Default::default() };
+        let cleaned: Vec<(usize, u64)> = logs.iter().map(|(i, _)| (*i, self.findings[*i].bytes)).collect();
         for (i, log) in logs {
             let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
             let r = Receipt::stopped_partway(self.findings[*i].bytes, done);
@@ -705,6 +755,7 @@ impl MopperApp {
             self.outcome[*i] = Some(Ok(r));
         }
         self.last_clean = Some(sum);
+        self.remember_cleaned(&cleaned);
     }
 
     /// What the cleaner has logged so far, for the dock while it runs.
@@ -713,6 +764,111 @@ impl MopperApp {
         logs.iter().fold((0, 0), |(d, r), (_, l)| {
             let l = l.lock().unwrap_or_else(|p| p.into_inner());
             (d + l.deleted.bytes, r + l.recycled.bytes)
+        })
+    }
+
+    // ----------------------------------------------------------- history --
+
+    /// Puts this scan's sizes in the history, each part once: the findings
+    /// when the first pass ends, each drive once it has been walked. What
+    /// changed is worked out first, against earlier days only.
+    fn remember(&mut self) {
+        let (Some(dir), history::Loaded::On(h)) = (&self.history.dir, &mut self.history.state) else { return };
+        if !self.auto_done {
+            return;
+        }
+        let now = (self.clock)();
+        let new_drives: Vec<usize> = (0..self.drives.len()).filter(|i| self.drives[*i].scanned() && !self.history.drives_kept.contains(i)).collect();
+        let findings = (!self.history.findings_kept).then_some(&self.findings[..]);
+        if findings.is_none() && new_drives.is_empty() {
+            return;
+        }
+        let letters: Vec<String> = self.drives.iter().map(|d| d.letter()).collect();
+        let views: Vec<history::DriveView> = self
+            .drives
+            .iter()
+            .zip(letters)
+            .map(|(d, letter)| history::DriveView { letter, root: &d.info.root, total: d.info.total, free: d.info.free, tree: &d.tree, scanned: d.scanned() })
+            .collect();
+        let current = history::measured(findings, &views, &new_drives, &self.dirs, now);
+        self.history.changes.extend(h.changes(&current, now, self.cal));
+        h.record(now, self.cal, current.into_iter().map(|c| c.size));
+        self.history.findings_kept = true;
+        self.history.drives_kept.extend(new_drives);
+        self.history.note = history::save(dir, h).err().map(|e| format!("Mopper couldn't save this scan to its history: {e}."));
+    }
+
+    /// Notes what each cleaned finding had before and has left, so a later
+    /// scan can say how much came back. `cleaned`: (finding, bytes before).
+    fn remember_cleaned(&mut self, cleaned: &[(usize, u64)]) {
+        let (Some(dir), history::Loaded::On(h)) = (&self.history.dir, &mut self.history.state) else { return };
+        let now = (self.clock)();
+        let mut any = false;
+        for &(i, before) in cleaned {
+            let f = &self.findings[i];
+            // Like sizes, only complete measurements are kept.
+            let Some((key, basis)) = history::key_of(f).filter(|_| f.unreadable == 0) else { continue };
+            h.record_cleaned(now, self.cal, history::Cleaned { at: now, key, basis, before, left: f.bytes });
+            any = true;
+        }
+        if any {
+            self.history.note = history::save(dir, h).err().map(|e| format!("Mopper couldn't save this cleaning to its history: {e}."));
+        }
+    }
+
+    /// *Turn on history*: creates the file now (that click is the consent),
+    /// and keeps this scan if it has finished.
+    fn turn_history_on(&mut self) {
+        let Some(dir) = self.history.dir.clone() else { return };
+        if !matches!(self.history.state, history::Loaded::Off) {
+            return;
+        }
+        let h = history::History::new((self.clock)());
+        match history::save(&dir, &h) {
+            Ok(()) => {
+                self.history.state = history::Loaded::On(h);
+                self.history.note = None;
+                self.remember();
+            }
+            Err(e) => self.history.note = Some(format!("Mopper couldn't turn history on: {e}. History stays off.")),
+        }
+    }
+
+    /// *Forget history*: deletes the file; history is off afterwards.
+    fn forget_history(&mut self) {
+        let Some(dir) = self.history.dir.clone() else { return };
+        match history::forget(&dir) {
+            Ok(()) => {
+                self.history.state = history::Loaded::Off;
+                self.history.note = Some("History forgotten: Mopper deleted its history file, and history is off.".into());
+            }
+            Err(e) => {
+                // Say what is there now, whatever got deleted before the error.
+                self.history.state = history::load(&dir);
+                self.history.note = Some(format!("Mopper couldn't delete its history file: {e}."));
+            }
+        }
+        self.history.changes.clear();
+        self.history.findings_kept = false;
+        self.history.drives_kept.clear();
+        self.history.open = false;
+    }
+
+    /// *What grew* on the selected drive: growth worth a line of its own.
+    fn grew_rows(&self) -> Vec<&history::Change> {
+        self.history.changes.iter().filter(|c| c.drive == self.drive_sel && c.grew() >= history::WORTH_SAYING).collect()
+    }
+
+    /// The history line in an opened row's evidence.
+    fn history_line(&self, i: usize) -> Option<String> {
+        let (key, _) = history::key_of(&self.findings[i])?;
+        let ch = self.history.changes.iter().find(|c| c.key == key)?;
+        let date = history::date_text(ch.since, (self.clock)(), self.cal);
+        Some(match ch.cleaned_from {
+            Some(before) => format!("Mopper cleaned this on {date}, from {} down to {}. This scan measured {}.", amount(before), amount(ch.then), amount(ch.now)),
+            None if ch.now > ch.then => format!("On {date} this was {}: it grew {} since.", amount(ch.then), amount(ch.now - ch.then)),
+            None if ch.now < ch.then => format!("On {date} this was {}: it's {} smaller now.", amount(ch.then), amount(ch.then - ch.now)),
+            None => format!("On {date} this was the same size."),
         })
     }
 
@@ -921,6 +1077,15 @@ impl MopperApp {
         }
         if c.retry {
             self.start_retry();
+        }
+        if c.history_on {
+            self.turn_history_on();
+        }
+        if c.history_forget {
+            self.forget_history();
+        }
+        if c.history_open {
+            self.history.open = !self.history.open;
         }
     }
 
@@ -1423,6 +1588,11 @@ impl MopperApp {
         egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_width(ui.available_width() - 6.0);
+            let grew = self.grew_rows();
+            if !grew.is_empty() {
+                self.grew_block(ui, &grew, c);
+                ui.add_space(10.0);
+            }
             let managed = self.managed();
             if !managed.is_empty() {
                 self.managed_block(ui, &managed, c);
@@ -1432,7 +1602,139 @@ impl MopperApp {
             ui.add_space(10.0);
             self.group(ui, Group::Leftovers, c, narrow);
             ui.add_space(16.0);
+            self.history_block(ui, c);
+            ui.add_space(16.0);
         });
+    }
+
+    /// *What grew* (decision 19): growth since earlier days, from the
+    /// history on this PC. Information only, like Windows-managed storage:
+    /// no checkboxes, not a third cleanup group (decision 12).
+    fn grew_block(&self, ui: &mut Ui, rows: &[&history::Change], c: &mut Clicks) {
+        let now = (self.clock)();
+        let first = rows[0].since;
+        let same_day = rows.iter().all(|r| r.cleaned_from.is_none() && (self.cal)(r.since) == (self.cal)(first));
+        let since = if same_day { format!(" · since {}", history::date_text(first, now, self.cal)) } else { " · since earlier scans".into() };
+        let open = self.history.open;
+        Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
+            let p = ui.painter();
+            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone("What grew", &since, 15.0, 13.0)), FOAM);
+            let names: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+            let names = match names.as_slice() {
+                [one] => one.to_string(),
+                [a, b] => format!("{a} and {b}"),
+                [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+                [] => String::new(),
+            };
+            let w = rect.width() - 16.0 - SIZE_COL - 40.0;
+            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &format!("{names} · from your history on this PC"), 13.0, MIST, w, false), MIST);
+            disclosure(p, rect, open);
+            if resp.clicked() {
+                c.history_open = true;
+            }
+            if !open {
+                return;
+            }
+            for r in rows {
+                hline(ui);
+                let width = ui.available_width();
+                let title_w = 230.0;
+                let cons_dx = 28.0 + title_w + 12.0;
+                let cons_w = width - 40.0 - SIZE_COL - 12.0 - cons_dx;
+                let date = history::date_text(r.since, now, self.cal);
+                let text = match r.cleaned_from {
+                    Some(_) => format!("Mopper cleaned it on {date}, leaving {}. {} now.", amount(r.then), amount(r.now)),
+                    None => format!("{} on {date}, {} now.", amount(r.then), amount(r.now)),
+                };
+                let cons = (cons_w > 60.0).then(|| {
+                    let mut job = LayoutJob::single_section(text, TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
+                    job.wrap.max_width = cons_w;
+                    ui.fonts_mut(|fo| fo.layout_job(job))
+                });
+                let h = cons.as_ref().map_or(ROW_H, |g| (g.size().y + 18.0).max(ROW_H));
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+                let p = ui.painter();
+                let tg = trunc(p, &r.label, 15.0, FOAM, title_w, false);
+                p.galley(Pos2::new(rect.min.x + 28.0, rect.center().y - tg.size().y / 2.0), tg, FOAM);
+                if let Some(g) = cons {
+                    p.galley(Pos2::new(rect.min.x + cons_dx, rect.center().y - g.size().y / 2.0), g, MIST);
+                }
+                size_text(p, rect, &format!("+{}", amount(r.grew())), FOAM);
+            }
+        });
+    }
+
+    /// History, at the foot of the list: off with the offer to turn it on,
+    /// or on with where it's kept and *Forget history* (decision 19).
+    fn history_block(&self, ui: &mut Ui, c: &mut Clicks) {
+        let indent = 16.0;
+        let now = (self.clock)();
+        let title = |ui: &mut Ui, t: &str| {
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                ui.label(RichText::new(t).size(13.0).family(semi()).color(FOAM));
+            });
+            ui.add_space(2.0);
+        };
+        let action = |ui: &mut Ui, t: &str| {
+            let mut hit = false;
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                hit = link(ui, t, 13.0);
+            });
+            hit
+        };
+        match (&self.history.dir, &self.history.state) {
+            (None, _) => {
+                title(ui, "History · not available");
+                small_wrapped(ui, "Windows didn't give Mopper a local app data folder to keep history in.", indent);
+            }
+            (Some(_), history::Loaded::Off) => {
+                title(ui, "History · off");
+                small_wrapped(
+                    ui,
+                    "Turn it on to see, when you scan again on another day, what grew since this scan. Mopper would keep only sizes, per app cache, standard folder and drive, never file or folder names, in one small file on this PC.",
+                    indent,
+                );
+                ui.add_space(4.0);
+                if action(ui, "Turn on history") {
+                    c.history_on = true;
+                }
+            }
+            (Some(dir), history::Loaded::On(h)) => {
+                title(ui, &format!("History · on since {}", history::date_text(h.since, now, self.cal)));
+                let on_drive: Vec<&history::Change> = self.history.changes.iter().filter(|c| c.drive == self.drive_sel).collect();
+                let status = if !self.history.findings_kept {
+                    "Mopper adds this scan once it finishes.".to_string()
+                } else if on_drive.is_empty() {
+                    "Mopper compares from your next scan on another day.".to_string()
+                } else if self.grew_rows().is_empty() {
+                    let first = on_drive.iter().map(|c| c.since).min().unwrap_or(now);
+                    format!("Nothing here grew by {} or more since {}.", amount(history::WORTH_SAYING), history::date_text(first, now, self.cal))
+                } else {
+                    "What grew is at the top of this list.".to_string()
+                };
+                small_wrapped(ui, &format!("{status} Kept only on this PC, in {}.", dir.display()), indent);
+                ui.add_space(4.0);
+                if action(ui, "Forget history") {
+                    c.history_forget = true;
+                }
+            }
+            (Some(_), history::Loaded::Unreadable(why)) => {
+                title(ui, "History · can't be read");
+                small_wrapped(ui, &format!("Mopper found a history file it can't use: {why}. It leaves the file as it is. Forget history deletes it."), indent);
+                ui.add_space(4.0);
+                if action(ui, "Forget history") {
+                    c.history_forget = true;
+                }
+            }
+        }
+        if let Some(n) = &self.history.note {
+            ui.add_space(4.0);
+            small_wrapped(ui, n, indent);
+        }
     }
 
     fn managed_block(&self, ui: &mut Ui, items: &[Managed], c: &mut Clicks) {
@@ -1680,6 +1982,9 @@ impl MopperApp {
                     }
                     if f.rebuilt {
                         bullet(ui, "The app or Windows recreates this when it's needed.");
+                    }
+                    if let Some(h) = self.history_line(i) {
+                        bullet(ui, &h);
                     }
                     for path in f.paths.iter().take(3) {
                         bullet(ui, &path.display().to_string());
@@ -2673,7 +2978,39 @@ mod tests {
         a.retry_note = Some(format!("Measured 1,234 folders as administrator: {} more. Even then, Windows didn't let Mopper read 12 folders, so sizes marked ≥ may still be larger.", amount(999 * GB)));
         a.details_open = true;
         v.push(("after retrying, drive details open", a));
+        let mut a = showcase();
+        a.history.dir = Some(PathBuf::from(r"C:\Users\zzq\AppData\Local\Mopper"));
+        v.push(("history off", a));
+        v.push(("what grew open", grew_showcase()));
         v
+    }
+
+    /// The showcase with history on and something on every line of *What
+    /// grew*: the widest amounts, a long name, and a cleaning.
+    fn grew_showcase() -> MopperApp {
+        let mut a = showcase();
+        a.clock = || 1_765_000_000;
+        a.cal = history::utc_date;
+        a.history.dir = Some(PathBuf::from(r"C:\Users\zzq\AppData\Local\Mopper"));
+        a.history.state = history::Loaded::On(history::History::new(1_765_000_000 - 400 * 86_400));
+        a.history.findings_kept = true;
+        let ch = |key: &str, label: &str, then: u64, now: u64, cleaned_from: Option<u64>| history::Change {
+            key: key.into(),
+            label: label.into(),
+            drive: 0,
+            then,
+            now,
+            since: 1_765_000_000 - 380 * 86_400,
+            cleaned_from,
+        };
+        a.history.changes = vec![
+            ch("used:C:", "Used space on C:", 999 * GB, 1_998 * GB, None),
+            ch("dir:appdata-roaming", "Apps' settings (AppData\\Roaming)", 0, 999 * GB, None),
+            ch("rule:user-temp", "Your temporary files", 1023, 99 * GB + 900 * MB_, Some(999 * GB)),
+        ];
+        a.history.open = true;
+        a.open_row = Some(1);
+        a
     }
 
     struct Placed {
@@ -3020,6 +3357,87 @@ mod tests {
     /// The window's whole path with a real scanner thread: scan, clean the
     /// thumbnail cache, then Scan again measures what is on disk now and
     /// forgets what cleaning did.
+    #[test]
+    fn history_is_kept_only_once_turned_on_and_says_what_grew() {
+        let (base, mut dirs, ex) = setup("history");
+        dirs.userprofile = Some(base.join("me"));
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        const DAY0: u64 = 1_765_000_000;
+        let scan_on = |clock: fn() -> u64, bytes: u64| {
+            let mut f = crate::clean::tests::finding_for(vec![ex.clone()], "thumbnails");
+            f.bytes = bytes;
+            let mut app = app_with(dirs.clone(), base.clone(), f);
+            (app.clock, app.cal) = (clock, history::utc_date);
+            app.auto_done = true;
+            app.scans_running = 0;
+            app
+        };
+
+        // Off: a finished scan writes nothing, and the window offers it.
+        let mut app = scan_on(|| DAY0, 10 * MB_);
+        app.remember();
+        assert!(!mopper.exists());
+        let text = painted(|ui| app.draw(ui)).join("\n");
+        assert!(text.contains("History · off") && text.contains("Turn on history"), "{text}");
+
+        // Turned on after the scan: this scan goes in, named by its rule only.
+        app.apply(Clicks { history_on: true, ..Default::default() });
+        let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+        assert!(file.contains("\trule:thumbnails\n"), "{file}");
+        assert!(!file.contains(&*base.to_string_lossy()) && !file.contains("Explorer"), "{file}");
+        assert!(app.history.changes.is_empty());
+
+        // Three days later the cache is 500 MB bigger: the window says so at
+        // the top of the list and in the row's evidence.
+        let mut later = scan_on(|| DAY0 + 3 * 86_400, 510 * MB_);
+        assert!(matches!(later.history.state, history::Loaded::On(_)));
+        later.drain_events();
+        later.remember();
+        let ch = &later.history.changes;
+        assert_eq!((ch.len(), ch[0].then, ch[0].grew()), (1, 10 * MB_, 500 * MB_));
+        later.history.open = true;
+        later.open_row = Some(0);
+        let text = painted(|ui| later.draw(ui)).join("\n");
+        assert!(text.contains("What grew") && text.contains("+500 MB"), "{text}");
+        assert!(text.contains("it grew 500 MB since"), "{text}");
+
+        // Forget history: the file and Mopper's folder are gone, and it's off.
+        later.apply(Clicks { history_forget: true, ..Default::default() });
+        assert!(!mopper.exists());
+        assert!(matches!(later.history.state, history::Loaded::Off) && later.history.changes.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A cleaning goes in the history too, so a later scan says how much
+    /// came back since, measured from what was left.
+    #[test]
+    fn history_says_how_much_came_back_after_cleaning() {
+        let (base, dirs, ex) = setup("history-clean");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        std::fs::write(ex.join("thumbcache_32.db"), vec![0u8; 3000]).unwrap();
+        let mut app = app_with(dirs.clone(), base.clone(), scanned(vec![ex.clone()]));
+        (app.clock, app.cal, app.auto_done) = (|| 1_765_000_000, history::utc_date, true);
+        app.apply(Clicks { history_on: true, ..Default::default() });
+        clean_now(&mut app);
+        assert!(!ex.join("thumbcache_32.db").exists());
+        let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+        assert!(file.contains("\t3000\t0\trule:thumbnails\n"), "{file}");
+
+        // Two days later the cache is back, bigger than before.
+        std::fs::write(ex.join("thumbcache_32.db"), vec![0u8; 5000]).unwrap();
+        let mut later = app_with(dirs, base.clone(), scanned(vec![ex.clone()]));
+        (later.clock, later.cal, later.auto_done) = (|| 1_765_000_000 + 2 * 86_400, history::utc_date, true);
+        later.remember();
+        let ch = &later.history.changes[0];
+        assert_eq!((ch.cleaned_from, ch.then, ch.now), (Some(3000), 0, 5000));
+        // Under 100 MB: the row is behind "Show 1 more".
+        later.show_more = [true, true];
+        later.open_row = Some(0);
+        let text = painted(|ui| later.draw(ui)).join("\n");
+        assert!(text.contains("Mopper cleaned this on Dec 6, from 2.93 KB down to 0 B. This scan measured 4.88 KB."), "{text}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn scan_again_after_cleaning_shows_what_is_on_disk_now() {
         let (base, dirs, ex) = setup("ui-rescan");

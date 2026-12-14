@@ -522,6 +522,19 @@ mod win {
         }
     }
 
+    /// The calendar date of a Unix time in this PC's time zone, with the
+    /// daylight-saving rule that applied on that date.
+    pub fn local_date(unix: u64) -> Option<(i32, u32, u32)> {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        let t = unix.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+        let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+        let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        let ok = unsafe { FileTimeToSystemTime(&ft, &mut utc) != 0 && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0 };
+        ok.then_some((local.wYear as i32, local.wMonth as u32, local.wDay as u32))
+    }
+
     /// Mopper is running as administrator (elevated), so folders refused
     /// now would be refused to *Retry as administrator* too.
     pub fn is_elevated() -> bool {
@@ -833,7 +846,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{Recycler, drives, free_space, input_idle_ms, installed_apps, is_elevated, low_memory_priority, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
+pub use win::{Recycler, drives, free_space, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
 
 // ------------------------------------------------------------ elsewhere --
 
@@ -958,6 +971,14 @@ pub fn set_background(_on: bool) {}
 #[cfg(not(windows))]
 pub fn is_elevated() -> bool {
     false
+}
+/// The calendar date of a Unix time in this machine's time zone.
+#[cfg(not(windows))]
+pub fn local_date(unix: u64) -> Option<(i32, u32, u32)> {
+    let t: libc::time_t = unix.try_into().ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::localtime_r(&t, &mut tm) };
+    (!r.is_null()).then_some((tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32))
 }
 #[cfg(not(windows))]
 pub fn low_memory_priority() {}

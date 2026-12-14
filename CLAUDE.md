@@ -10,10 +10,18 @@ deleted, everything else sent to the Recycle Bin, decision 10), each only
 after the user ticks it and confirms in the dock. That code lives in
 `src/clean.rs` and nowhere else; it runs only for a rule whose `cleanup`
 switch is on, and for rules other than the thumbnail cache only while
-`rules::DECISION_25` is true. Everything else stays read-only: nothing may
-delete, move, rename or write to the user's drives. Turning `cleanup` on for
-another rule, or adding any other destructive action, needs an explicit
-decision from the user first.
+`rules::DECISION_25` is true.
+
+**What Mopper may write** (decision 19): once the user clicks *Turn on
+history*, one small file, `%LOCALAPPDATA%\Mopper\history.txt`, holding sizes
+per catalog rule, standard folder and drive, never file or folder names.
+`src/history.rs` is the only code that writes it; *Forget history* deletes
+it.
+
+Everything else stays read-only: nothing may delete, move, rename or write
+to the user's drives. Turning `cleanup` on for another rule, keeping
+anything else in the history, or adding any other destructive action or
+write, needs an explicit decision from the user first.
 
 ## Docs — keep these updated in the same change as the code
 

@@ -72,6 +72,20 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   a plain note for each kind of left file and, after recycling, that the
   space comes back when the Bin is emptied. A cleaned row keeps its
   place (decision 12) and its line reads "Cleaned: 440 MB deleted…".
+- **What grew** (decision 19; only with history on, and only when something
+  on the selected drive grew by 100 MB or more since an earlier day). A
+  collapsed card above Windows-managed storage, built like it: "What grew ·
+  since Nov 27" (or "· since earlier scans" when the rows' dates differ),
+  the first names and "· from your history on this PC" below. Open, one row
+  each, biggest growth first: name (15 px), "1.0 GB on Nov 27, 7.0 GB now."
+  or "Mopper cleaned it on Dec 14, leaving 0 B. 1.8 GB now." (13 px Mist),
+  and "+6.0 GB" in the size column. No checkboxes; not a cleanup group.
+- **History**, at the foot of the list, 16 px in: a 13 px title ("History ·
+  off", "History · on since Dec 5"), a 12 px Mist note and one link. Off:
+  what would be kept and where, and *Turn on history*. On: what happens next
+  ("Mopper compares from your next scan on another day", "Nothing here grew
+  by 100 MB or more since Nov 27", or "What grew is at the top of this
+  list"), the folder it's kept in, and *Forget history*.
 - **Windows-managed storage.** One collapsed line (Previous Windows, Recycle
   Bin, hibernation, restore points) with measured sizes and consequences. No
   checkboxes; not counted in "Free now". Actions open the matching Windows
