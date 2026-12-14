@@ -84,14 +84,17 @@ with either OpenGL (glow, default) or wgpu (`MOPPER_RENDERER=wgpu`, with
 `WGPU_BACKEND=dx12|vulkan` and `MOPPER_ADAPTER=cpu` for WARP). The wgpu path
 draws the same screen (checked on Linux with Mesa's software Vulkan).
 `docs/memory-test-prompt.md` measures each on Windows; it has not been run
-yet, so which renderer uses less memory on a real PC is not known. The loser
-gets removed.
+yet, so which renderer uses less memory on a real PC is not known. On
+2026-12-14 the owner dropped wgpu from the shipped build (decision 26): it
+was never the default and cost about 6.2 MB. It can still be built
+(`--features wgpu`) for the memory test, and comes back only if that test
+shows it is clearly lighter.
 
 Correction (2026-12-09): this paragraph used to say that carrying both
 renderers makes the `.exe` "10.4 MB instead of 5.7 MB". No build log,
 toolchain or target was recorded for those numbers, and CI later measured
 build 1 (which carries both) at 10,092,032 bytes, not 10.4 MB. Both numbers
-are withdrawn. The `wgpu` renderer is now a Cargo feature (on by default, so
+are withdrawn. The `wgpu` renderer is now a Cargo feature (on by default until decision 26, so
 the shipped build is unchanged) and CI's `size` job builds without it; see
 *Executable size* below for measured bytes.
 
@@ -159,7 +162,8 @@ administrator*:
 - All of that work costs about 0.1–0.17 MB. Unwinding still costs about
   2.8 MB with both renderers, and the wgpu renderer about 6.2 MB. OpenGL
   only with unwinding (6.5 MiB) still meets the < 10 MB target. Removing
-  wgpu is still the owner's call.
+  wgpu was then the owner's call: decision 26 drops it from the shipped
+  build.
 - The same run's headless smoke scan of the runner (not a user PC): first
   finding 0.146 s, whole scan 347 s, peak memory seen 24.5 MB (run
   49150216214, commit bd0fc36: 0.084 s, 333 s, 24.6 MB; runners vary).

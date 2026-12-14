@@ -2,9 +2,9 @@
 
 Mopper is a single native Windows executable written in Rust. The UI uses
 [egui](https://github.com/emilk/egui) via `eframe` with the OpenGL (glow)
-backend: no browser engine, no runtime to install. A wgpu renderer is also
-compiled in for a memory experiment (`docs/performance.md`), behind the
-default-on Cargo feature `wgpu`; one of the two will be removed.
+backend: no browser engine, no runtime to install. A wgpu renderer can be
+built in for the memory experiment (`docs/performance.md`) with the Cargo
+feature `wgpu`; the shipped build leaves it out (decision 26).
 
 The scanner thread starts in `main()` *before* the window is created, so the
 first findings are often ready by the time the first frame is drawn.

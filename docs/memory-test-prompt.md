@@ -24,10 +24,13 @@ on this PC. Measure only; don't fix anything.
 
 ## 1. Find Mopper
 
-Find `mopper.exe` (look in `%USERPROFILE%\Downloads`; ask the user if there
-are several). It must be the build with the renderer experiment: its CI run
-is newer than the adaptive-pace build. If unsure, ask the user. If any
-`mopper.exe` is running, ask the user to close it.
+You need two copies of `mopper.exe` from the same CI run (look in
+`%USERPROFILE%\Downloads`; ask the user if unsure): the shipped one from the
+*Mopper-windows* download (OpenGL only), and the one from the
+*Mopper-windows-wgpu-experiment* download (the same program with the wgpu
+renderer built in). Use the shipped one for variants 0, 1 and 5 and the
+experiment one for 2, 3, 4 and 6. The shipped one ignores `MOPPER_RENDERER`.
+If any `mopper.exe` is running, ask the user to close it.
 
 ## 2. Variants
 
@@ -71,7 +74,7 @@ write "not available".
    (idle median, active max) · private bytes MB (idle median) · working set MB
    · GPU dedicated / shared MB · threads · CPU % idle median · what the
    screenshot showed (looks normal / blank / wrong).
-3. The `.exe` file size.
+3. Both `.exe` file sizes.
 4. Up to 5 observations tied to numbers. Say what you couldn't measure.
 
 Then tell the user to paste `summary.md` into the Mopper development session.

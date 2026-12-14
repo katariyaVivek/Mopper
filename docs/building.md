@@ -135,9 +135,11 @@ the `rustc` version and the `.exe` size in bytes. Test output names temporary
 folders relative to `%TEMP%`; the test step also redacts the runner's user
 folder name on the way to the log and fails if the raw output contained it.
 A second job, `size`, builds the build-1 commit (2857afb), this commit with
-`panic = "abort"`, this commit as shipped (`panic = "unwind"`) and this
-commit without the `wgpu` renderer both ways (`--no-default-features`) on
-the same runner, and prints each `.exe` size.
+`panic = "abort"`, this commit as shipped (OpenGL only, `panic = "unwind"`)
+and this commit with the `wgpu` renderer both ways (`--features wgpu`) on
+the same runner, and prints each `.exe` size. It uploads the wgpu build with
+`panic = "unwind"` as *Mopper-windows-wgpu-experiment*, for
+`docs/memory-test-prompt.md` only.
 CI uploads `mopper.exe` and `packaging/README.txt`, which tells whoever
 downloads it what the build deletes and that cleanup hasn't yet been run on
 a real PC (kept 14 days). The runner's scan report stays on the runner and
@@ -160,9 +162,11 @@ layout, point the environment at a fake drive:
 process RSS every second (Linux; memory experiments only).
 
 `MOPPER_RENDERER`, `WGPU_BACKEND` and `MOPPER_ADAPTER` choose how the window
-is drawn (memory experiment, see `docs/performance.md`). The wgpu renderer
-is the default-on Cargo feature `wgpu`; `cargo build --release
---no-default-features` builds with OpenGL only.
+is drawn (memory experiment, see `docs/performance.md`). They need the wgpu
+renderer, which the shipped build leaves out (decision 26): build it with
+`cargo build --release --features wgpu`, or use CI's
+*Mopper-windows-wgpu-experiment* download. Without it, Mopper draws with
+OpenGL whatever they say.
 
 `MOPPER_THREADS`, `MOPPER_PRIORITY` and `MOPPER_DRIVES` are test-only scan
 settings (see `docs/performance.md`); they work on Windows too.
