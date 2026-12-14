@@ -3,13 +3,17 @@
 A Windows 11 desktop cleaner that explains what's using your disk, what
 removing it would do, and why it thinks so. Rust + egui, single `.exe`.
 
-**Build 2 deletes one thing only** (decision 24): File Explorer's thumbnail
-and icon cache files, after the user confirms in the dock. That code lives in
-`src/clean.rs` and nowhere else; it runs only for a rule in `rules.rs` whose
-`cleanup` switch is on. Everything else stays read-only: nothing may delete,
-move, rename or write to the user's drives. Turning `cleanup` on for another
-rule, or adding any other destructive action, needs an explicit decision from
-the user first.
+**What Mopper may clean** (decisions 24 and 25): File Explorer's thumbnail and
+icon cache files (decision 24) and, by the owner's decision 25 (switched on
+2026-12-14), the other rules in `rules.rs` built for it (rebuilt caches
+deleted, everything else sent to the Recycle Bin, decision 10), each only
+after the user ticks it and confirms in the dock. That code lives in
+`src/clean.rs` and nowhere else; it runs only for a rule whose `cleanup`
+switch is on, and for rules other than the thumbnail cache only while
+`rules::DECISION_25` is true. Everything else stays read-only: nothing may
+delete, move, rename or write to the user's drives. Turning `cleanup` on for
+another rule, or adding any other destructive action, needs an explicit
+decision from the user first.
 
 ## Docs — keep these updated in the same change as the code
 

@@ -2,15 +2,30 @@ Mopper - test build from CI (unsigned, not a release)
 
 What this build can delete
 --------------------------
-One thing only: File Explorer's thumbnail and icon cache files
-(thumbcache_*.db and iconcache_*.db directly inside
-%LOCALAPPDATA%\Microsoft\Windows\Explorer). It does that only after you
-click Clean and then "Delete ... for good". Deleted files do not go to the
-Recycle Bin and cannot be restored; Explorer rebuilds them as it needs them.
-It deletes only files with the names the scan measured and never more bytes
-than the button showed, but it goes by name and size: if a file was
-replaced after the scan by another of the same name and no bigger, that
-file is deleted. Everything else in Mopper only reads.
+Only rows you tick, and only after you click the button at the bottom of
+the window and confirm a second time. The button says how much is deleted
+now and how much goes to the Recycle Bin.
+
+- Deleted for good (the app or Windows rebuilds it; cannot be restored):
+  File Explorer's thumbnail and icon cache, the legacy Internet cache, the
+  DirectX, NVIDIA, AMD and Intel shader caches, Steam's shader pre-cache
+  and web cache, the Firefox and Opera caches, Store apps' web caches and
+  temporary state, and the caches of Chromium-based apps Mopper knows by
+  name.
+- Sent to the Recycle Bin (you can restore it): your temporary files older
+  than 7 days, crash dumps, error reports, caches that only look like
+  Chromium's, and app leftovers. The last two are never ticked for you.
+  Recycling frees no space until the Bin is emptied.
+
+Mopper never cleans while the app that uses the files is running, never
+follows links, never touches OneDrive online-only files, keeps personal
+data inside a leftover unless you include it, and leaves anything Windows
+refuses. It touches only files that were there when it scanned and never
+more bytes than the button showed. For the thumbnail cache it goes by name
+and size: a file replaced after the scan by another of the same name and
+no bigger is deleted. Windows' own temporary files, Windows Update
+downloads and Spotify's cache are never cleaned. Everything else in Mopper
+only reads.
 
 What has and has not been checked
 ---------------------------------
@@ -18,17 +33,14 @@ What has and has not been checked
   build: links and junctions, files in use, read-only files, files that
   appear, grow or are swapped during cleanup. The log of the run that made
   this file shows the results.
-- Cleanup has NOT yet been run against a real, live Explorer cache on a
-  real Windows 11 PC. The procedure for that test is
-  docs/cleanup-test-prompt.md in the repository; until it has been done and
-  recorded, treat cleanup as untested on real PCs.
-- The switch that enables it is `cleanup: true` on the "Thumbnail and icon
-  cache" rule in src/rules.rs.
-- Cleaning other caches, temporary files, crash dumps, error reports and
-  app leftovers (some deleted, most sent to the Recycle Bin) is built and
-  tested, including through the runner's real Recycle Bin, but switched OFF
-  in this build (DECISION_25 = false in src/rules.rs) until the owner
-  decides. In this build those rows can be ticked to preview them only.
+- Cleanup has NOT yet been run on a real Windows 11 PC: not the thumbnail
+  cache, and none of the rest. The procedure for the thumbnail cache test
+  is docs/cleanup-test-prompt.md in the repository; until such tests have
+  been done and recorded, treat cleanup as untested on real PCs.
+- Cleaning everything listed above is tested on the runner, including
+  through its real Recycle Bin. Each rule's `cleanup` switch in
+  src/rules.rs says whether it can be cleaned; DECISION_25 = false there
+  returns a build to cleaning the thumbnail cache only.
 
 Folders Windows won't let Mopper read
 -------------------------------------

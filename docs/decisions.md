@@ -29,13 +29,15 @@ question number from the planning chat so we can refer back to it.
 | 22 | `--report` file | **(B) Keep writing the report file, but never overwrite an existing file.** |
 | 23 | Scan speed vs the PC | **(B) Adaptive.** Scan at normal priority while the PC is idle; drop to Windows background mode while you type or click (last 2 s) or while another app writes more than 20 MB/s to disk. Memory priority stays low throughout. The status line says when the scan is going slower and why. Chosen after the 2026-12-05 test: background mode made C: 3.3× slower (38 s vs 11.5 s) with no noticeable benefit on an idle PC. |
 | 24 | Build 2: first real cleanup | **(A) Fix the trust problems first, then clean one rule end to end.** Chosen 2026-12-08 after a five-model review. Fixed while still read-only: caches found only by folder layout are *unverified*, unticked and would be recycled; sizes are recorded per folder, so a leftover around a cache is never counted twice; "you stay signed in" is no longer promised as fact; leftover ownership also checks Store apps and Start menu shortcuts, and says portable apps can't be ruled out; generic folder names ("Data", "Updates"…) are never leftovers; Windows Update downloads and temp files count only files older than 7 days, and the newer bytes left out are shown. Then **the thumbnail and icon cache is the only thing build 2 deletes**: permanently, after a second click in the dock that says it can't be undone, using the exact file test the scan used, re-checked at that moment. Files File Explorer has open are left and reported. The receipt shows what was deleted, what was left, what the scan measured and how the drive's free space changed. |
+| 25 | Cleaning beyond the thumbnail cache | **Clean what decisions 10 and 11 describe**: rebuilt caches deleted for good; temporary files, crash dumps, error reports, unverified caches and app leftovers sent to the Recycle Bin; each only after you tick it and confirm in the dock. Asked for on 2026-12-13 ("You have my full Permission to do everything necessary"), switched on with the owner's approval on 2026-12-14 (`rules::DECISION_25 = true`). See *Decision 25, as built* below. Not yet run on a real PC. |
 | — | Project docs | `CLAUDE.md` and `docs/` are kept up to date in the same change as the code. |
 
 The questions the Claude vs Codex debate left open (end of `docs/debate.md`)
-have all been answered: decisions 18–22. Decision 25 is proposed, not taken:
-see *Proposed: decision 25* below.
+have all been answered: decisions 18–22.
 
 ## What build 2 changes, and what it doesn't
+
+(Build 2's scope. Decision 25, below, adds the rest.)
 
 Build 2 deletes exactly one thing: the `thumbcache_*.db` and `iconcache_*.db`
 files directly inside `%LOCALAPPDATA%\Microsoft\Windows\Explorer`, and only
@@ -60,23 +62,22 @@ because it can't be sure where the files really are. (Tightened after the
 Explorer cache: `docs/cleanup-test-prompt.md`; the CI download's README says
 so.)
 
-## Proposed: decision 25 (waiting for the owner)
+## Decision 25, as built
 
 On 2026-12-13, without a PC to test on, the owner wrote: "Finish, fix
 whatever you can. You have my full Permission to do everything necessary …
 don't make assumptions, don't fake things, just build right." CLAUDE.md asks
 for an explicit decision before Mopper cleans anything beyond the thumbnail
-cache, so that message is not recorded here as one. Instead the cleanup
-below is **built and tested but switched off**: `rules::DECISION_25` is
-`false`, and this build still cleans only the thumbnail cache (decision 24).
-Rows it would clean can be ticked to preview them, as in build 2, and say
-"Cleaning this comes in a later build". `cargo test` runs with the switch on,
-so every path below is tested, on Linux and on the Windows CI runner. To
-confirm decision 25, set `DECISION_25 = true` and record it in the table
-above and in CLAUDE.md.
+cache, so the cleanup below was built and tested with `rules::DECISION_25`
+off, and the owner approved switching it on on 2026-12-14. `cargo test`
+runs every path below with the switch on, on Linux and on the Windows CI
+runner (including the runner's real Recycle Bin). Setting `DECISION_25` back
+to `false` returns to decision 24: only the thumbnail cache is cleaned, and
+the other rows can be ticked to preview them and say "Cleaning this comes in
+a later build". None of it has run on a real PC yet.
 
-What it would clean, after you tick rows, click the button and confirm a
-second time in the dock (which names what can't be undone):
+What it cleans, after you tick rows, click the button and confirm a second
+time in the dock (which names what can't be undone):
 
 **Deleted for good** (the app or Windows rebuilds it; decision 10): the
 thumbnail and icon cache (as now), the legacy Internet cache, the DirectX,
@@ -89,13 +90,12 @@ than 7 days, crash dumps, error reports, caches that only look like
 Chromium's (unverified, never ticked for you) and app leftovers (possible,
 never ticked for you).
 
-**Never cleaned**, with no checkbox and the reason on the row (already so in
-this build): Windows' own temporary files and Windows Update downloads (only
+**Never cleaned**, with no checkbox and the reason on the row: Windows' own temporary files and Windows Update downloads (only
 an administrator can delete them; the row links to Storage settings, which
 cleans them) and Spotify's cache (Mopper can't tell it from songs downloaded
 for offline listening).
 
-At the moment you confirm, for each row Mopper would check again:
+At the moment you confirm, for each row Mopper checks again:
 
 - it comes from a rule that may be cleaned, with that rule's scope and
   disposition, and the folder is still where the rule points on this PC
@@ -213,14 +213,14 @@ writes no file. If you decline, nothing changes and the note says so.
   Mopper talking to a helper running as administrator, haven't been run on
   a real PC: `docs/retry-test-prompt.md` is the procedure.
 
-Everything else is still read-only. Apart from that one cleanup, Mopper only
-reads folder listings, reads the installed-programs and Store-app lists from
-the registry, lists Start menu shortcuts, opens File Explorer or a Windows
-settings page when you click it (decision 18), and, when you click *Retry
-as administrator* and Windows agrees, runs the read-only helper above. The proposed
-cleanup (decision 25) would also list running programs when you confirm, to
-check that nothing using the files is open; the thumbnail cache doesn't
-need that, so this build never does it.
+Everything else is still read-only. Apart from cleaning what you confirm,
+Mopper only reads folder listings, reads the installed-programs and
+Store-app lists from the registry, lists Start menu shortcuts, opens File
+Explorer or a Windows settings page when you click it (decision 18), and,
+when you click *Retry as administrator* and Windows agrees, runs the
+read-only helper above. When you confirm cleaning, Mopper also lists the
+running programs, to check that nothing using the files is open (not for
+the thumbnail cache alone, which doesn't need it).
 
 "Older than 7 days" (temporary files, Windows Update downloads) means
 created *and* last changed more than 7 days ago: unpacking an archive keeps
