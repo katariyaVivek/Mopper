@@ -31,13 +31,19 @@ Steps:
 2. Tell me to start `mopper.exe`, wait for *Caches & temporary files* to
    finish, open the *Thumbnail and icon cache* row and read out its size and
    the receipt on the right. Ask me to type those numbers to you.
-3. Tell me to click **Clean … now**, read the warning, then click
+3. Other rows may be ticked for me when Mopper opens, and a build that
+   cleans more than the thumbnail cache would clean them too. Tell me to
+   untick every row except *Thumbnail and icon cache*, then type the dock's
+   button text exactly. It must name only that row's amount (for example
+   "Clean 452 MB now") and must not mention the Recycle Bin. If it names
+   more, or says "Recycle", stop here and note it.
+4. Tell me to click **Clean … now**, read the warning, then click
    **Delete … for good**. Ask me to type the dock text and the *What
    happened* receipt exactly as shown. (If the button is not enabled, ask me
    what it says and stop here.)
-4. Straight after, save `after.txt` with the same listing, hashes and free
+5. Straight after, save `after.txt` with the same listing, hashes and free
    bytes as step 1.
-5. Compare and write `summary.md`:
+6. Compare and write `summary.md`:
    - which files were deleted, which `thumbcache_`/`iconcache_` files are
      still there (Mopper should have reported these as "in use"), and
      whether any other entry changed (it must not: same names, sizes and
@@ -45,11 +51,11 @@ Steps:
    - free space change vs Mopper's "Deleted" and "C: free space" numbers;
    - Mopper's measured size vs the bytes of the matching files in
      `before.txt`.
-6. Ask me to open my Pictures folder in File Explorer in thumbnail view, wait
+7. Ask me to open my Pictures folder in File Explorer in thumbnail view, wait
    ten seconds, and close it. List the Explorer folder again: new
    `thumbcache_*.db` files should have appeared (Explorer rebuilt them).
    Add that to `summary.md`.
-7. Ask me: did icons or thumbnails look wrong anywhere? Did anything feel
+8. Ask me: did icons or thumbnails look wrong anywhere? Did anything feel
    slow? Was any wording in Mopper unclear? Add my answers.
 
 Summary format:
@@ -58,6 +64,7 @@ Summary format:
 # Mopper cleanup test
 Date/time:
 Measured by Mopper (row):            Deleted (receipt):        Left, in use:
+Only the thumbnail row ticked; button text before cleaning:
 Matching files before (bytes, count):
 Files deleted:
 Files left (name, size):

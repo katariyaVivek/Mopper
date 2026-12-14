@@ -957,7 +957,7 @@ impl MopperApp {
         }
         ui.interact(pill, ui.scope_id().with("ro"), Sense::hover())
             .on_hover_text(if crate::rules::DECISION_25 {
-                "Mopper deletes for good only caches the app or Windows rebuilds. Everything else it cleans goes to the Recycle Bin, and your own files inside a leftover stay where they are. Nothing is cleaned until you confirm in the bar at the bottom."
+                "Mopper deletes for good only caches the app or Windows rebuilds. Everything else it cleans goes to the Recycle Bin, and your own files inside a leftover stay unless you include them. Nothing is cleaned until you confirm in the bar at the bottom."
             } else {
                 "This build deletes only File Explorer's thumbnail and icon cache, and only after you confirm. Everything else is read-only."
             });

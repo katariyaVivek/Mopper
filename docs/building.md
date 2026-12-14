@@ -27,8 +27,8 @@ On a Windows machine with Rust installed, plain `cargo build --release` works to
 ## Run it on Windows
 
 Double-click `mopper.exe`. It starts scanning immediately and stops when you
-close it. It changes nothing on your drives unless you confirm cleaning the
-thumbnail cache in the dock (decision 24).
+close it. It changes nothing on your drives unless you tick rows and confirm
+cleaning them in the dock (decisions 24 and 25).
 
 Windows SmartScreen may warn that the app is from an unknown publisher,
 because the build isn't code-signed yet. Choose **More info › Run anyway**.
@@ -107,9 +107,10 @@ The prompt itself, and a standard Mopper talking to a helper running as
 administrator, need a real PC: `docs/retry-test-prompt.md`.
 
 Under `cargo test` every rule built to be cleaned can be cleaned
-(`Rule::may_clean` is on in tests), so the cleanup that waits for decision 25
-is tested as well. The shipped program keeps `rules::DECISION_25 = false` and
-cleans the thumbnail cache only; a rules test checks that. Those tests
+(`Rule::may_clean` is on in tests), whatever `rules::DECISION_25` says. The
+shipped program has `DECISION_25 = true` (decision 25); a rules test checks
+that it cleans exactly the rules decision 25 lists, and only the thumbnail
+cache with the switch off. Those tests
 delete a whole cache folder but only files older than the scan, and never
 more than the scan showed. They recycle a leftover folder as one item, and
 around personal data and links inside it. They refuse a leftover that an

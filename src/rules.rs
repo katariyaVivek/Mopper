@@ -30,8 +30,8 @@ pub struct Rule {
     /// name starts with one of these prefixes; nothing else is touched.
     pub only_files: &'static [&'static str],
     /// Built, reviewed and tested for cleanup. Whether this build cleans it
-    /// is [`Rule::may_clean`]: decision 24 cleans the thumbnail cache only;
-    /// the rest waits for the owner's decision 25 ([`DECISION_25`]).
+    /// is [`Rule::may_clean`]: decision 24 cleans the thumbnail cache, and
+    /// the owner's decision 25 ([`DECISION_25`]) the rest.
     pub cleanup: bool,
     /// Programs (lowercase `.exe` names) that use this data. Cleanup is
     /// refused while one of them is running, so nothing is pulled from under
@@ -45,14 +45,12 @@ pub struct Rule {
 /// own Storage settings clean them (decision 18 lets Mopper open it).
 pub const ADMIN_ONLY: &str = "Only an administrator can delete these files, so Mopper leaves them. Windows cleans them itself: Storage settings › Temporary files.";
 
-/// Decision 25, proposed and **not yet confirmed by the owner**: clean every
-/// rule whose `cleanup` switch is on, as `docs/decisions.md` describes under
-/// *Proposed: decision 25*. Until the owner confirms it, this build cleans
-/// only the thumbnail cache (decision 24): the other rules are built and
-/// tested (`cargo test` runs with them on) and their rows say cleaning them
-/// comes in a later build. Turning this on is the owner's decision
-/// (CLAUDE.md), not a code change to make on one's own.
-pub const DECISION_25: bool = false;
+/// Decision 25, confirmed by the owner on 2026-12-14 (`docs/decisions.md`,
+/// *Decision 25, as built*; CLAUDE.md): clean every rule whose `cleanup`
+/// switch is on. `false` goes back to decision 24, the thumbnail cache only;
+/// the other rows can then be ticked to preview them and say cleaning them
+/// comes in a later build. Tests run with every `cleanup` rule on either way.
+pub const DECISION_25: bool = true;
 
 impl Rule {
     /// What cleanup does with what this rule measures (decision 10).
@@ -563,14 +561,16 @@ mod tests {
         for n in no {
             assert!(!covers(r.only_files, 0, n, 0, 0), "{n}");
         }
-        // Until the owner confirms decision 25, only decision 24's rule.
-        let now: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(DECISION_25)).map(|r| r.id).collect();
-        if !DECISION_25 {
-            assert_eq!(now, vec!["thumbnails"]);
-        }
-        // What decision 25 would clean is exactly what it proposes.
+        // Without decision 25, only decision 24's rule.
+        let without: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(false)).map(|r| r.id).collect();
+        assert_eq!(without, vec!["thumbnails"]);
+        // What decision 25 cleans is exactly what it lists, and the shipped
+        // program cleans that.
         let mut cleanable: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(true)).map(|r| r.id).collect();
         cleanable.sort();
+        let mut shipped: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(DECISION_25)).map(|r| r.id).collect();
+        shipped.sort();
+        assert_eq!(shipped, if DECISION_25 { cleanable.clone() } else { vec!["thumbnails"] });
         let mut agreed = vec![
             "user-temp", "inetcache", "thumbnails", "crash-dumps", "error-reports", "d3d-shaders", "nvidia-shaders", "amd-shaders",
             "intel-shaders", "steam-shaders", "steam-web", "firefox", "opera", "store-app-caches", "chromium", "chromium-layout", "leftover",
