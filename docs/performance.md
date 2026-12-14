@@ -168,6 +168,26 @@ administrator*:
   finding 0.146 s, whole scan 347 s, peak memory seen 24.5 MB (run
   49150216214, commit bd0fc36: 0.084 s, 333 s, 24.6 MB; runners vary).
 
+### Executable size with history and uninstall (2026-12-14, CI)
+
+Built by the `size` job of run 49231742768 (commit 4bcba11) on one
+`windows-latest` runner. Since d9894fb (table above) this adds decision
+25's cleanup switched on, the shipped build without wgpu (decision 26),
+opt-in history (decision 19) and uninstalling an app (decision 27). Run
+49228333412 (commit 95812ce, history but not uninstall) gave 6,872,576
+bytes as shipped.
+
+| Build | `mopper.exe` bytes | MiB | Change from d9894fb |
+|---|---|---|---|
+| 4bcba11 as shipped, OpenGL only, `panic = "unwind"` | 6,998,528 | 6.67 | +215,040 |
+| 4bcba11, OpenGL only, `panic = "abort"` | 5,774,848 | 5.51 | +143,872 |
+| 4bcba11 with wgpu, `panic = "unwind"` (the experiment build) | 13,208,576 | 12.60 | +213,504 |
+| 4bcba11 with wgpu, `panic = "abort"` | 10,360,320 | 9.88 | +143,872 |
+
+- Uninstalling cost about 123 KiB (6,872,576 → 6,998,528 bytes); everything
+  from d9894fb to 95812ce, history included, about 87 KiB. The shipped `.exe` is 6.7 MiB, under the < 10 MB
+  target; the zipped download (`Mopper-windows`) is 3,192,540 bytes.
+
 ### 2026-12-05 test, round 2: adaptive pace (owner's AIO)
 
 | Run | Mode | Pace (full / input / writes / forced) | C: walk |

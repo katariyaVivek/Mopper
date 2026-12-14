@@ -2193,8 +2193,8 @@ impl MopperApp {
             }
             bullet(ui, &line);
         }
-        for (path, other) in shared {
-            bullet(ui, &format!("Kept {}: {other} still uses it.", path.display()));
+        for (path, why) in shared {
+            bullet(ui, &format!("Kept {}: {why}.", path.display()));
         }
         if let Some(dir) = elsewhere {
             ui.horizontal_top(|ui| {
@@ -3804,7 +3804,7 @@ mod tests {
         v.push(("uninstall waiting", uninstall_showcase(Stage::Waiting { checked: Instant::now(), gone: None })));
         let found = || Stage::Found {
             rows: vec![5, 6],
-            shared: vec![(PathBuf::from(r"C:\Users\zzq\AppData\Roaming\Zzq Very Long Publisher Name Incorporated International"), "Zzq Other App With A Very Long Name".into())],
+            shared: vec![(PathBuf::from(r"C:\Users\zzq\AppData\Roaming\Zzq Very Long Publisher Name Incorporated International"), "Zzq Other App With A Very Long Name still uses it".into())],
             elsewhere: Some(PathBuf::from(r"D:\Games\Zzq Very Long Application Name Corporation Professional Edition 2026")),
         };
         v.push(("uninstall found", uninstall_showcase(found())));

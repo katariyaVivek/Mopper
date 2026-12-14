@@ -334,7 +334,9 @@ when.
   by the install folder Windows gave for it, or by the folder's name
   matching the app or its publisher, exactly as a scan matches leftovers.
   A folder another installed app still matches (a publisher folder two apps
-  share) is kept, and the panel says which app uses it. An install folder
+  share) is kept, and the panel says which app uses it; so is one a Start
+  menu shortcut left with the app's name still matches, and the panel says
+  that shortcut is still there. An install folder
   outside those places (another drive, say) is shown with *Show in
   Explorer*, never cleaned. Caches already listed under *Caches & temporary
   files* stay with their own row; what a leftover holds besides them is its

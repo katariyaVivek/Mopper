@@ -53,7 +53,8 @@ pub struct Left {
     /// Leftover rows, measured now, as the scan makes them.
     pub findings: Vec<Finding>,
     /// Folders that matched the app but that another installed app still
-    /// uses (a publisher's shared folder, say): left alone, with that app.
+    /// uses (a publisher's shared folder, say): left alone, with why, in
+    /// words ("Zzq Studio still uses it").
     pub shared: Vec<(PathBuf, String)>,
     /// Its install folder, still there, outside the folders Mopper looks in
     /// (on another drive, say). Mopper only shows it.
@@ -96,7 +97,12 @@ pub fn left_behind(app: &InstalledApp, now: Vec<InstalledApp>, dirs: &KnownDirs,
             continue;
         }
         if let Some(other) = owner(&c.path, &c.name, &now) {
-            left.shared.push((c.path, other.name.clone()));
+            // A shortcut the uninstaller left behind is matched by name only.
+            let why = match other.source {
+                platform::AppSource::Shortcut => format!("a Start menu shortcut named “{}” is still there", other.name),
+                _ => format!("{} still uses it", other.name),
+            };
+            left.shared.push((c.path, why));
             continue;
         }
         let Some(mut f) = crate::scanner::leftover_finding(&c, &now, listed_caches, dirs, cancel, 0) else { continue };
@@ -167,7 +173,12 @@ mod tests {
         let inst = left.findings.iter().find(|f| f.paths[0] == programs.join("ZzqPaint")).unwrap();
         assert!(inst.evidence[0].contains("Windows gave this folder as where it was installed"), "{:?}", inst.evidence);
         // The publisher's folder another app still uses is kept, and says why.
-        assert_eq!(left.shared, vec![(roaming.join("ZzqLabs"), "Zzq Studio".to_string())]);
+        assert_eq!(left.shared, vec![(roaming.join("ZzqLabs"), "Zzq Studio still uses it".to_string())]);
+        // A shortcut the uninstaller left keeps the folder, and says so.
+        let shortcut = InstalledApp { name: "ZzqPaint".into(), source: platform::AppSource::Shortcut, ..Default::default() };
+        let kept = left_behind(&paint, vec![shortcut], &dirs, &[(cache.clone(), None)], &AtomicBool::new(false));
+        assert!(kept.shared.contains(&(roaming.join("ZzqPaint"), "a Start menu shortcut named “ZzqPaint” is still there".to_string())), "{:?}", kept.shared);
+        assert!(!kept.findings.iter().any(|f| f.paths[0] == roaming.join("ZzqPaint")));
         assert!(left.elsewhere.is_none());
         fs::remove_dir_all(&base).unwrap();
     }
