@@ -5,12 +5,127 @@
 use crate::model::{Drive, DriveKind};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstalledApp {
     pub name: String,
     pub publisher: String,
     pub location: Option<PathBuf>,
     pub source: AppSource,
+    /// Where Windows lists it among installed programs, for uninstalling it
+    /// and for seeing when it is gone (decision 27). None for Store apps and
+    /// Start menu shortcuts.
+    pub entry: Option<AppEntry>,
+    /// Shown in Settings › Apps with a way to uninstall it: not a system
+    /// component, an update or a patch, and Windows has an uninstaller (or
+    /// Windows Installer) for it.
+    pub removable: bool,
+}
+
+/// An app's entry in Windows' list of installed programs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppEntry {
+    /// Under HKEY_LOCAL_MACHINE (for everyone), else HKEY_CURRENT_USER.
+    pub machine: bool,
+    /// The registry key, e.g. `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Foo`.
+    /// The Linux dev stand-in uses a marker file's path instead.
+    pub key: String,
+}
+
+/// Why an app's uninstaller didn't start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+// Used on Windows; the Linux stand-ins need only part of it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum NotStarted {
+    /// You said no to Windows' permission prompt.
+    Declined,
+    /// Anything else, in words.
+    Failed(String),
+}
+
+/// `%VAR%` replaced by the variable's value, as Windows expands a registry
+/// string of type REG_EXPAND_SZ. An unknown variable is left as written.
+// Used on Windows; the Linux stand-ins need only part of it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn expand_vars(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find('%') {
+            Some(j) if j > 0 => match std::env::var(&after[..j]) {
+                Ok(v) => {
+                    out.push_str(&v);
+                    rest = &after[j + 1..];
+                }
+                Err(_) => {
+                    out.push('%');
+                    rest = after;
+                }
+            },
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// An uninstall command line split into the program and its arguments: a
+/// quoted program; else, for an unquoted path with spaces, the shortest run
+/// of words ending in `.exe` that is a file there (or the first such run,
+/// when none is, so the error names it). Unlike Windows, a line that names
+/// an `.exe` never runs another program: a stray `C:\Program.exe` is never
+/// picked for `C:\Program Files\...\unins000.exe`. A line with no `.exe`
+/// runs the shortest run of words that is a program file (`.exe` added when
+/// it has no extension, as Windows does), else its first word
+/// (`MsiExec`-style names Windows finds itself).
+// Used on Windows; the Linux stand-ins need only part of it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn split_command(cmd: &str) -> (String, String) {
+    split_command_with(cmd, |p| Path::new(p).is_file())
+}
+
+/// [`split_command`], asking `is_file` whether a path names a file.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_command_with(cmd: &str, is_file: impl Fn(&str) -> bool) -> (String, String) {
+    let cmd = cmd.trim();
+    if let Some(rest) = cmd.strip_prefix('"') {
+        return match rest.find('"') {
+            Some(end) => (rest[..end].to_string(), rest[end + 1..].trim().to_string()),
+            None => (rest.to_string(), String::new()),
+        };
+    }
+    let words: Vec<&str> = cmd.split(' ').collect();
+    let split = |end: usize| (words[..end].join(" "), words[end..].join(" ").trim().to_string());
+    let exe: Vec<usize> = (1..=words.len()).filter(|&end| words[end - 1].to_lowercase().ends_with(".exe")).collect();
+    if let Some(&first) = exe.first() {
+        return split(exe.iter().copied().find(|&end| is_file(&words[..end].join(" "))).unwrap_or(first));
+    }
+    for end in 1..=words.len() {
+        let prog = words[..end].join(" ");
+        let has_ext = Path::new(&prog).extension().is_some();
+        if !prog.is_empty() && has_ext && is_file(&prog) {
+            return split(end);
+        }
+        if !prog.is_empty() && !has_ext && is_file(&format!("{prog}.exe")) {
+            return (format!("{prog}.exe"), split(end).1);
+        }
+    }
+    split(1)
+}
+
+/// A Windows Installer product code, `{8-4-4-4-12}` hex digits.
+// Used on Windows; the Linux stand-ins need only part of it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_product_code(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 38
+        && b[0] == b'{'
+        && b[37] == b'}'
+        && s[1..37].char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() })
 }
 
 /// A running program, for "close it first" checks. Read only.
@@ -440,6 +555,17 @@ mod win {
                     continue;
                 }
                 let publisher: String = k.get_value("Publisher").unwrap_or_default();
+                let uninstall: String = k.get_value("UninstallString").unwrap_or_default();
+                let num = |v: &str| k.get_value::<u32, _>(v).unwrap_or(0);
+                let text = |v: &str| k.get_value::<String, _>(v).unwrap_or_default();
+                // What Settings › Apps hides: system components, and updates
+                // and patches listed under the app they belong to.
+                let hidden = num("SystemComponent") == 1
+                    || !text("ParentKeyName").trim().is_empty()
+                    || ["update", "hotfix", "security update", "update rollup"].contains(&text("ReleaseType").trim().to_lowercase().as_str());
+                let msi = num("WindowsInstaller") == 1 && is_product_code(&sub);
+                let removable = !hidden && num("NoRemove") != 1 && (msi || !uninstall.trim().is_empty());
+                let entry = Some(AppEntry { machine: hive == HKEY_LOCAL_MACHINE, key: format!("{path}\\{sub}") });
                 let loc: String = k.get_value("InstallLocation").unwrap_or_default();
                 let mut location = clean_path(&loc);
                 if location.is_none() {
@@ -452,7 +578,7 @@ mod win {
                         }
                     }
                 }
-                out.push(InstalledApp { name: name.trim().to_string(), publisher, location, source: AppSource::Programs });
+                out.push(InstalledApp { name: name.trim().to_string(), publisher, location, source: AppSource::Programs, entry, removable });
             }
         }
         out.extend(store_apps());
@@ -478,7 +604,7 @@ mod win {
             if out.iter().any(|a| a.name == name) {
                 continue; // one entry per app, not per version or architecture
             }
-            out.push(InstalledApp { name, publisher, location: clean_path(&root), source: AppSource::Store });
+            out.push(InstalledApp { name, publisher, location: clean_path(&root), source: AppSource::Store, entry: None, removable: true });
         }
         out
     }
@@ -520,6 +646,94 @@ mod win {
         if !on {
             low_memory_priority();
         }
+    }
+
+    fn open_entry(e: &AppEntry) -> std::io::Result<winreg::RegKey> {
+        use winreg::enums::*;
+        let hive = if e.machine { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+        winreg::RegKey::predef(hive).open_subkey_with_flags(&e.key, KEY_READ)
+    }
+
+    /// Windows still lists the app. Only "the key is gone" counts as gone:
+    /// any other error (access, say) leaves it listed.
+    pub fn still_listed(e: &AppEntry) -> bool {
+        !matches!(open_entry(e), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// The command Windows Settings runs to uninstall the app, read now:
+    /// `msiexec.exe /x {product code}` for a Windows Installer product, else
+    /// its UninstallString. Never the "quiet" one: the uninstaller shows its
+    /// own steps and questions.
+    pub fn uninstall_command(e: &AppEntry) -> Result<String, String> {
+        let k = match open_entry(e) {
+            Ok(k) => k,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err("Windows no longer lists it".into()),
+            Err(err) => return Err(format!("Windows didn't let Mopper read its entry ({err})")),
+        };
+        if k.get_value::<u32, _>("NoRemove").unwrap_or(0) == 1 {
+            return Err("Windows marks it as one that can't be removed".into());
+        }
+        let code = e.key.rsplit('\\').next().unwrap_or("");
+        if k.get_value::<u32, _>("WindowsInstaller").unwrap_or(0) == 1 && is_product_code(code) {
+            let windir = std::env::var("SystemRoot").or_else(|_| std::env::var("windir")).map_err(|_| "Windows didn't say where it is installed".to_string())?;
+            return Ok(format!("\"{windir}\\System32\\msiexec.exe\" /x {code}"));
+        }
+        let s: String = k.get_value("UninstallString").unwrap_or_default();
+        let s = expand_vars(s.trim());
+        if s.is_empty() {
+            return Err("Windows has no uninstaller for it".into());
+        }
+        Ok(s)
+    }
+
+    /// Starts an uninstall command the way Windows does, over Mopper's
+    /// window; Windows asks for permission first when the uninstaller needs
+    /// it. Returns once it has started (or the prompt was answered).
+    pub fn start_uninstaller(cmd: &str) -> Result<(), NotStarted> {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
+        use windows_sys::Win32::UI::Shell::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL};
+        let (file, params) = split_command(cmd);
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (file_w, params_w) = (wide(&file), wide(&params));
+        // ShellExecuteExW may hand the work to shell extensions, which need
+        // COM on this thread.
+        let com = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED | windows::Win32::System::Com::COINIT_DISABLE_OLE1DDE)
+        }
+        .is_ok();
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        // NOASYNC: this thread ends soon after. FLAG_NO_UI: Mopper says what
+        // went wrong itself.
+        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.hwnd = unsafe {
+            let w = GetForegroundWindow();
+            let mut pid = 0u32;
+            if !w.is_null() && GetWindowThreadProcessId(w, &mut pid) != 0 && pid == std::process::id() { w } else { std::ptr::null_mut() }
+        };
+        info.lpFile = file_w.as_ptr();
+        if !params.is_empty() {
+            info.lpParameters = params_w.as_ptr();
+        }
+        info.nShow = SW_SHOWNORMAL;
+        let r = unsafe {
+            if ShellExecuteExW(&mut info) != 0 {
+                Ok(())
+            } else if GetLastError() == ERROR_CANCELLED {
+                Err(NotStarted::Declined)
+            } else {
+                let e = std::io::Error::last_os_error();
+                Err(NotStarted::Failed(match e.raw_os_error() {
+                    Some(2) | Some(3) => format!("the uninstaller Windows lists for it isn't there any more ({file})"),
+                    _ => format!("Windows didn't start it ({e})"),
+                }))
+            }
+        };
+        if com {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+        r
     }
 
     /// The calendar date of a Unix time in this PC's time zone, with the
@@ -846,7 +1060,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{Recycler, drives, free_space, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
+pub use win::{Recycler, drives, free_space, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
 
 // ------------------------------------------------------------ elsewhere --
 
@@ -884,23 +1098,52 @@ pub fn free_space(root: &Path) -> Option<u64> {
     }
 }
 
-/// Dev/test stand-in: `MOPPER_FAKE_APPS="Name|Publisher|Location;…"`.
+/// Dev/test stand-in: `MOPPER_FAKE_APPS="Name|Publisher|Location|Marker;…"`.
+/// An app with a marker file that exists can be "uninstalled": it stays
+/// listed while the file is there (see `start_uninstaller`).
 #[cfg(not(windows))]
 pub fn installed_apps() -> Vec<InstalledApp> {
     std::env::var("MOPPER_FAKE_APPS")
         .unwrap_or_default()
         .split(';')
         .filter(|s| !s.is_empty())
-        .map(|s| {
+        .filter_map(|s| {
             let mut it = s.split('|');
-            InstalledApp {
-                name: it.next().unwrap_or("").into(),
-                publisher: it.next().unwrap_or("").into(),
-                location: it.next().filter(|l| !l.is_empty()).map(PathBuf::from),
-                source: AppSource::Programs,
+            let name: String = it.next().unwrap_or("").into();
+            let publisher = it.next().unwrap_or("").into();
+            let location = it.next().filter(|l| !l.is_empty()).map(PathBuf::from);
+            let entry = it.next().filter(|m| !m.is_empty()).map(|m| AppEntry { machine: false, key: m.into() });
+            // Like Windows: an uninstalled app isn't listed.
+            if entry.as_ref().is_some_and(|e| !still_listed(e)) {
+                return None;
             }
+            let removable = entry.is_some();
+            Some(InstalledApp { name, publisher, location, source: AppSource::Programs, entry, removable })
         })
         .collect()
+}
+
+/// Dev stand-in: listed while its marker file exists.
+#[cfg(not(windows))]
+pub fn still_listed(e: &AppEntry) -> bool {
+    Path::new(&e.key).exists()
+}
+
+/// Dev stand-in: there is no uninstaller to read on Linux.
+#[cfg(not(windows))]
+pub fn uninstall_command(e: &AppEntry) -> Result<String, String> {
+    if still_listed(e) {
+        Ok(format!("(dev stand-in: delete {} to finish)", e.key))
+    } else {
+        Err("Windows no longer lists it".into())
+    }
+}
+
+/// Dev stand-in: starts nothing. Deleting the marker file plays the part
+/// of the uninstaller finishing.
+#[cfg(not(windows))]
+pub fn start_uninstaller(_cmd: &str) -> Result<(), NotStarted> {
+    Ok(())
 }
 
 /// Running programs from /proc (development and tests on Linux).
@@ -1023,6 +1266,8 @@ pub enum WinTool {
     SystemProtection,
     /// Performance Options (virtual memory / page file is under Advanced).
     PerformanceOptions,
+    /// Settings › Apps › Installed apps, where Store apps are uninstalled.
+    InstalledApps,
 }
 
 impl WinTool {
@@ -1032,6 +1277,7 @@ impl WinTool {
             WinTool::RecycleBin => "Open Recycle Bin",
             WinTool::SystemProtection => "Open System Protection",
             WinTool::PerformanceOptions => "Open Performance Options",
+            WinTool::InstalledApps => "Open Installed apps",
         }
     }
 }
@@ -1042,6 +1288,7 @@ pub fn open_tool(tool: WinTool) {
         WinTool::RecycleBin => ("explorer.exe", Some("shell:RecycleBinFolder")),
         WinTool::SystemProtection => ("SystemPropertiesProtection.exe", None),
         WinTool::PerformanceOptions => ("SystemPropertiesPerformance.exe", None),
+        WinTool::InstalledApps => ("explorer.exe", Some("ms-settings:appsfeatures")),
     };
     if cfg!(windows) {
         let mut c = std::process::Command::new(program);
@@ -1057,6 +1304,115 @@ pub fn open_tool(tool: WinTool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Uninstall command lines as Windows lists them, split as Windows runs
+    /// them: quoted, unquoted with spaces, an unquoted path whose earlier
+    /// words happen to name a file, MsiExec, rundll32.
+    #[test]
+    fn splits_uninstall_commands_as_windows_runs_them() {
+        let files = [r"C:\Program Files\Foo\unins000.exe", r"C:\Program Files\My.exe Tools\unins.exe", r"C:\Program.exe", r"C:\Apps\Tool\remove.exe", r"C:\Apps\Tool\remove"];
+        let is_file = |p: &str| files.iter().any(|f| f.eq_ignore_ascii_case(p));
+        let cases: [(&str, &str, &str); 11] = [
+            (r#""C:\Program Files\Foo\unins000.exe" /SILENT"#, r"C:\Program Files\Foo\unins000.exe", "/SILENT"),
+            (r"C:\Program Files\Foo\unins000.exe /x", r"C:\Program Files\Foo\unins000.exe", "/x"),
+            // Windows tries "C:\Program Files\My.exe" first; it isn't a file.
+            (r"C:\Program Files\My.exe Tools\unins.exe /u", r"C:\Program Files\My.exe Tools\unins.exe", "/u"),
+            // Gone: Windows would run C:\Program.exe here. Mopper names the gone one.
+            (r"C:\Program Files\Bar\uninstall.exe", r"C:\Program Files\Bar\uninstall.exe", ""),
+            // No .exe named: as Windows does, .exe added.
+            (r"C:\Apps\Tool\remove --all", r"C:\Apps\Tool\remove.exe", "--all"),
+            ("MsiExec.exe /X{11111111-2222-3333-4444-555555555555}", "MsiExec.exe", "/X{11111111-2222-3333-4444-555555555555}"),
+            ("rundll32.exe shell32.dll,Control_RunDLL", "rundll32.exe", "shell32.dll,Control_RunDLL"),
+            (r"  C:\Gone\Setup.EXE  --uninstall --force ", r"C:\Gone\Setup.EXE", "--uninstall --force"),
+            ("nothing here", "nothing", "here"),
+            (r#""C:\unterminated quote"#, r"C:\unterminated quote", ""),
+            (r"C:\Program Files (x86)\Zzq\unins.exe", r"C:\Program Files (x86)\Zzq\unins.exe", ""),
+        ];
+        for (cmd, prog, args) in cases {
+            assert_eq!(split_command_with(cmd, is_file), (prog.to_string(), args.to_string()), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn expands_variables_as_windows_does() {
+        std::env::set_var("MOPPER_TEST_ZZQ", r"C:\Zzq");
+        assert_eq!(expand_vars(r"%MOPPER_TEST_ZZQ%\unins.exe /x"), r"C:\Zzq\unins.exe /x");
+        assert_eq!(expand_vars("100% sure %MOPPER_TEST_ZZQ%"), r"100% sure C:\Zzq");
+        assert_eq!(expand_vars("%MOPPER_TEST_UNSET_ZZQ%\\a %%"), "%MOPPER_TEST_UNSET_ZZQ%\\a %%");
+        assert_eq!(expand_vars("%"), "%");
+    }
+
+    #[test]
+    fn knows_a_windows_installer_product_code() {
+        assert!(is_product_code("{11111111-2222-3333-4444-55555555AAAA}"));
+        assert!(is_product_code("{a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6}"));
+        for no in ["11111111-2222-3333-4444-555555555555", "{11111111-2222-3333-4444-55555555555}", "{1111111-12222-3333-4444-555555555555}", "{11111111-2222-3333-4444-55555555555G}", "Zzq Paint", ""] {
+            assert!(!is_product_code(no), "{no}");
+        }
+    }
+
+    /// The real thing on Windows: an entry in this user's installed-programs
+    /// list whose uninstaller removes the entry. Mopper lists it as one you
+    /// can uninstall, reads the command Settings would run, starts it, and
+    /// sees Windows stop listing it. Also: NoRemove is respected, an MSI
+    /// product is uninstalled with msiexec, and a missing uninstaller says so.
+    #[cfg(windows)]
+    #[test]
+    fn starts_a_real_uninstaller_and_sees_the_entry_go() {
+        use winreg::enums::*;
+        // Spelled as installed_apps reads it, so the entries compare equal.
+        const BASE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+        struct Gone(String);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = winreg::RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&self.0);
+            }
+        }
+        let hkcu = winreg::RegKey::predef(HKEY_CURRENT_USER);
+        let make = |name: &str, values: &[(&str, &str)], dwords: &[(&str, u32)]| {
+            let key = format!(r"{BASE}\{name}");
+            let (k, _) = hkcu.create_subkey(&key).unwrap();
+            values.iter().for_each(|(n, v)| k.set_value(n, &v.to_string()).unwrap());
+            dwords.iter().for_each(|(n, v)| k.set_value(n, v).unwrap());
+            (AppEntry { machine: false, key: key.clone() }, Gone(key))
+        };
+        let pid = std::process::id();
+        let name = format!("MopperTest-{pid}");
+        let remove = format!(r#""%SystemRoot%\System32\reg.exe" delete "HKCU\{BASE}\{name}" /f"#);
+        let (entry, _gone) = make(&name, &[("DisplayName", &name), ("Publisher", "Mopper tests"), ("UninstallString", &remove)], &[]);
+
+        let listed = installed_apps().into_iter().find(|a| a.name == name);
+        let cmd = uninstall_command(&entry);
+        eprintln!("REAL UNINSTALL: listed {:?}; command {cmd:?}", listed.as_ref().map(|a| (a.removable, &a.entry)));
+        let listed = listed.expect("Windows lists the test entry");
+        assert!(listed.removable && listed.entry.as_ref() == Some(&entry));
+        let cmd = cmd.unwrap();
+        assert!(!cmd.contains('%') && cmd.to_lowercase().contains(r"\system32\reg.exe"), "{cmd}");
+        assert!(still_listed(&entry));
+        assert_eq!(start_uninstaller(&cmd), Ok(()));
+        let start = std::time::Instant::now();
+        while still_listed(&entry) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the uninstaller never removed the entry");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(uninstall_command(&entry), Err("Windows no longer lists it".to_string()));
+
+        let (kept, _g1) = make(&format!("MopperTest-{pid}-kept"), &[("DisplayName", "Kept"), ("UninstallString", "x.exe")], &[("NoRemove", 1)]);
+        assert_eq!(uninstall_command(&kept), Err("Windows marks it as one that can't be removed".to_string()));
+        assert!(!installed_apps().into_iter().any(|a| a.name == "Kept" && a.removable));
+
+        let code = "{0A1B2C3D-0000-4000-8000-00000000ZZQ0}".replace("ZZQ", &format!("{:03}", pid % 1000));
+        let (msi, _g2) = make(&code, &[("DisplayName", "Zzq MSI"), ("UninstallString", "MsiExec.exe /I{whatever}")], &[("WindowsInstaller", 1)]);
+        let msi_cmd = uninstall_command(&msi).unwrap();
+        assert!(msi_cmd.to_lowercase().ends_with(&format!(r#"\system32\msiexec.exe" /x {}"#, code.to_lowercase())), "{msi_cmd}");
+
+        let (missing, _g3) = make(&format!("MopperTest-{pid}-missing"), &[("DisplayName", "Missing"), ("UninstallString", r"C:\MopperTestNowhere\unins000.exe /x")], &[]);
+        match start_uninstaller(&uninstall_command(&missing).unwrap()) {
+            Err(NotStarted::Failed(why)) => assert!(why.starts_with("the uninstaller Windows lists for it isn't there any more"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn within() {
         assert!(is_within(Path::new(r"C:\Users\A\AppData"), Path::new(r"c:\users")));

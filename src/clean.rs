@@ -1144,6 +1144,7 @@ pub(crate) mod tests {
             unreadable: 0,
             exclude: vec![],
             denied: vec![],
+            left_by: None,
         }
     }
 

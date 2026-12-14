@@ -662,6 +662,7 @@ mod tests {
             unreadable: 0,
             exclude: vec![],
             denied: vec![],
+            left_by: None,
         };
         assert_eq!(key_of(&f("thumbnails", "Windows", "Thumbnail and icon cache")).unwrap().0, "rule:thumbnails");
         assert_eq!(key_of(&f("chromium", "Google Chrome", "Google Chrome cache")).unwrap().0, "chromium:Google Chrome");

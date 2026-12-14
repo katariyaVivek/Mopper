@@ -413,6 +413,7 @@ fn caches(cx: &Ctx) -> Claimed {
             unreadable: s.unreadable,
             exclude: vec![],
             denied: s.denied,
+            left_by: None,
         }));
     };
 
@@ -474,74 +475,105 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
         .into_iter()
         .filter(|c| squash(&c.name).len() >= 3 && owner(&c.path, &c.name, &apps).is_none())
         .collect();
-    let program_dirs = [&cx.dirs.program_files, &cx.dirs.program_files_x86, &cx.dirs.local_appdata.as_ref().map(|l| l.join("Programs"))];
-
+    // Only caches with a row of their own are taken out; a cache too small
+    // for a row stays counted in the leftover, so its bytes don't vanish.
+    // Cleaning the leftover leaves those caches to their own rows.
+    let listed: Vec<(PathBuf, Option<u64>)> = claimed.iter().filter(|x| x.2).map(|(p, b, _)| (p.clone(), Some(*b))).collect();
     candidates.par_iter().for_each(|c| {
         if cx.cancelled() {
             return;
         }
-        let scratch = Counters::default();
-        let denied = Mutex::new(Vec::new());
-        let w = Walker { cancel: &cx.cancel, counters: &scratch, keep_min: 0, older_than: 0, denied: Some(&denied) };
-        let measured_at = now_unix();
-        let tree = w.walk(&c.path, c.name.clone());
-        // Only caches with a row of their own are taken out; a cache too
-        // small for a row stays counted here, so its bytes don't vanish.
-        // Cleaning the leftover leaves those caches to their own rows.
-        let listed_caches: Vec<&(PathBuf, u64, bool)> = claimed.iter().filter(|(p, _, listed)| *listed && is_within(p, &c.path)).collect();
-        let in_caches: u64 = listed_caches.iter().map(|x| x.1).sum();
-        let bytes = tree.bytes.saturating_sub(in_caches);
-        if bytes < MB {
-            return;
+        if let Some(f) = leftover_finding(c, &apps, &listed, &cx.dirs, &cx.cancel, MB) {
+            cx.send(ScanEvent::Finding(f));
         }
-        let mut personal = Vec::new();
-        find_personal(&tree, &c.path, 0, &mut personal);
-
-        let mut evidence = vec![
-            format!("“{}” matched none of the {}.", c.name, leftovers::compared_with(&apps)),
-            "Portable apps, which run without being installed, aren't listed anywhere, so Mopper can't rule them out.".into(),
-            format!("Found in {}.", c.place),
-        ];
-        if in_caches > 0 {
-            evidence.push(format!("{} of cache inside it is listed under Caches & temporary files instead.", amount(in_caches)));
-        }
-        let is_program = program_dirs.iter().any(|p| p.as_ref().is_some_and(|p| is_within(&c.path, p)));
-        let consequence = if is_program {
-            "If this app is really gone, nothing needs this folder. If it's a portable app or was installed without a setup program, it will stop working. Mopper would send it to the Recycle Bin, so you can restore it."
-        } else {
-            "If the app is gone for good, nothing will miss this folder. If you reinstall the app later, it starts with default settings. Mopper would send it to the Recycle Bin, so you can restore it."
-        };
-        let mut inside: Vec<(String, u64)> = tree.children.iter().map(|n| (n.name.clone(), n.bytes)).collect();
-        if tree.other_bytes > 0 {
-            inside.push(("Files".into(), tree.other_bytes));
-        }
-        inside.sort_by(|a, b| b.1.cmp(&a.1));
-        inside.truncate(6);
-        cx.send(ScanEvent::Finding(Finding {
-            group: Group::Leftovers,
-            title: c.name.clone(),
-            app: format!("In {}", c.place),
-            paths: vec![c.path.clone()],
-            bytes,
-            files: tree.files,
-            newest: tree.newest,
-            confidence: Confidence::Possible,
-            action: Action::Recycle,
-            consequence: consequence.into(),
-            evidence,
-            personal,
-            inside,
-            preselect: false,
-            rebuilt: false,
-            rule: Some("leftover"),
-            scope: Scope::default(),
-            seen: vec![],
-            measured_at,
-            unreadable: tree.unreadable,
-            exclude: listed_caches.iter().map(|x| x.0.clone()).collect(),
-            denied: denied.into_inner().unwrap_or_else(|p| p.into_inner()),
-        }));
     });
+}
+
+/// A leftover finding for one candidate folder, measured now, exactly as
+/// the scan makes them (also used after an uninstall, decision 27).
+/// `listed_caches`: cache folders that have a row of their own, with the
+/// bytes that row counted for each (None: what is in the folder now); those
+/// inside are taken out of this one and left to their rows. None when what
+/// is left is under `min_bytes` (and never for an empty folder).
+pub(crate) fn leftover_finding(
+    c: &leftovers::Candidate,
+    apps: &[platform::InstalledApp],
+    listed_caches: &[(PathBuf, Option<u64>)],
+    dirs: &KnownDirs,
+    cancel: &AtomicBool,
+    min_bytes: u64,
+) -> Option<Finding> {
+    let program_dirs = [&dirs.program_files, &dirs.program_files_x86, &dirs.local_appdata.as_ref().map(|l| l.join("Programs"))];
+    let scratch = Counters::default();
+    let denied = Mutex::new(Vec::new());
+    let w = Walker { cancel, counters: &scratch, keep_min: 0, older_than: 0, denied: Some(&denied) };
+    let measured_at = now_unix();
+    let tree = w.walk(&c.path, c.name.clone());
+    let inside: Vec<&(PathBuf, Option<u64>)> = listed_caches.iter().filter(|(p, _)| is_within(p, &c.path)).collect();
+    let in_caches: u64 = inside
+        .iter()
+        .map(|(p, b)| {
+            b.unwrap_or_else(|| {
+                let mut node = Some(&tree);
+                for part in platform::rel_comps(p, &c.path) {
+                    node = node.and_then(|n| n.child(&part));
+                }
+                node.map_or(0, |n| n.bytes)
+            })
+        })
+        .sum();
+    let bytes = tree.bytes.saturating_sub(in_caches);
+    if bytes < min_bytes.max(1) {
+        return None;
+    }
+    let mut personal = Vec::new();
+    find_personal(&tree, &c.path, 0, &mut personal);
+
+    let mut evidence = vec![
+        format!("“{}” matched none of the {}.", c.name, leftovers::compared_with(apps)),
+        "Portable apps, which run without being installed, aren't listed anywhere, so Mopper can't rule them out.".into(),
+        format!("Found in {}.", c.place),
+    ];
+    if in_caches > 0 {
+        evidence.push(format!("{} of cache inside it is listed under Caches & temporary files instead.", amount(in_caches)));
+    }
+    let is_program = program_dirs.iter().any(|p| p.as_ref().is_some_and(|p| is_within(&c.path, p)));
+    let consequence = if is_program {
+        "If this app is really gone, nothing needs this folder. If it's a portable app or was installed without a setup program, it will stop working. Mopper would send it to the Recycle Bin, so you can restore it."
+    } else {
+        "If the app is gone for good, nothing will miss this folder. If you reinstall the app later, it starts with default settings. Mopper would send it to the Recycle Bin, so you can restore it."
+    };
+    let mut inside_names: Vec<(String, u64)> = tree.children.iter().map(|n| (n.name.clone(), n.bytes)).collect();
+    if tree.other_bytes > 0 {
+        inside_names.push(("Files".into(), tree.other_bytes));
+    }
+    inside_names.sort_by(|a, b| b.1.cmp(&a.1));
+    inside_names.truncate(6);
+    Some(Finding {
+        group: Group::Leftovers,
+        title: c.name.clone(),
+        app: format!("In {}", c.place),
+        paths: vec![c.path.clone()],
+        bytes,
+        files: tree.files,
+        newest: tree.newest,
+        confidence: Confidence::Possible,
+        action: Action::Recycle,
+        consequence: consequence.into(),
+        evidence,
+        personal,
+        inside: inside_names,
+        preselect: false,
+        rebuilt: false,
+        rule: Some("leftover"),
+        scope: Scope::default(),
+        seen: vec![],
+        measured_at,
+        unreadable: tree.unreadable,
+        exclude: inside.iter().map(|x| x.0.clone()).collect(),
+        denied: denied.into_inner().unwrap_or_else(|p| p.into_inner()),
+        left_by: None,
+    })
 }
 
 fn find_personal(node: &DirNode, path: &Path, depth: u32, out: &mut Vec<PersonalData>) {

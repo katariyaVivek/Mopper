@@ -18,10 +18,18 @@ per catalog rule, standard folder and drive, never file or folder names.
 `src/history.rs` is the only code that writes it; *Forget history* deletes
 it.
 
+**What Mopper may start** (decision 27): an installed app's own uninstaller,
+the one Windows Settings runs (never a quiet or forced one), only after the
+user clicks *Uninstall* and then *Uninstall {app}*. `src/uninstall.rs` and
+`platform::start_uninstaller` are the only code that does it. Mopper never
+removes an app or changes the registry itself; what the app left is
+recycled only through `clean.rs`, after the user clicks *Recycle*.
+
 Everything else stays read-only: nothing may delete, move, rename or write
 to the user's drives. Turning `cleanup` on for another rule, keeping
-anything else in the history, or adding any other destructive action or
-write, needs an explicit decision from the user first.
+anything else in the history, starting any other program that changes
+things, or adding any other destructive action or write, needs an explicit
+decision from the user first.
 
 ## Docs — keep these updated in the same change as the code
 

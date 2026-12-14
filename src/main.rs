@@ -15,6 +15,7 @@ mod platform;
 mod report;
 mod rules;
 mod scanner;
+mod uninstall;
 mod walk;
 
 use std::sync::OnceLock;

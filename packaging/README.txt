@@ -25,7 +25,8 @@ more bytes than the button showed. For the thumbnail cache it goes by name
 and size: a file replaced after the scan by another of the same name and
 no bigger is deleted. Windows' own temporary files, Windows Update
 downloads and Spotify's cache are never cleaned. Everything else in Mopper
-only reads, apart from the history file below once you turn it on.
+only reads, apart from the history file below once you turn it on, and an
+app's own uninstaller once you ask for it (below).
 
 History (off until you turn it on)
 ----------------------------------
@@ -37,6 +38,21 @@ or folder names. A later scan on another day then says what grew ("What
 grew" at the top of the list) and, after a cleaning, how much came back.
 "Forget history" deletes the file and turns history off. Not yet tried on a
 real PC.
+
+Uninstalling an app
+-------------------
+"Installed apps", under App leftovers, lists what Windows Settings lists
+with a way to uninstall it. "Uninstall" asks first; "Uninstall <app>" then
+starts the app's own uninstaller, the same one Settings runs (never a
+silent or forced one). Follow its steps; Windows asks for permission if it
+needs it. Mopper never removes an app itself and never changes the
+registry. Once Windows no longer lists the app, Mopper looks for the
+folders it left in AppData, ProgramData and Program Files, keeps any that
+another installed app still uses, and asks before sending the rest to the
+Recycle Bin ("Recycle ..." or "Keep them"). Your own files inside, such as
+saved games, stay. Store apps are uninstalled in Settings, which Mopper
+opens. Tested on GitHub's runner with a test entry; not yet tried with a
+real app on a real PC.
 
 What has and has not been checked
 ---------------------------------

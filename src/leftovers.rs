@@ -122,7 +122,7 @@ pub fn shortcuts(dirs: &KnownDirs) -> Vec<InstalledApp> {
                 return;
             }
             if !out.iter().any(|a| a.name == stem) {
-                out.push(InstalledApp { name: stem.into(), publisher: folder.into(), location: None, source: AppSource::Shortcut });
+                out.push(InstalledApp { name: stem.into(), publisher: folder.into(), source: AppSource::Shortcut, ..Default::default() });
             }
         });
     };
@@ -217,7 +217,7 @@ mod tests {
         assert_eq!(package_names("Clipchamp_2.0_neutral__x"), Some(("".into(), "Clipchamp".into())));
         assert_eq!(package_names(""), None);
         // A Store app's own folder is matched, so it is not called a leftover.
-        let apps = vec![InstalledApp { name: "ZzqTunesMusic".into(), publisher: "ZzqTunesAB".into(), location: None, source: AppSource::Store }];
+        let apps = vec![InstalledApp { name: "ZzqTunesMusic".into(), publisher: "ZzqTunesAB".into(), source: AppSource::Store, ..Default::default() }];
         assert!(owner(&PathBuf::from(r"C:\Users\a\AppData\Roaming\ZzqTunes"), "ZzqTunes", &apps).is_some());
     }
 

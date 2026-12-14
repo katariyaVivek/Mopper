@@ -155,7 +155,7 @@ layout, point the environment at a fake drive:
 |----------|---------|
 | `MOPPER_SCAN_ROOT` | Folder to treat as the drive (default `/`). |
 | `LOCALAPPDATA`, `APPDATA`, `TEMP`, `ProgramData`, `ProgramFiles`, `ProgramFiles(x86)`, `SystemRoot`, `USERPROFILE` | Same meaning as on Windows. |
-| `MOPPER_FAKE_APPS` | Installed apps: `Name\|Publisher\|InstallLocation;…` |
+| `MOPPER_FAKE_APPS` | Installed apps: `Name\|Publisher\|InstallLocation\|Marker;…`. An app with a marker file can be uninstalled (decision 27): Mopper starts nothing and waits; delete the marker file to play the uninstaller finishing. Apps whose marker is gone aren't listed, as Windows wouldn't list them. |
 | `MOPPER_DEMO_TOTAL`, `MOPPER_DEMO_FREE` | Drive size and free space in bytes. |
 
 History (decision 19), once turned on in the window, is kept in

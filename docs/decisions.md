@@ -31,6 +31,7 @@ question number from the planning chat so we can refer back to it.
 | 24 | Build 2: first real cleanup | **(A) Fix the trust problems first, then clean one rule end to end.** Chosen 2026-12-08 after a five-model review. Fixed while still read-only: caches found only by folder layout are *unverified*, unticked and would be recycled; sizes are recorded per folder, so a leftover around a cache is never counted twice; "you stay signed in" is no longer promised as fact; leftover ownership also checks Store apps and Start menu shortcuts, and says portable apps can't be ruled out; generic folder names ("Data", "Updates"…) are never leftovers; Windows Update downloads and temp files count only files older than 7 days, and the newer bytes left out are shown. Then **the thumbnail and icon cache is the only thing build 2 deletes**: permanently, after a second click in the dock that says it can't be undone, using the exact file test the scan used, re-checked at that moment. Files File Explorer has open are left and reported. The receipt shows what was deleted, what was left, what the scan measured and how the drive's free space changed. |
 | 25 | Cleaning beyond the thumbnail cache | **Clean what decisions 10 and 11 describe**: rebuilt caches deleted for good; temporary files, crash dumps, error reports, unverified caches and app leftovers sent to the Recycle Bin; each only after you tick it and confirm in the dock. Asked for on 2026-12-13 ("You have my full Permission to do everything necessary"), switched on with the owner's approval on 2026-12-14 (`rules::DECISION_25 = true`). See *Decision 25, as built* below. Not yet run on a real PC. |
 | 26 | Renderer and crash report | **Ship OpenGL only; keep the crash report for now.** The owner, 2026-12-14: "Drop the wgpu if it's a good idea, keep the crash report for now." wgpu was never the default renderer and cost about 6.2 MB, so the shipped `.exe` leaves it out and meets the < 10 MB target. It stays buildable (`--features wgpu`; CI uploads it as *Mopper-windows-wgpu-experiment*) for `docs/memory-test-prompt.md`, and comes back only if that test shows it is clearly lighter. `panic = "unwind"` stays, so a cleaner that stops partway still reports what it did. |
+| 27 | Uninstalling an app (job 2B) | **Start the app's own uninstaller, then offer to recycle what it left.** The owner, 2026-12-14: "build ... Uninstall an app, then clean its leftovers". Mopper starts the uninstaller Windows Settings would run (never a "quiet" or forced one), only after you click *Uninstall* and then *Uninstall {app}*; waits until Windows stops listing the app; then lists what it left, unticked, and asks before recycling it, keeping your own files. It never removes an app itself and never changes the registry (debate cut: no registry cleaning, no forced uninstall). Store apps are uninstalled in Settings, which Mopper opens. See *Uninstall, as built* below. |
 | — | Project docs | `CLAUDE.md` and `docs/` are kept up to date in the same change as the code. |
 
 The questions the Claude vs Codex debate left open (end of `docs/debate.md`)
@@ -215,7 +216,8 @@ writes no file. If you decline, nothing changes and the note says so.
   a real PC: `docs/retry-test-prompt.md` is the procedure.
 
 Everything else is still read-only. Apart from cleaning what you confirm,
-and the history file once you turn history on (*History, as built*), Mopper
+the history file once you turn history on (*History, as built*), and an
+app's own uninstaller once you confirm it (*Uninstall, as built*), Mopper
 only reads folder listings, reads the installed-programs and
 Store-app lists from the registry, lists Start menu shortcuts, opens File
 Explorer or a Windows settings page when you click it (decision 18), and,
@@ -283,3 +285,71 @@ nothing for history.
 - What hasn't been checked: dates use this PC's time zone
   (`SystemTimeToTzSpecificLocalTime`), tested only on CI's Windows runner;
   nothing of history has run on a real PC yet.
+
+## Uninstall, as built (decision 27)
+
+Asked for on 2026-12-14 ("build the opt in history and Uninstall an app,
+then clean its leftovers"). The debate's plan (hand off to Windows, rescan
+the app's known paths afterward, keep shared publisher folders under
+review) with one change the owner asked for: Mopper starts the uninstaller
+itself instead of only opening Settings, so it knows which app went and
+when.
+
+- **Where.** *Installed apps*, a card under *App leftovers* (closed until
+  you open it; one screen, decision 17). It lists what Settings › Apps lists
+  with a way to uninstall it: not system components, updates, or entries
+  marked *NoRemove*. Each row has its install folder's size when the drive
+  walk measured it ("not measured" otherwise, said why below the list),
+  largest first, listed once when you open the card so rows never move
+  (decision 12). The largest 12 show; *Show all* shows the rest.
+- **Asking.** *Uninstall* opens, under that row: "Mopper starts the
+  uninstaller that came with {app}, the same one Windows Settings runs.
+  Follow its steps; it decides what to remove." and that Mopper then looks
+  for what it left and asks before cleaning any of it. Nothing starts until
+  you click *Uninstall {app}*. Store apps say "Microsoft Store app ·
+  uninstalled in Settings" and their button opens Settings › Installed apps
+  (decision 18).
+- **Starting.** The command is read from the app's entry at that moment:
+  `msiexec.exe /x {product code}` for a Windows Installer product (from
+  System32, never found through PATH), else its *UninstallString*, with
+  `%variables%` expanded. Never *QuietUninstallString*: the uninstaller
+  shows its own steps and questions. Windows starts it over Mopper's window
+  and asks for permission itself when the uninstaller needs it; Mopper
+  never asks to run as administrator. An unquoted path with spaces runs the
+  `.exe` it names that exists; unlike Windows, it never runs a different
+  program (a stray `C:\Program.exe`). Saying no to Windows' prompt changes
+  nothing and says so; a missing uninstaller says it isn't there any more.
+- **Waiting.** Mopper checks once a second whether Windows still lists the
+  app (its registry entry). Only "the entry is gone" counts; an entry
+  Mopper can't read counts as still there. It must stay gone for 3 seconds
+  (an installer that rolls back lists the app again; an uninstaller removes
+  its entry near its end). *Stop waiting* ends the wait and says Scan again
+  finds what it left later. Scan again isn't offered while an uninstall is
+  under way.
+- **Looking.** Then, off the window's thread, Mopper reads the installed
+  apps again and looks for the folders that belonged to the app in the
+  places leftovers are looked for (AppData Local and Roaming, the per-user
+  Programs folder, ProgramData, both Program Files), on drives it may read
+  (decision 7):
+  by the install folder Windows gave for it, or by the folder's name
+  matching the app or its publisher, exactly as a scan matches leftovers.
+  A folder another installed app still matches (a publisher folder two apps
+  share) is kept, and the panel says which app uses it. An install folder
+  outside those places (another drive, say) is shown with *Show in
+  Explorer*, never cleaned. Caches already listed under *Caches & temporary
+  files* stay with their own row; what a leftover holds besides them is its
+  size, as in a scan.
+- **Offering.** Under the row: "{app} is uninstalled. It left 390 MB in 3
+  folders.", each folder with its size and the personal data kept in it,
+  and *Recycle 361 MB* / *Keep them*. The same folders are added to *App
+  leftovers*, unticked (decision 9), as "Left by {app}, which you
+  uninstalled.", with the reason as the first line of their evidence.
+  *Recycle* cleans exactly those folders with `clean.rs`, as the dock
+  would for a leftover: to the Recycle Bin, your own files kept unless you
+  include them in the row (decision 13), nothing else that is ticked. The
+  panel and the dock then say what went and what stayed.
+- What hasn't been checked: CI's Windows runner starts a real uninstaller
+  (a test entry whose uninstaller removes itself) and sees Windows stop
+  listing it, and checks the MSI command and *NoRemove*. No real app has
+  been uninstalled through Mopper on a real PC yet, nor a Windows Installer
+  product, nor an uninstaller that asks for permission.

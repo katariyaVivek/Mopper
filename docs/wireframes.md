@@ -25,7 +25,7 @@ cannot recur.
 |---|---|---|
 | Header | 48 | Mopper, *Scan again* (a link, once nothing is being scanned or cleaned), per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans only when you confirm* (*Cleans the thumbnail cache only* with decision 25 off) |
 | Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks, then *Not counted* (Caution) naming any known folder that is on no listed drive, e.g. AppData on a `\\server\share` path |
-| Checklist | 830 wide | *Windows-managed storage* line, then the two fixed groups |
+| Checklist | 830 wide | *What grew* (with history), *Windows-managed storage* line, the two fixed groups, then *Installed apps* and *History* |
 | Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". It is enabled for what this build cleans (decisions 24 and 25): *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:" with *Scan again* beside the button. With recycling (decision 25): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest". Parts that don't fit are dropped whole; amounts are never cut. |
 
 Below about 1100 px wide the left column collapses into a strip above the
@@ -80,6 +80,29 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   each, biggest growth first: name (15 px), "1.0 GB on Nov 27, 7.0 GB now."
   or "Mopper cleaned it on Dec 14, leaving 0 B. 1.8 GB now." (13 px Mist),
   and "+6.0 GB" in the size column. No checkboxes; not a cleanup group.
+- **Installed apps** (decision 27), a collapsed card under *App leftovers*,
+  built like Windows-managed storage: "Installed apps · 42 apps" and
+  "Uninstall one with its own uninstaller, then clean what it leaves
+  behind"; open, the measured total in the size column. One 48 px row per
+  app: name (15 px, cut with "…" at 230 px), publisher or "Microsoft Store
+  app · uninstalled in Settings" (13 px Mist), the link *Uninstall* (or
+  *Open Installed apps*) beside the size column, and the install folder's
+  size ("≥" with unreadable folders; "not measured" in Mist, explained
+  once below the list). The largest 12, then *Show all 42* / *Show fewer*.
+  Rows are listed when the card opens and never move. While an uninstall
+  is under way the other links are Mist and say why on hover.
+  Under the app's row, in place, on Abyss, 28 px in: the question (15 px
+  Foam), what happens next (13 px Mist), and two 40 px buttons, filled
+  *Uninstall {app}* and outlined *Cancel*; then "Starting the uninstaller
+  for {app}…", "Waiting for {app} to be uninstalled." with *Stop waiting*,
+  "Windows no longer lists {app}. Looking for what it left…", and "{app} is
+  uninstalled. It left 390 MB in 3 folders." with one line per folder (path
+  · size · what is kept), any folder kept because another app uses it, an
+  install folder elsewhere with *Show in Explorer*, and *Recycle 361 MB* /
+  *Keep them*. After recycling: "Moved 361 MB to the Recycle Bin." and
+  each folder's result; *Close*. The app's row then reads "Uninstalled" in
+  Mist, and the folders are also rows under *App leftovers*: "Left by
+  {app}, which you uninstalled."
 - **History**, at the foot of the list, 16 px in: a 13 px title ("History ·
   off", "History · on since Dec 5"), a 12 px Mist note and one link. Off:
   what would be kept and where, and *Turn on history*. On: what happens next

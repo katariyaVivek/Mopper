@@ -11,13 +11,14 @@ use crate::elevated;
 use crate::history;
 use crate::knowledge;
 use crate::model::*;
-use crate::platform::{self, is_within, InstalledApp, KnownDirs, WinTool};
+use crate::platform::{self, is_within, AppSource, InstalledApp, KnownDirs, WinTool};
 use crate::scanner::{Command, Scan};
+use crate::uninstall;
 use eframe::egui::{
     self, text::LayoutJob, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily,
     FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, TextFormat, Ui, Vec2,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +39,11 @@ const SAFE: Color32 = Color32::from_rgb(0x3C, 0xCB, 0x9A);
 const CAUTION: Color32 = Color32::from_rgb(0xF2, 0xB4, 0x53);
 
 const SIZE_COL: f32 = 112.0;
+/// *Installed apps* shows its largest this many until *Show all*.
+const APPS_SHOWN: usize = 12;
+/// How long Windows must go on not listing an uninstalled app before Mopper
+/// looks for what it left.
+const SETTLE: Duration = Duration::from_secs(3);
 const ROW_H: f32 = 40.0;
 /// Rows smaller than this sit behind "Show N more" (fixed per finding, so
 /// rows never move on their own).
@@ -135,6 +141,48 @@ struct Clicks {
     history_on: bool,
     history_forget: bool,
     history_open: bool,
+    apps_open: bool,
+    apps_all: bool,
+    /// *Uninstall* on a row of *Installed apps* (index into `apps_view`).
+    uninstall_ask: Option<usize>,
+    uninstall_go: bool,
+    uninstall_stop: bool,
+    uninstall_close: bool,
+    uninstall_clean: bool,
+}
+
+/// An app in *Installed apps*, as listed when the card was opened.
+struct AppRow {
+    app: InstalledApp,
+    /// Its install folder's size as the drive walk measured it, and whether
+    /// part of it couldn't be read. None: not measured.
+    size: Option<(u64, bool)>,
+    /// Uninstalled with Mopper since the card was opened.
+    gone: bool,
+}
+
+/// Uninstalling one app (decision 27), shown in place under its row.
+struct UninstallJob {
+    app: InstalledApp,
+    stage: Stage,
+}
+
+enum Stage {
+    /// "Uninstall it?", asked under its row.
+    Ask,
+    /// Windows is starting the uninstaller (its permission prompt may show).
+    Starting(std::thread::JoinHandle<Result<(), platform::NotStarted>>),
+    /// The uninstaller runs; Mopper checks every second whether Windows
+    /// still lists the app, and since when it hasn't.
+    Waiting { checked: Instant, gone: Option<Instant> },
+    /// Windows no longer lists it; Mopper looks for what it left.
+    Looking(std::thread::JoinHandle<uninstall::Left>),
+    /// What it left (finding indices, also under App leftovers), folders
+    /// kept because another app uses them, and an install folder Mopper only
+    /// shows. Asks whether to recycle the rows.
+    Found { rows: Vec<usize>, shared: Vec<(PathBuf, String)>, elsewhere: Option<PathBuf> },
+    /// It ended without anything to ask, in words.
+    Note(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -274,6 +322,15 @@ pub struct MopperApp {
     /// The time now and a time's calendar date on this PC; tests fix both.
     clock: fn() -> u64,
     cal: history::Cal,
+    /// *Installed apps* is open; all its rows, not just the largest.
+    apps_open: bool,
+    apps_all: bool,
+    /// Its rows, listed when it was opened, largest first; never re-sorted
+    /// while it stays open (decision 12).
+    apps_view: Vec<AppRow>,
+    uninstall: Option<UninstallJob>,
+    /// How Mopper reaches Windows to uninstall; tests swap it.
+    os: uninstall::Os,
 }
 
 /// Wakes the window, for the scanner thread.
@@ -337,12 +394,17 @@ impl MopperApp {
             },
             clock: || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
             cal: history::local_date,
+            apps_open: false,
+            apps_all: false,
+            apps_view: vec![],
+            uninstall: None,
+            os: uninstall::WINDOWS,
         }
     }
 
     /// Nothing is being scanned or cleaned, so a new scan can start.
     fn can_scan_again(&self) -> bool {
-        self.scans_running == 0 && !self.restarting && matches!(self.clean_state, CleanState::Idle) && self.retry.is_none()
+        self.scans_running == 0 && !self.restarting && matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() && !self.uninstall_busy()
     }
 
     /// The folders *Retry as administrator* measures (decision 20): every
@@ -493,6 +555,9 @@ impl MopperApp {
         self.history.drives_kept.clear();
         self.history.open = false;
         self.history.note = None;
+        self.apps_open = false;
+        self.apps_view.clear();
+        self.uninstall = None;
         self.scans_running = 1;
         match self.scan.commands.send(Command::Rescan) {
             Ok(()) => self.restarting = true,
@@ -646,8 +711,16 @@ impl MopperApp {
     }
 
     fn start_cleaning(&mut self) {
-        let jobs: Vec<(usize, Finding)> = self.cleanable_selection().into_iter().map(|i| (i, self.to_clean(i))).collect();
-        let Some(root) = self.drives.get(self.drive_sel).map(|d| d.info.root.clone()) else { return };
+        let selection = self.cleanable_selection();
+        self.start_cleaning_these(selection);
+    }
+
+    /// Cleans these findings (the dock's selection, or what an uninstalled
+    /// app left) on the cleaner thread.
+    fn start_cleaning_these(&mut self, which: Vec<usize>) {
+        let jobs: Vec<(usize, Finding)> = which.into_iter().map(|i| (i, self.to_clean(i))).collect();
+        let drive = jobs.first().map_or(self.drive_sel, |(i, _)| self.drive_of(&self.findings[*i]));
+        let Some(root) = self.drives.get(drive).map(|d| d.info.root.clone()) else { return };
         if jobs.is_empty() {
             self.clean_state = CleanState::Idle;
             return;
@@ -758,6 +831,14 @@ impl MopperApp {
         self.remember_cleaned(&cleaned);
     }
 
+    /// What the cleaner was given, and its drive: the dock's selection, or
+    /// what an uninstalled app left.
+    fn cleaning(&self) -> Option<(u64, usize)> {
+        let CleanState::Running(_, logs) = &self.clean_state else { return None };
+        let first = logs.first().map_or(self.drive_sel, |(i, _)| self.drive_of(&self.findings[*i]));
+        Some((logs.iter().map(|(i, _)| self.reclaimable(*i)).sum(), first))
+    }
+
     /// What the cleaner has logged so far, for the dock while it runs.
     fn progress(&self) -> (u64, u64) {
         let CleanState::Running(_, logs) = &self.clean_state else { return (0, 0) };
@@ -854,6 +935,186 @@ impl MopperApp {
         self.history.open = false;
     }
 
+    // --------------------------------------------------------- uninstall --
+
+    /// An uninstall is under way: starting, waiting or looking.
+    fn uninstall_busy(&self) -> bool {
+        matches!(self.uninstall.as_ref().map(|j| &j.stage), Some(Stage::Starting(_) | Stage::Waiting { .. } | Stage::Looking(_)))
+    }
+
+    /// *Installed apps*: what Settings › Apps lists with a way to uninstall
+    /// it, with its install folder's measured size, largest first.
+    fn app_rows(&self) -> Vec<AppRow> {
+        let mut rows: Vec<AppRow> = self
+            .apps
+            .iter()
+            .filter(|a| a.removable && a.source != AppSource::Shortcut)
+            .map(|a| {
+                let own = uninstall::own_folder(a, &self.dirs);
+                let drive = own.as_deref().and_then(|l| self.drives.iter().position(|d| is_within(l, &d.info.root))).unwrap_or(0);
+                let size = own.as_deref().and_then(|l| {
+                    let d = self.drives.get(drive).filter(|d| d.scanned())?;
+                    let rel = platform::rel_comps(l, &d.info.root);
+                    // Under 1 MB a folder is folded into its parent: no size of its own.
+                    node_at(&d.tree, &rel).filter(|_| !rel.is_empty()).map(|n| (n.bytes, n.unreadable > 0))
+                });
+                AppRow { app: a.clone(), size, gone: false }
+            })
+            .collect();
+        rows.sort_by(|a, b| b.size.map(|s| s.0).cmp(&a.size.map(|s| s.0)).then_with(|| a.app.name.to_lowercase().cmp(&b.app.name.to_lowercase())));
+        rows
+    }
+
+    fn ask_uninstall(&mut self, row: usize) {
+        if self.uninstall_busy() {
+            return;
+        }
+        let Some(r) = self.apps_view.get(row).filter(|r| !r.gone) else { return };
+        if r.app.source == AppSource::Store {
+            // Store apps are uninstalled in Settings (decision 18 lets Mopper open it).
+            platform::open_tool(WinTool::InstalledApps);
+            return;
+        }
+        self.uninstall = Some(UninstallJob { app: r.app.clone(), stage: Stage::Ask });
+    }
+
+    /// *Uninstall {app}* confirmed: starts its own uninstaller.
+    fn go_uninstall(&mut self) {
+        let Some(job) = self.uninstall.as_mut().filter(|j| matches!(j.stage, Stage::Ask)) else { return };
+        let (app, start, ctx) = (job.app.clone(), self.os.start, crate::UI_CTX.get().cloned());
+        job.stage = match std::thread::Builder::new().name("mopper-uninstall".into()).spawn(move || {
+            let r = start(&app);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+            r
+        }) {
+            Ok(h) => Stage::Starting(h),
+            Err(e) => Stage::Note(format!("Mopper couldn't start the uninstaller for {} ({e}). Nothing changed.", job.app.name)),
+        };
+    }
+
+    /// Moves the uninstall along. Returns how soon to look again.
+    fn poll_uninstall(&mut self) -> Option<Duration> {
+        let mut job = self.uninstall.take()?;
+        let name = job.app.name.clone();
+        let mut again = None;
+        job.stage = match job.stage {
+            Stage::Starting(h) if h.is_finished() => match h.join() {
+                Ok(Ok(())) => {
+                    again = Some(Duration::from_millis(1000));
+                    Stage::Waiting { checked: Instant::now(), gone: None }
+                }
+                Ok(Err(platform::NotStarted::Declined)) => Stage::Note(format!("You said no to Windows' prompt, so {name} wasn't uninstalled. Nothing changed.")),
+                Ok(Err(platform::NotStarted::Failed(why))) => Stage::Note(format!("Windows didn't start the uninstaller for {name}: {why}. Nothing changed.")),
+                Err(_) => Stage::Note(format!("Mopper couldn't tell whether the uninstaller for {name} started. If it did, Scan again finds what it left once it's done.")),
+            },
+            Stage::Waiting { checked, gone } if checked.elapsed() >= Duration::from_secs(1) => {
+                // Gone for good, not for a moment: an installer that rolls
+                // back lists the app again, and an uninstaller removes its
+                // entry near its end, while it may still be removing files.
+                match (self.os.listed)(&job.app) {
+                    true => {
+                        again = Some(Duration::from_secs(1));
+                        Stage::Waiting { checked: Instant::now(), gone: None }
+                    }
+                    false if gone.is_some_and(|g| g.elapsed() >= SETTLE) => {
+                        again = Some(Duration::from_millis(250));
+                        self.start_looking(&job.app)
+                    }
+                    false => {
+                        again = Some(Duration::from_secs(1));
+                        Stage::Waiting { checked: Instant::now(), gone: gone.or(Some(Instant::now())) }
+                    }
+                }
+            }
+            Stage::Looking(h) if h.is_finished() => match h.join() {
+                Ok(left) => self.found(&job.app, left),
+                Err(_) => Stage::Note(format!("Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again.")),
+            },
+            stage => {
+                again = match stage {
+                    Stage::Starting(_) | Stage::Looking(_) => Some(Duration::from_millis(250)),
+                    Stage::Waiting { .. } => Some(Duration::from_secs(1)),
+                    _ => None,
+                };
+                stage
+            }
+        };
+        self.uninstall = Some(job);
+        again
+    }
+
+    /// Windows no longer lists the app: look for what it left, off the
+    /// window's thread, only in folders on drives Mopper may read
+    /// (decision 7).
+    fn start_looking(&self, app: &InstalledApp) -> Stage {
+        let roots: Vec<PathBuf> = self.drives.iter().filter(|d| d.info.kind == DriveKind::Internal || d.scanned()).map(|d| d.info.root.clone()).collect();
+        let dirs = if roots.is_empty() { self.dirs.clone() } else { self.dirs.only_on(&roots) };
+        // Caches with a row of their own stay with that row, as in a scan;
+        // what is in them now is what cleaning the leftover leaves.
+        let listed: Vec<(PathBuf, Option<u64>)> = self.findings.iter().filter(|f| f.group == Group::CachesTemp).flat_map(|f| f.paths.iter().map(|p| (p.clone(), None))).collect();
+        let (app, apps_now, cancel, ctx) = (app.clone(), self.os.apps, self.scan.cancel.clone(), crate::UI_CTX.get().cloned());
+        let name = app.name.clone();
+        match std::thread::Builder::new().name("mopper-left".into()).spawn(move || {
+            let now = apps_now(&dirs);
+            let left = uninstall::left_behind(&app, now, &dirs, &listed, &cancel);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+            left
+        }) {
+            Ok(h) => Stage::Looking(h),
+            Err(e) => Stage::Note(format!("Windows no longer lists {name}. Mopper couldn't look for what it left ({e}); Scan again looks again.")),
+        }
+    }
+
+    /// What the app left goes under App leftovers (unticked, decision 9),
+    /// and the window asks about it under the app's row.
+    fn found(&mut self, app: &InstalledApp, left: uninstall::Left) -> Stage {
+        let mut rows = Vec::new();
+        for f in left.findings {
+            if let Some(i) = self.findings.iter().position(|g| g.group == Group::Leftovers && g.paths == f.paths) {
+                // Already listed by the scan: the fresh measurement, and the
+                // words of what left it, take its place unless it was cleaned.
+                if self.outcome[i].is_none() {
+                    self.findings[i] = f;
+                    self.include_personal.retain(|(j, _)| *j != i);
+                }
+                rows.push(i);
+                continue;
+            }
+            rows.push(self.findings.len());
+            self.checked.push(false);
+            self.outcome.push(None);
+            self.order[Group::Leftovers as usize].push(self.findings.len());
+            self.findings.push(f);
+        }
+        self.apps = left.apps;
+        self.apps_loaded = true;
+        for r in self.apps_view.iter_mut().filter(|r| r.app == *app) {
+            r.gone = true;
+        }
+        Stage::Found { rows, shared: left.shared, elsewhere: left.elsewhere }
+    }
+
+    /// *Recycle* under the uninstalled app: cleans exactly what it left, as
+    /// the dock would, without touching what else is ticked.
+    fn clean_left(&mut self) {
+        let Some(UninstallJob { stage: Stage::Found { rows, .. }, .. }) = &self.uninstall else { return };
+        let rows: Vec<usize> = rows.iter().copied().filter(|&i| self.outcome[i].is_none() && self.findings[i].cleanable()).collect();
+        if rows.is_empty() || self.retry.is_some() {
+            return;
+        }
+        if matches!(self.clean_state, CleanState::Confirm) {
+            self.clean_state = CleanState::Idle;
+        }
+        if matches!(self.clean_state, CleanState::Idle) {
+            self.last_clean = None;
+            self.start_cleaning_these(rows);
+        }
+    }
+
     /// *What grew* on the selected drive: growth worth a line of its own.
     fn grew_rows(&self) -> Vec<&history::Change> {
         self.history.changes.iter().filter(|c| c.drive == self.drive_sel && c.grew() >= history::WORTH_SAYING).collect()
@@ -946,6 +1207,9 @@ impl MopperApp {
             } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
+        }
+        if let Some(after) = self.poll_uninstall() {
+            ui.ctx().request_repaint_after(after);
         }
         // Repaint only while a drive is being walked (for the file counter);
         // otherwise only scan events and input wake the window.
@@ -1086,6 +1350,34 @@ impl MopperApp {
         }
         if c.history_open {
             self.history.open = !self.history.open;
+        }
+        if c.apps_open {
+            self.apps_open = !self.apps_open;
+            if self.apps_open {
+                // Listed once, as it opens: rows don't move while you read.
+                self.apps_view = self.app_rows();
+                self.apps_all = false;
+            }
+        }
+        if c.apps_all {
+            self.apps_all = !self.apps_all;
+        }
+        if let Some(r) = c.uninstall_ask {
+            self.ask_uninstall(r);
+        }
+        if c.uninstall_go {
+            self.go_uninstall();
+        }
+        if c.uninstall_stop {
+            if let Some(job) = self.uninstall.as_mut().filter(|j| matches!(j.stage, Stage::Waiting { .. })) {
+                job.stage = Stage::Note(format!("Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.", job.app.name));
+            }
+        }
+        if c.uninstall_close && !self.uninstall_busy() {
+            self.uninstall = None;
+        }
+        if c.uninstall_clean {
+            self.clean_left();
         }
     }
 
@@ -1266,7 +1558,9 @@ impl MopperApp {
                 (0, r) => format!("Recycled {} so far", amount(r)),
                 (d, r) => format!("Deleted {} · recycled {} so far", amount(d), amount(r)),
             };
-            (format!("Cleaning {} on {letter}", amount(now + rec)), vec![so_far], false)
+            let (total, d) = self.cleaning().unwrap_or((now + rec, self.drive_sel));
+            let on = self.drives.get(d).map(|d| d.letter()).unwrap_or_default();
+            (format!("Cleaning {} on {on}", amount(total)), vec![so_far], false)
         } else if let Some(l) = done {
             let (a, b) = result_lines(l, &letter, free);
             (a, b, false)
@@ -1601,7 +1895,13 @@ impl MopperApp {
             self.group(ui, Group::CachesTemp, c, narrow);
             ui.add_space(10.0);
             self.group(ui, Group::Leftovers, c, narrow);
-            ui.add_space(16.0);
+            ui.add_space(10.0);
+            // Stays while open, so what an uninstalled last app left is shown.
+            if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
+                self.apps_block(ui, c);
+                ui.add_space(10.0);
+            }
+            ui.add_space(6.0);
             self.history_block(ui, c);
             ui.add_space(16.0);
         });
@@ -1664,6 +1964,307 @@ impl MopperApp {
                 size_text(p, rect, &format!("+{}", amount(r.grew())), FOAM);
             }
         });
+    }
+
+    /// How many apps *Installed apps* lists: what Settings › Apps lists
+    /// with a way to uninstall it.
+    fn apps_count(&self) -> usize {
+        if self.apps_open {
+            return self.apps_view.iter().filter(|r| !r.gone).count();
+        }
+        self.apps.iter().filter(|a| a.removable && a.source != AppSource::Shortcut).count()
+    }
+
+    /// *Installed apps* (decision 27): uninstall an app with its own
+    /// uninstaller, then clean what it left, all in place under its row.
+    fn apps_block(&self, ui: &mut Ui, c: &mut Clicks) {
+        let open = self.apps_open;
+        let n = self.apps_count();
+        Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
+            let p = ui.painter();
+            let count = match n {
+                0 => " · none left to uninstall".to_string(),
+                1 => " · 1 app".to_string(),
+                n => format!(" · {} apps", fmt_count(n as u64)),
+            };
+            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone("Installed apps", &count, 15.0, 13.0)), FOAM);
+            let w = rect.width() - 16.0 - SIZE_COL - 40.0;
+            let line = "Uninstall one with its own uninstaller, then clean what it leaves behind";
+            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, line, 13.0, MIST, w, false), MIST);
+            if open {
+                let measured: u64 = self.apps_view.iter().filter(|r| !r.gone).filter_map(|r| r.size.map(|s| s.0)).sum();
+                if measured > 0 {
+                    size_text(p, rect, &amount(measured), FOAM);
+                }
+            }
+            disclosure(p, rect, open);
+            if resp.clicked() {
+                c.apps_open = true;
+            }
+            if !open {
+                return;
+            }
+            let job_row = self.uninstall.as_ref().and_then(|j| self.apps_view.iter().position(|r| r.app == j.app));
+            let shown = if self.apps_all { self.apps_view.len() } else { self.apps_view.len().min(APPS_SHOWN) };
+            let ready = self.auto_done && !self.restarting;
+            for (k, r) in self.apps_view.iter().enumerate() {
+                // The app being uninstalled stays in view even past the first rows.
+                if k >= shown && job_row != Some(k) {
+                    continue;
+                }
+                hline(ui);
+                self.app_row(ui, k, r, ready, c);
+                if job_row == Some(k) {
+                    self.uninstall_panel(ui, c);
+                }
+            }
+            if self.apps_view.len() > APPS_SHOWN {
+                hline(ui);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(28.0);
+                    let t = if self.apps_all { "Show fewer".to_string() } else { format!("Show all {}", fmt_count(self.apps_view.len() as u64)) };
+                    if link(ui, &t, 13.0) {
+                        c.apps_all = true;
+                    }
+                });
+                ui.add_space(8.0);
+            }
+            if self.apps_view.iter().any(|r| r.size.is_none() && !r.gone) {
+                hline(ui);
+                ui.add_space(6.0);
+                small_wrapped(
+                    ui,
+                    "Not measured: Windows doesn't say where the app is installed, it's on a drive Mopper hasn't scanned, or its folder is shared with other apps.",
+                    28.0,
+                );
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn app_row(&self, ui: &mut Ui, k: usize, r: &AppRow, ready: bool, c: &mut Clicks) {
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW_H + 8.0), Sense::hover());
+        let p = ui.painter();
+        let busy = self.uninstall_busy();
+        let this = self.uninstall.as_ref().is_some_and(|j| j.app == r.app);
+        let action = if r.gone || (this && !matches!(self.uninstall.as_ref().map(|j| &j.stage), Some(Stage::Note(_)))) {
+            None
+        } else if r.app.source == AppSource::Store {
+            Some(WinTool::InstalledApps.label())
+        } else {
+            Some("Uninstall")
+        };
+        let lg = action.map(|a| p.layout_no_wrap(a.into(), FontId::proportional(13.0), if ready && !busy { SHALLOWS } else { MIST }));
+        let link_w = lg.as_ref().map_or(0.0, |g| g.size().x + 16.0);
+        let title_w = 230.0f32.min((width - 28.0 - 12.0 - SIZE_COL - 40.0 - link_w).max(80.0));
+        let tg = trunc(p, &r.app.name, 15.0, if r.gone { MIST } else { FOAM }, title_w, false);
+        p.galley(Pos2::new(rect.min.x + 28.0, rect.center().y - tg.size().y / 2.0), tg, FOAM);
+        let about = if r.gone {
+            "Uninstalled".to_string()
+        } else if r.app.source == AppSource::Store {
+            "Microsoft Store app · uninstalled in Settings".to_string()
+        } else {
+            r.app.publisher.clone()
+        };
+        let about_x = 28.0 + title_w + 12.0;
+        let about_w = width - about_x - 40.0 - SIZE_COL - 12.0 - link_w;
+        if about_w > 60.0 && !about.is_empty() {
+            let g = trunc(p, &about, 13.0, MIST, about_w, false);
+            p.galley(Pos2::new(rect.min.x + about_x, rect.center().y - g.size().y / 2.0), g, MIST);
+        }
+        let size = match (r.gone, r.size) {
+            (true, _) => String::new(),
+            (false, Some((b, true))) => format!("≥\u{a0}{}", amount(b)),
+            (false, Some((b, false))) => amount(b),
+            (false, None) => "not measured".into(),
+        };
+        if !size.is_empty() {
+            size_text(p, rect, &size, if r.size.is_some() { FOAM } else { MIST });
+        }
+        if let Some(g) = lg {
+            let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - g.size().x, rect.center().y - g.size().y / 2.0), g.size());
+            let enabled = ready && !busy;
+            p.galley(lr.min, g, SHALLOWS);
+            let resp = ui.interact(lr.expand(4.0), ui.scope_id().with(("uninstall", k)), if enabled { Sense::click() } else { Sense::hover() });
+            if enabled {
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    c.uninstall_ask = Some(k);
+                }
+            } else if busy {
+                resp.on_hover_text("Available once the app being uninstalled is done.");
+            } else {
+                resp.on_hover_text("Available once the scan finishes.");
+            }
+        }
+    }
+
+    /// Uninstalling, under the app's row: the question, the wait, and what
+    /// it left with the offer to recycle it.
+    fn uninstall_panel(&self, ui: &mut Ui, c: &mut Clicks) {
+        let Some(job) = &self.uninstall else { return };
+        let name = job.app.name.as_str();
+        Frame::new().fill(ABYSS).inner_margin(Margin { left: 28, right: 40, top: 12, bottom: 14 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let say = |ui: &mut Ui, t: &str| {
+                ui.add(egui::Label::new(RichText::new(t).size(15.0).color(FOAM)).wrap());
+            };
+            match &job.stage {
+                Stage::Ask => {
+                    say(ui, &format!("Mopper starts the uninstaller that came with {name}, the same one Windows Settings runs. Follow its steps; it decides what to remove."));
+                    small(ui, &format!("Once Windows no longer lists {name}, Mopper looks for what it left in AppData, ProgramData and Program Files, and asks before cleaning any of it."));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if button(ui, &format!("Uninstall {name}"), true, true) {
+                            c.uninstall_go = true;
+                        }
+                        ui.add_space(12.0);
+                        if button(ui, "Cancel", false, true) {
+                            c.uninstall_close = true;
+                        }
+                    });
+                }
+                Stage::Starting(_) => {
+                    say(ui, &format!("Starting the uninstaller for {name}…"));
+                    small(ui, "If Windows asks for permission, answer there.");
+                }
+                Stage::Waiting { .. } => {
+                    say(ui, &format!("Waiting for {name} to be uninstalled."));
+                    small(ui, &format!("Follow its steps in its own window. Once Windows no longer lists {name}, Mopper looks for what it left."));
+                    ui.add_space(2.0);
+                    if link(ui, "Stop waiting", 13.0) {
+                        c.uninstall_stop = true;
+                    }
+                }
+                Stage::Looking(_) => {
+                    say(ui, &format!("Windows no longer lists {name}. Looking for what it left…"));
+                }
+                Stage::Found { rows, shared, elsewhere } => self.found_panel(ui, name, rows, shared, elsewhere.as_deref(), c),
+                Stage::Note(t) => {
+                    say(ui, t);
+                    if link(ui, "Close", 13.0) {
+                        c.uninstall_close = true;
+                    }
+                }
+            }
+        });
+    }
+
+    fn found_panel(&self, ui: &mut Ui, name: &str, rows: &[usize], shared: &[(PathBuf, String)], elsewhere: Option<&Path>, c: &mut Clicks) {
+        let say = |ui: &mut Ui, t: &str| {
+            ui.add(egui::Label::new(RichText::new(t).size(15.0).color(FOAM)).wrap());
+        };
+        let found: u64 = rows.iter().map(|&i| self.findings[i].bytes).sum();
+        let waiting: Vec<usize> = rows.iter().copied().filter(|&i| self.outcome[i].is_none()).collect();
+        let to_clean: Vec<usize> = waiting.iter().copied().filter(|&i| self.findings[i].cleanable()).collect();
+        let running = matches!(self.clean_state, CleanState::Running(..));
+        let mine_running = running && matches!(&self.clean_state, CleanState::Running(_, logs) if logs.iter().any(|(i, _)| rows.contains(i)));
+        if rows.is_empty() {
+            say(ui, &format!("{name} is uninstalled. Mopper found nothing it left in AppData, ProgramData or Program Files."));
+        } else if waiting.len() == rows.len() && !mine_running {
+            let folders = if rows.len() == 1 { "1 folder".to_string() } else { format!("{} folders", rows.len()) };
+            say(ui, &format!("{name} is uninstalled. It left {} in {folders}.", amount(found)));
+        } else if mine_running {
+            let (d, r) = self.progress();
+            say(ui, &format!("Recycling what {name} left… {} so far.", amount(d + r)));
+        } else {
+            say(ui, &format!("{name} is uninstalled. {}", self.left_result(rows)));
+        }
+        for &i in rows {
+            let f = &self.findings[i];
+            let mut line = format!("{} · ", f.paths[0].display());
+            match &self.outcome[i] {
+                None => line.push_str(&amount(self.reclaimable(i))),
+                Some(Ok(r)) if r.recycled.bytes + r.deleted.bytes == 0 => line.push_str("nothing was removed: open it under App leftovers for why"),
+                Some(Ok(r)) => {
+                    line.push_str(&format!("recycled {}", amount(r.recycled.bytes + r.deleted.bytes)));
+                    if r.left().1 > 0 {
+                        line.push_str(&format!(", {} stayed", amount(r.left().1)));
+                    }
+                }
+                Some(Err(_)) => line.push_str("not cleaned: open it under App leftovers for why"),
+            }
+            if let Some(label) = self.kept_label(i) {
+                line.push_str(&format!(" · {label} kept, {}", amount(self.kept(i))));
+            }
+            bullet(ui, &line);
+        }
+        for (path, other) in shared {
+            bullet(ui, &format!("Kept {}: {other} still uses it.", path.display()));
+        }
+        if let Some(dir) = elsewhere {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("·").size(13.0).color(MIST));
+                ui.add(egui::Label::new(RichText::new(format!("Its install folder is still there, outside the folders Mopper cleans: {}.", dir.display())).size(13.0).color(MIST)).wrap());
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                if link(ui, "Show in Explorer", 13.0) {
+                    c.explorer = Some(dir.to_path_buf());
+                }
+            });
+        }
+        if !to_clean.is_empty() && !mine_running {
+            let total: u64 = to_clean.iter().map(|&i| self.reclaimable(i)).sum();
+            small(ui, if to_clean.len() == 1 {
+                "Send it to the Recycle Bin? You can restore it from there. Anything that looks like your own files stays where it is. It's also listed under App leftovers."
+            } else {
+                "Send them to the Recycle Bin? You can restore them from there. Anything that looks like your own files stays where it is. They're also listed under App leftovers."
+            });
+            ui.add_space(4.0);
+            let can = !running && self.retry.is_none();
+            ui.horizontal(|ui| {
+                if button(ui, &format!("Recycle {}", amount(total)), true, can) {
+                    c.uninstall_clean = true;
+                }
+                ui.add_space(12.0);
+                if button(ui, "Keep them", false, !running) {
+                    c.uninstall_close = true;
+                }
+            });
+            if running {
+                small(ui, "Available once the cleaning that's running finishes.");
+            }
+        } else if !waiting.is_empty() && to_clean.is_empty() {
+            small(ui, &format!("{LATER_SHORT}: they're listed under App leftovers, and Mopper leaves them where they are."));
+            if link(ui, "Close", 13.0) {
+                c.uninstall_close = true;
+            }
+        } else if !mine_running && link(ui, "Close", 13.0) {
+            c.uninstall_close = true;
+        }
+    }
+
+    /// After recycling what an uninstalled app left: what went, what stayed.
+    fn left_result(&self, rows: &[usize]) -> String {
+        let (mut recycled, mut stayed, mut refused) = (0u64, 0u64, 0usize);
+        for &i in rows {
+            match &self.outcome[i] {
+                Some(Ok(r)) => {
+                    recycled += r.recycled.bytes + r.deleted.bytes;
+                    stayed += r.left().1;
+                }
+                Some(Err(_)) => refused += 1,
+                None => {}
+            }
+        }
+        let mut parts = vec![match (recycled, stayed, refused) {
+            (0, 0, 0) => "Nothing was recycled: open the rows under App leftovers for why.".to_string(),
+            (0, _, _) => "Nothing was recycled.".to_string(),
+            (r, _, _) => format!("Moved {} to the Recycle Bin.", amount(r)),
+        }];
+        if stayed > 0 {
+            parts.push(format!("{} stayed where it was: open the rows under App leftovers for why.", amount(stayed)));
+        }
+        if refused > 0 {
+            parts.push(if refused == 1 { "1 folder wasn't cleaned: open it under App leftovers for why.".to_string() } else { format!("{refused} folders weren't cleaned: open them under App leftovers for why.") });
+        }
+        parts.join(" ")
     }
 
     /// History, at the foot of the list: off with the offer to turn it on,
@@ -2067,9 +2668,11 @@ fn row_line(f: &Finding, outcome: Option<&Result<Receipt, String>>, kept_label: 
         return first_sentence(why);
     }
     if f.group == Group::Leftovers {
-        return match kept_label {
-            Some(l) => format!("No installed app matched. {l} is kept."),
-            None => "No installed app matched this folder.".into(),
+        return match (&f.left_by, kept_label) {
+            (Some(a), Some(l)) => format!("Left by {a}, which you uninstalled. {l} is kept."),
+            (Some(a), None) => format!("Left by {a}, which you uninstalled."),
+            (None, Some(l)) => format!("No installed app matched. {l} is kept."),
+            (None, None) => "No installed app matched this folder.".into(),
         };
     }
     first_sentence(&f.consequence)
@@ -2107,7 +2710,10 @@ fn opened_sentence(f: &Finding, kept: u64, kept_label: Option<&str>) -> String {
     match f.group {
         Group::CachesTemp => f.consequence.clone(),
         Group::Leftovers => {
-            let mut s = String::from("No installed app matched this folder. Recycling it could reset an app that still uses it; you can restore it from the Recycle Bin.");
+            let mut s = match &f.left_by {
+                Some(a) => format!("{a} left this when you uninstalled it with Mopper. If you install {a} again, it starts afresh; you can restore this from the Recycle Bin."),
+                None => String::from("No installed app matched this folder. Recycling it could reset an app that still uses it; you can restore it from the Recycle Bin."),
+            };
             if let (true, Some(l)) = (kept > 0, kept_label) {
                 s.push_str(&format!(" Mopper keeps the {} of {}.", amount(kept), l.to_lowercase()));
             }
@@ -2489,6 +3095,26 @@ fn small_wrapped(ui: &mut Ui, text: &str, indent: f32) -> egui::Response {
     r
 }
 
+fn small(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MIST)).wrap());
+}
+
+/// A button as the dock draws them: filled for what goes ahead, outlined
+/// for the way back.
+fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
+    let font = if filled { FontId::new(15.0, semi()) } else { FontId::proportional(15.0) };
+    let g = ui.painter().layout_no_wrap(text.into(), font, if enabled { FOAM } else { MIST });
+    let (b, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    if filled && enabled {
+        p.rect_filled(b, 8.0, WATER);
+    } else {
+        p.rect_stroke(b, 8.0, Stroke::new(1.0, if enabled { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
+    }
+    p.galley(b.center() - g.size() / 2.0, g, MIST);
+    enabled && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
 fn bullet(ui: &mut Ui, text: &str) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -2601,7 +3227,7 @@ mod tests {
     use super::*;
     use crate::clean::tests::{dont_stop, leftover, leftover_setup, listing, rel, scanned, settle, setup, stop_after, tree, write};
     use crate::scanner::Progress;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// The window's state without eframe: one internal drive at `root`
     /// holding `f`, ticked, as after a scan.
@@ -2794,6 +3420,164 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    static UNINSTALL_LISTED: AtomicBool = AtomicBool::new(true);
+    static UNINSTALL_DECLINE: AtomicBool = AtomicBool::new(true);
+
+    /// Windows as the uninstall flow sees it, without Windows: the prompt is
+    /// declined while `UNINSTALL_DECLINE` is set, and the app is listed
+    /// while `UNINSTALL_LISTED` is.
+    const TEST_OS: uninstall::Os = uninstall::Os {
+        start: |_| if UNINSTALL_DECLINE.load(Ordering::SeqCst) { Err(platform::NotStarted::Declined) } else { Ok(()) },
+        listed: |_| UNINSTALL_LISTED.load(Ordering::SeqCst),
+        apps: |_| vec![],
+    };
+
+    /// Moves the uninstall along as the frame loop does, until `done`.
+    fn poll_until(app: &mut MopperApp, done: impl Fn(&Stage) -> bool) {
+        let start = Instant::now();
+        while !app.uninstall.as_ref().is_some_and(|j| done(&j.stage)) {
+            assert!(start.elapsed() < Duration::from_secs(30), "the uninstall never moved on");
+            app.poll_uninstall();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A while ago, for a check that is due.
+    fn due() -> Instant {
+        Instant::now().checked_sub(Duration::from_secs(2)).unwrap()
+    }
+
+    /// The whole of decision 27 in the window: Uninstall asks under the app's
+    /// row; a declined prompt changes nothing; once started, Mopper waits
+    /// until Windows has stopped listing the app for a while, then lists
+    /// what it left under App leftovers (unticked) and offers to recycle it
+    /// in place, keeping your own files; Recycle cleans exactly those.
+    #[test]
+    fn uninstalling_an_app_waits_for_windows_then_offers_what_it_left() {
+        let (base, dirs, roaming) = leftover_setup("ui-uninstall");
+        let lo = roaming.join("ZzqPaint");
+        write(&lo.join("settings.json"), 300);
+        write(&lo.join("Saves").join("art.sav"), 700);
+        write(&roaming.join("Unrelated").join("x"), 10);
+        settle();
+        let paint = InstalledApp {
+            name: "ZzqPaint".into(),
+            publisher: "ZzqLabs".into(),
+            removable: true,
+            entry: Some(platform::AppEntry { machine: false, key: "ZzqPaint".into() }),
+            ..Default::default()
+        };
+        let store = InstalledApp { name: "Zzq Notes".into(), source: AppSource::Store, removable: true, ..Default::default() };
+        let hidden = InstalledApp { name: "Zzq Runtime".into(), removable: false, ..Default::default() };
+        let (mut app, _events) = bare_app(dirs);
+        app.drives.push(DriveState { info: test_drive(&base), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0), denied: vec![] });
+        (app.apps, app.apps_loaded, app.auto_done, app.scans_running, app.os) = (vec![paint.clone(), store, hidden], true, true, 0, TEST_OS);
+        UNINSTALL_LISTED.store(true, Ordering::SeqCst);
+        UNINSTALL_DECLINE.store(true, Ordering::SeqCst);
+
+        let closed = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        app.apply(Clicks { apps_open: true, ..Default::default() });
+        let list = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        let row = app.apps_view.iter().position(|r| r.app == paint).unwrap();
+        app.apply(Clicks { uninstall_ask: Some(row), ..Default::default() });
+        let asking = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+
+        // Declined at Windows' prompt: nothing changed, and it can be asked again.
+        app.apply(Clicks { uninstall_go: true, ..Default::default() });
+        poll_until(&mut app, |s| matches!(s, Stage::Note(_)));
+        let declined = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        app.apply(Clicks { uninstall_close: true, ..Default::default() });
+        assert!(app.uninstall.is_none());
+
+        UNINSTALL_DECLINE.store(false, Ordering::SeqCst);
+        app.apply(Clicks { uninstall_ask: Some(row), ..Default::default() });
+        app.apply(Clicks { uninstall_go: true, ..Default::default() });
+        poll_until(&mut app, |s| matches!(s, Stage::Waiting { .. }));
+        assert!(!app.can_scan_again(), "no rescan while an uninstaller runs");
+        let waiting = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        let stage = |app: &mut MopperApp, st: Stage| app.uninstall.as_mut().unwrap().stage = st;
+        // Still listed: it waits.
+        stage(&mut app, Stage::Waiting { checked: due(), gone: None });
+        app.poll_uninstall();
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { gone: None, .. }));
+        // Gone for a moment, then back (an installer rolling back): it waits on.
+        UNINSTALL_LISTED.store(false, Ordering::SeqCst);
+        stage(&mut app, Stage::Waiting { checked: due(), gone: None });
+        app.poll_uninstall();
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { gone: Some(_), .. }), "not yet: gone only a moment");
+        UNINSTALL_LISTED.store(true, Ordering::SeqCst);
+        stage(&mut app, Stage::Waiting { checked: due(), gone: Some(due()) });
+        app.poll_uninstall();
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { gone: None, .. }), "listed again: the wait starts over");
+        // Gone for longer than SETTLE: it looks.
+        UNINSTALL_LISTED.store(false, Ordering::SeqCst);
+        let long_ago = Instant::now().checked_sub(SETTLE + Duration::from_secs(1)).unwrap();
+        stage(&mut app, Stage::Waiting { checked: due(), gone: Some(long_ago) });
+        app.poll_uninstall();
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Looking(_)));
+        poll_until(&mut app, |s| matches!(s, Stage::Found { .. }));
+        let found = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        let Some(Stage::Found { rows, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else { unreachable!() };
+        let rows = rows.clone();
+        assert_eq!(rows.len(), 1);
+        let i = rows[0];
+        assert_eq!(app.findings[i].paths, vec![lo.clone()]);
+        assert!(app.order[Group::Leftovers as usize].contains(&i), "listed under App leftovers too");
+        assert!(!app.checked[i], "possible leftovers are never pre-ticked (decision 9)");
+        assert!(app.can_scan_again());
+
+        app.apply(Clicks { uninstall_clean: true, ..Default::default() });
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running(..)), "cleaning didn't start");
+            assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.finish_cleaning();
+        let after = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        for (what, t) in [("closed", &closed), ("list", &list), ("asking", &asking), ("declined", &declined), ("waiting", &waiting), ("found", &found), ("after", &after), ("dock", &dock)] {
+            eprintln!("{}", crate::clean::tests::rel_text(&format!("UI UNINSTALL {what}: {t:?}")));
+        }
+        assert!(closed.iter().any(|t| t == "Installed apps · 2 apps"), "the hidden one isn't offered: {closed:?}");
+        assert!(list.iter().any(|t| t == "ZzqPaint") && list.iter().any(|t| t == "ZzqLabs") && list.iter().any(|t| t == "Uninstall"), "{list:?}");
+        assert!(list.iter().any(|t| t == "Open Installed apps"), "a Store app is uninstalled in Settings: {list:?}");
+        assert!(list.iter().any(|t| t == "not measured"), "{list:?}");
+        assert!(asking.iter().any(|t| t == "Uninstall ZzqPaint") && asking.iter().any(|t| t == "Cancel"), "{asking:?}");
+        assert!(asking.iter().any(|t| t.starts_with("Mopper starts the uninstaller that came with ZzqPaint")), "{asking:?}");
+        assert!(declined.iter().any(|t| t == "You said no to Windows' prompt, so ZzqPaint wasn't uninstalled. Nothing changed."), "{declined:?}");
+        assert!(waiting.iter().any(|t| t == "Waiting for ZzqPaint to be uninstalled.") && waiting.iter().any(|t| t == "Stop waiting"), "{waiting:?}");
+        assert!(found.iter().any(|t| t == "ZzqPaint is uninstalled. It left 0.98 KB in 1 folder."), "{found:?}");
+        assert!(found.iter().any(|t| sp(t) == format!("{} · 300 B · Saved progress kept, 700 B", lo.display())), "{found:?}");
+        assert!(found.iter().any(|t| t == "Recycle 300 B") && found.iter().any(|t| t == "Keep them"), "{found:?}");
+        assert!(found.iter().any(|t| t == "Uninstalled"), "its row says so: {found:?}");
+        assert_eq!(row_line(&app.findings[i], None, app.kept_label(i).as_deref()), "Left by ZzqPaint, which you uninstalled. Saved progress is kept.");
+        assert!(opened_sentence(&app.findings[i], 700, Some("Saved progress")).starts_with("ZzqPaint left this when you uninstalled it with Mopper."));
+        assert!(after.iter().any(|t| t == "ZzqPaint is uninstalled. Moved 300 B to the Recycle Bin."), "{after:?}");
+        assert!(after.iter().any(|t| sp(t) == format!("{} · recycled 300 B · Saved progress kept, 700 B", lo.display())), "{after:?}");
+        assert!(!after.iter().any(|t| t.starts_with("Recycle ")), "nothing left to offer: {after:?}");
+        assert!(dock.iter().any(|t| t == "Moved 300 B to the Recycle Bin"), "{dock:?}");
+        assert!(!lo.join("settings.json").exists() && lo.join("Saves").join("art.sav").exists(), "your saves stay");
+        assert!(roaming.join("Unrelated").join("x").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// *Stop waiting* while Windows still lists the app ends the wait and
+    /// says how to find its leftovers later.
+    #[test]
+    fn stop_waiting_leaves_the_app_as_it_is() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let a = InstalledApp { name: "Zzq".into(), removable: true, ..Default::default() };
+        app.uninstall = Some(UninstallJob { app: a, stage: Stage::Waiting { checked: Instant::now(), gone: None } });
+        assert!(app.uninstall_busy() && !app.can_scan_again());
+        app.apply(Clicks { uninstall_close: true, ..Default::default() });
+        assert!(app.uninstall.is_some(), "Close isn't offered while waiting");
+        app.apply(Clicks { uninstall_stop: true, ..Default::default() });
+        let Some(Stage::Note(t)) = app.uninstall.as_ref().map(|j| &j.stage) else { panic!("no note") };
+        assert_eq!(t, "Stopped waiting while Windows still lists Zzq. If you uninstall it later, Scan again finds what it left.");
+        assert!(!app.uninstall_busy());
+    }
+
     /// A row a later build will clean (in this build, everything but the
     /// thumbnail cache until the owner confirms decision 25) can be ticked to
     /// preview it; the button names the disposition but stays off and says
@@ -2923,11 +3707,41 @@ mod tests {
         lo2.group = Group::Leftovers;
         lo2.title = "Qzx".into();
         add(&mut app, lo2, 1023);
+        let long = "Zzq Very Long Application Name Corporation Professional Edition 2026";
+        app.drives[0].tree.children[1].children = vec![node(long, 99 * GB + 900 * MB_)];
+        let installed = |name: &str, publisher: &str, location: Option<PathBuf>, source: AppSource| InstalledApp {
+            name: name.into(),
+            publisher: publisher.into(),
+            location,
+            source,
+            removable: true,
+            ..Default::default()
+        };
+        let x86 = PathBuf::from(r"C:\Program Files (x86) and an unusually long folder name that must not push sizes away");
+        app.apps = vec![
+            installed(long, "Zzq Very Long Publisher Name Incorporated International", Some(x86.join(long)), AppSource::Programs),
+            installed("Qzx Paint", "Qzx Labs", None, AppSource::Programs),
+            installed("Zzq Notes", "Zzq", None, AppSource::Store),
+        ];
         app.apps_loaded = true;
         app.auto_done = true;
         app.scans_running = 0;
         app.phase = "Scan complete".into();
         app
+    }
+
+    /// The showcase with *Installed apps* open and the first app being
+    /// uninstalled, at `stage`.
+    fn uninstall_showcase(stage: Stage) -> MopperApp {
+        let mut a = showcase();
+        a.apps_open = true;
+        a.apps_view = a.app_rows();
+        let app = a.apps_view[0].app.clone();
+        if matches!(stage, Stage::Found { .. }) {
+            a.apps_view[0].gone = true;
+        }
+        a.uninstall = Some(UninstallJob { app, stage });
+        a
     }
 
     /// A receipt with something in every line.
@@ -2982,6 +3796,22 @@ mod tests {
         a.history.dir = Some(PathBuf::from(r"C:\Users\zzq\AppData\Local\Mopper"));
         v.push(("history off", a));
         v.push(("what grew open", grew_showcase()));
+        let mut a = showcase();
+        a.apps_open = true;
+        a.apps_view = a.app_rows();
+        v.push(("installed apps open", a));
+        v.push(("uninstall asking", uninstall_showcase(Stage::Ask)));
+        v.push(("uninstall waiting", uninstall_showcase(Stage::Waiting { checked: Instant::now(), gone: None })));
+        let found = || Stage::Found {
+            rows: vec![5, 6],
+            shared: vec![(PathBuf::from(r"C:\Users\zzq\AppData\Roaming\Zzq Very Long Publisher Name Incorporated International"), "Zzq Other App With A Very Long Name".into())],
+            elsewhere: Some(PathBuf::from(r"D:\Games\Zzq Very Long Application Name Corporation Professional Edition 2026")),
+        };
+        v.push(("uninstall found", uninstall_showcase(found())));
+        let mut a = uninstall_showcase(found());
+        a.outcome[5] = Some(Ok(busy_receipt()));
+        a.outcome[6] = Some(Err("Zzq is running".into()));
+        v.push(("uninstall recycled", a));
         v
     }
 

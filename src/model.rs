@@ -83,6 +83,9 @@ pub struct Finding {
     /// Folders inside that Windows refused to list at all (access denied),
     /// which *Retry as administrator* can measure (decision 20).
     pub denied: Vec<PathBuf>,
+    /// A leftover of the app you uninstalled with Mopper (decision 27): its
+    /// name, for the row's words. None for everything a scan finds.
+    pub left_by: Option<String>,
 }
 
 /// The part of a finding's folders that was measured.
