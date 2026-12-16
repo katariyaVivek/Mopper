@@ -893,8 +893,12 @@ impl MopperApp {
         let logs: Vec<(usize, CleanLog)> = jobs.iter().map(|j| (j.0, CleanLog::default())).collect();
         let theirs: Vec<CleanLog> = logs.iter().map(|l| l.1.clone()).collect();
         let spawned = std::thread::Builder::new().name("mopper-clean".into()).spawn(move || {
-            let outcomes: Vec<(usize, Result<Receipt, CleanError>)> =
-                jobs.into_iter().zip(theirs).map(|((i, f), log)| (i, clean::clean_logged(&f, &dirs, &root, &log).map_err(CleanError::Refused))).collect();
+            let mut batch = clean::CleanBatch::new();
+            let outcomes: Vec<(usize, Result<Receipt, CleanError>)> = jobs
+                .into_iter()
+                .zip(theirs)
+                .map(|((i, f), log)| (i, batch.clean_logged(&f, &dirs, &root, &log).map_err(CleanError::Refused)))
+                .collect();
             let recycled = outcomes.iter().any(|(_, r)| r.as_ref().is_ok_and(|r| !r.recycled.is_empty()));
             let bin = recycled.then(|| platform::recycle_bin(&root));
             if let Some(c) = ctx {

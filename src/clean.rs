@@ -295,70 +295,152 @@ fn running_processes() -> std::io::Result<Vec<platform::Proc>> {
     platform::running_processes()
 }
 
-/// Clean one finding, logging each deleted file and recycled item the moment
-/// it is gone, so a caller can still report it if cleaning stops partway.
-pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mutex<Log>) -> Result<Receipt, Refused> {
-    // (1) and (2): the rule, and the finding as that rule measured it.
-    let rule = authorise(f, dirs)?;
-    for p in &f.paths {
-        chain(p)?;
-    }
-    // (3) Nothing that uses it is running.
-    let busy = not_running(f, rule)?;
-    // (4) Held open until we're done. A folder recycled whole can't be held
-    // itself (that would stop it moving), so its parent is held instead.
-    let whole = recycles_whole(f);
-    let mut pins = Vec::new();
-    for p in &f.paths {
-        let held = if whole { p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone()) } else { p.clone() };
-        hook("before pin", p, "");
-        match pin(&held) {
-            Ok(h) => pins.push(h),
-            Err(PinError::Open(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(Refused::CantOpen(held, e.to_string())),
-            Err(_) => return Err(Refused::FolderChanged(p.clone())),
-        }
-        // Checked again now that it is held: nothing can change it from here.
-        chain(p)?;
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LookupCounts {
+    chromium_caches: usize,
+    leftover_candidates: usize,
+    installed_apps: usize,
+    shortcuts: usize,
+    running_processes: usize,
+}
+
+/// Reuse lookups within a finding only. Another process can start or
+/// an application can be installed between two findings in one batch.
+#[derive(Default)]
+pub struct CleanBatch {
+    chromium_caches: Option<Vec<rules::ChromiumCache>>,
+    leftover_candidates: Option<Vec<leftovers::Candidate>>,
+    installed_apps: Option<Vec<platform::InstalledApp>>,
+    running_procs: Option<Result<Vec<platform::Proc>, String>>,
+    #[cfg(test)]
+    counts: LookupCounts,
+}
+
+impl CleanBatch {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    let mut run = Run {
-        f,
-        r: Receipt { measured: f.bytes, free_before: platform::free_space(drive_root), ..Default::default() },
-        budget: f.reclaimable(),
-        cutoff: f.scope.cutoff(),
-        log,
-        #[cfg(test)]
-        at: PathBuf::new(),
-        busy,
-        recycler: None,
-    };
-    match f.action {
-        Action::DeleteNow if !f.scope.only_files.is_empty() => {
-            for dir in &f.paths {
-                run.set_at(dir);
-                run.delete_named(dir);
+    fn chromium_caches(&mut self, dirs: &KnownDirs) -> &[rules::ChromiumCache] {
+        self.chromium_caches.get_or_insert_with(|| {
+            #[cfg(test)]
+            {
+                self.counts.chromium_caches += 1;
             }
-        }
-        Action::DeleteNow => {
-            for dir in &f.paths {
-                run.set_at(dir);
-                run.delete_tree(dir, "", 0);
+            rules::find_chromium_caches(dirs)
+        })
+    }
+
+    fn leftover_candidates(&mut self, dirs: &KnownDirs) -> &[leftovers::Candidate] {
+        self.leftover_candidates.get_or_insert_with(|| {
+            #[cfg(test)]
+            {
+                self.counts.leftover_candidates += 1;
             }
+            leftovers::candidates(dirs)
+        })
+    }
+
+    fn installed_apps(&mut self, dirs: &KnownDirs) -> &[platform::InstalledApp] {
+        self.installed_apps.get_or_insert_with(|| {
+            #[cfg(test)]
+            {
+                self.counts.installed_apps += 1;
+                self.counts.shortcuts += 1;
+            }
+            leftovers::known_apps(dirs)
+        })
+    }
+
+    fn running_procs(&mut self) -> Result<&[platform::Proc], &str> {
+        let res = self.running_procs.get_or_insert_with(|| {
+            #[cfg(test)]
+            {
+                self.counts.running_processes += 1;
+            }
+            running_processes().map_err(|e| e.to_string())
+        });
+        res.as_deref().map_err(String::as_str)
+    }
+
+    /// Clean one finding within this batch, logging each deleted file and
+    /// recycled item the moment it is gone, so a caller can still report it
+    /// if cleaning stops partway.
+    pub fn clean_logged(&mut self, f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mutex<Log>) -> Result<Receipt, Refused> {
+        self.chromium_caches = None;
+        self.leftover_candidates = None;
+        self.installed_apps = None;
+        self.running_procs = None;
+        // (1) and (2): the rule, and the finding as that rule measured it.
+        let rule = authorise(f, dirs, self)?;
+        for p in &f.paths {
+            chain(p)?;
         }
-        Action::Recycle => run.recycle(),
+        // (3) Nothing that uses it is running.
+        let busy = not_running(f, rule, self)?;
+        // (4) Held open until we're done. A folder recycled whole can't be held
+        // itself (that would stop it moving), so its parent is held instead.
+        let whole = recycles_whole(f);
+        let mut pins = Vec::new();
+        for p in &f.paths {
+            let held = if whole { p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone()) } else { p.clone() };
+            hook("before pin", p, "");
+            match pin(&held) {
+                Ok(h) => pins.push(h),
+                Err(PinError::Open(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(Refused::CantOpen(held, e.to_string())),
+                Err(_) => return Err(Refused::FolderChanged(p.clone())),
+            }
+            // Checked again now that it is held: nothing can change it from here.
+            chain(p)?;
+        }
+
+        let mut run = Run {
+            f,
+            r: Receipt { measured: f.bytes, free_before: platform::free_space(drive_root), ..Default::default() },
+            budget: f.reclaimable(),
+            cutoff: f.scope.cutoff(),
+            log,
+            #[cfg(test)]
+            at: PathBuf::new(),
+            busy,
+            recycler: None,
+        };
+        match f.action {
+            Action::DeleteNow if !f.scope.only_files.is_empty() => {
+                for dir in &f.paths {
+                    run.set_at(dir);
+                    run.delete_named(dir);
+                }
+            }
+            Action::DeleteNow => {
+                for dir in &f.paths {
+                    run.set_at(dir);
+                    run.delete_tree(dir, "", 0);
+                }
+            }
+            Action::Recycle => run.recycle(),
+        }
+        drop(pins);
+        let mut r = run.r;
+        for t in [&mut r.in_use, &mut r.denied, &mut r.changed, &mut r.no_bin] {
+            t.names.sort_by_key(|a| std::cmp::Reverse(a.1));
+        }
+        r.free_after = platform::free_space(drive_root);
+        Ok(r)
     }
-    drop(pins);
-    let mut r = run.r;
-    for t in [&mut r.in_use, &mut r.denied, &mut r.changed, &mut r.no_bin] {
-        t.names.sort_by_key(|a| std::cmp::Reverse(a.1));
-    }
-    r.free_after = platform::free_space(drive_root);
-    Ok(r)
+}
+
+/// Clean one finding, logging each deleted file and recycled item the moment
+/// it is gone, so a caller can still report it if cleaning stops partway.
+#[allow(dead_code)]
+pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mutex<Log>) -> Result<Receipt, Refused> {
+    CleanBatch::new().clean_logged(f, dirs, drive_root, log)
 }
 
 /// The rule that lets Mopper clean this finding, after checking that the
 /// finding is still what that rule measured on this PC.
-fn authorise(f: &Finding, dirs: &KnownDirs) -> Result<&'static Rule, Refused> {
+fn authorise(f: &Finding, dirs: &KnownDirs, batch: &mut CleanBatch) -> Result<&'static Rule, Refused> {
     let rule = f.rule.and_then(rules::by_id).filter(|r| r.may_clean()).ok_or(Refused::NotCleanable)?;
     if f.action != rule.action() || f.scope.only_files != rule.only_files || f.scope.min_age_days != rule.min_age_days || f.paths.is_empty() {
         return Err(Refused::NotCleanable);
@@ -366,19 +448,30 @@ fn authorise(f: &Finding, dirs: &KnownDirs) -> Result<&'static Rule, Refused> {
     let allowed: Vec<String> = match rule.id {
         "chromium" | "chromium-layout" => {
             let known = rule.id == "chromium";
-            rules::find_chromium_caches(dirs).into_iter().filter(|c| c.app == f.app && c.known == known).flat_map(|c| c.dirs).map(|p| norm(&p)).collect()
+            batch
+                .chromium_caches(dirs)
+                .iter()
+                .filter(|c| c.app == f.app && c.known == known)
+                .flat_map(|c| &c.dirs)
+                .map(|p| norm(p))
+                .collect()
         }
         "leftover" => {
             if f.group != Group::Leftovers || f.paths.len() != 1 {
                 return Err(Refused::NotCleanable);
             }
             let here = norm(&f.paths[0]);
-            let Some(c) = leftovers::candidates(dirs).into_iter().find(|c| norm(&c.path) == here && leftovers::squash(&c.name).len() >= 3) else {
+            let Some((cand_path, cand_name)) = batch
+                .leftover_candidates(dirs)
+                .iter()
+                .find(|c| norm(&c.path) == here && leftovers::squash(&c.name).len() >= 3)
+                .map(|c| (c.path.clone(), c.name.clone()))
+            else {
                 return Err(Refused::FolderChanged(f.paths[0].clone()));
             };
             // Installed since the scan? Then it isn't a leftover.
-            let apps = leftovers::known_apps(dirs);
-            if let Some(a) = leftovers::owner(&c.path, &c.name, &apps) {
+            let apps = batch.installed_apps(dirs);
+            if let Some(a) = leftovers::owner(&cand_path, &cand_name, apps) {
                 return Err(Refused::NowInstalled(a.name.clone()));
             }
             vec![here]
@@ -397,7 +490,7 @@ fn authorise(f: &Finding, dirs: &KnownDirs) -> Result<&'static Rule, Refused> {
 /// folders inside the finding that some other running program was started
 /// from (an installer running from the temporary folder, say): cleaning
 /// leaves those alone.
-fn not_running(f: &Finding, rule: &Rule) -> Result<Vec<PathBuf>, Refused> {
+fn not_running(f: &Finding, rule: &Rule, batch: &mut CleanBatch) -> Result<Vec<PathBuf>, Refused> {
     let mut exes: Vec<&str> = rule.close_first.to_vec();
     if rule.id == "chromium" {
         exes.extend(rules::chromium_exes(&f.app));
@@ -409,17 +502,17 @@ fn not_running(f: &Finding, rule: &Rule) -> Result<Vec<PathBuf>, Refused> {
     if exes.is_empty() && f.action != Action::Recycle {
         return Ok(Vec::new());
     }
-    let procs = running_processes().map_err(|e| Refused::CantCheckRunning(e.to_string()))?;
+    let procs = batch.running_procs().map_err(|e| Refused::CantCheckRunning(e.to_string()))?;
     let mut busy = Vec::new();
     for p in procs {
         if exes.iter().any(|e| p.name.eq_ignore_ascii_case(e)) {
             let app = if rule.id == "chromium" { f.app.clone() } else { rule.app.to_string() };
-            return Err(Refused::AppRunning { app, exe: p.name });
+            return Err(Refused::AppRunning { app, exe: p.name.clone() });
         }
         let Some(dir) = p.path.as_deref().and_then(Path::parent) else { continue };
         if f.paths.iter().any(|root| is_within(dir, root)) {
             if leftover {
-                return Err(Refused::RunningInside(p.name));
+                return Err(Refused::RunningInside(p.name.clone()));
             }
             busy.push(dir.to_path_buf());
         }
@@ -2775,6 +2868,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn batch_refreshes_authorization_for_each_finding() {
+        let (base, dirs, roaming) = leftover_setup("batch-reuse");
+        let local = dirs.local_appdata.as_ref().unwrap().clone();
+
+        // Two Chromium-layout caches (one known app, one layout-only app) + a second known app.
+        let brave_profile = local.join("BraveSoftware").join("Brave-Browser").join("User Data").join("Default");
+        write(&brave_profile.join("GPUCache").join("g.bin"), 40);
+        write(&brave_profile.join("Cache").join("c.bin"), 60);
+
+        let vivaldi_profile = local.join("Vivaldi").join("User Data").join("Default");
+        write(&vivaldi_profile.join("GPUCache").join("g.bin"), 30);
+        write(&vivaldi_profile.join("Code Cache").join("c.bin"), 50);
+
+        let custom_profile = roaming.join("QzxElectronApp");
+        write(&custom_profile.join("GPUCache").join("g.bin"), 25);
+        write(&custom_profile.join("Cache").join("c.bin"), 35);
+
+        // Two leftover folders.
+        let lo1 = roaming.join("Qzxbatchone");
+        write(&lo1.join("a.dat"), 80);
+        let lo2 = roaming.join("Qzxbatchtwo");
+        write(&lo2.join("b.dat"), 90);
+
+        settle();
+
+        let chromium_findings: Vec<Finding> = rules::find_chromium_caches(&dirs)
+            .into_iter()
+            .map(|c| {
+                let mut f = finding(c.dirs, if c.known { "chromium" } else { "chromium-layout" });
+                f.app = c.app;
+                if !c.known {
+                    f.confidence = Confidence::Possible;
+                }
+                scan(&mut f);
+                f
+            })
+            .collect();
+        assert_eq!(chromium_findings.len(), 3, "expected 3 Chromium findings");
+
+        let lo1_finding = leftover(&lo1, vec![]);
+        let lo2_finding = leftover(&lo2, vec![]);
+
+        let mut batch = CleanBatch::new();
+        for f in &chromium_findings {
+            let r = batch.clean_logged(f, &dirs, &base, &Mutex::new(Log::default())).unwrap();
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            if f.action == Action::DeleteNow {
+                assert_eq!(r.deleted.bytes, f.bytes);
+            } else {
+                assert_eq!(r.recycled.bytes, f.bytes);
+            }
+        }
+        let r1 = batch.clean_logged(&lo1_finding, &dirs, &base, &Mutex::new(Log::default())).unwrap();
+        let r2 = batch.clean_logged(&lo2_finding, &dirs, &base, &Mutex::new(Log::default())).unwrap();
+        assert_eq!(r1.recycled.bytes, 80);
+        assert_eq!(r2.recycled.bytes, 90);
+        assert!(!lo1.exists() && !lo2.exists());
+
+        assert_eq!(
+            batch.counts,
+            LookupCounts {
+                chromium_caches: 3,
+                leftover_candidates: 2,
+                installed_apps: 2,
+                shortcuts: 2,
+                running_processes: 5,
+            }
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn a_leftover_holding_only_a_hard_link_is_not_recycled() {
         let (base, dirs, roaming) = leftover_setup("lo-hardlink-only");
         let lo = roaming.join("Qzxvwkjh");
@@ -2792,6 +2957,50 @@ pub(crate) mod tests {
         assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
         assert!(lo.join("linked.bin").exists());
         assert_eq!(fs::read(&outside).unwrap(), vec![9u8; 64]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn batch_with_only_thumbnails_triggers_zero_discovery_or_process_lookups() {
+        let (base, dirs, ex) = setup("batch-thumbs");
+        fs::write(ex.join("thumbcache_32.db"), vec![0u8; 200]).unwrap();
+        let f = scanned(vec![ex.clone()]);
+
+        let mut batch = CleanBatch::new();
+        let r = batch.clean_logged(&f, &dirs, &base, &Mutex::new(Log::default())).unwrap();
+        assert_eq!((r.deleted.files, r.deleted.bytes), (1, 200));
+        assert_eq!(batch.counts, LookupCounts::default());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn batch_refreshes_running_processes_error_for_process_checked_findings() {
+        let (base, dirs, roaming) = leftover_setup("batch-proc-err");
+        let ex = dirs.local_appdata.as_ref().unwrap().join("Microsoft").join("Windows").join("Explorer");
+        fs::write(ex.join("thumbcache_32.db"), vec![0u8; 120]).unwrap();
+        let ff_cache = dirs.local_appdata.as_ref().unwrap().join("Mozilla").join("Firefox").join("Profiles").join("zzq.default").join("cache2");
+        write(&ff_cache.join("entries").join("a"), 50);
+        let lo = roaming.join("Qzxprocerr");
+        write(&lo.join("data.bin"), 40);
+        settle();
+
+        let thumbs = scanned(vec![ex.clone()]);
+        let mut ff = finding(vec![ff_cache.clone()], "firefox");
+        scan(&mut ff);
+        let lo_finding = leftover(&lo, vec![]);
+
+        let mut batch = CleanBatch::new();
+        FAIL_PROCESS_LIST.with(|c| c.set(true));
+        let r_ff = batch.clean_logged(&ff, &dirs, &base, &Mutex::new(Log::default()));
+        let r_lo = batch.clean_logged(&lo_finding, &dirs, &base, &Mutex::new(Log::default()));
+        let r_thumbs = batch.clean_logged(&thumbs, &dirs, &base, &Mutex::new(Log::default()));
+        clear_faults();
+
+        assert!(matches!(&r_ff, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"), "{r_ff:?}");
+        assert!(matches!(&r_lo, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"), "{r_lo:?}");
+        assert_eq!(r_thumbs.unwrap().deleted.bytes, 120);
+        assert!(ff_cache.join("entries").join("a").exists() && lo.join("data.bin").exists());
+        assert_eq!(batch.counts.running_processes, 2);
         fs::remove_dir_all(&base).unwrap();
     }
 
