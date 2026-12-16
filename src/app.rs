@@ -303,6 +303,7 @@ struct HistoryState {
     skipped: Vec<history::Skipped>,
     /// Save or delete error surfaced in the top-of-list warning card.
     save_error: Option<String>,
+    forget_pending: bool,
     /// Informational status note (e.g. history forgotten or skipped clean).
     note: Option<String>,
     /// *What grew* is open.
@@ -464,6 +465,7 @@ impl MopperApp {
                 recorded_once: false,
                 skipped: vec![],
                 save_error: None,
+                forget_pending: false,
                 note: None,
                 open: false,
             },
@@ -967,6 +969,7 @@ impl MopperApp {
     /// per scan session so *Retry as administrator* or scanning another drive
     /// can add newly complete measurements without duplicating comparisons.
     fn remember(&mut self) {
+        if self.history.forget_pending { return; }
         let (Some(dir), history::Loaded::On(h)) = (&self.history.dir, &mut self.history.state) else { return };
         if !self.auto_done {
             return;
@@ -1012,6 +1015,7 @@ impl MopperApp {
     /// Notes what each cleaned finding had before and has left, so a later
     /// scan can say how much came back. `cleaned`: (finding, bytes before).
     fn remember_cleaned(&mut self, cleaned: &[(usize, u64)]) {
+        if self.history.forget_pending { return; }
         let (Some(dir), history::Loaded::On(h)) = (&self.history.dir, &mut self.history.state) else { return };
         let now = (self.clock)();
         let mut any = false;
@@ -1049,6 +1053,7 @@ impl MopperApp {
     /// *Turn on history*: creates the file now (that click is the consent),
     /// and keeps this scan if it has finished.
     fn turn_history_on(&mut self) {
+        if self.history.forget_pending { return; }
         let Some(dir) = self.history.dir.clone() else { return };
         if !matches!(self.history.state, history::Loaded::Off) {
             return;
@@ -1069,6 +1074,10 @@ impl MopperApp {
     /// valid, or retries saving if a previous write failed (never overwriting
     /// an unreadable file, decision 19).
     fn retry_history(&mut self) {
+        if self.history.forget_pending {
+            self.forget_history();
+            return;
+        }
         let Some(dir) = self.history.dir.clone() else { return };
         match &self.history.state {
             history::Loaded::Unreadable(_) => {
@@ -1124,7 +1133,9 @@ impl MopperApp {
     /// *Forget history*: deletes the file; history is off afterwards.
     fn forget_history(&mut self) {
         let Some(dir) = self.history.dir.clone() else { return };
-        match history::forget(&dir) {
+        let result = history::forget(&dir);
+        self.history.forget_pending = result.is_err();
+        match result {
             Ok(()) => {
                 self.history.state = history::Loaded::Off;
                 self.history.save_error = None;
@@ -5881,6 +5892,25 @@ mod tests {
         );
         assert!(app.history.save_error.is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retry_after_partial_forget_never_enables_history() {
+        let (base, dirs, ex) = setup("history-delete-retry");
+        let dir = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        let mut app = app_with(dirs, base.clone(), f);
+        app.turn_history_on();
+        assert!(dir.join(history::FILE).is_file());
+        std::fs::create_dir(dir.join("history.tmp")).unwrap();
+        app.forget_history();
+        assert!(app.history.forget_pending);
+        std::fs::remove_dir(dir.join("history.tmp")).unwrap();
+        app.retry_history();
+        assert!(!app.history.forget_pending);
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        assert!(!dir.join(history::FILE).exists());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
