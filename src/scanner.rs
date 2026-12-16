@@ -435,11 +435,11 @@ fn caches(cx: &Ctx) -> Claimed {
         reserve(c.dirs, k);
     }
 
-    // Queue non-recursive `only_files` checks ahead of recursive walks so
-    // Rayon workers pick up the cheapest rules first.
-    tasks.sort_by_key(|t| t.kind.m.scope.only_files.is_empty());
-
-    tasks
+    // A sorted parallel iterator can still finish out of order. Complete
+    // the cheap named-file checks before starting recursive walks.
+    let (fast, recursive): (Vec<_>, Vec<_>) =
+        tasks.into_iter().partition(|t| !t.kind.m.scope.only_files.is_empty());
+    let run = |tasks: Vec<CacheTask>| -> Claimed { tasks
         .into_par_iter()
         .flat_map_iter(|task| {
             if cx.cancelled() {
@@ -493,6 +493,10 @@ fn caches(cx: &Ctx) -> Claimed {
             claimed
         })
         .collect()
+    };
+    let mut claimed = run(fast);
+    claimed.extend(run(recursive));
+    claimed
 }
 
 fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
