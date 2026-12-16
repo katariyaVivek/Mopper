@@ -126,6 +126,7 @@ struct Clicks {
     show_more: Option<Group>,
     managed: bool,
     directions: Option<&'static str>,
+    dismiss_directions: bool,
     tool: Option<WinTool>,
     explorer: Option<PathBuf>,
     folder: Option<Vec<String>>,
@@ -1260,6 +1261,35 @@ impl MopperApp {
             self.drive_sel = 0;
         }
         let mut c = Clicks::default();
+        let mut focus_after: Option<egui::Id> = None;
+
+        // Global keyboard shortcuts (Escape cancellation and F5 / Ctrl+R scan).
+        let can_escape = matches!(self.clean_state, CleanState::Confirm)
+            || matches!(self.uninstall.as_ref().map(|j| &j.stage), Some(Stage::Ask))
+            || self.directions.is_some();
+        if can_escape && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if matches!(self.clean_state, CleanState::Confirm) {
+                c.clean = Some(CleanClick::Cancel);
+                focus_after = Some(dock_clean_id());
+            } else if let Some(job) = self.uninstall.as_ref().filter(|j| matches!(j.stage, Stage::Ask)) {
+                if let Some(k) = self.apps_view.iter().position(|r| r.app == job.app) {
+                    focus_after = Some(uninstall_link_id(k));
+                }
+                c.uninstall_close = true;
+            } else if self.directions.is_some() {
+                c.dismiss_directions = true;
+            }
+            ui.ctx().request_repaint();
+        }
+        if self.can_scan_again()
+            && ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F5)
+                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)
+            })
+        {
+            c.scan_again = true;
+            ui.ctx().request_repaint();
+        }
 
         egui::Panel::top("header")
             .resizable(false)
@@ -1267,34 +1297,73 @@ impl MopperApp {
             .show_separator_line(false)
             .frame(Frame::new().fill(ABYSS).inner_margin(Margin::symmetric(16, 0)).stroke(Stroke::new(1.0, SHORE)))
             .show(ui, |ui| self.header(ui, &mut c));
-        egui::Panel::bottom("dock")
-            .resizable(false)
-            .exact_size(68.0)
-            .show_separator_line(false)
-            .frame(Frame::new().fill(DEEP).inner_margin(Margin::symmetric(16, 0)).stroke(Stroke::new(1.0, SHORE)))
-            .show(ui, |ui| self.dock(ui, &mut c));
+        // Draw the main area before the dock so Tab/Shift+Tab and AccessKit
+        // traverse Header -> Left column -> Checklist -> Dock in visual reading order.
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(ABYSS).inner_margin(Margin { left: 16, right: 6, top: 12, bottom: 12 }))
+            .frame(Frame::NONE)
             .show(ui, |ui| {
-                if ui.available_width() >= 1100.0 - 22.0 {
-                    let h = ui.available_height();
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 18.0;
-                        let down = egui::Layout::top_down(egui::Align::Min);
-                        ui.allocate_ui_with_layout(Vec2::new(300.0, h), down, |ui| {
-                            ui.set_width(300.0);
-                            egui::ScrollArea::vertical().id_salt("left").auto_shrink([false, false]).show(ui, |ui| {
-                                self.left_column(ui, &mut c);
-                            });
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let full = ui.available_rect_before_wrap();
+                let dock_h = 68.0f32.min(full.height());
+                let main_h = (full.height() - dock_h).max(0.0);
+                let main_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), main_h));
+                let dock_rect = Rect::from_min_size(Pos2::new(full.min.x, full.min.y + main_h), Vec2::new(full.width(), dock_h));
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(main_rect), |ui| {
+                    Frame::new()
+                        .fill(ABYSS)
+                        .inner_margin(Margin { left: 16, right: 6, top: 12, bottom: 12 })
+                        .show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            if ui.available_width() >= 1100.0 - 22.0 {
+                                let h = ui.available_height();
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 18.0;
+                                    let down = egui::Layout::top_down(egui::Align::Min);
+                                    ui.allocate_ui_with_layout(Vec2::new(300.0, h), down, |ui| {
+                                        ui.set_width(300.0);
+                                        egui::ScrollArea::vertical().id_salt("left").auto_shrink([false, false]).show(ui, |ui| {
+                                            self.left_column(ui, &mut c);
+                                        });
+                                    });
+                                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), h), down, |ui| self.checklist(ui, &mut c, false));
+                                });
+                            } else {
+                                self.narrow_strip(ui, &mut c);
+                                self.checklist(ui, &mut c, true);
+                            }
                         });
-                        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), h), down, |ui| self.checklist(ui, &mut c, false));
-                    });
-                } else {
-                    self.narrow_strip(ui, &mut c);
-                    self.checklist(ui, &mut c, true);
-                }
+                });
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(dock_rect), |ui| {
+                    Frame::new()
+                        .fill(DEEP)
+                        .inner_margin(Margin::symmetric(16, 0))
+                        .stroke(Stroke::new(1.0, SHORE))
+                        .show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            self.dock(ui, &mut c);
+                        });
+                });
             });
+
+        // Restoring focus when Cancel buttons dismiss confirmation panels.
+        if focus_after.is_none() {
+            if matches!(c.clean, Some(CleanClick::Cancel)) && matches!(self.clean_state, CleanState::Confirm) {
+                focus_after = Some(dock_clean_id());
+            } else if c.uninstall_close {
+                if let Some(job) = self.uninstall.as_ref().filter(|j| matches!(j.stage, Stage::Ask)) {
+                    if let Some(k) = self.apps_view.iter().position(|r| r.app == job.app) {
+                        focus_after = Some(uninstall_link_id(k));
+                    }
+                }
+            }
+        }
         self.apply(c);
+        if let Some(id) = focus_after {
+            ui.ctx().memory_mut(|m| m.request_focus(id));
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -1344,6 +1413,9 @@ impl MopperApp {
         }
         if c.managed {
             self.managed_open = !self.managed_open;
+        }
+        if c.dismiss_directions {
+            self.directions = None;
         }
         if let Some(d) = c.directions {
             self.directions = if self.directions == Some(d) { None } else { Some(d) };
@@ -1454,8 +1526,8 @@ impl MopperApp {
             let lr = Rect::from_min_size(Pos2::new(status_x - 16.0 - lg.size().x, y - lg.size().y / 2.0), lg.size());
             // Only where it fits beside the name.
             if lr.min.x >= name.max.x + 24.0 {
-                p.galley(lr.min, lg, SHALLOWS);
-                if ui.interact(lr.expand(4.0), ui.scope_id().with("scan-again"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let r = link_in_rect(ui, lr.expand(4.0), ui.scope_id().with("scan-again"), "Scan again", "Scan again", 13.0, SHALLOWS, true);
+                if r.clicked() {
                     c.scan_again = true;
                 }
             }
@@ -1536,55 +1608,53 @@ impl MopperApp {
         };
         let enabled = !running && now + rec > 0 && self.retry.is_none();
         let p = ui.painter().clone();
-        let g = p.layout_no_wrap(label, FontId::new(15.0, semi()), if enabled { FOAM } else { MIST });
+        let g = p.layout_no_wrap(label.clone(), FontId::new(15.0, semi()), if enabled { FOAM } else { MIST });
         let b = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 40.0, y - 22.0), Vec2::new(g.size().x + 40.0, 44.0));
-        if enabled {
-            p.rect_filled(b, 8.0, WATER);
-        } else {
-            p.rect_stroke(b, 8.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
-        }
-        p.galley(b.center() - g.size() / 2.0, g, MIST);
-        let r = ui.interact(b, ui.scope_id().with("clean"), if enabled { Sense::click() } else { Sense::hover() });
-        let r = if enabled {
-            r.on_hover_cursor(egui::CursorIcon::PointingHand)
-        } else if sel.later() > 0 && !running {
-            r.on_hover_text(LATER_BUILD)
-        } else {
-            r
-        };
-        if r.clicked() {
-            c.clean = Some(if confirm { CleanClick::Confirm } else { CleanClick::Ask });
-        }
         let mut right_edge = b.min.x;
-        if confirm {
+
+        // Compute secondary button rects right-to-left, then interact left-to-right
+        // so Tab traverses dock buttons in visual reading order (Cancel / Scan again -> Clean).
+        let cancel_rect = confirm.then(|| {
             let cg = p.layout_no_wrap("Cancel".into(), FontId::proportional(15.0), FOAM);
             let cb = Rect::from_min_size(Pos2::new(b.min.x - 12.0 - cg.size().x - 32.0, y - 22.0), Vec2::new(cg.size().x + 32.0, 44.0));
-            p.rect_stroke(cb, 8.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
-            p.galley(cb.center() - cg.size() / 2.0, cg, FOAM);
-            if ui.interact(cb, ui.scope_id().with("cancel"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                c.clean = Some(CleanClick::Cancel);
-            }
             right_edge = cb.min.x;
-        }
+            cb
+        });
         // The result stays until the selection changes.
         let done = self.last_clean.as_ref().filter(|l| l.drive == self.drive_sel && !running);
         // After cleaning, the numbers on screen are what's left of the last
         // scan; Scan again measures afresh.
-        if done.is_some() && !confirm {
+        let scan_rect = (done.is_some() && !confirm).then(|| {
             let can = self.can_scan_again();
             let sg = p.layout_no_wrap("Scan again".into(), FontId::proportional(15.0), if can { FOAM } else { MIST });
             let sb = Rect::from_min_size(Pos2::new(right_edge - 12.0 - sg.size().x - 32.0, y - 22.0), Vec2::new(sg.size().x + 32.0, 44.0));
-            p.rect_stroke(sb, 8.0, Stroke::new(1.0, if can { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
-            p.galley(sb.center() - sg.size() / 2.0, sg, MIST);
-            let r = ui.interact(sb, ui.scope_id().with("scan-again"), if can { Sense::click() } else { Sense::hover() });
+            right_edge = sb.min.x;
+            (sb, can)
+        });
+
+        if let Some((sb, can)) = scan_rect {
+            let r = button_in_rect(ui, sb, ui.scope_id().with("scan-again"), "Scan again", false, can);
             if can {
-                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if r.clicked() {
                     c.scan_again = true;
                 }
             } else {
                 r.on_hover_text("Available once the scan that's running finishes.");
             }
-            right_edge = sb.min.x;
+        }
+        if let Some(cb) = cancel_rect {
+            if button_in_rect(ui, cb, ui.scope_id().with("cancel"), "Cancel", false, true).clicked() {
+                c.clean = Some(CleanClick::Cancel);
+            }
+        }
+        let r = button_in_rect(ui, b, dock_clean_id(), &label, enabled, enabled);
+        let r = if !enabled && sel.later() > 0 && !running {
+            r.on_hover_text(LATER_BUILD)
+        } else {
+            r
+        };
+        if enabled && r.clicked() {
+            c.clean = Some(if confirm { CleanClick::Confirm } else { CleanClick::Ask });
         }
         // Everything left of the buttons must fit beside them: lower-priority
         // parts are dropped whole, never cut, so no amount is ever hidden.
@@ -1847,30 +1917,10 @@ impl MopperApp {
             if i == self.drive_sel {
                 continue;
             }
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
-            let p = ui.painter();
-            if resp.hovered() {
-                p.rect_filled(rect, 6.0, CURRENT);
-            }
-            let t = Rect::from_min_size(Pos2::new(rect.min.x + 4.0, rect.center().y - 13.0), Vec2::new(18.0, 26.0));
-            mini_tank(p, t, d);
-            let x = t.max.x + 12.0;
-            let label = if d.info.label.is_empty() { kind_name(d.info.kind).to_string() } else { d.info.label.clone() };
-            let job = two_tone(&d.letter(), &format!("  {label}"), 15.0, 13.0);
-            p.galley(Pos2::new(x, rect.min.y + 4.0), p.layout_job(job), FOAM);
-            let sub = format!("{} free of {}", amount(d.info.free), amount(d.info.total));
-            p.text(Pos2::new(x, rect.min.y + 32.0), Align2::LEFT_CENTER, sub, FontId::proportional(13.0), MIST);
-            if d.status == DriveStatus::NotScanned {
-                let r = Rect::from_min_size(Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0), Vec2::new(48.0, 24.0));
-                let b = ui.interact(r, ui.scope_id().with(("scan", i)), Sense::click());
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Scan", FontId::proportional(13.0), SHALLOWS);
-                if b.clicked() {
-                    c.scan_drive = Some(i);
-                    continue;
-                }
-            }
-            if resp.clicked() {
-                c.drive = Some(i);
+            match drive_row(ui, i, d) {
+                DriveRowAction::Scan => c.scan_drive = Some(i),
+                DriveRowAction::Select => c.drive = Some(i),
+                DriveRowAction::None => {}
             }
         }
     }
@@ -1966,9 +2016,6 @@ impl MopperApp {
         let open = self.history.open;
         Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
-            let p = ui.painter();
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone("What grew", &since, 15.0, 13.0)), FOAM);
             let names: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
             let names = match names.as_slice() {
                 [one] => one.to_string(),
@@ -1976,10 +2023,8 @@ impl MopperApp {
                 [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
                 [] => String::new(),
             };
-            let w = rect.width() - 16.0 - SIZE_COL - 40.0;
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &format!("{names} · from your history on this PC"), 13.0, MIST, w, false), MIST);
-            disclosure(p, rect, open);
-            if resp.clicked() {
+            let subtitle = format!("{names} · from your history on this PC");
+            if disclosure_header(ui, "What grew", &since, &subtitle, None, open) {
                 c.history_open = true;
             }
             if !open {
@@ -2085,16 +2130,7 @@ impl MopperApp {
     fn apps_toolbar(&self, ui: &mut Ui, visible: &VisibleApps, c: &mut Clicks) {
         let sort_item = |ui: &mut Ui, sort: AppSort, c: &mut Clicks| {
             let active = self.apps_sort == sort;
-            let text = if active {
-                RichText::new(sort.label()).size(13.0).family(semi()).color(SHALLOWS)
-            } else {
-                RichText::new(sort.label()).size(13.0).color(MIST)
-            };
-            let r = ui.add(egui::Label::new(text).sense(Sense::click()));
-            if r.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if r.clicked() && !active {
+            if sort_link(ui, sort.label(), active) && !active {
                 c.apps_sort = Some(sort);
             }
         };
@@ -2178,25 +2214,23 @@ impl MopperApp {
         let n = self.apps_count();
         Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
-            let p = ui.painter();
             let count = match n {
                 0 => " · none left to uninstall".to_string(),
                 1 => " · 1 app".to_string(),
                 n => format!(" · {} apps", fmt_count(n as u64)),
             };
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone("Installed apps", &count, 15.0, 13.0)), FOAM);
-            let w = rect.width() - 16.0 - SIZE_COL - 40.0;
-            let line = "Uninstall one with its own uninstaller, then clean what it leaves behind";
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, line, 13.0, MIST, w, false), MIST);
-            if open {
-                let measured: u64 = self.apps_view.iter().filter(|r| !r.gone).filter_map(|r| r.size.map(|s| s.0)).sum();
-                if measured > 0 {
-                    size_text(p, rect, &amount(measured), FOAM);
-                }
-            }
-            disclosure(p, rect, open);
-            if resp.clicked() {
+            let measured = open.then(|| {
+                let m: u64 = self.apps_view.iter().filter(|r| !r.gone).filter_map(|r| r.size.map(|s| s.0)).sum();
+                (m > 0).then(|| amount(m))
+            }).flatten();
+            if disclosure_header(
+                ui,
+                "Installed apps",
+                &count,
+                "Uninstall one with its own uninstaller, then clean what it leaves behind",
+                measured.as_deref(),
+                open,
+            ) {
                 c.apps_open = true;
             }
             if !open {
@@ -2293,13 +2327,13 @@ impl MopperApp {
         if !size.is_empty() {
             size_text(p, rect, &size, if r.size.is_some() { FOAM } else { MIST });
         }
-        if let Some(g) = lg {
+        if let (Some(a), Some(g)) = (action, lg) {
             let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - g.size().x, rect.center().y - g.size().y / 2.0), g.size());
             let enabled = ready && !busy;
-            p.galley(lr.min, g, SHALLOWS);
-            let resp = ui.interact(lr.expand(4.0), ui.scope_id().with(("uninstall", k)), if enabled { Sense::click() } else { Sense::hover() });
+            let color = if enabled { SHALLOWS } else { MIST };
+            let resp = link_in_rect(ui, lr.expand(4.0), uninstall_link_id(k), a, &format!("{a} {}", r.app.name), 13.0, color, enabled);
             if enabled {
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if resp.clicked() {
                     c.uninstall_ask = Some(k);
                 }
             } else if busy {
@@ -2551,22 +2585,16 @@ impl MopperApp {
         let fill = if self.managed_open { CURRENT } else { DEEP };
         Frame::new().fill(fill).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
-            let p = ui.painter();
             let letter = self.drives.get(self.drive_sel).map(|d| d.letter()).unwrap_or_default();
-            let job = two_tone(&format!("Windows-managed storage on {letter}"), " · measured", 15.0, 13.0);
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(job), FOAM);
             let names: Vec<&str> = items.iter().map(|m| m.name).collect();
             let preview = if names.len() > 3 {
                 format!("{}, {}, {} and {} more · not part of this cleanup", names[0], names[1], names[2].to_lowercase(), names.len() - 3)
             } else {
                 format!("{} · not part of this cleanup", names.join(", "))
             };
-            let w = rect.width() - 16.0 - SIZE_COL - 40.0;
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &preview, 13.0, MIST, w, false), MIST);
-            size_text(p, rect, &amount(measured), FOAM);
-            disclosure(p, rect, self.managed_open);
-            if resp.clicked() {
+            let title = format!("Windows-managed storage on {letter}");
+            let measured_str = amount(measured);
+            if disclosure_header(ui, &title, " · measured", &preview, Some(&measured_str), self.managed_open) {
                 c.managed = true;
             }
             if !self.managed_open {
@@ -2591,13 +2619,9 @@ impl MopperApp {
                 p.text(Pos2::new(rect.min.x + 28.0, rect.center().y), Align2::LEFT_CENTER, m.name, FontId::proportional(15.0), FOAM);
                 let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - lg.size().x, rect.center().y - lg.size().y / 2.0), lg.size());
                 p.galley(Pos2::new(rect.min.x + 200.0, rect.center().y - cg.size().y / 2.0), cg, MIST);
-                p.galley(lr.min, lg, SHALLOWS);
                 let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
                 size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
-                let r = ui.interact(lr.expand(4.0), ui.scope_id().with(("act", m.name)), Sense::click());
-                if r.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
+                let r = link_in_rect(ui, lr.expand(4.0), ui.scope_id().with(("act", m.name)), label, &format!("{label}, {}", m.name), 13.0, SHALLOWS, true);
                 if r.clicked() {
                     match act {
                         ManagedAction::Tool(t) => c.tool = Some(t),
@@ -2637,8 +2661,8 @@ impl MopperApp {
             let on = rec.iter().filter(|&&i| self.checked[i]).count();
             let state = if on == 0 { 0 } else if on == rec.len() { 2 } else { 1 };
             let b = Rect::from_center_size(Pos2::new(rect.min.x + 29.0, rect.center().y), Vec2::splat(18.0));
-            checkbox(p, b, state);
-            let r = ui.interact(b.expand(6.0), ui.scope_id().with(("gbox", g as usize)), Sense::click());
+            let label = if idx.is_empty() { name.to_string() } else { format!("{name}, {}", amount(total)) };
+            let r = check_box(ui, b, ui.scope_id().with(("gbox", g as usize)), state, !rec.is_empty(), &label);
             if r.clicked() && !rec.is_empty() {
                 c.group_box = Some(g);
             }
@@ -2707,46 +2731,13 @@ impl MopperApp {
     fn row(&self, ui: &mut Ui, i: usize, c: &mut Clicks, narrow: bool) {
         let f = &self.findings[i];
         let open = self.open_row == Some(i);
-        // Lay out the consequence first: the row grows to fit it (decision 8),
-        // it is never cut off.
-        let width = ui.available_width();
-        let title_w = if narrow { 200.0 } else { 230.0 };
-        let cons_dx = 50.0 + title_w + 12.0;
-        let cons_w = width - 40.0 - SIZE_COL - 12.0 - cons_dx;
-        let cons = (cons_w > 60.0).then(|| {
-            let mut job = LayoutJob::single_section(row_line(f, self.outcome[i].as_ref(), self.kept_label(i).as_deref()), TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
-            job.wrap.max_width = cons_w;
-            ui.fonts_mut(|fo| fo.layout_job(job))
-        });
-        let h = cons.as_ref().map_or(ROW_H, |g| (g.size().y + 18.0).max(ROW_H));
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
-        let p = ui.painter();
-        if open {
-            p.rect_filled(rect, 0.0, CURRENT);
-        } else if resp.hovered() {
-            p.rect_filled(rect, 0.0, DEEP);
-        }
-        let b = Rect::from_center_size(Pos2::new(rect.min.x + 29.0, rect.center().y), Vec2::splat(18.0));
-        let can = f.selectable();
-        if can {
-            checkbox(p, b, if self.checked[i] { 2 } else { 0 });
-        }
-        let tg = trunc(p, &f.title, 15.0, FOAM, title_w, false);
-        let cut = tg.elided;
-        p.galley(Pos2::new(rect.min.x + 50.0, rect.center().y - tg.size().y / 2.0), tg, FOAM);
-        if let Some(g) = cons {
-            p.galley(Pos2::new(rect.min.x + cons_dx, rect.center().y - g.size().y / 2.0), g, MIST);
-        }
+        let line = row_line(f, self.outcome[i].as_ref(), self.kept_label(i).as_deref());
         // A lower bound when part of it couldn't be read (decision 20).
         let size = if f.unreadable > 0 { format!("≥\u{a0}{}", amount(self.reclaimable(i))) } else { amount(self.reclaimable(i)) };
-        size_text(p, rect, &size, FOAM);
-        disclosure(p, rect, open);
-        let resp = if cut { resp.on_hover_text(&f.title) } else { resp };
-        let cb = ui.interact(b.expand(8.0), ui.scope_id().with(("cb", i)), if can { Sense::click() } else { Sense::hover() });
-        if can && cb.clicked() {
-            c.toggle_check = Some(i);
-        } else if resp.clicked() {
-            c.toggle_open = Some(i);
+        match finding_row(ui, i, &f.title, &line, &size, f.selectable(), self.checked[i], open, narrow) {
+            FindingRowAction::ToggleCheck => c.toggle_check = Some(i),
+            FindingRowAction::ToggleOpen => c.toggle_open = Some(i),
+            FindingRowAction::None => {}
         }
         if open {
             self.opened(ui, i, c);
@@ -3153,6 +3144,39 @@ fn disclosure(p: &egui::Painter, row: Rect, open: bool) {
     p.add(Shape::convex_polygon(pts, MIST, Stroke::NONE));
 }
 
+fn dock_clean_id() -> egui::Id {
+    egui::Id::NULL.with("mopper-dock-clean")
+}
+
+fn uninstall_link_id(k: usize) -> egui::Id {
+    egui::Id::NULL.with(("mopper-uninstall", k))
+}
+
+/// Applies pointer cursor, 2 px Shallows focus ring, and keyboard scroll-into-view.
+fn apply_focus_and_cursor(
+    ui: &Ui,
+    resp: &egui::Response,
+    focus_rect: Rect,
+    corner_radius: f32,
+    inside: bool,
+    clickable: bool,
+) {
+    if clickable && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if clickable && resp.has_focus() {
+        ui.painter().rect_stroke(
+            focus_rect,
+            corner_radius,
+            Stroke::new(2.0, SHALLOWS),
+            if inside { egui::StrokeKind::Inside } else { egui::StrokeKind::Outside },
+        );
+    }
+    if clickable && resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+}
+
 /// 0 = empty, 1 = some, 2 = all. Neutral colours: selection is not confidence.
 fn checkbox(p: &egui::Painter, r: Rect, state: u8) {
     match state {
@@ -3171,6 +3195,177 @@ fn checkbox(p: &egui::Painter, r: Rect, state: u8) {
         _ => {
             p.rect_stroke(r, 4.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
         }
+    }
+}
+
+/// Shared accessible checkbox helper (0 = unchecked, 1 = mixed, 2 = checked).
+fn paint_check_box(ui: &Ui, rect: Rect, resp: &egui::Response, state: u8, enabled: bool, label: &str) {
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect.expand(3.0), 6.0, CURRENT);
+    }
+    checkbox(ui.painter(), rect, state);
+    apply_focus_and_cursor(ui, resp, rect.expand(2.0), 6.0, false, enabled);
+    resp.widget_info(|| match state {
+        1 => egui::WidgetInfo::labeled(egui::Role::CheckBox, enabled, label),
+        _ => egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, state == 2, label),
+    });
+}
+
+fn check_box(ui: &mut Ui, rect: Rect, id: egui::Id, state: u8, enabled: bool, label: &str) -> egui::Response {
+    let resp = ui.interact(rect.expand(6.0), id, if enabled { Sense::click() } else { Sense::hover() });
+    paint_check_box(ui, rect, &resp, state, enabled, label);
+    resp
+}
+
+/// Shared accessible disclosure card header (What grew, Windows-managed storage, Installed apps).
+fn disclosure_header(
+    ui: &mut Ui,
+    title: &str,
+    suffix: &str,
+    subtitle: &str,
+    size: Option<&str>,
+    open: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 8.0, if open { DEEP } else { CURRENT });
+    }
+    p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone(title, suffix, 15.0, 13.0)), FOAM);
+    let w = rect.width() - 16.0 - SIZE_COL - 40.0;
+    p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, subtitle, 13.0, MIST, w, false), MIST);
+    if let Some(s) = size {
+        size_text(p, rect, s, FOAM);
+    }
+    disclosure(p, rect, open);
+    apply_focus_and_cursor(ui, &resp, rect, 8.0, true, true);
+    let acc_label = match size {
+        Some(s) => format!("{title}{suffix}, {s}"),
+        None => format!("{title}{suffix}"),
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &acc_label));
+    ui.ctx().accesskit_node_builder(resp.id, |b| b.set_expanded(open));
+    resp.clicked()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FindingRowAction {
+    None,
+    ToggleCheck,
+    ToggleOpen,
+}
+
+/// Shared accessible finding row preserving the 112 px size column and non-truncating consequence text.
+#[allow(clippy::too_many_arguments)]
+fn finding_row(
+    ui: &mut Ui,
+    id_key: usize,
+    title: &str,
+    consequence: &str,
+    size: &str,
+    selectable: bool,
+    checked: bool,
+    open: bool,
+    narrow: bool,
+) -> FindingRowAction {
+    // Lay out the consequence first: the row grows to fit it (decision 8),
+    // it is never cut off.
+    let width = ui.available_width();
+    let title_w = if narrow { 200.0 } else { 230.0 };
+    let cons_dx = 50.0 + title_w + 12.0;
+    let cons_w = width - 40.0 - SIZE_COL - 12.0 - cons_dx;
+    let cons = (cons_w > 60.0).then(|| {
+        let mut job = LayoutJob::single_section(consequence.to_string(), TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
+        job.wrap.max_width = cons_w;
+        ui.fonts_mut(|fo| fo.layout_job(job))
+    });
+    let h = cons.as_ref().map_or(ROW_H, |g| (g.size().y + 18.0).max(ROW_H));
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+    let b = Rect::from_center_size(Pos2::new(rect.min.x + 29.0, rect.center().y), Vec2::splat(18.0));
+    let row_rect = Rect::from_min_max(Pos2::new(if selectable { b.max.x + 8.0 } else { rect.min.x }, rect.min.y), rect.max);
+
+    // Register checkbox before row so Tab traverses left-to-right without overlapping hitboxes.
+    let cb_resp = selectable.then(|| ui.interact(b.expand(8.0), ui.scope_id().with(("cb", id_key)), Sense::click()));
+    let row_resp = ui.interact(row_rect, ui.scope_id().with(("row", id_key)), Sense::click());
+
+    let p = ui.painter();
+    if open {
+        p.rect_filled(rect, 0.0, CURRENT);
+    } else if row_resp.hovered() {
+        p.rect_filled(rect, 0.0, DEEP);
+    }
+    let acc_label = format!("{title}, {size}");
+    if let Some(cb) = &cb_resp {
+        paint_check_box(ui, b, cb, if checked { 2 } else { 0 }, true, &acc_label);
+    }
+    let p = ui.painter();
+    let tg = trunc(p, title, 15.0, FOAM, title_w, false);
+    let cut = tg.elided;
+    p.galley(Pos2::new(rect.min.x + 50.0, rect.center().y - tg.size().y / 2.0), tg, FOAM);
+    if let Some(g) = cons {
+        p.galley(Pos2::new(rect.min.x + cons_dx, rect.center().y - g.size().y / 2.0), g, MIST);
+    }
+    size_text(p, rect, size, FOAM);
+    disclosure(p, rect, open);
+    apply_focus_and_cursor(ui, &row_resp, rect, 4.0, true, true);
+    row_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &acc_label));
+    ui.ctx().accesskit_node_builder(row_resp.id, |b| b.set_expanded(open));
+    let row_resp = if cut { row_resp.on_hover_text(title) } else { row_resp };
+
+    if cb_resp.as_ref().is_some_and(egui::Response::clicked) {
+        FindingRowAction::ToggleCheck
+    } else if row_resp.clicked() {
+        FindingRowAction::ToggleOpen
+    } else {
+        FindingRowAction::None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DriveRowAction {
+    None,
+    Select,
+    Scan,
+}
+
+/// Shared accessible drive row in the left column / narrow details.
+fn drive_row(ui: &mut Ui, idx: usize, d: &DriveState) -> DriveRowAction {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+    let not_scanned = d.status == DriveStatus::NotScanned;
+    let scan_rect = not_scanned.then(|| Rect::from_min_size(Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0), Vec2::new(48.0, 24.0)));
+    let row_rect = match scan_rect {
+        Some(sr) => Rect::from_min_max(rect.min, Pos2::new((sr.min.x - 4.0).max(rect.min.x), rect.max.y)),
+        None => rect,
+    };
+
+    let resp = ui.interact(row_rect, ui.scope_id().with(("drive", idx)), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 6.0, CURRENT);
+    }
+    let t = Rect::from_min_size(Pos2::new(rect.min.x + 4.0, rect.center().y - 13.0), Vec2::new(18.0, 26.0));
+    mini_tank(p, t, d);
+    let x = t.max.x + 12.0;
+    let label = if d.info.label.is_empty() { kind_name(d.info.kind).to_string() } else { d.info.label.clone() };
+    let letter = d.letter();
+    let job = two_tone(&letter, &format!("  {label}"), 15.0, 13.0);
+    p.galley(Pos2::new(x, rect.min.y + 4.0), p.layout_job(job), FOAM);
+    let sub = format!("{} free of {}", amount(d.info.free), amount(d.info.total));
+    p.text(Pos2::new(x, rect.min.y + 32.0), Align2::LEFT_CENTER, &sub, FontId::proportional(13.0), MIST);
+    apply_focus_and_cursor(ui, &resp, rect, 6.0, true, true);
+    let acc_label = format!("{letter} {label}, {sub}");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &acc_label));
+
+    if let Some(sr) = scan_rect {
+        let scan_resp = link_in_rect(ui, sr, ui.scope_id().with(("scan", idx)), "Scan", &format!("Scan {letter}"), 13.0, SHALLOWS, true);
+        if scan_resp.clicked() {
+            return DriveRowAction::Scan;
+        }
+    }
+    if resp.clicked() {
+        DriveRowAction::Select
+    } else {
+        DriveRowAction::None
     }
 }
 
@@ -3203,7 +3398,7 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
     }
     let size = format!("{}{}", if partial { "≥\u{a0}" } else { "" }, amount(bytes));
     let fs = if depth == 0 { 13.0 } else { 12.0 };
-    let sg = p.layout_no_wrap(size, FontId::proportional(fs), MIST);
+    let sg = p.layout_no_wrap(size.clone(), FontId::proportional(fs), MIST);
     let name_x = x + 16.0;
     let name_w = rect.max.x - 6.0 - sg.size().x - 8.0 - name_x;
     let font_color = if depth == 0 { FOAM } else { FOAM.gamma_multiply(0.92) };
@@ -3211,8 +3406,14 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
     let cut = ng.elided;
     p.galley(Pos2::new(name_x, rect.center().y - ng.size().y / 2.0), ng, font_color);
     p.galley(Pos2::new(rect.max.x - 6.0 - sg.size().x, rect.center().y - sg.size().y / 2.0), sg, MIST);
+    if can_open {
+        apply_focus_and_cursor(ui, &resp, rect, 6.0, true, true);
+        let acc_label = format!("{name}, {size}");
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &acc_label));
+        ui.ctx().accesskit_node_builder(resp.id, |b| b.set_expanded(open));
+    }
     let resp = if cut { resp.on_hover_text(name) } else { resp };
-    resp.clicked()
+    can_open && resp.clicked()
 }
 
 fn legend(ui: &mut Ui) {
@@ -3307,20 +3508,38 @@ fn small(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MIST)).wrap());
 }
 
+/// Paints and interacts with a button inside a caller-chosen rect (used by the dock and `button`).
+fn button_in_rect(ui: &mut Ui, b: Rect, id: egui::Id, text: &str, filled: bool, enabled: bool) -> egui::Response {
+    let font = if filled { FontId::new(15.0, semi()) } else { FontId::proportional(15.0) };
+    let g = ui.painter().layout_no_wrap(text.into(), font, if enabled { FOAM } else { MIST });
+    let r = ui.interact(b, id, if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    if filled && enabled {
+        p.rect_filled(b, 8.0, WATER);
+        if r.hovered() {
+            p.rect_stroke(b, 8.0, Stroke::new(1.0, SHALLOWS), egui::StrokeKind::Inside);
+        }
+    } else {
+        if enabled && r.hovered() {
+            p.rect_filled(b, 8.0, CURRENT);
+        }
+        p.rect_stroke(b, 8.0, Stroke::new(1.0, if enabled { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
+    }
+    p.galley(b.center() - g.size() / 2.0, g, MIST);
+    apply_focus_and_cursor(ui, &r, b.expand(2.0), 10.0, false, enabled);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
+    r
+}
+
 /// A button as the dock draws them: filled for what goes ahead, outlined
 /// for the way back.
 fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
     let font = if filled { FontId::new(15.0, semi()) } else { FontId::proportional(15.0) };
     let g = ui.painter().layout_no_wrap(text.into(), font, if enabled { FOAM } else { MIST });
-    let (b, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), if enabled { Sense::click() } else { Sense::hover() });
-    let p = ui.painter();
-    if filled && enabled {
-        p.rect_filled(b, 8.0, WATER);
-    } else {
-        p.rect_stroke(b, 8.0, Stroke::new(1.0, if enabled { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
-    }
-    p.galley(b.center() - g.size() / 2.0, g, MIST);
-    enabled && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    let (b, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), Sense::hover());
+    let id = ui.scope_id().with(("btn", text));
+    let r = button_in_rect(ui, b, id, text, filled, enabled);
+    enabled && r.clicked()
 }
 
 fn bullet(ui: &mut Ui, text: &str) {
@@ -3335,11 +3554,59 @@ fn link(ui: &mut Ui, text: &str, size: f32) -> bool {
     link_color(ui, text, size, SHALLOWS)
 }
 
-fn link_color(ui: &mut Ui, text: &str, size: f32, color: Color32) -> bool {
-    let r = ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).sense(Sense::click()));
-    if r.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+#[allow(clippy::too_many_arguments)]
+fn link_in_rect(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+    color: Color32,
+    enabled: bool,
+) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(text.into(), FontId::proportional(size), color);
+    let r = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    let pos = rect.center() - g.size() / 2.0;
+    let text_rect = Rect::from_min_size(pos, g.size());
+    let p = ui.painter();
+    p.galley(pos, g, color);
+    if enabled && r.hovered() {
+        p.line_segment([Pos2::new(text_rect.min.x, text_rect.max.y), Pos2::new(text_rect.max.x, text_rect.max.y)], Stroke::new(1.0, color));
     }
+    apply_focus_and_cursor(ui, &r, rect, 4.0, true, enabled);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, enabled, accessible_label));
+    r
+}
+
+fn link_color(ui: &mut Ui, text: &str, size: f32, color: Color32) -> bool {
+    let g = ui.painter().layout_no_wrap(text.into(), FontId::proportional(size), color);
+    let (rect, r) = ui.allocate_exact_size(g.size(), Sense::click());
+    let p = ui.painter();
+    p.galley(rect.min, g, color);
+    if r.hovered() {
+        p.line_segment([Pos2::new(rect.min.x, rect.max.y), Pos2::new(rect.max.x, rect.max.y)], Stroke::new(1.0, color));
+    }
+    apply_focus_and_cursor(ui, &r, rect.expand(2.0), 4.0, false, true);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, text));
+    r.clicked()
+}
+
+fn sort_link(ui: &mut Ui, text: &str, active: bool) -> bool {
+    let (font, color) = if active {
+        (FontId::new(13.0, semi()), SHALLOWS)
+    } else {
+        (FontId::proportional(13.0), MIST)
+    };
+    let g = ui.painter().layout_no_wrap(text.into(), font, color);
+    let (rect, r) = ui.allocate_exact_size(g.size(), Sense::click());
+    let p = ui.painter();
+    p.galley(rect.min, g, color);
+    if r.hovered() {
+        p.line_segment([Pos2::new(rect.min.x, rect.max.y), Pos2::new(rect.max.x, rect.max.y)], Stroke::new(1.0, color));
+    }
+    apply_focus_and_cursor(ui, &r, rect.expand(2.0), 4.0, false, true);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, text));
     r.clicked()
 }
 
@@ -3349,9 +3616,13 @@ fn chip(ui: &mut Ui, text: &str, on: bool) -> bool {
     let p = ui.painter();
     if on {
         p.rect_filled(r, r.height() / 2.0, CURRENT);
+    } else if resp.hovered() {
+        p.rect_filled(r, r.height() / 2.0, DEEP);
     }
     p.rect_stroke(r, r.height() / 2.0, Stroke::new(1.0, if on { SHALLOWS } else { OUTLINE }), egui::StrokeKind::Inside);
     p.galley(r.center() - g.size() / 2.0, g, FOAM);
+    apply_focus_and_cursor(ui, &resp, r.expand(2.0), r.height() / 2.0 + 2.0, false, true);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, text));
     resp.clicked()
 }
 
@@ -4875,5 +5146,349 @@ mod tests {
             assert_eq!(color, FOAM.gamma_multiply(0.75));
             assert!(contrast_ratio(color, WATER) >= 3.0);
         }
+    }
+
+    fn step(ctx: &egui::Context, input: egui::RawInput, app: &mut MopperApp) -> egui::FullOutput {
+        let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    fn key_input(key: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+            focused: true,
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn frame_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+            focused: true,
+            ..Default::default()
+        }
+    }
+
+    fn has_shallows_focus_ring(shapes: &[egui::epaint::ClippedShape]) -> bool {
+        fn check(s: &egui::Shape) -> bool {
+            match s {
+                egui::Shape::Rect(r) => r.stroke.color == SHALLOWS && (r.stroke.width - 2.0).abs() < 0.01,
+                egui::Shape::Vec(v) => v.iter().any(check),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|c| check(&c.shape))
+    }
+
+    fn sample_cache_finding(title: &str, bytes: u64, root: &Path) -> Finding {
+        let mut f = scanned(vec![root.join(title)]);
+        f.title = title.into();
+        f.bytes = bytes;
+        f
+    }
+
+    #[test]
+    fn escape_cancels_clean_confirm_uninstall_ask_and_directions() {
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![("hiberfil.sys".into(), 4 * 1024 * 1024 * 1024)],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let f = sample_cache_finding("Thumbnail and icon cache", 452 * 1024 * 1024, &root);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.checked.push(true);
+        app.outcome.push(None);
+        app.findings.push(f);
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        // 1. Escape cancels CleanState::Confirm and restores focus to dock button.
+        app.clean_state = CleanState::Confirm;
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = step(&ctx, frame_input(), &mut app);
+        let _ = step(&ctx, key_input(egui::Key::Escape, egui::Modifiers::NONE), &mut app);
+        assert!(matches!(app.clean_state, CleanState::Idle), "Escape should cancel CleanState::Confirm");
+        let out = step(&ctx, frame_input(), &mut app);
+        assert!(ctx.memory(|m| m.has_focus(dock_clean_id())), "Escape should restore focus to dock clean button");
+        assert!(has_shallows_focus_ring(&out.shapes), "restored dock button should render a 2 px Shallows focus ring");
+
+        // 2. Escape closes Stage::Ask in uninstall_panel and restores focus to that app's Uninstall link.
+        let sample_app = InstalledApp {
+            name: "Example Editor".into(),
+            publisher: "Example Co".into(),
+            removable: true,
+            entry: Some(platform::AppEntry { machine: false, key: "ExampleEditor".into() }),
+            ..Default::default()
+        };
+        app.apps.push(sample_app.clone());
+        app.apps_loaded = true;
+        app.apps_open = true;
+        app.apps_view = vec![AppRow { app: sample_app.clone(), size: Some((200 * 1024 * 1024, false)), gone: false }];
+        app.uninstall = Some(UninstallJob { app: sample_app, stage: Stage::Ask });
+
+        let _ = step(&ctx, frame_input(), &mut app);
+        let _ = step(&ctx, key_input(egui::Key::Escape, egui::Modifiers::NONE), &mut app);
+        assert!(app.uninstall.is_none(), "Escape should close Stage::Ask");
+        let out = step(&ctx, frame_input(), &mut app);
+        assert!(ctx.memory(|m| m.has_focus(uninstall_link_id(0))), "Escape should restore focus to the app's Uninstall link");
+        assert!(has_shallows_focus_ring(&out.shapes), "restored Uninstall link should render a 2 px Shallows focus ring");
+
+        // 3. Escape dismisses open directions text in managed_block.
+        app.managed_open = true;
+        app.directions = Some("Open Terminal as administrator and run: powercfg /h off.");
+        let _ = step(&ctx, key_input(egui::Key::Escape, egui::Modifiers::NONE), &mut app);
+        assert!(app.directions.is_none(), "Escape should dismiss open directions text");
+    }
+
+    #[test]
+    fn f5_and_ctrl_r_trigger_scan_again_only_when_allowed() {
+        let root = PathBuf::from(r"C:\");
+        let (_events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let mut app = MopperApp::with(scan, KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Not allowed while a scan is running.
+        app.scans_running = 1;
+        let _ = step(&ctx, key_input(egui::Key::F5, egui::Modifiers::NONE), &mut app);
+        assert!(!app.restarting, "F5 must not restart while a scan is running");
+        let _ = step(&ctx, key_input(egui::Key::R, egui::Modifiers::COMMAND), &mut app);
+        assert!(!app.restarting, "Ctrl+R must not restart while a scan is running");
+        assert!(commands_rx.try_recv().is_err(), "no ScanAgain command should be sent while busy");
+
+        // Allowed once idle: F5 triggers scan_again.
+        app.scans_running = 0;
+        assert!(app.can_scan_again());
+        let _ = step(&ctx, key_input(egui::Key::F5, egui::Modifiers::NONE), &mut app);
+        assert!(app.restarting, "F5 should trigger scan_again when allowed");
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::Rescan)), "F5 should send Command::Rescan");
+
+        // Reset and verify Ctrl+R triggers scan_again.
+        app.restarting = false;
+        app.scans_running = 0;
+        assert!(app.can_scan_again());
+        let _ = step(&ctx, key_input(egui::Key::R, egui::Modifiers::COMMAND), &mut app);
+        assert!(app.restarting, "Ctrl+R should trigger scan_again when allowed");
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::Rescan)), "Ctrl+R should send Command::Rescan");
+    }
+
+    #[test]
+    fn accesskit_nodes_expose_roles_labels_and_states() {
+        use egui::accesskit::{Role, Toggled};
+
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![("hiberfil.sys".into(), 4 * 1024 * 1024 * 1024)],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let f0 = sample_cache_finding("Thumbnail and icon cache", 452 * 1024 * 1024, &root);
+        let f1 = sample_cache_finding("DirectX shader cache", 2 * 1024 * 1024 * 1024, &root);
+        app.order[Group::CachesTemp as usize].extend([0, 1]);
+        app.checked.extend([true, false]); // mixed group state
+        app.outcome.extend([None, None]);
+        app.findings.extend([f0, f1]);
+        app.apps.push(InstalledApp {
+            name: "Example App".into(),
+            publisher: "Example Co".into(),
+            removable: true,
+            entry: Some(platform::AppEntry { machine: false, key: "ExampleApp".into() }),
+            ..Default::default()
+        });
+        app.apps_loaded = true;
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.clean_state = CleanState::Confirm;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let out = step(&ctx, frame_input(), &mut app);
+        let update = out.platform_output.accesskit_update.expect("AccessKit tree update should be emitted");
+        let nodes: Vec<&egui::accesskit::Node> = update.nodes.iter().map(|(_, n)| n).collect();
+
+        // Group checkbox: Role::CheckBox, Toggled::Mixed
+        assert!(
+            nodes.iter().any(|n| n.role() == Role::CheckBox
+                && n.label().is_some_and(|l| l.contains("Caches & temporary files"))
+                && n.toggled() == Some(Toggled::Mixed)),
+            "group checkbox should expose Role::CheckBox and Toggled::Mixed"
+        );
+        // Checked finding checkbox
+        assert!(
+            nodes.iter().any(|n| n.role() == Role::CheckBox
+                && n.label().is_some_and(|l| l.contains("Thumbnail and icon cache") && l.contains("MB"))
+                && n.toggled() == Some(Toggled::True)),
+            "checked finding checkbox should expose name, size, and Toggled::True"
+        );
+        // Unchecked finding checkbox
+        assert!(
+            nodes.iter().any(|n| n.role() == Role::CheckBox
+                && n.label().is_some_and(|l| l.contains("DirectX shader cache") && l.contains("GB"))
+                && n.toggled() == Some(Toggled::False)),
+            "unchecked finding checkbox should expose name, size, and Toggled::False"
+        );
+        // Disclosure cards: Role::Button and is_expanded() == Some(false)
+        assert!(
+            nodes.iter().any(|n| n.role() == Role::Button
+                && n.label().is_some_and(|l| l.contains("Windows-managed storage"))
+                && n.is_expanded() == Some(false)),
+            "Windows-managed storage card should expose Role::Button and expanded=false"
+        );
+        assert!(
+            nodes.iter().any(|n| n.role() == Role::Button
+                && n.label().is_some_and(|l| l.contains("Installed apps"))
+                && n.is_expanded() == Some(false)),
+            "Installed apps card should expose Role::Button and expanded=false"
+        );
+        // Dock confirmation buttons: Cancel and Delete ... for good
+        assert!(
+            nodes.iter().any(|n| n.role() == Role::Button && n.label() == Some("Cancel")),
+            "dock Cancel button should expose Role::Button"
+        );
+        assert!(
+            nodes.iter().any(|n| n.role() == Role::Button
+                && n.label().is_some_and(|l| l.starts_with("Delete ") && l.ends_with("for good"))),
+            "dock Delete confirmation button should expose Role::Button with its label"
+        );
+    }
+
+    #[test]
+    fn keyboard_tab_shift_tab_space_enter_navigate_in_reading_order() {
+        let root_c = PathBuf::from(r"C:\");
+        let root_d = PathBuf::from(r"D:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root_c),
+            tree: DirNode::default(),
+            root_files: vec![("hiberfil.sys".into(), 4 * 1024 * 1024 * 1024)],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let mut drive_d = test_drive(&root_d);
+        drive_d.label = "Data".into();
+        app.drives.push(DriveState {
+            info: drive_d,
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::NotScanned,
+            denied: vec![],
+        });
+        let f0 = sample_cache_finding("DirectX shader cache", 2 * 1024 * 1024 * 1024, &root_c);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.checked.push(true);
+        app.outcome.push(None);
+        app.findings.push(f0);
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        // Initial frame so egui knows all focusable widgets.
+        let _ = step(&ctx, frame_input(), &mut app);
+
+        // Walk Tab through the whole window and collect focused node labels + roles.
+        let mut visited: Vec<(egui::accesskit::Role, String)> = Vec::new();
+        for _ in 0..20 {
+            let out = step(&ctx, key_input(egui::Key::Tab, egui::Modifiers::NONE), &mut app);
+            let focused_id = ctx.memory(|m| m.focused());
+            if let (Some(fid), Some(update)) = (focused_id, out.platform_output.accesskit_update.as_ref()) {
+                let ak_id = fid.accesskit_id();
+                if let Some((_, node)) = update.nodes.iter().find(|(id, _)| *id == ak_id) {
+                    let entry = (node.role(), sp(node.label().unwrap_or("")));
+                    if visited.first() == Some(&entry) {
+                        break;
+                    }
+                    assert!(has_shallows_focus_ring(&out.shapes), "focused control {:?} should render a 2 px Shallows focus ring", entry);
+                    visited.push(entry);
+                }
+            }
+        }
+
+        let pos = |role: egui::accesskit::Role, needle: &str| {
+            visited
+                .iter()
+                .position(|(r, l)| *r == role && l.contains(needle))
+                .unwrap_or_else(|| panic!("expected ({role:?}, *{needle}*) in visited: {visited:?}"))
+        };
+
+        let i_header = pos(egui::accesskit::Role::Link, "Scan again");
+        let i_drive = pos(egui::accesskit::Role::Button, "D: Data");
+        let i_scan_d = pos(egui::accesskit::Role::Link, "Scan D:");
+        let i_managed = pos(egui::accesskit::Role::Button, "Windows-managed storage");
+        let i_gbox = pos(egui::accesskit::Role::CheckBox, "Caches & temporary files");
+        let i_fbox = pos(egui::accesskit::Role::CheckBox, "DirectX shader cache");
+        let i_frow = pos(egui::accesskit::Role::Button, "DirectX shader cache");
+        let i_dock = pos(egui::accesskit::Role::Button, "Clean ");
+
+        assert!(
+            i_header < i_drive
+                && i_drive < i_scan_d
+                && i_scan_d < i_managed
+                && i_managed < i_gbox
+                && i_gbox < i_fbox
+                && i_fbox < i_frow
+                && i_frow < i_dock,
+            "Tab order should match visual reading order: {visited:?}"
+        );
+
+        // Shift+Tab moves backward from the dock button.
+        ctx.memory_mut(|m| m.request_focus(dock_clean_id()));
+        let _ = step(&ctx, frame_input(), &mut app);
+        let _ = step(&ctx, key_input(egui::Key::Tab, egui::Modifiers::SHIFT), &mut app);
+        let _ = step(&ctx, frame_input(), &mut app);
+        assert!(!ctx.memory(|m| m.has_focus(dock_clean_id())), "Shift+Tab should move focus away from dock button");
+
+        // Tab to the finding checkbox and toggle with Space.
+        loop {
+            let out = step(&ctx, key_input(egui::Key::Tab, egui::Modifiers::NONE), &mut app);
+            if let (Some(fid), Some(update)) = (ctx.memory(|m| m.focused()), out.platform_output.accesskit_update.as_ref()) {
+                if update.nodes.iter().any(|(id, n)| *id == fid.accesskit_id() && n.role() == egui::accesskit::Role::CheckBox && n.label().is_some_and(|l| l.contains("DirectX shader cache"))) {
+                    break;
+                }
+            }
+        }
+        let _ = step(&ctx, key_input(egui::Key::Space, egui::Modifiers::NONE), &mut app);
+        assert!(!app.checked[0], "Space on focused finding checkbox should uncheck it");
+        let _ = step(&ctx, key_input(egui::Key::Space, egui::Modifiers::NONE), &mut app);
+        assert!(app.checked[0], "Space again should re-check it");
+
+        // Next Tab lands on the finding row; Enter opens it in place.
+        let _ = step(&ctx, key_input(egui::Key::Tab, egui::Modifiers::NONE), &mut app);
+        let _ = step(&ctx, key_input(egui::Key::Enter, egui::Modifiers::NONE), &mut app);
+        assert_eq!(app.open_row, Some(0), "Enter on focused finding row should open it in place");
+
+        // Focus the dock clean button and press Enter to enter CleanState::Confirm.
+        ctx.memory_mut(|m| m.request_focus(dock_clean_id()));
+        let _ = step(&ctx, frame_input(), &mut app);
+        let _ = step(&ctx, key_input(egui::Key::Enter, egui::Modifiers::NONE), &mut app);
+        assert!(matches!(app.clean_state, CleanState::Confirm), "Enter on focused dock clean button should open confirmation");
     }
 }
