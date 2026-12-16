@@ -1859,7 +1859,7 @@ impl MopperApp {
         // Everything left of the buttons must fit beside them: lower-priority
         // parts are dropped whole, never cut, so no amount is ever hidden.
         let room = (right_edge - 16.0 - rect.min.x).max(0.0);
-        let secondary = fit_parts(&p, &secondary, 13.0, sec_color, room);
+        let secondary = dock_detail(&p, &secondary, sec_color, room, confirm);
         let left_w = primary.size().x.max(secondary.as_ref().map_or(0.0, |g| g.size().x));
         if let Some(g) = secondary {
             p.galley(Pos2::new(rect.min.x, y - 9.0 - primary.size().y / 2.0), primary, FOAM);
@@ -3588,6 +3588,15 @@ fn fit_parts(p: &egui::Painter, parts: &[String], size: f32, color: Color32, max
         best = g;
     }
     Some(best)
+}
+
+// A confirmation must always say what cannot be undone, even when
+// lower-priority status text would normally be omitted for lack of room.
+fn dock_detail(p: &egui::Painter, parts: &[String], color: Color32, room: f32, confirm: bool) -> Option<Arc<egui::Galley>> {
+    fit_parts(p, parts, 13.0, color, room).or_else(|| {
+        let warning = parts.first().filter(|_| confirm)?;
+        Some(p.layout_no_wrap(warning.clone(), FontId::proportional(13.0), color))
+    })
 }
 
 fn fit_parts_tabular(p: &egui::Painter, parts: &[String], size: f32, color: Color32, max_w: f32) -> Option<Arc<egui::Galley>> {
@@ -5376,6 +5385,9 @@ mod tests {
             let p = ui.painter();
             let parts = vec!["A very long first clause that cannot fit".to_string(), "second".into()];
             assert!(fit_parts(p, &parts, 13.0, MIST, 40.0).is_none(), "first part exceeding max_w must drop");
+            let warning = vec!["Can't be undone".to_string()];
+            assert_eq!(dock_detail(p, &warning, CAUTION, 40.0, true).unwrap().text(), warning[0]);
+            assert!(dock_detail(p, &warning, CAUTION, 40.0, false).is_none());
             let first_only = fit_parts(p, &["Short".into(), "a much longer second clause".into()], 13.0, MIST, 80.0).expect("first part fits");
             assert_eq!(first_only.text(), "Short");
             let opts = vec!["Freed 99.9 GB · recycled 999 GB on C:".into(), "Freed 99.9 GB · recycled 999 GB".into(), "99.9 GB · 999 GB".into()];
