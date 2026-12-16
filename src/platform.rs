@@ -691,11 +691,62 @@ mod win {
         Ok(s)
     }
 
+    /// Handle to a started uninstaller process, closed on drop.
+    #[derive(Debug)]
+    pub struct UninstallProcess(UninstallProcInner);
+
+    #[derive(Debug)]
+    enum UninstallProcInner {
+        Handle(windows_sys::Win32::Foundation::HANDLE),
+        #[cfg(test)]
+        Mock(std::sync::Arc<std::sync::atomic::AtomicBool>),
+    }
+
+    // Process handles are safe to move between threads (started on a worker
+    // thread, polled and dropped on the UI thread).
+    unsafe impl Send for UninstallProcess {}
+
+    impl UninstallProcess {
+        /// Non-blocking check: whether the uninstaller process has exited.
+        pub fn has_exited(&self) -> bool {
+            match &self.0 {
+                UninstallProcInner::Handle(h) => {
+                    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+                    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                    unsafe { WaitForSingleObject(*h, 0) == WAIT_OBJECT_0 }
+                }
+                #[cfg(test)]
+                UninstallProcInner::Mock(exited) => exited.load(std::sync::atomic::Ordering::SeqCst),
+            }
+        }
+
+        #[cfg(test)]
+        pub fn mock(exited: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+            Self(UninstallProcInner::Mock(exited))
+        }
+    }
+
+    impl Drop for UninstallProcess {
+        fn drop(&mut self) {
+            match self.0 {
+                UninstallProcInner::Handle(h) => {
+                    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+                    if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                        unsafe { CloseHandle(h) };
+                    }
+                }
+                #[cfg(test)]
+                UninstallProcInner::Mock(_) => {}
+            }
+        }
+    }
+
     /// Starts an uninstall command the way Windows does, over Mopper's
     /// window; Windows asks for permission first when the uninstaller needs
-    /// it. Returns once it has started (or the prompt was answered).
-    pub fn start_uninstaller(cmd: &str) -> Result<(), NotStarted> {
-        use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
+    /// it. Returns once it has started (or the prompt was answered), with a
+    /// handle to the started process when Windows provides one.
+    pub fn start_uninstaller(cmd: &str) -> Result<Option<UninstallProcess>, NotStarted> {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::UI::Shell::*;
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL};
         let (file, params) = split_command(cmd);
@@ -710,8 +761,9 @@ mod win {
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         // NOASYNC: this thread ends soon after. FLAG_NO_UI: Mopper says what
-        // went wrong itself.
-        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        // went wrong itself. NOCLOSEPROCESS: keep the process handle so Mopper
+        // can tell if the uninstaller closes while Windows still lists the app.
+        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS;
         info.hwnd = unsafe {
             let w = GetForegroundWindow();
             let mut pid = 0u32;
@@ -724,7 +776,12 @@ mod win {
         info.nShow = SW_SHOWNORMAL;
         let r = unsafe {
             if ShellExecuteExW(&mut info) != 0 {
-                Ok(())
+                let proc = if !info.hProcess.is_null() && info.hProcess != INVALID_HANDLE_VALUE {
+                    Some(UninstallProcess(UninstallProcInner::Handle(info.hProcess)))
+                } else {
+                    None
+                };
+                Ok(proc)
             } else if GetLastError() == ERROR_CANCELLED {
                 Err(NotStarted::Declined)
             } else {
@@ -1065,7 +1122,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{Recycler, drives, free_space, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
+pub use win::{Recycler, UninstallProcess, drives, free_space, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
 
 // ------------------------------------------------------------ elsewhere --
 
@@ -1144,11 +1201,39 @@ pub fn uninstall_command(e: &AppEntry) -> Result<String, String> {
     }
 }
 
+/// Stand-in for a Windows uninstaller process handle (development and tests on Linux).
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct UninstallProcess {
+    #[cfg(test)]
+    exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(windows))]
+impl UninstallProcess {
+    /// Non-blocking check: whether the uninstaller process has exited.
+    pub fn has_exited(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.exited.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub fn mock(exited: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { exited }
+    }
+}
+
 /// Dev stand-in: starts nothing. Deleting the marker file plays the part
 /// of the uninstaller finishing.
 #[cfg(not(windows))]
-pub fn start_uninstaller(_cmd: &str) -> Result<(), NotStarted> {
-    Ok(())
+pub fn start_uninstaller(_cmd: &str) -> Result<Option<UninstallProcess>, NotStarted> {
+    Ok(None)
 }
 
 /// Running programs from /proc (development and tests on Linux).
@@ -1394,11 +1479,15 @@ mod tests {
         let cmd = cmd.unwrap();
         assert!(!cmd.contains('%') && cmd.to_lowercase().contains(r"\system32\reg.exe"), "{cmd}");
         assert!(still_listed(&entry));
-        assert_eq!(start_uninstaller(&cmd), Ok(()));
+        let proc = start_uninstaller(&cmd).unwrap().expect("ShellExecuteExW returned a process handle");
         let start = std::time::Instant::now();
         while still_listed(&entry) {
             assert!(start.elapsed() < std::time::Duration::from_secs(60), "the uninstaller never removed the entry");
             std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        while !proc.has_exited() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the uninstaller process never exited");
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(uninstall_command(&entry), Err("Windows no longer lists it".to_string()));
 
@@ -1416,6 +1505,22 @@ mod tests {
             Err(NotStarted::Failed(why)) => assert!(why.starts_with("the uninstaller Windows lists for it isn't there any more"), "{why}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// `start_uninstaller` returns a process handle whose `has_exited()`
+    /// transitions from `false` to `true` after the launched command exits.
+    #[cfg(windows)]
+    #[test]
+    fn uninstaller_process_reports_exit_after_command_finishes() {
+        let cmd = expand_vars(r#""%SystemRoot%\System32\PING.EXE" -n 3 127.0.0.1"#);
+        let proc = start_uninstaller(&cmd).unwrap().expect("ShellExecuteExW returned a process handle");
+        assert!(!proc.has_exited(), "process should still be running right after launch");
+        let start = std::time::Instant::now();
+        while !proc.has_exited() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(15), "test process never exited");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(proc.has_exited());
     }
 
     #[test]
