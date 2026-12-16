@@ -127,7 +127,7 @@ impl Walker<'_> {
 }
 
 /// Unix seconds from a Windows FILETIME (100 ns ticks since 1601).
-#[allow(dead_code)]
+#[cfg(windows)]
 pub fn filetime_to_unix(ft: u64) -> u64 {
     (ft / 10_000_000).saturating_sub(11_644_473_600)
 }
