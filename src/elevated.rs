@@ -198,7 +198,7 @@ pub fn measure(jobs: &[Job]) -> Vec<Measured> {
     jobs.iter()
         .map(|j| {
             let counters = Counters::default();
-            let w = Walker { cancel: &cancel, counters: &counters, keep_min: u64::MAX, older_than: j.older_than, denied: None };
+            let w = Walker { cancel: &cancel, counters: &counters, keep_min: u64::MAX, keep_big_files: true, max_depth: usize::MAX, older_than: j.older_than, denied: None };
             let n = w.walk(&j.path, String::new());
             // The walk marks the folder itself `denied` only when it couldn't
             // list it at all.

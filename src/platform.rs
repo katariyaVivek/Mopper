@@ -273,11 +273,16 @@ pub fn norm(p: &Path) -> String {
     s
 }
 
+/// True if normalized `child` is normalized `parent` or inside it.
+/// Both inputs must come from [`norm`].
+pub fn is_within_norm(child: &str, parent: &str) -> bool {
+    child == parent
+        || (child.starts_with(parent) && (parent.ends_with('\\') || child[parent.len()..].starts_with('\\')))
+}
+
 /// True if `child` is `parent` or inside it (case-insensitive).
 pub fn is_within(child: &Path, parent: &Path) -> bool {
-    let c = norm(child);
-    let p = norm(parent);
-    c == p || (c.starts_with(&p) && (p.ends_with('\\') || c[p.len()..].starts_with('\\')))
+    is_within_norm(&norm(child), &norm(parent))
 }
 
 // ------------------------------------------------- drive classification --
@@ -1439,6 +1444,10 @@ mod tests {
         assert!(!is_within(Path::new(r"C:\Users2"), Path::new(r"C:\Users")));
         assert!(is_within(Path::new(r"C:\Windows"), Path::new(r"C:\")));
         assert!(is_within(Path::new(r"C:\Users"), Path::new(r"C:\Users\")));
+        assert!(is_within_norm(r"c:\users\a\appdata", r"c:\users"));
+        assert!(!is_within_norm(r"c:\users2", r"c:\users"));
+        assert!(is_within_norm(r"c:\windows", r"c:\"));
+        assert!(is_within_norm(r"c:\users", r"c:\users"));
     }
 
     /// What each kind of fixed drive is treated as (decision 7: only
