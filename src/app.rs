@@ -43,6 +43,8 @@ const SAFE: Color32 = Color32::from_rgb(0x3C, 0xCB, 0x9A);
 const CAUTION: Color32 = Color32::from_rgb(0xF2, 0xB4, 0x53);
 
 const SIZE_COL: f32 = 112.0;
+const ROW_RIGHT_RESERVE: f32 = 40.0 + SIZE_COL + 12.0;
+const ROW_MID_MIN_W: f32 = 60.0;
 /// *Installed apps* shows its largest this many until *Show all*.
 const APPS_SHOWN: usize = 12;
 /// How long Windows must go on not listing an uninstalled app before Mopper
@@ -1964,27 +1966,9 @@ impl MopperApp {
             }
         };
         let enabled = !running && now + rec > 0 && self.retry.is_none();
-        let p = ui.painter().clone();
-        let g = p.layout_no_wrap(label.clone(), FontId::new(15.0, semi()), if enabled { FOAM } else { MIST });
-        let b = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 40.0, y - 22.0), Vec2::new(g.size().x + 40.0, 44.0));
-        if enabled {
-            p.rect_filled(b, 8.0, WATER);
-        } else {
-            p.rect_stroke(b, 8.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
-        }
-        p.galley(b.center() - g.size() / 2.0, g, MIST);
-        let r = ui.interact(b, ui.scope_id().with("clean"), if enabled { Sense::click() } else { Sense::hover() });
+        let (b, r) = dock_button(ui, rect.max.x, y, 40.0, "clean", &label, true, enabled);
         let clean_desc = (!enabled && sel.later() > 0 && !running).then_some(LATER_BUILD);
-        let r = if enabled {
-            r.on_hover_cursor(egui::CursorIcon::PointingHand)
-        } else if let Some(desc) = clean_desc {
-            r.on_hover_text(desc)
-        } else {
-            r
-        };
-        if enabled {
-            paint_focus_ring(ui, b, 8.0, &r);
-        }
+        let r = if let Some(desc) = clean_desc { r.on_hover_text(desc) } else { r };
         a11y::button(&r, &label, enabled, clean_desc);
         if r.clicked() {
             c.clean = Some(if confirm { CleanClick::Confirm } else { CleanClick::Ask });
@@ -1995,14 +1979,9 @@ impl MopperApp {
         }
         let mut right_edge = b.min.x;
         if confirm {
-            let cg = p.layout_no_wrap("Cancel".into(), FontId::proportional(15.0), FOAM);
-            let cb = Rect::from_min_size(Pos2::new(b.min.x - 12.0 - cg.size().x - 32.0, y - 22.0), Vec2::new(cg.size().x + 32.0, 44.0));
-            p.rect_stroke(cb, 8.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
-            p.galley(cb.center() - cg.size() / 2.0, cg, FOAM);
-            let r = ui.interact(cb, ui.scope_id().with("cancel"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            paint_focus_ring(ui, cb, 8.0, &r);
-            a11y::button(&r, "Cancel", true, None);
-            if r.clicked() {
+            let (cb, cr) = dock_button(ui, right_edge - 12.0, y, 32.0, "cancel", "Cancel", false, true);
+            a11y::button(&cr, "Cancel", true, None);
+            if cr.clicked() {
                 c.clean = Some(CleanClick::Cancel);
             }
             right_edge = cb.min.x;
@@ -2013,25 +1992,16 @@ impl MopperApp {
         // scan; Scan again measures afresh.
         if done.is_some() && !confirm {
             let can = self.can_scan_again();
-            let sg = p.layout_no_wrap("Scan again".into(), FontId::proportional(15.0), if can { FOAM } else { MIST });
-            let sb = Rect::from_min_size(Pos2::new(right_edge - 12.0 - sg.size().x - 32.0, y - 22.0), Vec2::new(sg.size().x + 32.0, 44.0));
-            p.rect_stroke(sb, 8.0, Stroke::new(1.0, if can { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
-            p.galley(sb.center() - sg.size() / 2.0, sg, MIST);
-            let r = ui.interact(sb, ui.scope_id().with("scan-again"), if can { Sense::click() } else { Sense::hover() });
+            let (sb, sr) = dock_button(ui, right_edge - 12.0, y, 32.0, "scan-again", "Scan again", false, can);
             let scan_desc = (!can).then_some("Available once the scan that's running finishes.");
-            let r = if can {
-                let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
-                paint_focus_ring(ui, sb, 8.0, &r);
-                r
-            } else {
-                r.on_hover_text(scan_desc.unwrap())
-            };
-            a11y::button(&r, "Scan again", can, scan_desc);
-            if can && r.clicked() {
+            let sr = if let Some(desc) = scan_desc { sr.on_hover_text(desc) } else { sr };
+            a11y::button(&sr, "Scan again", can, scan_desc);
+            if can && sr.clicked() {
                 c.scan_again = true;
             }
             right_edge = sb.min.x;
         }
+        let p = ui.painter();
         // Everything left of the buttons must fit beside them: lower-priority
         // parts are dropped whole, never cut, so no amount is ever hidden.
         let room = (right_edge - 16.0 - rect.min.x).max(0.0);
@@ -2767,46 +2737,28 @@ impl MopperApp {
         let first = rows[0].since;
         let same_day = rows.iter().all(|r| r.cleaned_from.is_none() && (self.cal)(r.since) == (self.cal)(first));
         let since = if same_day { format!(" · since {}", history::date_text(first, now, self.cal)) } else { " · since earlier scans".into() };
-        let open = self.history.open;
-        Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
-            let p = ui.painter();
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone("What grew", &since, 15.0, 13.0)), FOAM);
-            let names: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
-            let names = match names.as_slice() {
-                [one] => one.to_string(),
-                [a, b] => format!("{a} and {b}"),
-                [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
-                [] => String::new(),
-            };
-            let w = rect.width() - 16.0 - SIZE_COL - 40.0;
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &format!("{names} · from your history on this PC"), 13.0, MIST, w, false), MIST);
-            disclosure(p, rect, open);
-            paint_focus_ring(ui, rect, 8.0, &resp);
-            a11y::disclosure(&resp, &format!("What grew{since}, {names}"), open);
-            if resp.clicked() {
-                c.history_open = true;
-            }
-            if !open {
-                return;
-            }
+        let names: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        let names = match names.as_slice() {
+            [one] => one.to_string(),
+            [a, b] => format!("{a} and {b}"),
+            [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+            [] => String::new(),
+        };
+        let subtitle = format!("{names} · from your history on this PC");
+        let a11y_label = format!("What grew{since}, {names}");
+        if collapsible_card(ui, self.history.open, "What grew", &since, &subtitle, None, &a11y_label, |ui| {
             for r in rows {
                 hline(ui);
                 let width = ui.available_width();
                 let title_w = 230.0;
                 let cons_dx = 28.0 + title_w + 12.0;
-                let cons_w = width - 40.0 - SIZE_COL - 12.0 - cons_dx;
+                let cons_w = row_mid_width(width, cons_dx, 0.0);
                 let date = history::date_text(r.since, now, self.cal);
                 let text = match r.cleaned_from {
                     Some(_) => format!("Mopper cleaned it on {date}, leaving {}. {} now.", amount(r.then), amount(r.now)),
                     None => format!("{} on {date}, {} now.", amount(r.then), amount(r.now)),
                 };
-                let cons = (cons_w > 60.0).then(|| {
-                    let mut job = LayoutJob::single_section(text, TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
-                    job.wrap.max_width = cons_w;
-                    ui.fonts_mut(|fo| fo.layout_job(job))
-                });
+                let cons = (cons_w > ROW_MID_MIN_W).then(|| wrap_mist(ui, text, cons_w));
                 let h = cons.as_ref().map_or(ROW_H, |g| (g.size().y + 18.0).max(ROW_H));
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
                 let p = ui.painter();
@@ -2832,7 +2784,9 @@ impl MopperApp {
                 }
                 ui.add_space(8.0);
             }
-        });
+        }) {
+            c.history_open = true;
+        }
     }
 
     /// How many apps *Installed apps* lists: what Settings › Apps lists
@@ -3005,35 +2959,18 @@ impl MopperApp {
     /// uninstaller, then clean what it left, all in place under its row.
     fn apps_block(&self, ui: &mut Ui, c: &mut Clicks) {
         let open = self.apps_open;
-        let n = self.apps_count();
-        Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
-            let p = ui.painter();
-            let count = match n {
-                0 => " · none left to uninstall".to_string(),
-                1 => " · 1 app".to_string(),
-                n => format!(" · {} apps", fmt_count(n as u64)),
-            };
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone("Installed apps", &count, 15.0, 13.0)), FOAM);
-            let w = rect.width() - 16.0 - SIZE_COL - 40.0;
-            let line = "Uninstall one with its own uninstaller, then clean what it leaves behind";
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, line, 13.0, MIST, w, false), MIST);
-            if open {
-                let measured: u64 = self.apps_view.iter().filter(|r| !r.gone).filter_map(|r| r.size.map(|s| s.0)).sum();
-                if measured > 0 {
-                    size_text(p, rect, &amount(measured), FOAM);
-                }
-            }
-            disclosure(p, rect, open);
-            paint_focus_ring(ui, rect, 8.0, &resp);
-            a11y::disclosure(&resp, &format!("Installed apps{count}"), open);
-            if resp.clicked() {
-                c.apps_open = true;
-            }
-            if !open {
-                return;
-            }
+        let count = match self.apps_count() {
+            0 => " · none left to uninstall".to_string(),
+            1 => " · 1 app".to_string(),
+            n => format!(" · {} apps", fmt_count(n as u64)),
+        };
+        let size = open.then(|| {
+            let measured: u64 = self.apps_view.iter().filter(|r| !r.gone).filter_map(|r| r.size.map(|s| s.0)).sum();
+            (measured > 0).then(|| amount(measured))
+        }).flatten();
+        let line = "Uninstall one with its own uninstaller, then clean what it leaves behind";
+        let a11y_label = format!("Installed apps{count}");
+        if collapsible_card(ui, open, "Installed apps", &count, line, size.as_deref(), &a11y_label, |ui| {
             let visible = self.visible_apps();
             hline(ui);
             self.apps_toolbar(ui, &visible, c);
@@ -3083,7 +3020,9 @@ impl MopperApp {
                 );
                 ui.add_space(6.0);
             }
-        });
+        }) {
+            c.apps_open = true;
+        }
     }
 
     fn app_row(&self, ui: &mut Ui, k: usize, r: &AppRow, ready: bool, c: &mut Clicks) {
@@ -3101,7 +3040,7 @@ impl MopperApp {
         };
         let lg = action.map(|a| p.layout_no_wrap(a.into(), FontId::proportional(13.0), if ready && !busy { SHALLOWS } else { MIST }));
         let link_w = lg.as_ref().map_or(0.0, |g| g.size().x + 16.0);
-        let title_w = 230.0f32.min((width - 28.0 - 12.0 - SIZE_COL - 40.0 - link_w).max(80.0));
+        let title_w = 230.0f32.min(row_mid_width(width, 28.0, link_w).max(80.0));
         let tg = trunc(p, &r.app.name, 15.0, if r.gone { MIST } else { FOAM }, title_w, false);
         let name_elided = tg.elided;
         p.galley(Pos2::new(rect.min.x + 28.0, rect.center().y - tg.size().y / 2.0), tg, FOAM);
@@ -3113,9 +3052,9 @@ impl MopperApp {
             r.app.publisher.clone()
         };
         let about_x = 28.0 + title_w + 12.0;
-        let about_w = width - about_x - 40.0 - SIZE_COL - 12.0 - link_w;
+        let about_w = row_mid_width(width, about_x, link_w);
         let mut about_elided = false;
-        if about_w > 60.0 && !about.is_empty() {
+        if about_w > ROW_MID_MIN_W && !about.is_empty() {
             let g = trunc(p, &about, 13.0, MIST, about_w, false);
             about_elided = g.elided;
             p.galley(Pos2::new(rect.min.x + about_x, rect.center().y - g.size().y / 2.0), g, MIST);
@@ -3136,22 +3075,8 @@ impl MopperApp {
             resp.on_hover_text(tip);
         }
         if let (Some(action_label), Some(g)) = (action, lg) {
-            let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - g.size().x, rect.center().y - g.size().y / 2.0), g.size());
             let enabled = ready && !busy;
-            let hit = min_target_rect(lr, 4.0, rect);
-            let resp = ui.interact(hit, ui.scope_id().with(("uninstall", k)), if enabled { Sense::click() } else { Sense::hover() });
-            if enabled && resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                p.rect_filled(hit, 4.0, SHALLOWS.gamma_multiply(0.10));
-            }
-            p.galley(lr.min, g, SHALLOWS);
-            if enabled && resp.hovered() {
-                let uy = lr.max.y.min(hit.max.y - 1.0);
-                p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
-            }
-            if enabled {
-                paint_focus_ring(ui, hit, 4.0, &resp);
-            }
+            let resp = row_action_link(ui, rect, g, ("uninstall", k), enabled);
             let desc = if enabled {
                 None
             } else if busy {
@@ -3474,32 +3399,17 @@ impl MopperApp {
 
     fn managed_block(&self, ui: &mut Ui, items: &[Managed], c: &mut Clicks) {
         let measured: u64 = items.iter().filter_map(|m| m.bytes).sum();
-        let fill = if self.managed_open { CURRENT } else { DEEP };
-        Frame::new().fill(fill).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
-            let p = ui.painter();
-            let letter = self.drives.get(self.drive_sel).map(|d| d.letter()).unwrap_or_default();
-            let job = two_tone(&format!("Windows-managed storage on {letter}"), " · measured", 15.0, 13.0);
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(job), FOAM);
-            let names: Vec<&str> = items.iter().map(|m| m.name).collect();
-            let preview = if names.len() > 3 {
-                format!("{}, {}, {} and {} more · not part of this cleanup", names[0], names[1], names[2].to_lowercase(), names.len() - 3)
-            } else {
-                format!("{} · not part of this cleanup", names.join(", "))
-            };
-            let w = rect.width() - 16.0 - SIZE_COL - 40.0;
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &preview, 13.0, MIST, w, false), MIST);
-            size_text(p, rect, &amount(measured), FOAM);
-            disclosure(p, rect, self.managed_open);
-            paint_focus_ring(ui, rect, 8.0, &resp);
-            a11y::disclosure(&resp, &format!("Windows-managed storage on {letter}, {}", amount(measured)), self.managed_open);
-            if resp.clicked() {
-                c.managed = true;
-            }
-            if !self.managed_open {
-                return;
-            }
+        let letter = self.drives.get(self.drive_sel).map(|d| d.letter()).unwrap_or_default();
+        let title = format!("Windows-managed storage on {letter}");
+        let names: Vec<&str> = items.iter().map(|m| m.name).collect();
+        let preview = if names.len() > 3 {
+            format!("{}, {}, {} and {} more · not part of this cleanup", names[0], names[1], names[2].to_lowercase(), names.len() - 3)
+        } else {
+            format!("{} · not part of this cleanup", names.join(", "))
+        };
+        let total = amount(measured);
+        let a11y_label = format!("{title}, {total}");
+        if collapsible_card(ui, self.managed_open, &title, " · measured", &preview, Some(&total), &a11y_label, |ui| {
             for m in items {
                 hline(ui);
                 let (label, act) = match m.action {
@@ -3507,34 +3417,18 @@ impl MopperApp {
                     ManagedAction::Directions(_) => ("How to turn off", m.action),
                 };
                 let width = ui.available_width();
-                let (lg, cg) = ui.fonts_mut(|fo| {
-                    let lg = fo.layout_no_wrap(label.into(), FontId::proportional(13.0), SHALLOWS);
-                    let cons_w = (width - 40.0 - SIZE_COL - 12.0 - lg.size().x - 16.0 - 200.0).max(60.0);
-                    let mut job = LayoutJob::single_section(m.consequence.into(), TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
-                    job.wrap.max_width = cons_w;
-                    (lg, fo.layout_job(job))
-                });
+                let lg = ui.painter().layout_no_wrap(label.into(), FontId::proportional(13.0), SHALLOWS);
+                let cons_w = row_mid_width(width, 200.0, lg.size().x + 16.0).max(ROW_MID_MIN_W);
+                let cg = wrap_mist(ui, m.consequence.into(), cons_w);
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(width, (cg.size().y + 20.0).max(48.0)), Sense::hover());
                 let p = ui.painter();
                 p.text(Pos2::new(rect.min.x + 28.0, rect.center().y), Align2::LEFT_CENTER, m.name, FontId::proportional(15.0), FOAM);
-                let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - lg.size().x, rect.center().y - lg.size().y / 2.0), lg.size());
-                let hit = min_target_rect(lr, 4.0, rect);
-                let r = ui.interact(hit, ui.scope_id().with(("act", m.name)), Sense::click());
-                a11y::button(&r, &format!("{label}, {}", m.name), true, None);
                 p.galley(Pos2::new(rect.min.x + 200.0, rect.center().y - cg.size().y / 2.0), cg, MIST);
-                if r.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    p.rect_filled(hit, 4.0, SHALLOWS.gamma_multiply(0.10));
-                }
-                p.galley(lr.min, lg, SHALLOWS);
-                if r.hovered() {
-                    let uy = lr.max.y.min(hit.max.y - 1.0);
-                    p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
-                }
-                paint_focus_ring(ui, hit, 4.0, &r);
                 let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
                 size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
-                if r.clicked() {
+                let act_resp = row_action_link(ui, rect, lg, ("act", m.name), true);
+                a11y::button(&act_resp, &format!("{label}, {}", m.name), true, None);
+                if act_resp.clicked() {
                     match act {
                         ManagedAction::Tool(t) => c.tool = Some(t),
                         ManagedAction::Directions(d) => c.directions = Some(d),
@@ -3550,7 +3444,9 @@ impl MopperApp {
                     }
                 }
             }
-        });
+        }) {
+            c.managed = true;
+        }
     }
 
     fn group(&self, ui: &mut Ui, g: Group, c: &mut Clicks, narrow: bool) {
@@ -3670,13 +3566,9 @@ impl MopperApp {
         let width = ui.available_width();
         let title_w = if narrow { 200.0 } else { 230.0 };
         let cons_dx = 50.0 + title_w + 12.0;
-        let cons_w = width - 40.0 - SIZE_COL - 12.0 - cons_dx;
+        let cons_w = row_mid_width(width, cons_dx, 0.0);
         let line = row_line(f, self.outcome[i].as_ref(), self.kept_label(i).as_deref());
-        let cons = (cons_w > 60.0).then(|| {
-            let mut job = LayoutJob::single_section(line.clone(), TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
-            job.wrap.max_width = cons_w;
-            ui.fonts_mut(|fo| fo.layout_job(job))
-        });
+        let cons = (cons_w > ROW_MID_MIN_W).then(|| wrap_mist(ui, line.clone(), cons_w));
         let h = cons.as_ref().map_or(ROW_H, |g| (g.size().y + 18.0).max(ROW_H));
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
         let p = ui.painter();
@@ -4509,12 +4401,63 @@ fn paint_focus_ring(ui: &Ui, rect: Rect, radius: f32, resp: &egui::Response) {
     }
 }
 
-/// A button as the dock draws them: filled for what goes ahead, outlined
-/// for the way back.
-fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
+fn collapsible_card(ui: &mut Ui, open: bool, title: &str, muted: &str, sub: &str, size: Option<&str>, a11y_label: &str, body: impl FnOnce(&mut Ui)) -> bool {
+    let mut clicked = false;
+    Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
+        let p = ui.painter();
+        p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone(title, muted, 15.0, 13.0)), FOAM);
+        let w = rect.width() - 16.0 - SIZE_COL - 40.0;
+        p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, sub, 13.0, MIST, w, false), MIST);
+        if let Some(s) = size {
+            size_text(p, rect, s, FOAM);
+        }
+        disclosure(p, rect, open);
+        paint_focus_ring(ui, rect, 8.0, &resp);
+        a11y::disclosure(&resp, a11y_label, open);
+        clicked = resp.clicked();
+        if open {
+            body(ui);
+        }
+    });
+    clicked
+}
+
+fn row_mid_width(row_w: f32, left_dx: f32, extra_right: f32) -> f32 {
+    row_w - ROW_RIGHT_RESERVE - left_dx - extra_right
+}
+
+fn wrap_mist(ui: &Ui, text: String, max_width: f32) -> Arc<egui::Galley> {
+    let mut job = LayoutJob::single_section(text, TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
+    job.wrap.max_width = max_width;
+    ui.painter().layout_job(job)
+}
+
+fn row_action_link(ui: &mut Ui, row: Rect, galley: Arc<egui::Galley>, id: impl std::hash::Hash + std::fmt::Debug, enabled: bool) -> egui::Response {
+    let lr = Rect::from_min_size(Pos2::new(row.max.x - ROW_RIGHT_RESERVE - galley.size().x, row.center().y - galley.size().y / 2.0), galley.size());
+    let hit = min_target_rect(lr, 4.0, row);
+    let resp = ui.interact(hit, ui.scope_id().with(id), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        p.rect_filled(hit, 4.0, SHALLOWS.gamma_multiply(0.10));
+    }
+    p.galley(lr.min, galley, SHALLOWS);
+    if enabled && resp.hovered() {
+        let uy = lr.max.y.min(hit.max.y - 1.0);
+        p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
+    }
+    if enabled {
+        paint_focus_ring(ui, hit, 4.0, &resp);
+    }
+    resp
+}
+
+fn draw_button(ui: &mut Ui, text: &str, filled: bool, enabled: bool, place: impl FnOnce(&mut Ui, Vec2, Sense) -> (Rect, egui::Response)) -> (Rect, egui::Response) {
     let font = if filled { FontId::new(15.0, semi()) } else { FontId::proportional(15.0) };
     let g = ui.painter().layout_no_wrap(text.into(), font, if enabled { FOAM } else { MIST });
-    let (b, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (b, r) = place(ui, g.size(), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if filled && enabled {
         p.rect_filled(b, 8.0, WATER);
@@ -4522,14 +4465,30 @@ fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
         p.rect_stroke(b, 8.0, Stroke::new(1.0, if enabled { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
     }
     p.galley(b.center() - g.size() / 2.0, g, MIST);
-    a11y::button(&r, text, enabled, None);
-    if enabled {
+    let r = if enabled {
         let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
         paint_focus_ring(ui, b, 8.0, &r);
-        r.clicked()
+        r
     } else {
-        false
-    }
+        r
+    };
+    (b, r)
+}
+
+fn dock_button(ui: &mut Ui, right_x: f32, y: f32, pad_x: f32, id: &str, text: &str, filled: bool, enabled: bool) -> (Rect, egui::Response) {
+    draw_button(ui, text, filled, enabled, |ui, sz, sense| {
+        let w = sz.x + pad_x;
+        let b = Rect::from_min_size(Pos2::new(right_x - w, y - 22.0), Vec2::new(w, 44.0));
+        (b, ui.interact(b, ui.scope_id().with(id), sense))
+    })
+}
+
+/// A button as the dock draws them: filled for what goes ahead, outlined
+/// for the way back.
+fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
+    let (_, r) = draw_button(ui, text, filled, enabled, |ui, sz, sense| ui.allocate_exact_size(Vec2::new(sz.x + 40.0, 40.0), sense));
+    a11y::button(&r, text, enabled, None);
+    enabled && r.clicked()
 }
 
 fn bullet(ui: &mut Ui, text: &str) {
