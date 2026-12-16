@@ -306,14 +306,19 @@ when.
   you open it; one screen, decision 17). It lists what Settings › Apps lists
   with a way to uninstall it: not system components, updates, or entries
   marked *NoRemove*. Each row has its install folder's size when the drive
-  walk measured it ("not measured" otherwise, said why below the list),
-  largest first, listed once when you open the card so rows never move
-  on their own (decision 12). The largest 12 show; *Show all* shows the
-  rest. A compact toolbar at the top of the opened card lets you filter
-  by name or publisher (bypassing the 12-row limit while searching) and
-  re-sort explicitly by *Largest*, *Name A-Z*, or *Name Z-A*; an active
-  uninstall stays visible regardless of filter or sort, and both reset
-  when the card closes or on *Scan again*.
+  walk measured it ("measuring…" while its drive is queued or scanning,
+  "not measured" otherwise, said why below the list), largest first, listed
+  once when you open the card so rows never move on their own (decision 12).
+  When a drive finishes scanning or *Retry as administrator* completes while
+  the card is open, Mopper backfills each row's size and the header total in
+  place without re-sorting, and offers a *Sort by size* link to re-order
+  largest-first on demand. Hovering over any row whose app name or publisher
+  is clipped shows the full text in a tooltip. The largest 12 show; *Show
+  all* shows the rest. A compact toolbar at the top of the opened card lets
+  you filter by name or publisher (bypassing the 12-row limit while
+  searching) and re-sort explicitly by *Largest*, *Name A-Z*, or *Name Z-A*;
+  an active uninstall stays visible regardless of filter or sort, and both
+  reset when the card closes or on *Scan again*.
 - **Asking.** *Uninstall* opens, under that row: "Mopper starts the
   uninstaller that came with {app}, the same one Windows Settings runs.
   Follow its steps; it decides what to remove." and that Mopper then looks

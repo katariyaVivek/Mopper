@@ -6,7 +6,7 @@ description = "Mopper: understand what's using your disk, and what removing it w
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 rayon = "1.12"
 
 [target.'cfg(windows)'.dependencies]
@@ -33,6 +33,9 @@ windows-sys = { version = "0.59", features = [
     # The date history entries are shown with ("since Nov 27"), in this PC's
     # time zone (src/history.rs).
     "Win32_System_Time",
+    # Startup search-path hardening (SetDllDirectoryW and BASE_SEARCH_PATH_* in src/platform.rs).
+    "Win32_System_LibraryLoader",
+    "Win32_System_WindowsProgramming",
 ] }
 # Only for the Recycle Bin: the shell's IFileOperation and the progress
 # callback that stops any item Windows can't recycle (src/platform.rs).
@@ -42,7 +45,7 @@ windows-core = "0.62"
 
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2"
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "x11", "wayland"] }
 
 [profile.release]
 opt-level = 3
