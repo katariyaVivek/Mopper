@@ -1057,10 +1057,106 @@ mod win {
             .raw_arg(format!("/select,\"{}\"", path.display()))
             .spawn();
     }
+
+    /// Inspect a single path's kind without following junctions or symlinks.
+    /// Cloud reparse points (OneDrive) are not treated as links, matching `walk.rs`.
+    pub fn inspect_path_kind(path: &Path) -> PathKind {
+        let norm = normalize_inspect_path(path);
+        let raw_s = norm.to_string_lossy();
+        let is_drive_root = raw_s.len() == 3 && raw_s.as_bytes()[1] == b':' && raw_s.as_bytes()[2] == b'\\';
+        unsafe {
+            if is_drive_root {
+                let w = wide(&raw_s);
+                let attr = GetFileAttributesW(w.as_ptr());
+                if attr == INVALID_FILE_ATTRIBUTES {
+                    let err = GetLastError();
+                    return if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                        PathKind::NotFound
+                    } else {
+                        PathKind::Unreadable(std::io::Error::from_raw_os_error(err as i32).to_string())
+                    };
+                }
+                return if attr & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    PathKind::Dir
+                } else {
+                    PathKind::Unreadable("Not a folder".into())
+                };
+            }
+            let trimmed = raw_s.trim_end_matches(['\\', '/']);
+            let query = if trimmed.starts_with("\\\\") {
+                trimmed.to_string()
+            } else {
+                format!("\\\\?\\{trimmed}")
+            };
+            let w = wide(&query);
+            let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
+            let h = FindFirstFileW(w.as_ptr(), &mut data);
+            if h == INVALID_HANDLE_VALUE {
+                let err = GetLastError();
+                return if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                    PathKind::NotFound
+                } else {
+                    PathKind::Unreadable(std::io::Error::from_raw_os_error(err as i32).to_string())
+                };
+            }
+            FindClose(h);
+            let attr = data.dwFileAttributes;
+            let reparse = attr & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+            // Name-surrogate tags are junctions/symlinks; cloud tags are not.
+            let is_link = reparse && (data.dwReserved0 & 0x2000_0000) != 0;
+            if is_link {
+                PathKind::Link
+            } else if attr & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                PathKind::Dir
+            } else {
+                PathKind::File(((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64)
+            }
+        }
+    }
+
+    /// Native Windows folder picker (`IFileOpenDialog` with `FOS_PICKFOLDERS`).
+    /// Run on a background thread so the UI never blocks.
+    pub fn pick_folder() -> Option<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows::core::HSTRING;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+            FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        };
+
+        struct ComGuard;
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() };
+            }
+        }
+
+        unsafe {
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_err() {
+                return None;
+            }
+            let _guard = ComGuard;
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
+            let _ = dialog.SetTitle(&HSTRING::from("Choose a folder to inspect"));
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = PathBuf::from(OsString::from_wide(raw.as_wide()));
+            CoTaskMemFree(Some(raw.0 as *const _));
+            Some(path)
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use win::{Recycler, drives, free_space, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
+pub use win::{Recycler, drives, free_space, input_idle_ms, inspect_path_kind, installed_apps, is_elevated, local_date, low_memory_priority, pick_folder, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
 
 // ------------------------------------------------------------ elsewhere --
 
@@ -1253,6 +1349,135 @@ pub fn memory_used() -> u64 {
 #[cfg(not(windows))]
 pub fn show_in_explorer(path: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
+}
+
+#[cfg(not(windows))]
+pub fn inspect_path_kind(path: &Path) -> PathKind {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => PathKind::Link,
+        Ok(m) if m.is_dir() => PathKind::Dir,
+        Ok(m) if m.is_file() => PathKind::File(m.len()),
+        Ok(_) => PathKind::Unreadable("Not a regular file or folder".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PathKind::NotFound,
+        Err(e) => PathKind::Unreadable(e.to_string()),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pick_folder() -> Option<PathBuf> {
+    std::env::var_os("MOPPER_PICK_FOLDER").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// What a target path is, checked without following symlinks or junctions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    Dir,
+    File(u64),
+    Link,
+    NotFound,
+    Unreadable(String),
+}
+
+/// Normalize a user-supplied path (from drag-and-drop or folder picker) without
+/// touching the filesystem. Strips `\\?\` prefixes and trailing separators while
+/// keeping drive roots (`C:\`), UNC roots (`\\server\share`), and `/` intact.
+pub fn normalize_inspect_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let mut s = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        s.push('\\');
+        return PathBuf::from(s);
+    }
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        while s.len() > 3 && s.ends_with(['\\', '/']) {
+            s.pop();
+        }
+        if s.len() == 3 {
+            let mut root = s[..2].to_string();
+            root.push('\\');
+            return PathBuf::from(root);
+        }
+        return PathBuf::from(s);
+    }
+    if s.starts_with(r"\\") {
+        while s.len() > 2 && s.ends_with(['\\', '/']) {
+            s.pop();
+        }
+        return PathBuf::from(s);
+    }
+    while s.len() > 1 && s.ends_with(['\\', '/']) {
+        s.pop();
+    }
+    PathBuf::from(s)
+}
+
+/// Clickable breadcrumb segments `(label, full_path)` from root down to `path`.
+/// Handles Windows drive paths, UNC paths, and Unix paths consistently.
+pub fn ancestor_paths(path: &Path) -> Vec<(String, PathBuf)> {
+    let norm = normalize_inspect_path(path);
+    let s = norm.to_string_lossy();
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+
+    // Windows drive path, e.g. `C:\Users\Alex\AppData`
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = &s[..2];
+        let mut cur = format!("{drive}\\");
+        out.push((drive.to_string(), PathBuf::from(&cur)));
+        let rest = s[2..].trim_start_matches(['\\', '/']);
+        for part in rest.split(['\\', '/']).filter(|p| !p.is_empty()) {
+            if !cur.ends_with('\\') {
+                cur.push('\\');
+            }
+            cur.push_str(part);
+            out.push((part.to_string(), PathBuf::from(&cur)));
+        }
+        return out;
+    }
+
+    // UNC path, e.g. `\\server\share\dir`
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        let parts: Vec<&str> = rest.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 2 {
+            let mut cur = format!(r"\\{}\{}", parts[0], parts[1]);
+            out.push((cur.clone(), PathBuf::from(&cur)));
+            for part in &parts[2..] {
+                cur.push('\\');
+                cur.push_str(part);
+                out.push(((*part).to_string(), PathBuf::from(&cur)));
+            }
+            return out;
+        }
+    }
+
+    // Unix absolute path, e.g. `/tmp/a/b`
+    if s.starts_with('/') {
+        let mut cur = String::from("/");
+        out.push(("/".to_string(), PathBuf::from(&cur)));
+        for part in s[1..].split('/').filter(|p| !p.is_empty()) {
+            if cur.len() > 1 {
+                cur.push('/');
+            }
+            cur.push_str(part);
+            out.push((part.to_string(), PathBuf::from(&cur)));
+        }
+        return out;
+    }
+
+    // Fallback for relative paths
+    let mut cur = PathBuf::new();
+    for part in comps(&norm) {
+        cur.push(&part);
+        out.push((part, cur.clone()));
+    }
+    out
 }
 
 /// Windows tools Mopper may open when you click them (decision 18). Opening a
@@ -1487,6 +1712,51 @@ mod tests {
     }
 
     /// The bus, hot-plug answer and resulting kind for this PC's drives.
+    #[test]
+    fn normalizes_inspect_paths_and_builds_ancestor_breadcrumbs() {
+        assert_eq!(normalize_inspect_path(Path::new(r"\\?\C:\Users\Alex\AppData\")), PathBuf::from(r"C:\Users\Alex\AppData"));
+        assert_eq!(normalize_inspect_path(Path::new(r"\\?\UNC\server\share\dir\")), PathBuf::from(r"\\server\share\dir"));
+        assert_eq!(normalize_inspect_path(Path::new("C:")), PathBuf::from(r"C:\"));
+        assert_eq!(normalize_inspect_path(Path::new(r"C:\")), PathBuf::from(r"C:\"));
+        assert_eq!(normalize_inspect_path(Path::new("/tmp/a/b/")), PathBuf::from("/tmp/a/b"));
+        assert_eq!(normalize_inspect_path(Path::new("/")), PathBuf::from("/"));
+
+        let win_crumbs = ancestor_paths(Path::new(r"C:\Users\Alex\AppData\Local\Blender Foundation"));
+        assert_eq!(
+            win_crumbs,
+            vec![
+                ("C:".into(), PathBuf::from(r"C:\")),
+                ("Users".into(), PathBuf::from(r"C:\Users")),
+                ("Alex".into(), PathBuf::from(r"C:\Users\Alex")),
+                ("AppData".into(), PathBuf::from(r"C:\Users\Alex\AppData")),
+                ("Local".into(), PathBuf::from(r"C:\Users\Alex\AppData\Local")),
+                ("Blender Foundation".into(), PathBuf::from(r"C:\Users\Alex\AppData\Local\Blender Foundation")),
+            ]
+        );
+
+        let unc_crumbs = ancestor_paths(Path::new(r"\\fileserver\share\team\docs"));
+        assert_eq!(
+            unc_crumbs,
+            vec![
+                (r"\\fileserver\share".into(), PathBuf::from(r"\\fileserver\share")),
+                ("team".into(), PathBuf::from(r"\\fileserver\share\team")),
+                ("docs".into(), PathBuf::from(r"\\fileserver\share\team\docs")),
+            ]
+        );
+
+        let unix_crumbs = ancestor_paths(Path::new("/tmp/a/b/c"));
+        assert_eq!(
+            unix_crumbs,
+            vec![
+                ("/".into(), PathBuf::from("/")),
+                ("tmp".into(), PathBuf::from("/tmp")),
+                ("a".into(), PathBuf::from("/tmp/a")),
+                ("b".into(), PathBuf::from("/tmp/a/b")),
+                ("c".into(), PathBuf::from("/tmp/a/b/c")),
+            ]
+        );
+    }
+
     /// On CI this is the runner's virtual disks; it shows the Windows calls
     /// run, not how a real USB or Thunderbolt drive is classified.
     #[cfg(windows)]
