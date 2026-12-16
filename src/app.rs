@@ -1798,7 +1798,7 @@ impl MopperApp {
         let mut left_end = name.max.x;
         if self.can_scan_again() {
             let lg = p.layout_no_wrap("Scan again".into(), FontId::proportional(13.0), SHALLOWS);
-            let lr = Rect::from_min_size(Pos2::new(name.max.x + 16.0, y - lg.size().y / 2.0), lg.size());
+            let lr = Rect::from_min_size(Pos2::new(name.max.x + 25.0, y - lg.size().y / 2.0), lg.size());
             let hit = min_target_rect(lr, 4.0, rect);
             let r = ui.interact(hit, ui.scope_id().with("scan-again"), Sense::click());
             a11y::button(&r, "Scan again", true, None);
@@ -1825,12 +1825,12 @@ impl MopperApp {
         p.rect_stroke(pill, 11.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
         p.galley(Pos2::new(pill.min.x + 10.0, y - g.size().y / 2.0), g, MIST);
         // Status clauses fit whole inside the measured gap between left controls and the pill.
-        let status_room = (pill.min.x - 12.0 - (left_end + 16.0)).max(0.0);
+        let status_room = (pill.min.x - 14.0 - (left_end + 25.0)).max(0.0);
         let parts = self.status_parts();
         let full_status = parts.join(" · ");
         let status_phase = self.status_phase();
         if let Some(sg) = fit_parts_tabular(p, &parts, 13.0, MIST, status_room) {
-            let sr = Align2::RIGHT_CENTER.anchor_size(Pos2::new(pill.min.x - 12.0, y), sg.size());
+            let sr = Align2::RIGHT_CENTER.anchor_size(Pos2::new(pill.min.x - 14.0, y), sg.size());
             let clipped = sg.text() != full_status;
             p.galley(sr.min, sg, MIST);
             let status_resp = ui.interact(if clipped { sr.expand(2.0) } else { sr }, ui.scope_id().with("status-live"), Sense::hover());
@@ -1839,7 +1839,7 @@ impl MopperApp {
                 status_resp.on_hover_text(full_status);
             }
         } else if !full_status.is_empty() {
-            let status_resp = ui.interact(Rect::from_min_size(Pos2::new(pill.min.x - 12.0, y), Vec2::ZERO), ui.scope_id().with("status-live"), Sense::hover());
+            let status_resp = ui.interact(Rect::from_min_size(Pos2::new(pill.min.x - 14.0, y), Vec2::ZERO), ui.scope_id().with("status-live"), Sense::hover());
             a11y::live_status_throttled(&status_resp, status_phase, &full_status, if status_phase == 1 { 3.0 } else { 0.0 });
         }
         ui.interact(pill, ui.scope_id().with("ro"), Sense::hover())
@@ -2029,7 +2029,7 @@ impl MopperApp {
                 opts.push("Stopped partway".into());
             } else if l.deleted > 0 && l.recycled > 0 {
                 opts.push(format!("Freed {} · recycled {}", amount(l.deleted), amount(l.recycled)));
-                opts.push(format!("{} · {}", amount(l.deleted), amount(l.recycled)));
+
             } else if l.deleted > 0 {
                 opts.push(format!("Freed {}", amount(l.deleted)));
             } else if l.recycled > 0 {
@@ -2055,7 +2055,11 @@ impl MopperApp {
         } else {
             format!("{primary_full}. {}", secondary.join(". "))
         };
-        let primary = fit_candidate(&p, &primary_opts, FontId::new(15.0, semi()), FOAM, room);
+        let primary_font = FontId::new(15.0, semi());
+        let mut primary = fit_candidate(&p, &primary_opts, primary_font.clone(), FOAM, room);
+        if primary.size().x > room && room > 0.0 {
+            primary = p.layout(primary.text().to_string(), primary_font, FOAM, room);
+        }
         let sec_color = if caution { CAUTION } else { MIST };
         // After recycling, offer Open Recycle Bin beside Scan again when it
         // won't crowd the primary status line (decision 18); on narrow windows
@@ -2081,11 +2085,17 @@ impl MopperApp {
         let room = (right_edge - 16.0 - rect.min.x).max(0.0);
         let secondary = dock_detail(&p, &secondary, sec_color, room, confirm);
         let left_w = primary.size().x.max(secondary.as_ref().map_or(0.0, |g| g.size().x));
-        if let Some(g) = secondary {
-            p.galley(Pos2::new(rect.min.x, y - 9.0 - primary.size().y / 2.0), primary, FOAM);
-            p.galley(Pos2::new(rect.min.x, y + 11.0 - g.size().y / 2.0), g, sec_color);
+        let gap = if secondary.is_some() {
+            if primary.rows.len() > 1 { 2.0 } else { 3.0 }
         } else {
-            p.galley(Pos2::new(rect.min.x, y - primary.size().y / 2.0), primary, FOAM);
+            0.0
+        };
+        let total_h = primary.size().y + gap + secondary.as_ref().map_or(0.0, |g| g.size().y);
+        let top = (y - total_h / 2.0).max(rect.min.y + 2.0);
+        let primary_h = primary.size().y;
+        p.galley(Pos2::new(rect.min.x, top), primary, FOAM);
+        if let Some(g) = secondary {
+            p.galley(Pos2::new(rect.min.x, top + primary_h + gap), g, sec_color);
         }
         let status_rect = Rect::from_min_size(rect.min, Vec2::new(room.max(1.0), rect.height()));
         let status_resp = ui.interact(status_rect, ui.scope_id().with("dock-status"), Sense::hover());
@@ -2472,16 +2482,18 @@ impl MopperApp {
                         }
                     });
                 });
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    for (i, dr) in self.drives.iter().enumerate() {
-                        let txt = if i == self.drive_sel { format!("{} {} free", dr.letter(), amount(dr.info.free)) } else { format!("{} {}", dr.letter(), amount(dr.info.free)) };
-                        if chip(ui, &txt, i == self.drive_sel) {
-                            c.drive = Some(i);
+                if self.drives.len() > 1 {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for (i, dr) in self.drives.iter().enumerate() {
+                            let txt = if i == self.drive_sel { format!("{} {} free", dr.letter(), amount(dr.info.free)) } else { format!("{} {}", dr.letter(), amount(dr.info.free)) };
+                            if chip(ui, &txt, i == self.drive_sel) {
+                                c.drive = Some(i);
+                            }
                         }
-                    }
-                });
+                    });
+                }
             });
         });
         if self.details_open {
@@ -6021,6 +6033,275 @@ mod tests {
             dock_texts.iter().any(|t| t.starts_with("Before it stopped: deleted") && !t.contains("Scan again to see what's left")),
             "lower-priority stopped-cleaning guidance should drop whole at 860 px: {dock_texts:?}"
         );
+    }
+
+    fn run_layout_frame(ctx: &egui::Context, app: &mut MopperApp, size: Vec2, pointer: Option<Pos2>, time: f64) -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(time),
+            ..Default::default()
+        };
+        if let Some(pos) = pointer {
+            input.events.push(egui::Event::PointerMoved(pos));
+        }
+        let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn header_clamps_status_and_shows_full_pacing_reason_on_hover() {
+        let mut app = showcase();
+        app.pace_reason = || crate::pace::DISK;
+        app.drives[0].status = DriveStatus::Scanning(Instant::now() - Duration::from_secs(62));
+        app.scan.progress.counters.files.store(938_255, Ordering::Relaxed);
+        app.scans_running = 1;
+        app.auto_done = false;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(860.0, 560.0);
+        run_layout_frame(&ctx, &mut app, size, None, 0.0);
+        let out = run_layout_frame(&ctx, &mut app, size, None, 0.1);
+        let texts = placed(&out);
+        let header: Vec<&Placed> = texts.iter().filter(|t| t.clip.max.y <= 48.5).collect();
+        let title = header.iter().find(|t| t.text == "Mopper").expect("Mopper title");
+        let pill = header.iter().find(|t| t.text.starts_with("Cleans ")).expect("safety pill");
+        let status = header.iter().find(|t| t.text.starts_with("Scanning C:")).expect("scan status");
+
+        // Pill box starts 10px left of pill text.
+        let pill_left = pill.rect.min.x - 10.0;
+        assert!(status.rect.min.x >= title.rect.max.x + 24.0 - 0.5, "status {:?} too close to title {:?}", status.rect, title.rect);
+        assert!(status.rect.max.x <= pill_left - 12.0 + 0.5, "status {:?} too close to pill left {}", status.rect, pill_left);
+
+        // When space is too tight for the pacing suffix (e.g. wider system font metrics or narrower viewport),
+        // the pacing part drops whole and hovering reveals the full untruncated status line.
+        let full = "going slower while another app writes to disk";
+        let tight = Vec2::new(620.0, 560.0);
+        let ctx_tight = egui::Context::default();
+        setup_style(&ctx_tight);
+        ctx_tight.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        run_layout_frame(&ctx_tight, &mut app, tight, None, 0.0);
+        let out_tight = run_layout_frame(&ctx_tight, &mut app, tight, None, 0.1);
+        let header_tight: Vec<Placed> = placed(&out_tight).into_iter().filter(|t| t.clip.max.y <= 48.5).collect();
+        let title_t = header_tight.iter().find(|t| t.text == "Mopper").expect("Mopper title");
+        let pill_t = header_tight.iter().find(|t| t.text.starts_with("Cleans ")).expect("safety pill");
+        let status_t = header_tight.iter().find(|t| t.text.starts_with("Scanning C:")).expect("scan status");
+        assert!(status_t.rect.min.x >= title_t.rect.max.x + 24.0 - 0.5, "tight status {:?} overlaps title {:?}", status_t.rect, title_t.rect);
+        assert!(status_t.rect.max.x <= pill_t.rect.min.x - 10.0 - 12.0 + 0.5, "tight status {:?} overlaps pill {:?}", status_t.rect, pill_t.rect);
+        assert!(!status_t.text.contains(full), "pacing suffix should drop whole when tight, got {:?}", status_t.text);
+        let hover_pos = status_t.rect.center();
+        run_layout_frame(&ctx_tight, &mut app, tight, Some(hover_pos), 0.2);
+        let hovered = run_layout_frame(&ctx_tight, &mut app, tight, None, 0.3);
+        let hover_texts = placed(&hovered);
+        assert!(
+            hover_texts.iter().any(|t| t.text.contains(full)),
+            "expected hover tooltip with full pacing reason, got: {:?}",
+            hover_texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+
+        // Also test Scan again active with many scanned drives so the extra-drive tail drops and shows on hover.
+        let mut done_app = showcase();
+        for letter in [r"F:\", r"G:\", r"H:\", r"I:\", r"J:\", r"K:\", r"L:\", r"M:\", r"N:\", r"O:\", r"P:\", r"Q:\", r"R:\", r"S:\", r"T:\", r"U:\"] {
+            let mut d = test_drive(std::path::Path::new(letter));
+            d.free = 250 * GB;
+            done_app.drives.push(DriveState { info: d, tree: node(letter, 100 * GB), root_files: vec![], status: DriveStatus::Done(12.0), denied: vec![] });
+        }
+        for d in &mut done_app.drives {
+            d.status = DriveStatus::Done(62.0);
+        }
+        let ctx2 = egui::Context::default();
+        setup_style(&ctx2);
+        ctx2.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        run_layout_frame(&ctx2, &mut done_app, size, None, 0.0);
+        let out2 = run_layout_frame(&ctx2, &mut done_app, size, None, 0.1);
+        let header2: Vec<Placed> = placed(&out2).into_iter().filter(|t| t.clip.max.y <= 48.5).collect();
+        let title2 = header2.iter().find(|t| t.text == "Mopper").expect("Mopper title");
+        let scan_again = header2.iter().find(|t| t.text == "Scan again").expect("Scan again link");
+        let pill2 = header2.iter().find(|t| t.text.starts_with("Cleans ")).expect("safety pill");
+        let status2 = header2.iter().find(|t| t.text.starts_with("C:")).expect("done status");
+        assert!(scan_again.rect.min.x >= title2.rect.max.x + 24.0 - 0.5, "Scan again {:?} overlaps title {:?}", scan_again.rect, title2.rect);
+        assert!(status2.rect.min.x >= scan_again.rect.max.x + 16.0 - 0.5, "status {:?} overlaps Scan again {:?}", status2.rect, scan_again.rect);
+        assert!(status2.rect.max.x <= pill2.rect.min.x - 10.0 - 12.0 + 0.5, "status {:?} overlaps pill {:?}", status2.rect, pill2.rect);
+        assert!(!status2.text.contains("done"), "extra-drive tail should drop when it overflows 860px header, got {:?}", status2.text);
+        let hover_pos2 = status2.rect.center();
+        run_layout_frame(&ctx2, &mut done_app, size, Some(hover_pos2), 0.2);
+        let hovered2 = run_layout_frame(&ctx2, &mut done_app, size, None, 0.3);
+        let hover_texts2 = placed(&hovered2);
+        assert!(
+            hover_texts2.iter().any(|t| t.text.contains("U: done")),
+            "expected hover tooltip with full extra-drive status, got: {:?}",
+            hover_texts2.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn narrow_strip_wraps_drive_chips_below_top_row_without_overlap() {
+        let size = Vec2::new(860.0, 560.0);
+
+        // 4 drives (showcase) and 10 drives (multi-row wrapping).
+        for extra in [0usize, 6] {
+            let mut app = showcase();
+            for (k, letter) in [r"F:\", r"G:\", r"H:\", r"I:\", r"J:\", r"K:\"].into_iter().take(extra).enumerate() {
+                let mut d = test_drive(std::path::Path::new(letter));
+                d.free = (120 + k as u64 * 50) * GB;
+                app.drives.push(DriveState { info: d, tree: DirNode::default(), root_files: vec![], status: DriveStatus::NotScanned, denied: vec![] });
+            }
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            run_layout_frame(&ctx, &mut app, size, None, 0.0);
+            let out = run_layout_frame(&ctx, &mut app, size, None, 0.1);
+            let texts = placed(&out);
+
+            let headline = texts.iter().find(|t| t.text.ends_with(" free") && !t.text.starts_with("C:")).expect("free-space headline");
+            let details = texts.iter().find(|t| t.text == "Drive details").expect("Drive details link");
+            assert!(headline.rect.max.x < details.rect.min.x, "headline {:?} overlaps details {:?}", headline.rect, details.rect);
+
+            let expected_chips: Vec<String> = app
+                .drives
+                .iter()
+                .enumerate()
+                .map(|(i, dr)| if i == app.drive_sel { format!("{} {} free", dr.letter(), amount(dr.info.free)) } else { format!("{} {}", dr.letter(), amount(dr.info.free)) })
+                .collect();
+            let chips: Vec<&Placed> = expected_chips
+                .iter()
+                .map(|label| texts.iter().find(|t| t.text == *label).unwrap_or_else(|| panic!("missing drive chip {label:?}")))
+                .collect();
+
+            for chip in &chips {
+                assert!(!chip.elided, "drive chip elided: {:?}", chip.text);
+                assert!(chip.rect.min.y > headline.rect.max.y, "chip {:?} should sit below top row {:?}", chip.rect, headline.rect);
+                // CentralPanel inner bounds at 860px: left margin 16, right margin 6 => [16, 854] (838px wide).
+                assert!(chip.rect.min.x >= 16.0 - 0.5 && chip.rect.max.x <= 854.0 + 0.5, "chip {:?} overflows 838px inner width: {:?}", chip.text, chip.rect);
+            }
+            for (i, a) in chips.iter().enumerate() {
+                for b in &chips[i + 1..] {
+                    assert!(!a.rect.shrink(0.5).intersects(b.rect.shrink(0.5)), "chips overlap: {:?} and {:?}", a.text, b.text);
+                }
+            }
+            if extra == 6 {
+                let first_y = chips[0].rect.min.y;
+                assert!(chips.iter().any(|c| (c.rect.min.y - first_y).abs() > 10.0), "10 drive chips should wrap onto multiple rows at 860px");
+            }
+        }
+
+        // Single drive: no chip row below the top row.
+        let mut single = showcase();
+        single.drives.truncate(1);
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        run_layout_frame(&ctx, &mut single, size, None, 0.0);
+        let out = run_layout_frame(&ctx, &mut single, size, None, 0.1);
+        let texts = placed(&out);
+        let chip_label = format!("C: {} free", amount(single.drives[0].info.free));
+        assert!(!texts.iter().any(|t| t.text == chip_label), "single-drive narrow strip should not render a drive chip row");
+    }
+
+    #[test]
+    fn dock_guards_primary_and_secondary_lines_at_minimum_width() {
+        let size = Vec2::new(860.0, 560.0);
+
+        let mut idle = showcase();
+        idle.checked.iter_mut().zip(&idle.findings).for_each(|(c, f)| *c = f.selectable());
+
+        let mut confirm = showcase();
+        confirm.checked.iter_mut().zip(&confirm.findings).for_each(|(c, f)| *c = f.selectable());
+        confirm.clean_state = CleanState::Confirm;
+
+        let mut running = showcase();
+        running.checked.iter_mut().zip(&running.findings).for_each(|(c, f)| *c = f.selectable());
+        let log = Arc::new(Mutex::new(clean::Log::default()));
+        {
+            let mut l = log.lock().unwrap();
+            l.deleted.bytes = 99 * GB + 900 * MB_;
+            l.recycled.bytes = 999 * GB;
+        }
+        let handle = std::thread::spawn(|| CleanResult { outcomes: vec![], bin: None });
+        running.clean_state = CleanState::Running(handle, vec![(0, log)]);
+
+        let mut post_clean = showcase();
+        post_clean.checked.iter_mut().zip(&post_clean.findings).for_each(|(c, f)| *c = f.selectable());
+        post_clean.last_clean = Some(Cleaned { drive: 0, deleted: 99 * GB + 900 * MB_, recycled: 999 * GB, left: 12_345, problems: 12, refused: 3, stopped: false });
+
+        for (name, mut app) in [("idle", idle), ("confirm", confirm), ("running", running), ("post-clean", post_clean)] {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            run_layout_frame(&ctx, &mut app, size, None, 0.0);
+            let out = run_layout_frame(&ctx, &mut app, size, None, 0.1);
+            let dock_texts: Vec<Placed> = placed(&out).into_iter().filter(|t| t.clip.min.y >= size.y - 68.5).collect();
+
+            // Identify right-side buttons vs left-side primary/secondary text.
+            let button_left = dock_texts
+                .iter()
+                .filter_map(|t| {
+                    if t.text == "Cancel" || t.text == "Scan again" {
+                        Some(t.rect.min.x - 16.0)
+                    } else if t.text.starts_with("Delete ") || t.text.starts_with("Free ") || t.text.starts_with("Clean ") || t.text.starts_with("Recycle ") || t.text == "Cleaning…" || t.text == "Nothing selected" {
+                        Some(t.rect.min.x - 20.0)
+                    } else {
+                        None
+                    }
+                })
+                .fold(f32::MAX, f32::min);
+            assert!(button_left < f32::MAX, "{name}: no dock button found in {:?}", dock_texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+
+            let left_texts: Vec<&Placed> = dock_texts.iter().filter(|t| t.rect.min.x < 30.0).collect();
+            assert!(!left_texts.is_empty(), "{name}: missing left dock text");
+            for t in &left_texts {
+                assert!(!t.elided, "{name}: dock text elided: {:?}", t.text);
+                assert!(t.rect.max.x <= button_left - 16.0 + 0.5, "{name}: {:?} ({:?}) encroaches within 16px of button at {}", t.text, t.rect, button_left);
+                assert!(t.rect.min.y >= size.y - 68.5 && t.rect.max.y <= size.y + 0.5, "{name}: {:?} overflows 68px dock vertically: {:?}", t.text, t.rect);
+                for pair in t.rows.windows(2) {
+                    let end = pair[0].trim_end();
+                    let next = pair[1].trim_start();
+                    let unit = ["B", "KB", "MB", "GB", "TB"].iter().any(|u| next == *u || next.starts_with(&format!("{u} ")) || next.starts_with(&format!("{u}.")) || next.starts_with(&format!("{u},")));
+                    assert!(!(end.ends_with(|c: char| c.is_ascii_digit()) && unit), "{name}: amount split across lines: {:?}", t.text);
+                }
+            }
+            for (i, a) in left_texts.iter().enumerate() {
+                for b in &left_texts[i + 1..] {
+                    assert!(!a.rect.shrink(0.5).intersects(b.rect.shrink(0.5)), "{name}: dock lines overlap: {:?} and {:?}", a.text, b.text);
+                }
+            }
+            if let CleanState::Running(h, _) = app.clean_state {
+                let _ = h.join();
+            }
+        }
+
+        // Tighter dock width: verifies drive suffix drops first and dual amounts wrap cleanly without cutting or overlapping.
+        let mut tight_clean = showcase();
+        tight_clean.checked.iter_mut().zip(&tight_clean.findings).for_each(|(c, f)| *c = f.selectable());
+        tight_clean.last_clean = Some(Cleaned { drive: 0, deleted: 99 * GB + 900 * MB_, recycled: 999 * GB, left: 0, problems: 0, refused: 0, stopped: false });
+        let tight_size = Vec2::new(620.0, 560.0);
+        let ctx_t = egui::Context::default();
+        setup_style(&ctx_t);
+        run_layout_frame(&ctx_t, &mut tight_clean, tight_size, None, 0.0);
+        let out_t = run_layout_frame(&ctx_t, &mut tight_clean, tight_size, None, 0.1);
+        let dock_t: Vec<Placed> = placed(&out_t).into_iter().filter(|t| t.clip.min.y >= tight_size.y - 68.5).collect();
+        let scan_left = dock_t.iter().find(|t| t.text == "Scan again").expect("Scan again button").rect.min.x - 16.0;
+        let left_t: Vec<&Placed> = dock_t.iter().filter(|t| t.rect.min.x < 30.0).collect();
+        let primary_t = left_t.iter().find(|t| t.text.starts_with("Freed ")).expect("post-clean primary line");
+        assert!(!primary_t.text.contains("on C:"), "low-priority drive suffix should drop before wrapping: {:?}", primary_t.text);
+        assert!(primary_t.text.contains("recycled"), "both byte amounts must remain intact: {:?}", primary_t.text);
+        for t in &left_t {
+            assert!(!t.elided, "tight dock text elided: {:?}", t.text);
+            assert!(t.rect.max.x <= scan_left - 16.0 + 0.5, "tight dock {:?} encroaches on Scan again at {}", t.text, scan_left);
+        }
+        for (i, a) in left_t.iter().enumerate() {
+            for b in &left_t[i + 1..] {
+                assert!(!a.rect.shrink(0.5).intersects(b.rect.shrink(0.5)), "tight dock lines overlap: {:?} and {:?}", a.text, b.text);
+            }
+        }
+
+        // Wide layout at 1180x760 remains unchanged (uses left_column, not narrow_strip).
+        let mut wide = showcase();
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        run_layout_frame(&ctx, &mut wide, Vec2::new(1180.0, 760.0), None, 0.0);
+        let out = run_layout_frame(&ctx, &mut wide, Vec2::new(1180.0, 760.0), None, 0.1);
+        let wide_texts = placed(&out);
+        assert!(wide_texts.iter().any(|t| t.text.starts_with("Largest on C:")), "wide layout should show left column");
+        assert!(!wide_texts.iter().any(|t| t.text == "Drive details"), "wide layout should not show narrow strip");
     }
 
     trait MinByRoom {
