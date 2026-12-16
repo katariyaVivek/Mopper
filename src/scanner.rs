@@ -265,19 +265,11 @@ struct Measure {
 
 const WHOLE_FOLDER: Measure = Measure { preselect: true, rebuilt: true, scope: Scope { min_age_days: 0, only_files: &[] } };
 
-fn now_unix() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-fn older_than(scope: Scope) -> u64 {
-    if scope.min_age_days == 0 { 0 } else { now_unix().saturating_sub(scope.min_age_days as u64 * 86_400) }
-}
-
 /// Count only the named files directly inside each folder (e.g. Explorer's
 /// thumbcache_*.db), never the rest of the folder.
 pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
     let mut s = Sized { bytes: 0, files: 0, newest: 0, inside: Vec::new(), per_path: Vec::new(), too_new: 0, seen: Vec::new(), unreadable: 0, denied: Vec::new() };
-    let cutoff = older_than(scope);
+    let cutoff = scope.cutoff();
     for p in paths {
         let mut here = 0;
         let listed = list_dir(p, &mut |e| {
@@ -315,7 +307,7 @@ pub(crate) fn measure_paths(paths: &[PathBuf], scope: Scope, cancel: &std::sync:
     }
     let scratch = Counters::default();
     let denied = Mutex::new(Vec::new());
-    let w = Walker { cancel, counters: &scratch, keep_min: MB, keep_big_files: true, max_depth: usize::MAX, older_than: older_than(scope), denied: Some(&denied) };
+    let w = Walker { cancel, counters: &scratch, keep_min: MB, keep_big_files: true, max_depth: usize::MAX, older_than: scope.cutoff(), denied: Some(&denied) };
     let nodes: Vec<DirNode> = paths.par_iter().map(|p| w.walk(p, short_label(p))).collect();
     let mut inside: Vec<(String, u64)> = if nodes.len() == 1 {
         let n = &nodes[0];
