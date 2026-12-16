@@ -283,7 +283,6 @@ pub fn is_within(child: &Path, parent: &Path) -> bool {
 // ------------------------------------------------- drive classification --
 
 /// Storage bus types Windows reports (`STORAGE_BUS_TYPE`, ntddstor.h).
-#[cfg_attr(not(windows), allow(dead_code))]
 pub mod bus {
     pub const UNKNOWN: i32 = 0;
     pub const SCSI: i32 = 1;
