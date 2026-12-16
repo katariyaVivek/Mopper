@@ -271,13 +271,13 @@ fn hook(stage: &str, dir: &Path, name: &str) {
 fn hook(_: &str, _: &Path, _: &str) {}
 
 #[cfg(test)]
-fn is_test_cloud(name: &str) -> bool {
-    CLOUD_OF.with(|c| c.borrow().as_deref() == Some(name))
+fn is_test_cloud(e: &crate::walk::Entry<'_>) -> bool {
+    e.with_name(|name| CLOUD_OF.with(|c| c.borrow().as_deref() == Some(name)))
 }
 
 #[cfg(not(test))]
 #[inline(always)]
-fn is_test_cloud(_: &str) -> bool {
+fn is_test_cloud(_: &crate::walk::Entry<'_>) -> bool {
     false
 }
 
@@ -614,11 +614,11 @@ impl Run<'_> {
                 return; // links are never followed or deleted
             }
             if e.is_dir {
-                subdirs.push(e.name);
-            } else if e.cloud || is_test_cloud(&e.name) {
+                subdirs.push(e.name_to_string());
+            } else if e.cloud || is_test_cloud(&e) {
                 cloud += e.size;
             } else {
-                files.push((e.name, e.size, e.mtime, e.ctime));
+                files.push((e.name_to_string(), e.size, e.mtime, e.ctime));
             }
         });
         if let Err(err) = listed {
@@ -833,10 +833,10 @@ fn measure(dir: &Path) -> Measured {
                 return;
             }
             if e.is_dir {
-                stack.push(d.join(&e.name));
+                stack.push(e.join_to(&d));
                 return;
             }
-            m.cloud |= e.cloud || is_test_cloud(&e.name);
+            m.cloud |= e.cloud || is_test_cloud(&e);
             m.files += 1;
             m.bytes += e.size;
             m.newest_m = m.newest_m.max(e.mtime);
