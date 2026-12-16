@@ -145,6 +145,7 @@ struct Clicks {
     apps_all: bool,
     apps_query: Option<String>,
     apps_sort: Option<AppSort>,
+    apps_sort_by_size: bool,
     /// *Uninstall* on a row of *Installed apps* (index into `apps_view`).
     uninstall_ask: Option<usize>,
     uninstall_go: bool,
@@ -369,6 +370,9 @@ pub struct MopperApp {
     /// Live search text and explicit sort order inside *Installed apps*.
     apps_query: String,
     apps_sort: AppSort,
+    /// True when in-place size backfill populated or updated at least one
+    /// row's size while *Installed apps* stayed open.
+    apps_sizes_updated: bool,
     uninstall: Option<UninstallJob>,
     /// How Mopper reaches Windows to uninstall; tests swap it.
     os: uninstall::Os,
@@ -443,6 +447,7 @@ impl MopperApp {
             apps_view: vec![],
             apps_query: String::new(),
             apps_sort: AppSort::Largest,
+            apps_sizes_updated: false,
             uninstall: None,
             os: uninstall::WINDOWS,
         }
@@ -559,6 +564,7 @@ impl MopperApp {
                 }
             }
         }
+        self.backfill_app_sizes();
         let refused = plural(still, "folder", "folders");
         if read == 0 {
             return format!("Even as administrator, Windows didn't let Mopper read {refused}, so nothing more was measured.");
@@ -609,6 +615,7 @@ impl MopperApp {
         self.apps_view.clear();
         self.apps_query.clear();
         self.apps_sort = AppSort::Largest;
+        self.apps_sizes_updated = false;
         self.uninstall = None;
         self.scans_running = 1;
         match self.scan.commands.send(Command::Rescan) {
@@ -688,6 +695,7 @@ impl MopperApp {
                         d.status = DriveStatus::Done(seconds);
                         d.denied = denied;
                     }
+                    self.backfill_app_sizes();
                 }
                 ScanEvent::Unlisted(u) => self.unlisted = u,
                 ScanEvent::Done => {
@@ -1012,6 +1020,56 @@ impl MopperApp {
         matches!(self.uninstall.as_ref().map(|j| &j.stage), Some(Stage::Starting(_) | Stage::Waiting { .. } | Stage::Looking(_)))
     }
 
+    /// The drive that holds `own`, falling back to the first drive (matching
+    /// `drive_of` for the Linux dev setup).
+    fn app_drive(&self, own: &Path) -> Option<&DriveState> {
+        self.drives.iter().find(|d| is_within(own, &d.info.root)).or_else(|| self.drives.first())
+    }
+
+    /// Measured size of `app`'s own install folder from its scanned drive tree.
+    fn app_size(&self, app: &InstalledApp) -> Option<(u64, bool)> {
+        let own = uninstall::own_folder(app, &self.dirs)?;
+        let d = self.app_drive(&own).filter(|d| d.scanned())?;
+        let rel = platform::rel_comps(&own, &d.info.root);
+        // Under 1 MB a folder is folded into its parent: no size of its own.
+        node_at(&d.tree, &rel).filter(|_| !rel.is_empty()).map(|n| (n.bytes, n.unreadable > 0))
+    }
+
+    /// Whether the drive holding `app`'s own install folder is still queued or
+    /// scanning, so its size can arrive once that drive finishes.
+    fn app_drive_pending(&self, app: &InstalledApp) -> bool {
+        let Some(own) = uninstall::own_folder(app, &self.dirs) else { return false };
+        self.app_drive(&own).is_some_and(|d| matches!(d.status, DriveStatus::Queued | DriveStatus::Scanning(_)))
+    }
+
+    /// Sorts `apps_view` largest-first (measured desc, then name asc).
+    fn sort_apps_view_largest(&mut self) {
+        self.apps_view
+            .sort_by(|a, b| b.size.map(|s| s.0).cmp(&a.size.map(|s| s.0)).then_with(|| a.app.name.to_lowercase().cmp(&b.app.name.to_lowercase())));
+    }
+
+    /// Recomputes measured sizes for open *Installed apps* rows in place
+    /// without changing row order (decision 12).
+    fn backfill_app_sizes(&mut self) {
+        if !self.apps_open {
+            return;
+        }
+        let mut updated = false;
+        for i in 0..self.apps_view.len() {
+            if self.apps_view[i].gone {
+                continue;
+            }
+            let new_size = self.app_size(&self.apps_view[i].app);
+            if new_size.is_some() && self.apps_view[i].size != new_size {
+                self.apps_view[i].size = new_size;
+                updated = true;
+            }
+        }
+        if updated {
+            self.apps_sizes_updated = true;
+        }
+    }
+
     /// *Installed apps*: what Settings › Apps lists with a way to uninstall
     /// it, with its install folder's measured size, largest first.
     fn app_rows(&self) -> Vec<AppRow> {
@@ -1019,17 +1077,7 @@ impl MopperApp {
             .apps
             .iter()
             .filter(|a| a.removable && a.source != AppSource::Shortcut)
-            .map(|a| {
-                let own = uninstall::own_folder(a, &self.dirs);
-                let drive = own.as_deref().and_then(|l| self.drives.iter().position(|d| is_within(l, &d.info.root))).unwrap_or(0);
-                let size = own.as_deref().and_then(|l| {
-                    let d = self.drives.get(drive).filter(|d| d.scanned())?;
-                    let rel = platform::rel_comps(l, &d.info.root);
-                    // Under 1 MB a folder is folded into its parent: no size of its own.
-                    node_at(&d.tree, &rel).filter(|_| !rel.is_empty()).map(|n| (n.bytes, n.unreadable > 0))
-                });
-                AppRow { app: a.clone(), size, gone: false }
-            })
+            .map(|a| AppRow { app: a.clone(), size: self.app_size(a), gone: false })
             .collect();
         rows.sort_by(|a, b| b.size.map(|s| s.0).cmp(&a.size.map(|s| s.0)).then_with(|| a.app.name.to_lowercase().cmp(&b.app.name.to_lowercase())));
         rows
@@ -1455,6 +1503,7 @@ impl MopperApp {
             self.apps_open = !self.apps_open;
             self.apps_query.clear();
             self.apps_sort = AppSort::Largest;
+            self.apps_sizes_updated = false;
             if self.apps_open {
                 // Listed once, as it opens: rows don't move while you read.
                 self.apps_view = self.app_rows();
@@ -1469,6 +1518,15 @@ impl MopperApp {
         }
         if let Some(s) = c.apps_sort {
             self.apps_sort = s;
+            if s == AppSort::Largest && self.apps_sizes_updated {
+                self.sort_apps_view_largest();
+                self.apps_sizes_updated = false;
+            }
+        }
+        if c.apps_sort_by_size {
+            self.sort_apps_view_largest();
+            self.apps_sort = AppSort::Largest;
+            self.apps_sizes_updated = false;
         }
         if let Some(r) = c.uninstall_ask {
             self.ask_uninstall(r);
@@ -1661,9 +1719,6 @@ impl MopperApp {
             }
             right_edge = sb.min.x;
         }
-        // Everything left of the buttons must fit beside them: lower-priority
-        // parts are dropped whole, never cut, so no amount is ever hidden.
-        let room = (right_edge - 16.0 - rect.min.x).max(0.0);
         let (primary, secondary, caution) = if confirm {
             // The question names what can't be undone, in Caution, where it
             // can't be crowded out (decision 24).
@@ -1699,6 +1754,27 @@ impl MopperApp {
         };
         let primary = p.layout_no_wrap(primary, FontId::new(15.0, semi()), FOAM);
         let sec_color = if caution { CAUTION } else { MIST };
+        // After recycling, offer Open Recycle Bin beside Scan again when it
+        // won't crowd the primary status line (decision 18); on narrow windows
+        // the expanded row receipt still provides the link.
+        if done.is_some_and(|l| l.recycled > 0) && !confirm {
+            let bg = p.layout_no_wrap(WinTool::RecycleBin.label().into(), FontId::proportional(15.0), FOAM);
+            let bb = Rect::from_min_size(Pos2::new(right_edge - 12.0 - bg.size().x - 32.0, y - 22.0), Vec2::new(bg.size().x + 32.0, 44.0));
+            let min_left = primary.size().x.max(secondary.first().map_or(0.0, |s| p.layout_no_wrap(s.clone(), FontId::proportional(13.0), sec_color).size().x));
+            if bb.min.x - 16.0 - rect.min.x >= min_left {
+                p.rect_stroke(bb, 8.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
+                p.galley(bb.center() - bg.size() / 2.0, bg, FOAM);
+                let br = ui.interact(bb, ui.scope_id().with("open-recycle-bin"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                paint_focus_ring(ui, &br, bb, 8.0, false);
+                if br.clicked() {
+                    c.tool = Some(WinTool::RecycleBin);
+                }
+                right_edge = bb.min.x;
+            }
+        }
+        // Everything left of the buttons must fit beside them: lower-priority
+        // parts are dropped whole, never cut, so no amount is ever hidden.
+        let room = (right_edge - 16.0 - rect.min.x).max(0.0);
         let secondary = fit_parts(&p, &secondary, 13.0, sec_color, room);
         let left_w = primary.size().x.max(secondary.as_ref().map_or(0.0, |g| g.size().x));
         p.galley(Pos2::new(rect.min.x, y - 9.0 - primary.size().y / 2.0), primary, FOAM);
@@ -2166,31 +2242,29 @@ impl MopperApp {
             })
             .collect();
 
-        indices.sort_by(|&a, &b| {
-            let (ra, rb) = (&self.apps_view[a], &self.apps_view[b]);
-            match self.apps_sort {
-                AppSort::Largest => rb
-                    .size
-                    .map(|s| s.0)
-                    .cmp(&ra.size.map(|s| s.0))
-                    .then_with(|| ra.app.name.to_lowercase().cmp(&rb.app.name.to_lowercase()))
-                    .then_with(|| a.cmp(&b)),
-                AppSort::NameAsc => ra
-                    .app
+        // Preserve `apps_view` snapshot order for `AppSort::Largest` so
+        // in-place size backfills never reorder rows automatically (decision 12).
+        match self.apps_sort {
+            AppSort::Largest => {}
+            AppSort::NameAsc => indices.sort_by(|&a, &b| {
+                let (ra, rb) = (&self.apps_view[a], &self.apps_view[b]);
+                ra.app
                     .name
                     .to_lowercase()
                     .cmp(&rb.app.name.to_lowercase())
                     .then_with(|| ra.app.publisher.to_lowercase().cmp(&rb.app.publisher.to_lowercase()))
-                    .then_with(|| a.cmp(&b)),
-                AppSort::NameDesc => rb
-                    .app
+                    .then_with(|| a.cmp(&b))
+            }),
+            AppSort::NameDesc => indices.sort_by(|&a, &b| {
+                let (ra, rb) = (&self.apps_view[a], &self.apps_view[b]);
+                rb.app
                     .name
                     .to_lowercase()
                     .cmp(&ra.app.name.to_lowercase())
                     .then_with(|| rb.app.publisher.to_lowercase().cmp(&ra.app.publisher.to_lowercase()))
-                    .then_with(|| a.cmp(&b)),
-            }
-        });
+                    .then_with(|| a.cmp(&b))
+            }),
+        }
 
         let matches = indices.len();
         let mut rows = if filtering || self.apps_all {
@@ -2268,8 +2342,10 @@ impl MopperApp {
             .show(ui, |ui| {
                 let avail = ui.available_width();
                 ui.set_width(avail);
-                if avail >= 520.0 {
-                    let input_w = 220.0f32.min((avail - 310.0).max(150.0));
+                let wide_thresh = if self.apps_sizes_updated { 620.0 } else { 520.0 };
+                let reserve = if self.apps_sizes_updated { 400.0 } else { 310.0 };
+                if avail >= wide_thresh {
+                    let input_w = 220.0f32.min((avail - reserve).max(150.0));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         search_controls(ui, input_w, c);
@@ -2277,6 +2353,9 @@ impl MopperApp {
                             ui.spacing_mut().item_spacing.x = 14.0;
                             for sort in AppSort::ALL.into_iter().rev() {
                                 sort_item(ui, sort, c);
+                            }
+                            if self.apps_sizes_updated && link(ui, "Sort by size", 13.0) {
+                                c.apps_sort_by_size = true;
                             }
                         });
                     });
@@ -2291,6 +2370,9 @@ impl MopperApp {
                         ui.spacing_mut().item_spacing.x = 14.0;
                         for sort in AppSort::ALL {
                             sort_item(ui, sort, c);
+                        }
+                        if self.apps_sizes_updated && link(ui, "Sort by size", 13.0) {
+                            c.apps_sort_by_size = true;
                         }
                     });
                 }
@@ -2367,7 +2449,7 @@ impl MopperApp {
                 });
                 ui.add_space(8.0);
             }
-            if self.apps_view.iter().any(|r| r.size.is_none() && !r.gone) {
+            if self.apps_view.iter().any(|r| r.size.is_none() && !r.gone && !self.app_drive_pending(&r.app)) {
                 hline(ui);
                 ui.add_space(6.0);
                 small_wrapped(
@@ -2382,7 +2464,7 @@ impl MopperApp {
 
     fn app_row(&self, ui: &mut Ui, k: usize, r: &AppRow, ready: bool, c: &mut Clicks) {
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW_H + 8.0), Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H + 8.0), Sense::hover());
         let p = ui.painter();
         let busy = self.uninstall_busy();
         let this = self.uninstall.as_ref().is_some_and(|j| j.app == r.app);
@@ -2397,6 +2479,7 @@ impl MopperApp {
         let link_w = lg.as_ref().map_or(0.0, |g| g.size().x + 16.0);
         let title_w = 230.0f32.min((width - 28.0 - 12.0 - SIZE_COL - 40.0 - link_w).max(80.0));
         let tg = trunc(p, &r.app.name, 15.0, if r.gone { MIST } else { FOAM }, title_w, false);
+        let name_elided = tg.elided;
         p.galley(Pos2::new(rect.min.x + 28.0, rect.center().y - tg.size().y / 2.0), tg, FOAM);
         let about = if r.gone {
             "Uninstalled".to_string()
@@ -2407,18 +2490,26 @@ impl MopperApp {
         };
         let about_x = 28.0 + title_w + 12.0;
         let about_w = width - about_x - 40.0 - SIZE_COL - 12.0 - link_w;
+        let mut about_elided = false;
         if about_w > 60.0 && !about.is_empty() {
             let g = trunc(p, &about, 13.0, MIST, about_w, false);
+            about_elided = g.elided;
             p.galley(Pos2::new(rect.min.x + about_x, rect.center().y - g.size().y / 2.0), g, MIST);
+        } else if !about.is_empty() {
+            about_elided = true;
         }
         let size = match (r.gone, r.size) {
             (true, _) => String::new(),
             (false, Some((b, true))) => format!("≥\u{a0}{}", amount(b)),
             (false, Some((b, false))) => amount(b),
+            (false, None) if self.app_drive_pending(&r.app) => "measuring…".into(),
             (false, None) => "not measured".into(),
         };
         if !size.is_empty() {
             size_text(p, rect, &size, if r.size.is_some() { FOAM } else { MIST });
+        }
+        if let Some(tip) = app_row_tooltip(&r.app.name, &about, name_elided, about_elided) {
+            resp.on_hover_text(tip);
         }
         if let Some(g) = lg {
             let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - g.size().x, rect.center().y - g.size().y / 2.0), g.size());
@@ -2547,6 +2638,7 @@ impl MopperApp {
                 }
             });
         }
+        let recycled_any = rows.iter().any(|&i| matches!(&self.outcome[i], Some(Ok(r)) if !r.recycled.is_empty()));
         if !to_clean.is_empty() && !mine_running {
             let total: u64 = to_clean.iter().map(|&i| self.reclaimable(i)).sum();
             small(ui, if to_clean.len() == 1 {
@@ -2573,8 +2665,18 @@ impl MopperApp {
             if link(ui, "Close", 13.0) {
                 c.uninstall_close = true;
             }
-        } else if !mine_running && link(ui, "Close", 13.0) {
-            c.uninstall_close = true;
+        } else if !mine_running {
+            ui.horizontal(|ui| {
+                if recycled_any {
+                    if link(ui, WinTool::RecycleBin.label(), 13.0) {
+                        c.tool = Some(WinTool::RecycleBin);
+                    }
+                    ui.add_space(12.0);
+                }
+                if link(ui, "Close", 13.0) {
+                    c.uninstall_close = true;
+                }
+            });
         }
     }
 
@@ -2994,7 +3096,7 @@ impl MopperApp {
                 ui.vertical(|ui| {
                     ui.set_width(200.0);
                     match &self.outcome[i] {
-                        Some(o) => what_happened(ui, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default()),
+                        Some(o) => what_happened(ui, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default(), c),
                         None => receipt(ui, f, self.reclaimable(i), kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
                     }
                 });
@@ -3134,7 +3236,7 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c
 
 /// The receipt after cleaning: what actually happened, next to what the
 /// scan measured.
-fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
+fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str, c: &mut Clicks) {
     let r = match o {
         Ok(r) => r,
         Err(why) => {
@@ -3201,6 +3303,9 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
     for n in notes {
         ui.add(egui::Label::new(RichText::new(n).size(12.0).color(MIST)).wrap());
         ui.add_space(4.0);
+    }
+    if !r.recycled.is_empty() && link(ui, WinTool::RecycleBin.label(), 12.0) {
+        c.tool = Some(WinTool::RecycleBin);
     }
 }
 
@@ -3364,6 +3469,16 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
     resp.clicked()
 }
 
+/// Tooltip text for an *Installed apps* row when its name or subtitle is
+/// clipped. Returns `None` when nothing is elided.
+fn app_row_tooltip(name: &str, about: &str, name_elided: bool, about_elided: bool) -> Option<String> {
+    match (name_elided, about_elided && !about.is_empty()) {
+        (false, false) => None,
+        (true, false) => Some(name.to_string()),
+        (_, true) => Some(format!("{name}\n{about}")),
+    }
+}
+
 fn legend(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
     let p = ui.painter();
@@ -3513,7 +3628,7 @@ fn chip(ui: &mut Ui, text: &str, on: bool) -> bool {
     if on {
         p.rect_filled(r, r.height() / 2.0, CURRENT);
     }
-    p.rect_stroke(r, r.height() / 2.0, Stroke::new(1.0, if on { SHALLOWS } else { OUTLINE }), egui::StrokeKind::Inside);
+    p.rect_stroke(r, r.height() / 2.0, Stroke::new(if on { 1.5 } else { 1.0 }, if on { SHALLOWS } else { OUTLINE }), egui::StrokeKind::Inside);
     p.galley(r.center() - g.size() / 2.0, g, FOAM);
     paint_focus_ring(ui, &resp, r, r.height() / 2.0, false);
     resp.clicked()
@@ -3716,7 +3831,7 @@ mod tests {
         let on_disk = listing(&ex);
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
         let row = row_line(&app.findings[0], app.outcome[0].as_ref(), None);
-        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:"));
+        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:", &mut Clicks::default()));
         let f = &app.findings[0];
         eprintln!("UI STOP: build: {}; folder {}", if cfg!(debug_assertions) { "debug" } else { "release" }, rel(&ex));
         eprintln!("UI STOP: dock before: {before:?}");
@@ -3729,6 +3844,7 @@ mod tests {
         assert!(dock.iter().any(|t| t == "Cleaning stopped partway"), "{dock:?}");
         assert!(dock.iter().any(|t| t == "Before it stopped: deleted 100 B. Scan again to see what's left"), "{dock:?}");
         assert!(dock.iter().any(|t| t == "Nothing selected"), "the stale row must not stay ticked: {dock:?}");
+        assert!(!dock.iter().any(|t| t == "Open Recycle Bin"), "permanent-only clean must not show Open Recycle Bin: {dock:?}");
         assert!(!app.checked[0]);
         assert_eq!(sp(&row), "Stopped partway: 100 B deleted. Open for why.");
         assert_eq!((f.bytes, f.files, f.seen.len()), (200, 2, 2));
@@ -3736,6 +3852,7 @@ mod tests {
         assert!(receipt.iter().any(|t| t == "Cleaning stopped partway"), "{receipt:?}");
         assert!(receipt.iter().any(|t| t.starts_with("Cleaning stopped partway. Above is what Mopper logged")), "{receipt:?}");
         assert!(!receipt.iter().any(|t| t.starts_with("Left, in use")), "nothing is claimed about what was left: {receipt:?}");
+        assert!(!receipt.iter().any(|t| t == "Open Recycle Bin"), "permanent-only receipt must not show Open Recycle Bin: {receipt:?}");
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -3777,7 +3894,7 @@ mod tests {
         clean_now(&mut app);
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
         let row = row_line(&app.findings[0], app.outcome[0].as_ref(), app.kept_label(0).as_deref());
-        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:"));
+        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:", &mut Clicks::default()));
         eprintln!("UI LEFTOVER: dock with saves kept {kept:?}; row {row_kept:?}");
         eprintln!("UI LEFTOVER: dock with saves included {included:?}; asking {asking:?}");
         eprintln!("UI LEFTOVER: after: dock {dock:?}; row {row:?}; receipt {receipt:?}; folder now {:?}", tree(&lo));
@@ -3788,9 +3905,11 @@ mod tests {
         assert!(asking.iter().any(|t| t.starts_with("You can restore it from the Recycle Bin")), "{asking:?}");
         assert!(dock.iter().any(|t| t == "Moved 150 B to the Recycle Bin"), "{dock:?}");
         assert!(dock.iter().any(|t| t.contains("empty the Bin to free the rest")), "{dock:?}");
+        assert!(dock.iter().any(|t| t == "Open Recycle Bin"), "{dock:?}");
         assert_eq!(sp(&row), "Cleaned: 150 B moved to the Recycle Bin.");
         assert!(receipt.iter().any(|t| t == "Recycled · 3 files"), "{receipt:?}");
         assert!(receipt.iter().any(|t| t.starts_with("Recycled files still take up space")), "{receipt:?}");
+        assert!(receipt.iter().any(|t| t == "Open Recycle Bin"), "{receipt:?}");
         assert!(!lo.exists(), "everything went, as one folder");
         assert!(app.findings[0].personal.is_empty() && app.include_personal.is_empty());
         assert!(!app.checked[0]);
@@ -3932,8 +4051,10 @@ mod tests {
         assert!(opened_sentence(&app.findings[i], 700, Some("Saved progress")).starts_with("ZzqPaint left this when you uninstalled it with Mopper."));
         assert!(after.iter().any(|t| t == "ZzqPaint is uninstalled. Moved 300 B to the Recycle Bin."), "{after:?}");
         assert!(after.iter().any(|t| sp(t) == format!("{} · recycled 300 B · Saved progress kept, 700 B", lo.display())), "{after:?}");
+        assert!(after.iter().any(|t| t == "Open Recycle Bin"), "{after:?}");
         assert!(!after.iter().any(|t| t.starts_with("Recycle ")), "nothing left to offer: {after:?}");
         assert!(dock.iter().any(|t| t == "Moved 300 B to the Recycle Bin"), "{dock:?}");
+        assert!(dock.iter().any(|t| t == "Open Recycle Bin"), "{dock:?}");
         assert!(!lo.join("settings.json").exists() && lo.join("Saves").join("art.sav").exists(), "your saves stay");
         assert!(roaming.join("Unrelated").join("x").exists());
         std::fs::remove_dir_all(&base).unwrap();
@@ -4066,12 +4187,219 @@ mod tests {
         app.apps_open = true;
         app.apps_query = "beta".into();
         app.apps_sort = AppSort::NameAsc;
+        app.apps_sizes_updated = true;
         app.uninstall = None;
         app.apply(Clicks { scan_again: true, ..Default::default() });
         assert!(!app.apps_open);
         assert!(app.apps_view.is_empty());
         assert!(app.apps_query.is_empty());
         assert_eq!(app.apps_sort, AppSort::Largest);
+        assert!(!app.apps_sizes_updated);
+    }
+
+    #[test]
+    fn installed_apps_elided_row_tooltips() {
+        assert_eq!(app_row_tooltip("Short", "Pub", false, false), None);
+        assert_eq!(
+            app_row_tooltip("Microsoft Visual C++ 2015-2022 Redistributable (x64)", "Microsoft", true, false),
+            Some("Microsoft Visual C++ 2015-2022 Redistributable (x64)".into())
+        );
+        assert_eq!(
+            app_row_tooltip("Teams", "Microsoft Store app · uninstalled in Settings", false, true),
+            Some("Teams\nMicrosoft Store app · uninstalled in Settings".into())
+        );
+        assert_eq!(
+            app_row_tooltip("Very Long App Name", "Very Long Publisher Name", true, true),
+            Some("Very Long App Name\nVery Long Publisher Name".into())
+        );
+
+        // Render an elided row and a short row in egui and verify hovering the
+        // elided row paints the full unclipped name in the tooltip.
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        app.apps_open = true;
+        app.auto_done = true;
+        app.scans_running = 0;
+        let long_name = "Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.40.33810";
+        let long_row = AppRow {
+            app: InstalledApp { name: long_name.into(), publisher: "Microsoft Corporation".into(), removable: true, ..Default::default() },
+            size: Some((48 * 1024 * 1024, false)),
+            gone: false,
+        };
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let hover_pos = Pos2::new(120.0, 24.0);
+        let mut out = egui::FullOutput::default();
+        for frame in 0..3 {
+            out.textures_delta.clear();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 200.0))),
+                time: Some(frame as f64 * 1.0),
+                events: vec![egui::Event::PointerMoved(hover_pos)],
+                ..Default::default()
+            };
+            out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
+                    app.app_row(ui, 0, &long_row, true, &mut Clicks::default());
+                });
+            });
+        }
+        out.textures_delta.clear();
+        let texts: Vec<String> = placed(&out).into_iter().map(|p| p.text).collect();
+        assert!(texts.iter().any(|t| t == long_name), "expected full name tooltip on hover: {texts:?}");
+    }
+
+    #[test]
+    fn installed_apps_measuring_vs_not_measured_labels() {
+        let dirs = KnownDirs { program_files: Some(PathBuf::from(r"C:\Program Files")), ..Default::default() };
+        let (mut app, _events) = bare_app(dirs);
+        app.apps_open = true;
+        app.apps_loaded = true;
+        let mk_drive = |root: &str, kind: DriveKind, status: DriveStatus| DriveState {
+            info: Drive {
+                root: PathBuf::from(root),
+                label: String::new(),
+                kind,
+                total: 500 * GB,
+                free: 200 * GB,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            },
+            tree: DirNode { name: root.into(), ..Default::default() },
+            root_files: vec![],
+            status,
+            denied: vec![],
+        };
+        app.drives = vec![
+            mk_drive(r"C:\", DriveKind::Internal, DriveStatus::Scanning(Instant::now())),
+            mk_drive(r"D:\", DriveKind::Internal, DriveStatus::Queued),
+            mk_drive(r"E:\", DriveKind::Removable, DriveStatus::NotScanned),
+            mk_drive(r"F:\", DriveKind::Internal, DriveStatus::Done(1.0)),
+        ];
+        let mk = |name: &str, loc: Option<&str>| AppRow {
+            app: InstalledApp { name: name.into(), publisher: "Pub".into(), location: loc.map(PathBuf::from), removable: true, ..Default::default() },
+            size: None,
+            gone: false,
+        };
+        // Scanning and Queued drives show "measuring…".
+        app.apps_view = vec![mk("Scanning App", Some(r"C:\Program Files\ScanningApp")), mk("Queued App", Some(r"D:\Games\QueuedApp"))];
+        let pending = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert_eq!(pending.iter().filter(|t| t.as_str() == "measuring…").count(), 2, "{pending:?}");
+        assert!(!pending.iter().any(|t| t == "not measured"), "{pending:?}");
+
+        // Removable (NotScanned), Done (unmeasured), and no-location apps show "not measured".
+        app.apps_view = vec![
+            mk("External App", Some(r"E:\Apps\ExtApp")),
+            mk("Done Small App", Some(r"F:\Apps\SmallApp")),
+            mk("No Location App", None),
+        ];
+        let done = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert_eq!(done.iter().filter(|t| t.as_str() == "not measured").count(), 3, "{done:?}");
+        assert!(!done.iter().any(|t| t == "measuring…"), "{done:?}");
+    }
+
+    #[test]
+    fn installed_apps_in_place_size_backfill_and_opt_in_sort() {
+        let root = PathBuf::from("/c");
+        let pf_dir = root.join("Program Files");
+        let dirs = KnownDirs { program_files: Some(pf_dir.clone()), ..Default::default() };
+        let (mut app, events) = bare_app(dirs);
+        let alpha = InstalledApp {
+            name: "Alpha Tool".into(),
+            publisher: "Acme".into(),
+            location: Some(pf_dir.join("Alpha Tool")),
+            removable: true,
+            ..Default::default()
+        };
+        let zeta = InstalledApp {
+            name: "Zeta Studio".into(),
+            publisher: "Zeta Corp".into(),
+            location: Some(pf_dir.join("Zeta Studio")),
+            removable: true,
+            ..Default::default()
+        };
+        events
+            .send(ScanEvent::Drives(vec![Drive {
+                root: root.clone(),
+                label: "Windows".into(),
+                kind: DriveKind::Internal,
+                total: 500 * GB,
+                free: 200 * GB,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            }]))
+            .unwrap();
+        events.send(ScanEvent::InstalledApps(vec![alpha.clone(), zeta.clone()])).unwrap();
+        app.drain_events();
+
+        // Open Installed apps while C: is still Queued: both show "measuring…",
+        // ordered alphabetically since neither is measured yet.
+        app.apply(Clicks { apps_open: true, ..Default::default() });
+        assert!(app.apps_open);
+        assert!(!app.apps_sizes_updated);
+        let row_names = |a: &MopperApp| a.visible_apps().rows.into_iter().map(|k| a.apps_view[k].app.name.clone()).collect::<Vec<_>>();
+        assert_eq!(row_names(&app), vec!["Alpha Tool", "Zeta Studio"]);
+        let before = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert_eq!(before.iter().filter(|t| t.as_str() == "measuring…").count(), 2, "{before:?}");
+        assert!(!before.iter().any(|t| t == "Sort by size"), "{before:?}");
+
+        // Drive finishes scanning: Zeta Studio is much larger than Alpha Tool.
+        let pf = DirNode {
+            name: "Program Files".into(),
+            bytes: 2 * GB + 50 * MB_,
+            children: vec![
+                DirNode { name: "Alpha Tool".into(), bytes: 50 * MB_, unreadable: 1, ..Default::default() },
+                DirNode { name: "Zeta Studio".into(), bytes: 2 * GB, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        events.send(ScanEvent::DriveChild { drive: 0, node: pf }).unwrap();
+        events
+            .send(ScanEvent::DriveDone {
+                drive: 0,
+                seconds: 2.0,
+                denied: vec![],
+                files: 100,
+                dirs: 10,
+                bytes: 2 * GB + 50 * MB_,
+                unreadable: 1,
+            })
+            .unwrap();
+        app.drain_events();
+
+        // Sizes filled in place without reordering rows (decision 12).
+        assert!(app.apps_sizes_updated);
+        assert_eq!(app.apps_view[0].size, Some((50 * MB_, true)));
+        assert_eq!(app.apps_view[1].size, Some((2 * GB, false)));
+        assert_eq!(row_names(&app), vec!["Alpha Tool", "Zeta Studio"], "rows must not jump on DriveDone");
+        let after = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(after.iter().any(|t| t == "Sort by size"), "{after:?}");
+        assert!(after.iter().any(|t| t.replace('\u{a0}', " ") == fmt_bytes(2 * GB + 50 * MB_)), "header total updated: {after:?}");
+        assert!(!after.iter().any(|t| t == "measuring…"), "{after:?}");
+
+        // Clicking Sort by size re-sorts largest-first and clears the link.
+        app.apply(Clicks { apps_sort_by_size: true, ..Default::default() });
+        assert!(!app.apps_sizes_updated);
+        assert_eq!(row_names(&app), vec!["Zeta Studio", "Alpha Tool"]);
+        let sorted = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(!sorted.iter().any(|t| t == "Sort by size"), "{sorted:?}");
+
+        // Retry as administrator adds 4 GB to Alpha Tool: backfills in place
+        // without moving rows until Sort by size is clicked again.
+        let jobs = vec![RetryJob {
+            job: elevated::Job { path: pf_dir.join("Alpha Tool").join("Locked"), older_than: 0 },
+            targets: vec![RetryTarget::Drive(0)],
+        }];
+        let measured = vec![elevated::Measured { bytes: 4 * GB, cloud_bytes: 0, files: 10, newest: 0, unreadable: 0, listed: true }];
+        app.apply_retry(&jobs, &measured);
+        assert!(app.apps_sizes_updated);
+        assert_eq!(app.apps_view[1].size, Some((4 * GB + 50 * MB_, false)));
+        assert_eq!(row_names(&app), vec!["Zeta Studio", "Alpha Tool"], "rows must not jump on apply_retry");
+
+        app.apply(Clicks { apps_sort_by_size: true, ..Default::default() });
+        assert!(!app.apps_sizes_updated);
+        assert_eq!(row_names(&app), vec!["Alpha Tool", "Zeta Studio"]);
     }
 
     /// *Stop waiting* while Windows still lists the app ends the wait and
@@ -4320,6 +4648,13 @@ mod tests {
         a.apps_query = "zzq".into();
         a.apps_sort = AppSort::NameAsc;
         v.push(("installed apps filtered", a));
+        let mut a = showcase();
+        a.drives[0].status = DriveStatus::Scanning(Instant::now());
+        a.apps_open = true;
+        a.apps_view = a.app_rows();
+        a.apps_query = "zzq".into();
+        a.apps_sizes_updated = true;
+        v.push(("installed apps measuring and sort by size", a));
         v.push(("uninstall asking", uninstall_showcase(Stage::Ask)));
         v.push(("uninstall waiting", uninstall_showcase(Stage::Waiting { checked: Instant::now(), gone: None })));
         let found = || Stage::Found {
@@ -5180,6 +5515,182 @@ mod tests {
         );
     }
 
+    /// Like `painted`, but at a specific viewport width.
+    fn painted_at(width: f32, draw: impl FnMut(&mut Ui)) -> Vec<String> {
+        fn texts(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1200.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, draw);
+        out.textures_delta.clear();
+        let mut v = Vec::new();
+        out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
+        v.into_iter().map(|t| sp(&t)).collect()
+    }
+
+    /// Finds the painted text `target` on frame 1 and clicks its center across
+    /// frames 2–3, returning the `Clicks` collected on the release frame.
+    fn click_text(width: f32, target: &str, mut draw: impl FnMut(&mut Ui, &mut Clicks)) -> Clicks {
+        fn find(s: &egui::Shape, target: &str) -> Option<Pos2> {
+            match s {
+                egui::Shape::Text(t) if sp(t.galley.text()) == target => {
+                    Some(t.pos + t.galley.size() / 2.0)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, target)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1200.0)));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| {
+            draw(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+        let pos = out.shapes.iter().find_map(|c| find(&c.shape, target))
+            .unwrap_or_else(|| panic!("text {target:?} not painted"));
+        let press = egui::RawInput {
+            screen_rect: screen,
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(press, |ui| {
+            draw(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+        let release = egui::RawInput {
+            screen_rect: screen,
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut clicks = Clicks::default();
+        let mut out = ctx.run_ui(release, |ui| {
+            draw(ui, &mut clicks);
+        });
+        out.textures_delta.clear();
+        clicks
+    }
+
+    /// Post-recycle surfaces (dock, expanded row receipt, uninstall leftover
+    /// panel) render Open Recycle Bin and wire clicks to WinTool::RecycleBin,
+    /// while omitting it whenever nothing was recycled.
+    #[test]
+    fn open_recycle_bin_actions_wire_clicks_and_omit_when_nothing_recycled() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut d = test_drive(std::path::Path::new(r"C:\"));
+        d.free = 142 * (1 << 30);
+        app.drives.push(DriveState { info: d, tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0), denied: vec![] });
+        app.scans_running = 0;
+
+        // 1. Dock: shown and clickable when recycled > 0.
+        app.last_clean = Some(Cleaned { drive: 0, deleted: 0, recycled: 1_200_000_000, ..Default::default() });
+        let clicks = click_text(1280.0, "Open Recycle Bin", |ui, c| app.dock(ui, c));
+        assert_eq!(clicks.tool, Some(WinTool::RecycleBin));
+
+        // Dock: omitted while confirming even if last_clean recycled files.
+        app.clean_state = CleanState::Confirm;
+        let confirming = painted_at(1280.0, |ui| app.dock(ui, &mut Clicks::default()));
+        assert!(!confirming.iter().any(|t| t == "Open Recycle Bin"), "{confirming:?}");
+        app.clean_state = CleanState::Idle;
+
+        // Dock: omitted for permanent-only clean (recycled == 0).
+        app.last_clean = Some(Cleaned { drive: 0, deleted: 440_000_000, recycled: 0, ..Default::default() });
+        let perm_only = painted_at(1280.0, |ui| app.dock(ui, &mut Clicks::default()));
+        assert!(!perm_only.iter().any(|t| t == "Open Recycle Bin"), "{perm_only:?}");
+
+        // 2. what_happened: shown and clickable when !r.recycled.is_empty().
+        let mut rec_receipt = Receipt { measured: 1_200_000_000, ..Default::default() };
+        rec_receipt.recycled.add_many("OldApp".into(), 1_200_000_000, 184);
+        let ok_rec = Ok(rec_receipt);
+        let clicks = click_text(1280.0, "Open Recycle Bin", |ui, c| what_happened(ui, &ok_rec, "C:", c));
+        assert_eq!(clicks.tool, Some(WinTool::RecycleBin));
+
+        // what_happened: omitted for permanent-only receipt and Err receipt.
+        let mut del_receipt = Receipt { measured: 500, ..Default::default() };
+        del_receipt.deleted.add("thumbcache_32.db".into(), 500);
+        let ok_del = Ok(del_receipt);
+        let perm_receipt = painted_at(1280.0, |ui| what_happened(ui, &ok_del, "C:", &mut Clicks::default()));
+        assert!(!perm_receipt.iter().any(|t| t == "Open Recycle Bin"), "{perm_receipt:?}");
+        let err_outcome: Result<Receipt, String> = Err("Close the app first.".into());
+        let err_receipt = painted_at(1280.0, |ui| what_happened(ui, &err_outcome, "C:", &mut Clicks::default()));
+        assert!(!err_receipt.iter().any(|t| t == "Open Recycle Bin"), "{err_receipt:?}");
+
+        // 3. found_panel: shown beside Close and clickable when any row recycled.
+        let mut f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\me\AppData\Roaming\OldApp")], "leftover");
+        f.bytes = 1_200_000_000;
+        app.findings.push(f);
+        app.checked.push(false);
+        app.outcome.push(Some(ok_rec));
+        let clicks = click_text(1280.0, "Open Recycle Bin", |ui, c| app.found_panel(ui, "OldApp", &[0], &[], None, c));
+        assert_eq!(clicks.tool, Some(WinTool::RecycleBin));
+
+        // found_panel: omitted when rows had nothing recycled or rows is empty.
+        app.outcome[0] = Some(Ok(Receipt::default()));
+        let zero_panel = painted_at(1280.0, |ui| app.found_panel(ui, "OldApp", &[0], &[], None, &mut Clicks::default()));
+        assert!(!zero_panel.iter().any(|t| t == "Open Recycle Bin"), "{zero_panel:?}");
+        assert!(zero_panel.iter().any(|t| t == "Close"), "{zero_panel:?}");
+        let empty_panel = painted_at(1280.0, |ui| app.found_panel(ui, "OldApp", &[], &[], None, &mut Clicks::default()));
+        assert!(!empty_panel.iter().any(|t| t == "Open Recycle Bin"), "{empty_panel:?}");
+        assert!(empty_panel.iter().any(|t| t == "Close"), "{empty_panel:?}");
+    }
+
+    /// On narrow windows, dock keeps Open Recycle Bin while fit_parts drops
+    /// trailing secondary parts whole, and omits Open Recycle Bin once adding
+    /// the third button would crowd the primary status line.
+    #[test]
+    fn dock_open_recycle_bin_respects_narrow_widths_and_fit_parts() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut d = test_drive(std::path::Path::new(r"C:\"));
+        d.free = 142 * (1 << 30);
+        app.drives.push(DriveState { info: d, tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0), denied: vec![] });
+        app.scans_running = 0;
+        app.last_clean = Some(Cleaned { drive: 0, deleted: 0, recycled: 1_288_490_189, ..Default::default() });
+
+        let wide = painted_at(1280.0, |ui| app.dock(ui, &mut Clicks::default()));
+        assert!(wide.iter().any(|t| t == "Open Recycle Bin"), "{wide:?}");
+        assert!(wide.iter().any(|t| t == "Scan again"), "{wide:?}");
+        assert!(wide.iter().any(|t| t == "Moved 1.20 GB to the Recycle Bin"), "{wide:?}");
+        assert!(wide.iter().any(|t| t.contains("empty the Bin to free the rest")), "{wide:?}");
+
+        // Sweep from wide to narrow so font metric differences between Linux
+        // and Windows (Segoe UI) never make the test brittle: there must be a
+        // medium-narrow width where Open Recycle Bin still fits while fit_parts
+        // drops the trailing Bin hint whole, and a narrow width where Open
+        // Recycle Bin is omitted so it never crowds the primary status line.
+        let mut saw_dropped_hint_with_btn = false;
+        let mut saw_omitted_btn = false;
+        for w in (500..=1100).step_by(20) {
+            let texts = painted_at(w as f32, |ui| app.dock(ui, &mut Clicks::default()));
+            let has_btn = texts.iter().any(|t| t == "Open Recycle Bin");
+            let has_scan = texts.iter().any(|t| t == "Scan again");
+            let has_primary = texts.iter().any(|t| t == "Moved 1.20 GB to the Recycle Bin");
+            let has_free = texts.iter().any(|t| t.starts_with("C: now has 142 GB free"));
+            let has_hint = texts.iter().any(|t| t.contains("empty the Bin to free the rest"));
+            assert!(has_scan && has_primary && has_free, "width {w}: {texts:?}");
+            if has_btn && !has_hint {
+                assert!(texts.iter().any(|t| t == "C: now has 142 GB free"), "trailing part must drop whole at width {w}: {texts:?}");
+                saw_dropped_hint_with_btn = true;
+            }
+            if !has_btn {
+                saw_omitted_btn = true;
+            }
+        }
+        assert!(saw_dropped_hint_with_btn, "expected a width where Open Recycle Bin fits and fit_parts drops the trailing hint");
+        assert!(saw_omitted_btn, "expected a narrow width where Open Recycle Bin is omitted");
+    }
+
     fn bench_app() -> MopperApp {
         let c_root = PathBuf::from(r"C:\");
         let d_root = PathBuf::from(r"D:\");
@@ -5511,9 +6022,18 @@ mod tests {
             selected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == CURRENT)),
             "selected chip should fill with CURRENT"
         );
+        let selected_stroke = selected_chip
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.stroke),
+                _ => None,
+            })
+            .expect("selected chip should paint a border stroke");
+        assert_eq!(selected_stroke.color, SHALLOWS, "selected chip should stroke with SHALLOWS");
+        assert_eq!(selected_stroke.width, 1.5, "selected chip should use a 1.5 px border stroke");
         assert!(
-            selected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.color == SHALLOWS)),
-            "selected chip should stroke with SHALLOWS"
+            contrast_ratio(selected_stroke.color, ABYSS) >= 3.0,
+            "selected chip border must meet 3.0:1 contrast on ABYSS"
         );
 
         let unselected_chip = painted_shapes(|ui| {
@@ -5523,9 +6043,26 @@ mod tests {
             !unselected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == CURRENT)),
             "unselected chip should not fill with CURRENT"
         );
+        let unselected_stroke = unselected_chip
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.stroke),
+                _ => None,
+            })
+            .expect("unselected chip should paint a border stroke");
+        assert_eq!(unselected_stroke.color, OUTLINE, "unselected chip should stroke with OUTLINE");
+        assert_eq!(unselected_stroke.width, 1.0, "unselected chip should use a 1.0 px border stroke");
         assert!(
-            unselected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.color == OUTLINE)),
-            "unselected chip should stroke with OUTLINE"
+            contrast_ratio(unselected_stroke.color, ABYSS) >= 3.0,
+            "unselected chip border must meet 3.0:1 contrast on ABYSS"
+        );
+        assert_ne!(
+            selected_stroke.color, unselected_stroke.color,
+            "selected and unselected chip border colors must be distinct"
+        );
+        assert!(
+            selected_stroke.width > unselected_stroke.width,
+            "selected chip border must be thicker than unselected chip border"
         );
 
         let d = DriveState {
