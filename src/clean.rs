@@ -57,7 +57,7 @@
 //! done.
 
 use crate::leftovers;
-use crate::model::{Action, Finding, Group};
+use crate::model::{unix_secs, Action, Finding, Group};
 use crate::platform::{self, is_within, norm, KnownDirs};
 use crate::rules::{self, Rule};
 use crate::walk::list_dir;
@@ -309,8 +309,9 @@ pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mute
         f,
         r: Receipt { measured: f.bytes, free_before: platform::free_space(drive_root), ..Default::default() },
         budget: f.reclaimable(),
-        cutoff: if f.scope.min_age_days == 0 { 0 } else { now_unix().saturating_sub(f.scope.min_age_days as u64 * 86_400) },
+        cutoff: f.scope.cutoff(),
         log,
+        #[cfg(test)]
         at: PathBuf::new(),
         busy,
         recycler: None,
@@ -318,13 +319,13 @@ pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mute
     match f.action {
         Action::DeleteNow if !f.scope.only_files.is_empty() => {
             for dir in &f.paths {
-                run.at = dir.clone();
+                run.set_at(dir);
                 run.delete_named(dir);
             }
         }
         Action::DeleteNow => {
             for dir in &f.paths {
-                run.at = dir.clone();
+                run.set_at(dir);
                 run.delete_tree(dir, "", 0);
             }
         }
@@ -360,8 +361,7 @@ fn authorise(f: &Finding, dirs: &KnownDirs) -> Result<&'static Rule, Refused> {
                 return Err(Refused::FolderChanged(f.paths[0].clone()));
             };
             // Installed since the scan? Then it isn't a leftover.
-            let mut apps = platform::installed_apps();
-            apps.extend(leftovers::shortcuts(dirs));
+            let apps = leftovers::known_apps(dirs);
             if let Some(a) = leftovers::owner(&c.path, &c.name, &apps) {
                 return Err(Refused::NowInstalled(a.name.clone()));
             }
@@ -426,6 +426,7 @@ struct Run<'a> {
     cutoff: u64,
     log: &'a Mutex<Log>,
     /// The folder being cleaned, for the test-only stop.
+    #[cfg(test)]
     at: PathBuf,
     /// Folders inside the finding that a running program was started from.
     /// Nothing in them is recycled.
@@ -448,6 +449,14 @@ impl Run<'_> {
         self.budget = self.budget.saturating_sub(n);
         self.maybe_stop();
     }
+
+    #[cfg(test)]
+    fn set_at(&mut self, dir: &Path) {
+        self.at = dir.to_path_buf();
+    }
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn set_at(&mut self, _dir: &Path) {}
 
     #[cfg(test)]
     fn maybe_stop(&self) {
@@ -482,9 +491,16 @@ impl Run<'_> {
                 return;
             }
         };
-        for (_i, e) in entries.enumerate() {
+        #[cfg(test)]
+        let mut listing_index = 0usize;
+        #[cfg_attr(test, allow(clippy::explicit_counter_loop))]
+        for e in entries {
             #[cfg(test)]
-            let e = if FAIL_LISTING_AT.with(|c| c.get()) == Some(_i) { Err(std::io::Error::other("test: listing failed")) } else { e };
+            let e = {
+                let i = listing_index;
+                listing_index += 1;
+                if FAIL_LISTING_AT.with(|c| c.get()) == Some(i) { Err(std::io::Error::other("test: listing failed")) } else { e }
+            };
             let e = match e {
                 Ok(e) => e,
                 Err(err) => {
@@ -511,7 +527,7 @@ impl Run<'_> {
             if !meta.file_type().is_file() || is_reparse(&meta) {
                 continue;
             }
-            let (mtime, ctime) = (secs(meta.modified()), secs(meta.created()));
+            let (mtime, ctime) = (unix_secs(meta.modified()), unix_secs(meta.created()));
             if !rules::covers(f.scope.only_files, self.cutoff, &name, mtime, ctime) {
                 continue;
             }
@@ -604,11 +620,11 @@ impl Run<'_> {
                 return; // links are never followed or deleted
             }
             if e.is_dir {
-                subdirs.push(e.name);
+                subdirs.push(e.name_to_string());
             } else if e.cloud {
                 cloud += e.size;
             } else {
-                files.push((e.name, e.size, e.mtime, e.ctime));
+                files.push((e.name_to_string(), e.size, e.mtime, e.ctime));
             }
         });
         if let Err(err) = listed {
@@ -631,7 +647,7 @@ impl Run<'_> {
         let f = self.f;
         if f.rule == Some("leftover") {
             let root = f.paths[0].clone();
-            self.at = root.clone();
+            self.set_at(&root);
             if recycles_whole(f) {
                 let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.recycle_unit(&root, name, true, 0);
@@ -642,13 +658,13 @@ impl Run<'_> {
         } else if f.scope.min_age_days > 0 {
             // Old files only: one by one, folders stay.
             for dir in &f.paths {
-                self.at = dir.clone();
+                self.set_at(dir);
                 self.recycle_tree(dir, "", 0);
             }
         } else {
             // Everything inside each folder; the folder itself stays.
             for dir in &f.paths {
-                self.at = dir.clone();
+                self.set_at(dir);
                 self.recycle_around(dir, "", &f.exclude, 0);
             }
         }
@@ -824,10 +840,6 @@ fn join(rel: &str, name: &str) -> String {
     if rel.is_empty() { name.to_string() } else { format!("{rel}{}{name}", std::path::MAIN_SEPARATOR) }
 }
 
-fn secs(t: std::io::Result<std::time::SystemTime>) -> u64 {
-    t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
-}
-
 /// A folder about to be recycled whole, read in full.
 #[derive(Default)]
 struct Measured {
@@ -855,12 +867,12 @@ fn measure(dir: &Path) -> Measured {
                 return;
             }
             if e.is_dir {
-                stack.push(d.join(&e.name));
+                stack.push(e.join_to(&d));
                 return;
             }
             m.cloud |= e.cloud;
             if !e.cloud {
-                match hard_link_count(&d.join(&e.name)) {
+                match hard_link_count(&e.join_to(&d)) {
                     Ok(n) if n > 1 => m.hard_links += 1,
                     Ok(_) => {}
                     Err(_) => m.unreadable += 1,
@@ -938,8 +950,8 @@ fn inspect_file_no_follow(path: &Path) -> std::io::Result<FileDetails> {
         is_reparse: reparse,
         is_cloud: false,
         size: m.len(),
-        mtime: secs(m.modified()),
-        ctime: secs(m.created()),
+        mtime: unix_secs(m.modified()),
+        ctime: unix_secs(m.created()),
         links: m.nlink().min(u32::MAX as u64) as u32,
         final_path: real,
     })
@@ -1153,7 +1165,7 @@ fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
         Ok(m) => m,
         Err(e) => return Removal::Failed(e),
     };
-    if !m.file_type().is_file() || !limits.allow(name, m.len(), m.mtime().max(0) as u64, secs(m.created())) {
+    if !m.file_type().is_file() || !limits.allow(name, m.len(), m.mtime().max(0) as u64, unix_secs(m.created())) {
         return Removal::Changed(m.len());
     }
     if m.nlink() > 1 {
@@ -1164,10 +1176,6 @@ fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
         Ok(()) => Removal::Deleted(m.len()),
         Err(e) => Removal::Failed(e),
     }
-}
-
-fn now_unix() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// A folder in its own right, not a junction or symbolic link.
@@ -1270,9 +1278,9 @@ fn final_path(h: std::os::windows::io::RawHandle) -> Option<PathBuf> {
 /// `p` with any 8.3 short names (e.g. RUNNER~1) written out in full.
 #[cfg(windows)]
 fn long_path(p: &Path) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
-    let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let w = platform::wide(p);
     let mut buf = vec![0u16; 1024];
     let n = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if n == 0 || n >= buf.len() {
@@ -1310,7 +1318,7 @@ fn denied(e: &std::io::Error) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::model::{Confidence, Group, Scope};
+    use crate::model::{now_unix, Confidence, Group, Scope};
 
     fn finding(paths: Vec<PathBuf>, rule: &'static str) -> Finding {
         let r = rules::by_id(rule).unwrap();

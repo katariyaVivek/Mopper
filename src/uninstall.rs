@@ -12,7 +12,7 @@
 //!
 //! Store apps are uninstalled in Settings › Apps: Mopper opens that page.
 
-use crate::leftovers::{self, owner, squash};
+use crate::leftovers::{self, squash, OwnerIndex};
 use crate::model::Finding;
 use crate::platform::{self, is_within, InstalledApp, KnownDirs, NotStarted};
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ pub struct Os {
     pub apps: fn(&KnownDirs) -> Vec<InstalledApp>,
 }
 
-pub const WINDOWS: Os = Os { start: start_on_windows, listed: listed_on_windows, apps: apps_now };
+pub const WINDOWS: Os = Os { start: start_on_windows, listed: listed_on_windows, apps: leftovers::known_apps };
 
 fn start_on_windows(app: &InstalledApp) -> Result<(), NotStarted> {
     let entry = app.entry.as_ref().ok_or_else(|| NotStarted::Failed("Windows has no uninstaller for it".into()))?;
@@ -39,12 +39,6 @@ fn start_on_windows(app: &InstalledApp) -> Result<(), NotStarted> {
 
 fn listed_on_windows(app: &InstalledApp) -> bool {
     app.entry.as_ref().is_some_and(platform::still_listed)
-}
-
-fn apps_now(dirs: &KnownDirs) -> Vec<InstalledApp> {
-    let mut apps = platform::installed_apps();
-    apps.extend(leftovers::shortcuts(dirs));
-    apps
 }
 
 /// What the app left, once Windows no longer lists it.
@@ -63,24 +57,17 @@ pub struct Left {
     pub apps: Vec<InstalledApp>,
 }
 
-/// The folders apps keep their files in, as `leftovers::candidates` looks
-/// in them.
-fn roots(dirs: &KnownDirs) -> Vec<PathBuf> {
-    let la_programs = dirs.local_appdata.as_ref().map(|l| l.join("Programs"));
-    [&dirs.appdata, &dirs.local_appdata, &la_programs, &dirs.programdata, &dirs.program_files, &dirs.program_files_x86].into_iter().flatten().cloned().collect()
-}
-
 /// The app's install folder, when it's a folder of its own: inside one of
 /// those folders, not one of them, not above them and not in Windows. A
 /// registry entry naming `C:\Program Files` itself must not make every
 /// folder there the app's.
 pub fn own_folder(app: &InstalledApp, dirs: &KnownDirs) -> Option<PathBuf> {
     let l = app.location.as_ref()?;
-    let rs = roots(dirs);
-    let inside_a_root = rs.iter().any(|r| is_within(l, r) && platform::norm(l) != platform::norm(r));
-    let holds_a_root = rs.iter().any(|r| is_within(r, l)) || dirs.userprofile.as_ref().is_some_and(|h| is_within(h, l));
+    let rs = leftovers::roots(dirs);
+    let inside_a_root = rs.iter().any(|(r, _)| is_within(l, r) && platform::norm(l) != platform::norm(r));
+    let holds_a_root = rs.iter().any(|(r, _)| is_within(r, l)) || dirs.userprofile.as_ref().is_some_and(|h| is_within(h, l));
     let windows = dirs.windir.as_ref().is_some_and(|w| is_within(l, w));
-    (!holds_a_root && !windows).then(|| l.clone()).filter(|_| inside_a_root || !rs.iter().any(|r| is_within(l, r)))
+    (!holds_a_root && !windows).then(|| l.clone()).filter(|_| inside_a_root || !rs.iter().any(|(r, _)| is_within(l, r)))
 }
 
 /// What `app` left, now that it's uninstalled: each folder where apps keep
@@ -91,12 +78,15 @@ pub fn own_folder(app: &InstalledApp, dirs: &KnownDirs) -> Option<PathBuf> {
 pub fn left_behind(app: &InstalledApp, now: Vec<InstalledApp>, dirs: &KnownDirs, listed_caches: &[(PathBuf, Option<u64>)], cancel: &AtomicBool) -> Left {
     let own = own_folder(app, dirs);
     let mine = InstalledApp { location: own.clone(), ..app.clone() };
+    let mine_index = OwnerIndex::new(std::slice::from_ref(&mine));
+    let mut now_index: Option<OwnerIndex<'_>> = None;
     let mut left = Left::default();
     for c in leftovers::candidates(dirs) {
-        if squash(&c.name).len() < 3 || owner(&c.path, &c.name, std::slice::from_ref(&mine)).is_none() {
+        if squash(&c.name).len() < 3 || mine_index.owner(&c.path, &c.name).is_none() {
             continue;
         }
-        if let Some(other) = owner(&c.path, &c.name, &now) {
+        let now_index = now_index.get_or_insert_with(|| OwnerIndex::new(&now));
+        if let Some(other) = now_index.owner(&c.path, &c.name) {
             // A shortcut the uninstaller left behind is matched by name only.
             let why = match other.source {
                 platform::AppSource::Shortcut => format!("a Start menu shortcut named “{}” is still there", other.name),
@@ -116,10 +106,11 @@ pub fn left_behind(app: &InstalledApp, now: Vec<InstalledApp>, dirs: &KnownDirs,
         f.left_by = Some(app.name.clone());
         left.findings.push(f);
     }
+    drop(now_index);
     // An install folder Mopper doesn't look in (another drive, say) that is
     // still there: shown, never cleaned.
     left.elsewhere = own
-        .filter(|l| !roots(dirs).iter().any(|r| is_within(l, r)))
+        .filter(|l| !leftovers::roots(dirs).iter().any(|(r, _)| is_within(l, r)))
         .filter(|l| std::fs::symlink_metadata(l).is_ok_and(|m| m.is_dir()))
         .filter(|l| !left.findings.iter().any(|f| is_within(l, &f.paths[0])));
     left.apps = now;
