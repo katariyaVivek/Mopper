@@ -357,8 +357,7 @@ fn authorise(f: &Finding, dirs: &KnownDirs) -> Result<&'static Rule, Refused> {
                 return Err(Refused::FolderChanged(f.paths[0].clone()));
             };
             // Installed since the scan? Then it isn't a leftover.
-            let mut apps = platform::installed_apps();
-            apps.extend(leftovers::shortcuts(dirs));
+            let apps = leftovers::known_apps(dirs);
             if let Some(a) = leftovers::owner(&c.path, &c.name, &apps) {
                 return Err(Refused::NowInstalled(a.name.clone()));
             }

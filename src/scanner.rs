@@ -468,8 +468,7 @@ fn caches(cx: &Ctx) -> Claimed {
 }
 
 fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
-    let mut apps = platform::installed_apps();
-    apps.extend(leftovers::shortcuts(&cx.dirs));
+    let apps = leftovers::known_apps(&cx.dirs);
     cx.send(ScanEvent::InstalledApps(apps.clone()));
     let candidates: Vec<_> = leftovers::candidates(&cx.dirs)
         .into_iter()

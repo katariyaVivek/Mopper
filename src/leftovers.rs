@@ -5,7 +5,7 @@
 //! *possible* leftover: Mopper cannot prove who owns it, so it is shown
 //! unchecked with the reason (decision 9A).
 
-use crate::platform::{is_within, AppSource, InstalledApp, KnownDirs};
+use crate::platform::{self, is_within, AppSource, InstalledApp, KnownDirs};
 use crate::walk::list_dir;
 use std::path::{Path, PathBuf};
 
@@ -151,7 +151,17 @@ pub fn compared_with(apps: &[InstalledApp]) -> String {
     )
 }
 
-pub fn candidates(dirs: &KnownDirs) -> Vec<Candidate> {
+/// All apps Mopper knows about: installed programs, Store apps and Start menu
+/// shortcuts.
+pub fn known_apps(dirs: &KnownDirs) -> Vec<InstalledApp> {
+    let mut apps = platform::installed_apps();
+    apps.extend(shortcuts(dirs));
+    apps
+}
+
+/// The folders apps keep their files in, with the wording Mopper uses to
+/// describe each place.
+pub fn roots(dirs: &KnownDirs) -> Vec<(PathBuf, &'static str)> {
     let mut places: Vec<(PathBuf, &'static str)> = Vec::new();
     let mut add = |p: &Option<PathBuf>, sub: Option<&str>, label: &'static str| {
         if let Some(p) = p {
@@ -164,8 +174,12 @@ pub fn candidates(dirs: &KnownDirs) -> Vec<Candidate> {
     add(&dirs.programdata, None, "ProgramData");
     add(&dirs.program_files, None, "Program Files");
     add(&dirs.program_files_x86, None, "Program Files (x86)");
+    places
+}
+
+pub fn candidates(dirs: &KnownDirs) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
-    for (base, place) in places {
+    for (base, place) in roots(dirs) {
         let _ = list_dir(&base, &mut |e| {
             let lower = e.name.to_lowercase();
             if !e.is_dir
@@ -276,5 +290,59 @@ mod tests {
         assert_eq!(personal_label("SaveGames"), Some("Saved progress"));
         assert_eq!(personal_label("User Data"), Some("Profile data"));
         assert_eq!(personal_label("Cache"), None);
+    }
+
+    #[test]
+    fn roots_returns_expected_paths_and_labels_in_order() {
+        let base = PathBuf::from("/zzq");
+        let dirs = KnownDirs {
+            appdata: Some(base.join("Roaming")),
+            local_appdata: Some(base.join("Local")),
+            programdata: Some(base.join("ProgramData")),
+            program_files: Some(base.join("Program Files")),
+            program_files_x86: Some(base.join("Program Files (x86)")),
+            ..Default::default()
+        };
+        assert_eq!(
+            roots(&dirs),
+            vec![
+                (base.join("Roaming"), "Roaming AppData"),
+                (base.join("Local"), "Local AppData"),
+                (base.join("Local").join("Programs"), "your per-user Programs folder"),
+                (base.join("ProgramData"), "ProgramData"),
+                (base.join("Program Files"), "Program Files"),
+                (base.join("Program Files (x86)"), "Program Files (x86)"),
+            ]
+        );
+
+        let partial = KnownDirs {
+            appdata: Some(base.join("Roaming")),
+            program_files: Some(base.join("Program Files")),
+            ..Default::default()
+        };
+        assert_eq!(
+            roots(&partial),
+            vec![
+                (base.join("Roaming"), "Roaming AppData"),
+                (base.join("Program Files"), "Program Files"),
+            ]
+        );
+        assert!(roots(&KnownDirs::default()).is_empty());
+    }
+
+    #[test]
+    fn known_apps_includes_start_menu_shortcuts() {
+        let base = std::env::temp_dir().join(format!("mopper-known-apps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let menu = base.join("Roaming").join("Microsoft").join("Windows").join("Start Menu").join("Programs");
+        std::fs::create_dir_all(menu.join("ZzqSuite")).unwrap();
+        std::fs::write(menu.join("ZzqSuite").join("ZzqEditor.lnk"), b"").unwrap();
+        let dirs = KnownDirs { appdata: Some(base.join("Roaming")), ..Default::default() };
+        let apps = known_apps(&dirs);
+        assert!(
+            apps.iter().any(|a| a.name == "ZzqEditor" && a.publisher == "ZzqSuite" && a.source == AppSource::Shortcut),
+            "expected Start menu shortcut in known_apps"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
