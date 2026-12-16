@@ -792,12 +792,14 @@ impl Run<'_> {
         };
         let parent = path.parent().unwrap_or(path).to_path_buf();
         hook("before recycle", &parent, &shown);
-        let limits = Limits { max: self.budget, cutoff: self.cutoff, before: self.f.measured_at };
+        // Each item must still match the size charged to its receipt. The rest
+        // of the confirmed budget belongs to subsequent items.
+        let limits = Limits { max: bytes, cutoff: self.cutoff, before: self.f.measured_at };
         let expected_long = long_path_or_self(path);
         let expected_norm = norm(&expected_long);
         let check_name = shown.clone();
         let validator = move |item_path: &Path| -> platform::RecycleCheck {
-            validate_recycle_item(item_path, &expected_long, &expected_norm, &check_name, is_dir, limits)
+            validate_recycle_item(item_path, &expected_long, &expected_norm, &check_name, is_dir, files, limits)
         };
         let recycler = self.recycler.get_or_insert_with(|| platform::Recycler::new().map_err(|e| e.to_string()));
         let outcome = match recycler {
@@ -981,6 +983,7 @@ fn validate_recycle_item(
     expected_norm: &str,
     shown_name: &str,
     is_dir: bool,
+    expected_files: u64,
     limits: Limits,
 ) -> platform::RecycleCheck {
     use platform::RecycleCheck;
@@ -1003,7 +1006,7 @@ fn validate_recycle_item(
             Some(real) if norm(&real) == expected_norm => {}
             _ => return RecycleCheck::Failed(std::io::Error::other("it moved while Mopper was checking it")),
         }
-        if !limits.allow(shown_name, d.size, d.mtime, d.ctime) {
+        if d.size != limits.max || !limits.allow(shown_name, d.size, d.mtime, d.ctime) {
             return RecycleCheck::Changed(d.size);
         }
         return RecycleCheck::Allow;
@@ -1029,7 +1032,7 @@ fn validate_recycle_item(
         if m.cloud {
             return RecycleCheck::Cloud;
         }
-        if (m.files > 0 && !limits.allow("", m.bytes, m.newest_m, m.newest_c)) || m.bytes > limits.max {
+        if (m.files > 0 && !limits.allow("", m.bytes, m.newest_m, m.newest_c)) || m.bytes != limits.max || m.files != expected_files {
             return RecycleCheck::Changed(m.bytes);
         }
         RecycleCheck::Allow
@@ -2050,6 +2053,41 @@ pub(crate) mod tests {
         #[cfg(not(windows))]
         fs::create_dir_all(base.join(platform::TEST_BIN)).unwrap();
         (base, dirs, roaming)
+    }
+
+    #[test]
+    fn recycle_respects_total_budget_when_first_file_grows() {
+        let (base, dirs, roaming) = leftover_setup("budget-recheck");
+        let lo = roaming.join("QzxBudgetCheck");
+        write(&lo.join("target.bin"), 50);
+        write(&lo.join("Other/next.bin"), 600);
+        write(&lo.join("Saves/slot.sav"), 10);
+        settle();
+        let saves = crate::model::PersonalData {
+            label: "Saved progress".into(), path: lo.join("Saves"), bytes: 10,
+        };
+        let f = leftover(&lo, vec![saves]);
+        assert_eq!(f.reclaimable(), 650);
+        settle();
+        let mut once = false;
+        set_hook(move |stage, parent, shown| {
+            if stage == "before recycle" && shown == "target.bin" && !once {
+                once = true;
+                let p = parent.join(shown);
+                let old = fs::metadata(&p).unwrap().modified().unwrap();
+                let h = fs::OpenOptions::new().write(true).open(p).unwrap();
+                h.set_len(500).unwrap();
+                h.set_modified(old).unwrap();
+            }
+        });
+        let receipt = clean(&f, &dirs, &base).unwrap();
+        clear_faults();
+        assert_eq!(fs::metadata(lo.join("target.bin")).unwrap().len(), 500);
+        assert!(!lo.join("Other/next.bin").exists());
+        assert!(lo.join("Saves/slot.sav").exists());
+        assert_eq!(receipt.recycled.bytes, 600);
+        assert_eq!(receipt.changed.bytes, 500);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     /// A leftover finding for `folder` as the scan makes one, measured now.
