@@ -7,7 +7,6 @@ use crate::platform::KnownDirs;
 use crate::walk::list_dir;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct Rule {
     /// Stable id, used by cleanup and in tests. Never shown.
@@ -423,9 +422,9 @@ fn find_chromium_caches_with_budget(dirs: &KnownDirs, budget: usize) -> Vec<Chro
 }
 
 fn visit_root(root: &Path, budget: usize) -> Vec<ChromiumCache> {
-    let consumed = AtomicUsize::new(0);
+    let mut consumed = 0;
     let mut out = Vec::new();
-    visit(root, root, 0, &consumed, budget, &mut out);
+    visit(root, root, 0, &mut consumed, budget, &mut out);
     out
 }
 
@@ -451,8 +450,8 @@ fn merge_caches(entries: impl IntoIterator<Item = ChromiumCache>) -> Vec<Chromiu
     found
 }
 
-fn visit(root: &Path, dir: &Path, depth: u32, consumed: &AtomicUsize, budget: usize, out: &mut Vec<ChromiumCache>) {
-    if depth > 4 || consumed.load(Ordering::Relaxed) >= budget {
+fn visit(root: &Path, dir: &Path, depth: u32, consumed: &mut usize, budget: usize, out: &mut Vec<ChromiumCache>) {
+    if depth > 4 || *consumed >= budget {
         return;
     }
     let mut subdirs = Vec::new();
@@ -461,7 +460,10 @@ fn visit(root: &Path, dir: &Path, depth: u32, consumed: &AtomicUsize, budget: us
             subdirs.push(e.name_to_string());
         }
     });
-    consumed.fetch_add(subdirs.len(), Ordering::Relaxed);
+    // Parallelize independent roots. Within a root, spend the shared
+    // budget in stable order regardless of directory enumeration or scheduling.
+    subdirs.sort_unstable();
+    *consumed = consumed.saturating_add(subdirs.len());
     let has = |n: &str| subdirs.iter().any(|s| s.eq_ignore_ascii_case(n));
     let chromium_layout = has("GPUCache") && (has("Cache") || has("Code Cache"));
     // Chromium's per-install shader caches sit beside "Local State" in User Data.
@@ -478,7 +480,7 @@ fn visit(root: &Path, dir: &Path, depth: u32, consumed: &AtomicUsize, budget: us
             push_cache(out, ChromiumCache { app, known, dirs: caches });
         }
     }
-    if chromium_layout || depth >= 4 || consumed.load(Ordering::Relaxed) >= budget {
+    if chromium_layout || depth >= 4 || *consumed >= budget {
         // Profiles never nest inside a profile, depth 4 is the deepest checked,
         // and there is no work to do once the root's directory budget is spent.
         return;
@@ -492,33 +494,15 @@ fn visit(root: &Path, dir: &Path, depth: u32, consumed: &AtomicUsize, budget: us
             })
             .map(|s| dir.join(s))
             .collect();
-        let branches: Vec<Vec<ChromiumCache>> = if children.len() > 1 {
-            children
-                .into_par_iter()
-                .map(|child| {
-                    let mut branch = Vec::new();
-                    visit(root, &child, 1, consumed, budget, &mut branch);
-                    branch
-                })
-                .collect()
-        } else {
-            children
-                .into_iter()
-                .map(|child| {
-                    let mut branch = Vec::new();
-                    visit(root, &child, 1, consumed, budget, &mut branch);
-                    branch
-                })
-                .collect()
-        };
-        for entry in branches.into_iter().flatten() {
-            push_cache(out, entry);
+        for child in children {
+            if *consumed >= budget { break; }
+            visit(root, &child, 1, consumed, budget, out);
         }
         return;
     }
     let is_microsoft = depth == 1 && dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Microsoft"));
     for s in subdirs {
-        if consumed.load(Ordering::Relaxed) >= budget {
+        if *consumed >= budget {
             break;
         }
         let skip = (is_microsoft && s.eq_ignore_ascii_case("Windows"))
@@ -766,9 +750,16 @@ mod tests {
         // Root itself lists 40 subdirs, immediately exhausting a budget of 5.
         let found_zero = find_chromium_caches_with_budget(&dirs, 5);
         assert!(found_zero.is_empty(), "expected budget stop at root, got {} apps", found_zero.len());
-        // Mid-tree budget: root consumes 40, leaving 10 across parallel workers, so it stops well before all 40 apps.
+        // Mid-tree budget: root consumes 40, leaving 10 for this root, so it stops well before all 40 apps.
         let found_partial = find_chromium_caches_with_budget(&dirs, 50);
         assert!(found_partial.len() < 40, "expected mid-tree budget stop, got all {} apps", found_partial.len());
+        let sample = || find_chromium_caches_with_budget(&dirs, 100)
+            .into_iter().map(|c| (c.app, c.dirs)).collect::<Vec<_>>();
+        let expected = sample();
+        assert!(!expected.is_empty() && expected.len() < 40);
+        for _ in 0..100 {
+            assert_eq!(sample(), expected);
+        }
         // With a generous budget, all 40 apps are found.
         let found_all = find_chromium_caches_with_budget(&dirs, 10_000);
         fs::remove_dir_all(&base).unwrap();
