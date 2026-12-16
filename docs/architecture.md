@@ -66,7 +66,8 @@ the frame, so drawing code only reads state.
 | File | Role |
 |------|------|
 | `main.rs` | Window setup, fonts (uses Windows' own Segoe UI when present). `mopper --measure-as-admin <pipe> <pid>` runs only the *Retry as administrator* helper (`elevated.rs`) and exits: no window, no scan. |
-| `app.rs` | The whole UI: one screen (header, tank and largest folders, managed storage, the two groups, *Installed apps*, history, dock). |
+| `app.rs` | The whole UI: one screen (header, layered gradient tank and largest folders, managed storage, the two groups, *Installed apps*, history, dock), cubic-eased clipped disclosures, rotated chevrons, and active progress sweeps. |
+| `motion.rs` | Shared motion tokens (cubic ease-out durations for tank levels, projection fades, disclosures, chevrons, and active progress sweeps) that collapse to `0.0` when OS reduced motion is active, settling to exact terminal states with zero idle repaints. |
 | `a11y.rs` | Shared AccessKit and `WidgetInfo` helpers for custom-painted controls (buttons, toggle buttons, links, tri-state checkboxes, disclosure rows, and throttled live status/alert regions). |
 | `model.rs` | Types shared by scanner and UI (`Finding`, `DirNode`, `Drive`, `ScanEvent`) and formatting helpers. Sizes are written as Windows writes them, three significant digits, rounded before the precision is chosen ("100 GB", not "100.0 GB"; "0.98 TB", not "1000 GB"). The window uses `amount`, which puts a no-break space between number and unit so wrapped text never splits an amount; `fmt_bytes` (plain space) is for the report. |
 | `walk.rs` | Parallel directory walker. Windows: `FindFirstFileExW` with `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`. A folder Windows refuses before listing anything (access denied) is noted in `Walker::denied` when asked, so *Retry as administrator* can measure it without counting anything twice; a folder that fails partway is counted as far as it got and not noted. |
