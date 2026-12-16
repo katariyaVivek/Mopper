@@ -58,6 +58,7 @@ use crate::model::{Action, Finding, Group};
 use crate::platform::{self, is_within, norm, KnownDirs};
 use crate::rules::{self, Rule};
 use crate::walk::list_dir;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -626,7 +627,7 @@ impl Run<'_> {
             self.at = root.clone();
             if recycles_whole(f) {
                 let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.recycle_unit(&root, name, true, 0);
+                self.recycle_unit(&root, name, true, 0, None);
             } else {
                 let keep: Vec<PathBuf> = f.personal.iter().map(|p| p.path.clone()).chain(f.exclude.iter().cloned()).collect();
                 self.recycle_around(&root, "", &keep, 0);
@@ -635,7 +636,8 @@ impl Run<'_> {
             // Old files only: one by one, folders stay.
             for dir in &f.paths {
                 self.at = dir.clone();
-                self.recycle_tree(dir, "", 0);
+                let summaries = measure_tree(dir, &self.busy);
+                self.recycle_tree(dir, "", 0, &summaries);
             }
         } else {
             // Everything inside each folder; the folder itself stays.
@@ -658,7 +660,7 @@ impl Run<'_> {
             if keep.iter().any(|k| is_within(&p, k)) {
                 continue;
             }
-            self.recycle_unit(&p, join(rel, &name), false, depth + 1);
+            self.recycle_unit(&p, join(rel, &name), false, depth + 1, None);
         }
         for s in subdirs {
             let p = dir.join(&s);
@@ -672,32 +674,35 @@ impl Run<'_> {
             } else if keep.iter().any(|k| is_within(k, &p)) || self.busy.iter().any(|b| is_within(b, &p)) {
                 self.recycle_around(&p, &shown, keep, depth + 1);
             } else {
-                self.recycle_unit(&p, shown, true, depth + 1);
+                self.recycle_unit(&p, shown, true, depth + 1, None);
             }
         }
     }
 
     /// Old enough files in `dir` and below. A folder whose files are all old
     /// enough goes as one item; otherwise Mopper looks inside it.
-    fn recycle_tree(&mut self, dir: &Path, rel: &str, depth: u32) {
+    fn recycle_tree(&mut self, dir: &Path, rel: &str, depth: u32, summaries: &HashMap<PathBuf, Measured>) {
         if self.is_busy(dir, rel) {
             return;
         }
         let Some((files, subdirs, _pin)) = self.open_folder(dir, rel, depth) else { return };
         for (name, ..) in files {
-            self.recycle_unit(&dir.join(&name), join(rel, &name), false, depth + 1);
+            self.recycle_unit(&dir.join(&name), join(rel, &name), false, depth + 1, None);
         }
         for s in subdirs {
             let p = dir.join(&s);
             let shown = join(rel, &s);
-            let whole = !self.busy.iter().any(|b| is_within(b, &p)) && {
-                let m = measure(&p);
-                m.files > 0 && m.unreadable == 0 && !m.cloud && m.links == 0 && m.newest_m != 0 && rules::covers(&[], self.cutoff, "", m.newest_m, m.newest_c)
-            };
-            if whole {
-                self.recycle_unit(&p, shown, true, depth + 1);
+            let whole = if self.busy.iter().any(|b| is_within(b, &p)) {
+                None
             } else {
-                self.recycle_tree(&p, &shown, depth + 1);
+                summaries.get(&p).copied().filter(|m| {
+                    m.files > 0 && m.unreadable == 0 && !m.cloud && m.links == 0 && m.newest_m != 0 && rules::covers(&[], self.cutoff, "", m.newest_m, m.newest_c)
+                })
+            };
+            if let Some(m) = whole {
+                self.recycle_unit(&p, shown, true, depth + 1, Some(m));
+            } else {
+                self.recycle_tree(&p, &shown, depth + 1, summaries);
             }
         }
     }
@@ -716,9 +721,9 @@ impl Run<'_> {
     /// Checks one file or folder against what the scan measured, then asks
     /// Windows to move it to the Recycle Bin. `depth` is the item's own
     /// depth below the finding's folder.
-    fn recycle_unit(&mut self, path: &Path, shown: String, is_dir: bool, depth: u32) {
+    fn recycle_unit(&mut self, path: &Path, shown: String, is_dir: bool, depth: u32, measured: Option<Measured>) {
         let (bytes, files) = if is_dir {
-            let m = measure(path);
+            let m = measured.unwrap_or_else(|| measure(path));
             if m.links > 0 || m.unreadable > 0 {
                 // Not as one item: Mopper goes inside and leaves the links
                 // (what happens to a link in the Bin, and when the Bin is
@@ -800,7 +805,7 @@ fn secs(t: std::io::Result<std::time::SystemTime>) -> u64 {
 }
 
 /// A folder about to be recycled whole, read in full.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Measured {
     bytes: u64,
     files: u64,
@@ -838,6 +843,58 @@ fn measure(dir: &Path) -> Measured {
         }
     }
     m
+}
+
+/// Measures every non-busy folder under `root` in one iterative bottom-up pass
+/// without following links, folding child totals into each parent directory.
+fn measure_tree(root: &Path, busy: &[PathBuf]) -> HashMap<PathBuf, Measured> {
+    let busy_norm: Vec<String> = busy.iter().map(|b| norm(b)).collect();
+    let is_busy = |p: &Path| !busy_norm.is_empty() && busy_norm.iter().any(|b| *b == norm(p));
+    if is_busy(root) {
+        return HashMap::new();
+    }
+    let mut nodes: Vec<(PathBuf, Option<usize>, Measured)> = Vec::new();
+    let mut stack: Vec<(PathBuf, Option<usize>)> = vec![(root.to_path_buf(), None)];
+    while let Some((d, parent)) = stack.pop() {
+        let idx = nodes.len();
+        let mut m = Measured::default();
+        let listed = list_dir(&d, &mut |e| {
+            if e.is_link {
+                m.links += 1;
+                return;
+            }
+            if e.is_dir {
+                let child = d.join(&e.name);
+                if !is_busy(&child) {
+                    stack.push((child, Some(idx)));
+                }
+                return;
+            }
+            m.cloud |= e.cloud;
+            m.files += 1;
+            m.bytes += e.size;
+            m.newest_m = m.newest_m.max(e.mtime);
+            m.newest_c = m.newest_c.max(e.ctime);
+        });
+        if listed.is_err() {
+            m.unreadable += 1;
+        }
+        nodes.push((d, parent, m));
+    }
+    for i in (0..nodes.len()).rev() {
+        if let Some(p) = nodes[i].1 {
+            let child = nodes[i].2;
+            let par = &mut nodes[p].2;
+            par.bytes += child.bytes;
+            par.files += child.files;
+            par.newest_m = par.newest_m.max(child.newest_m);
+            par.newest_c = par.newest_c.max(child.newest_c);
+            par.cloud |= child.cloud;
+            par.unreadable += child.unreadable;
+            par.links += child.links;
+        }
+    }
+    nodes.into_iter().map(|(path, _, m)| (path, m)).collect()
 }
 
 #[cfg(windows)]
@@ -2179,6 +2236,227 @@ pub(crate) mod tests {
             assert!(r.recycled.is_empty());
             assert_eq!(after.len(), 7);
         }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn recycles_deep_temp_tree_without_re_walking_subtrees() {
+        let (base, mut dirs, _) = leftover_setup("temp-deep");
+        let temp = base.join("Temp");
+        dirs.temp = Some(temp.clone());
+        let depth = 20usize;
+        let mut chain = temp.join("chain");
+        let mut sibs = Vec::new();
+        let mut ancestors = vec![temp.clone(), chain.clone()];
+        for i in 0..depth {
+            chain = chain.join(format!("d{i}"));
+            ancestors.push(chain.clone());
+            let old_file = chain.join(format!("old_{i}.tmp"));
+            write(&old_file, 10);
+            make_old(&old_file);
+            let sib = chain.join(format!("sib_{i}"));
+            let nested = sib.join("nested");
+            let leaf = nested.join("leaf.tmp");
+            write(&leaf, 20);
+            make_old(&leaf);
+            sibs.push((sib, nested));
+        }
+        let fresh = chain.join("fresh.tmp");
+        write(&fresh, 15);
+
+        let with_link = temp.join("with_link");
+        ancestors.push(with_link.clone());
+        let link_old = with_link.join("old.tmp");
+        write(&link_old, 25);
+        make_old(&link_old);
+        let outside = base.join("outside_target");
+        write(&outside.join("outside.tmp"), 30);
+        make_old(&outside.join("outside.tmp"));
+        let link_path = with_link.join("link_out");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link_path).arg(&outside).output().unwrap();
+            assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        let busy_dir = temp.join("busy_dir");
+        write(&busy_dir.join("payload.dat"), 40);
+        make_old(&busy_dir.join("payload.dat"));
+        let child = run_as_with(&busy_dir, "zzqdeep.exe", make_old);
+
+        let ages_settable = cfg!(windows) || !birth_known(&link_old);
+        settle();
+        let mut f = finding(vec![temp.clone()], "user-temp");
+        scan(&mut f);
+
+        let listed_start = crate::walk::LISTED.lock().unwrap().len();
+        let t0 = std::time::Instant::now();
+        let r = clean(&f, &dirs, &base).unwrap();
+        let elapsed = t0.elapsed();
+        stop(child);
+
+        let listed_paths: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()[listed_start..].to_vec();
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut total_listed = 0usize;
+        for p in &listed_paths {
+            if is_within(p, &temp) {
+                total_listed += 1;
+                *counts.entry(norm(p)).or_default() += 1;
+            }
+            assert!(!is_within(p, &outside), "link target must never be listed");
+        }
+        let max_listed = counts.values().copied().max().unwrap_or(0);
+        eprintln!(
+            "DEEP TEMP: ages_settable={ages_settable}; total_listed={total_listed}; max_per_dir={max_listed}; elapsed={elapsed:?}; recycled={:?}; problems={:?}",
+            r.recycled, r.problems
+        );
+
+        assert!(r.deleted.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(r.problems, vec!["busy_dir was left: a program running now was started from there.".to_string()]);
+        assert!(fresh.exists());
+        assert!(busy_dir.join("payload.dat").exists());
+        assert!(outside.join("outside.tmp").exists());
+        assert!(fs::symlink_metadata(&link_path).is_ok());
+        assert_eq!(counts.get(&norm(&busy_dir)).copied().unwrap_or(0), 0, "busy folder must not be listed");
+
+        if ages_settable {
+            let expected_items = (depth as u64) * 2 + 1;
+            let expected_bytes = (depth as u64) * 30 + 25;
+            assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (expected_items, expected_items, expected_bytes));
+            for (sib, nested) in &sibs {
+                assert!(!sib.exists(), "old sibling should be recycled whole");
+                assert_eq!(counts.get(&norm(sib)).copied().unwrap_or(0), 1, "whole-recycled folder listed once");
+                assert_eq!(counts.get(&norm(nested)).copied().unwrap_or(0), 1, "nested dir in whole-recycled folder listed once");
+            }
+            assert!(!link_old.exists());
+        } else {
+            assert!(r.recycled.is_empty());
+        }
+        for anc in &ancestors {
+            let n = counts.get(&norm(anc)).copied().unwrap_or(0);
+            assert!(n <= 2, "non-whole ancestor listed {n} times (expected <= 2)");
+        }
+        unlink(&link_path);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn recycle_tree_reuses_cached_subtree_summaries_for_whole_folders() {
+        let (base, _dirs, _) = leftover_setup("temp-deep-whole");
+        let temp = base.join("Temp");
+        let depth = 20usize;
+        let now = now_unix();
+        let future = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now + 3600);
+        let set_future = |p: &Path| {
+            let times = fs::FileTimes::new().set_modified(future);
+            fs::File::options().write(true).open(p).unwrap().set_times(times).unwrap();
+        };
+
+        let mut chain = temp.join("chain");
+        let mut sibs = Vec::new();
+        let mut ancestors = vec![temp.clone(), chain.clone()];
+        for i in 0..depth {
+            chain = chain.join(format!("d{i}"));
+            ancestors.push(chain.clone());
+            let old_file = chain.join(format!("old_{i}.tmp"));
+            write(&old_file, 10);
+            make_old(&old_file);
+            let sib = chain.join(format!("sib_{i}"));
+            let nested = sib.join("nested");
+            let leaf = nested.join("leaf.tmp");
+            write(&leaf, 20);
+            make_old(&leaf);
+            sibs.push((sib, nested));
+        }
+        let fresh = chain.join("fresh.tmp");
+        write(&fresh, 15);
+        set_future(&fresh);
+
+        let with_link = temp.join("with_link");
+        ancestors.push(with_link.clone());
+        let link_old = with_link.join("old.tmp");
+        write(&link_old, 25);
+        make_old(&link_old);
+        let outside = base.join("outside_target");
+        write(&outside.join("outside.tmp"), 30);
+        make_old(&outside.join("outside.tmp"));
+        let link_path = with_link.join("link_out");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link_path).arg(&outside).output().unwrap();
+            assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        let busy_dir = temp.join("busy_dir");
+        write(&busy_dir.join("payload.dat"), 40);
+        make_old(&busy_dir.join("payload.dat"));
+
+        let expected_items = (depth as u64) * 2 + 1;
+        let expected_bytes = (depth as u64) * 30 + 25;
+        let mut f = finding(vec![temp.clone()], "user-temp");
+        f.bytes = expected_bytes;
+        f.files = expected_items;
+        // Cutoff after current creation time so "old" files qualify on Linux
+        // filesystems with immutable birth times too; `fresh.tmp` has a future
+        // mtime above cutoff so it stays recent.
+        f.measured_at = now + 120;
+
+        let log = Mutex::new(Log::default());
+        let mut run = Run {
+            f: &f,
+            r: Receipt { measured: f.bytes, ..Default::default() },
+            budget: f.bytes,
+            cutoff: now + 60,
+            log: &log,
+            at: temp.clone(),
+            busy: vec![busy_dir.clone()],
+            recycler: None,
+        };
+
+        let listed_start = crate::walk::LISTED.lock().unwrap().len();
+        let t0 = std::time::Instant::now();
+        let summaries = measure_tree(&temp, &run.busy);
+        run.recycle_tree(&temp, "", 0, &summaries);
+        let elapsed = t0.elapsed();
+
+        let listed_paths: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()[listed_start..].to_vec();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut total_listed = 0usize;
+        for p in &listed_paths {
+            if is_within(p, &temp) {
+                total_listed += 1;
+                *counts.entry(norm(p)).or_default() += 1;
+            }
+            assert!(!is_within(p, &outside), "link target must never be listed");
+        }
+        eprintln!(
+            "DEEP TEMP WHOLE: total_listed={total_listed}; elapsed={elapsed:?}; recycled={:?}; problems={:?}",
+            run.r.recycled, run.r.problems
+        );
+
+        assert!(run.r.deleted.is_empty(), "{}", rel_text(&format!("{:?}", run.r)));
+        assert_eq!(run.r.problems, vec!["busy_dir was left: a program running now was started from there.".to_string()]);
+        assert_eq!((run.r.recycled.count, run.r.recycled.files, run.r.recycled.bytes), (expected_items, expected_items, expected_bytes));
+        assert!(fresh.exists());
+        assert!(!link_old.exists());
+        assert!(busy_dir.join("payload.dat").exists());
+        assert!(outside.join("outside.tmp").exists());
+        assert!(fs::symlink_metadata(&link_path).is_ok());
+        assert_eq!(counts.get(&norm(&busy_dir)).copied().unwrap_or(0), 0, "busy folder must not be listed");
+        for (sib, nested) in &sibs {
+            assert!(!sib.exists(), "old sibling should be recycled whole");
+            assert_eq!(counts.get(&norm(sib)).copied().unwrap_or(0), 1, "whole-recycled folder listed once");
+            assert_eq!(counts.get(&norm(nested)).copied().unwrap_or(0), 1, "nested dir in whole-recycled folder listed once");
+        }
+        for anc in &ancestors {
+            let n = counts.get(&norm(anc)).copied().unwrap_or(0);
+            assert!(n <= 2, "non-whole ancestor listed {n} times (expected <= 2)");
+        }
+        unlink(&link_path);
         fs::remove_dir_all(&base).unwrap();
     }
 
