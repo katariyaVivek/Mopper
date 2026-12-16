@@ -1246,7 +1246,7 @@ mod win {
         let is_drive_root = raw_s.len() == 3 && raw_s.as_bytes()[1] == b':' && raw_s.as_bytes()[2] == b'\\';
         unsafe {
             if is_drive_root {
-                let w = wide(&raw_s);
+                let w = wide(&*raw_s);
                 let attr = GetFileAttributesW(w.as_ptr());
                 if attr == INVALID_FILE_ATTRIBUTES {
                     let err = GetLastError();
