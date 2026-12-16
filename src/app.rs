@@ -2869,13 +2869,42 @@ impl MopperApp {
                 &fallback
             }
         };
-        let first = ex.consequence.split(". ").next().unwrap_or("").trim_end_matches('.');
-        if !first.is_empty() {
-            let r = small_wrapped(ui, &format!("{first}."), indent);
-            let why = ex.evidence.join("\n");
-            if !why.is_empty() {
-                r.on_hover_text(format!("{}\n\n{why}", ex.badge));
-            }
+        if !ex.badge.is_empty() {
+            let color = match ex.verdict {
+                knowledge::Verdict::Keep => SHALLOWS,
+                knowledge::Verdict::Personal => SAFE,
+                knowledge::Verdict::AppData => FOAM,
+                knowledge::Verdict::Review => CAUTION,
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                Frame::new()
+                    .stroke(Stroke::new(1.0, color))
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::symmetric(8, 1))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&ex.badge).size(12.0).color(color));
+                    });
+            });
+            ui.add_space(2.0);
+        }
+        if !ex.consequence.is_empty() {
+            ui.horizontal_top(|ui| {
+                ui.add_space(indent);
+                ui.add(egui::Label::new(RichText::new(&ex.consequence).size(12.0).color(FOAM)).wrap());
+            });
+            ui.add_space(2.0);
+        }
+        for line in &ex.evidence {
+            ui.horizontal_top(|ui| {
+                ui.add_space(indent);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("·").size(12.0).color(MIST));
+                ui.add(egui::Label::new(RichText::new(line).size(12.0).color(MIST)).wrap());
+            });
+        }
+        if !ex.evidence.is_empty() {
+            ui.add_space(2.0);
         }
         if ex.verdict == knowledge::Verdict::Personal {
             small_note(ui, "Your own files. Mopper never selects these.", indent);
@@ -10643,6 +10672,74 @@ mod tests {
         });
         let f_row = find_a11y(&folder_tree, |n| n.role() == a11y::Role::DisclosureTriangle && n.label().is_some_and(|l| l.starts_with("Users,")));
         assert_eq!(f_row.is_expanded(), Some(true));
+    }
+
+    #[test]
+    fn folder_detail_renders_badge_full_consequence_and_evidence_read_only() {
+        let root = PathBuf::from("/c");
+        let dirs = KnownDirs {
+            userprofile: Some(root.join("Users").join("a")),
+            local_appdata: Some(root.join("Users").join("a").join("AppData").join("Local")),
+            ..Default::default()
+        };
+        let (mut app, _tx) = bare_app(dirs);
+        app.apps_loaded = true;
+        let tree = DirNode {
+            children: vec![DirNode {
+                name: "Users".into(),
+                bytes: 2 << 30,
+                children: vec![DirNode {
+                    name: "a".into(),
+                    bytes: 2 << 30,
+                    children: vec![DirNode {
+                        name: "AppData".into(),
+                        bytes: 2 << 30,
+                        children: vec![DirNode {
+                            name: "Local".into(),
+                            bytes: 2 << 30,
+                            children: vec![
+                                DirNode { name: "D3DSCache".into(), bytes: 1 << 30, ..Default::default() },
+                                DirNode { name: "MysteryApp".into(), bytes: 500 << 20, ..Default::default() },
+                            ],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let d = DriveState {
+            info: test_drive(&root),
+            tree,
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        };
+
+        // 1. Rule-matched folder: shows badge, full multi-sentence consequence, evidence, Show in Explorer, and no cleanup actions.
+        let path: Vec<String> = ["Users", "a", "AppData", "Local", "D3DSCache"].into_iter().map(str::to_string).collect();
+        let text = painted(|ui| app.folder_detail(ui, &d, &path, &mut Clicks::default(), 1));
+        assert!(text.iter().any(|s| s == "DirectX shader cache"), "missing badge: {text:?}");
+        assert!(
+            text.iter().any(|s| s.contains("Games and apps rebuild shaders") && s.contains("Caches & temporary files")),
+            "consequence was truncated or missing: {text:?}"
+        );
+        assert!(text.iter().any(|s| s.contains("DirectX stores compiled shaders in D3DSCache")), "missing evidence: {text:?}");
+        assert!(text.iter().any(|s| s == "Show in Explorer"), "missing Show in Explorer: {text:?}");
+        assert!(!text.iter().any(|s| s.contains("Delete") || s.contains("Recycle") || s.contains("Clean")), "inspector must be read-only: {text:?}");
+
+        // 2. Unrecognized folder: shows full consequence including portable app caveat without splitting on ". ".
+        let path2: Vec<String> = ["Users", "a", "AppData", "Local", "MysteryApp"].into_iter().map(str::to_string).collect();
+        let text2 = painted(|ui| app.folder_detail(ui, &d, &path2, &mut Clicks::default(), 1));
+        assert!(text2.iter().any(|s| s == "Possibly left behind"), "missing badge: {text2:?}");
+        assert!(
+            text2.iter().any(|s| s.contains("portable app") && s.contains("command-line tool")),
+            "portable app caveat was truncated: {text2:?}"
+        );
+        assert!(text2.iter().any(|s| s == "Show in Explorer"), "missing Show in Explorer: {text2:?}");
     }
 
     #[test]
