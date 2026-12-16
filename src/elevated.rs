@@ -283,16 +283,13 @@ fn retry_with(_jobs: &[Job], _elevate: bool, _args: impl Fn(&str, u32) -> Vec<St
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::platform;
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Storage::FileSystem::*;
     use windows_sys::Win32::System::Pipes::*;
     use windows_sys::Win32::System::Threading::*;
     use windows_sys::Win32::System::IO::*;
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     fn last_error(what: &str) -> io::Error {
         let e = io::Error::last_os_error();
@@ -308,23 +305,6 @@ mod win {
             io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => "the measuring helper stopped before it answered".into(),
             _ => e.to_string(),
         })
-    }
-
-    /// `ShellExecuteExW` can hand the work to shell extensions, which need
-    /// COM on the calling thread; its documentation asks for this apartment.
-    struct Com(bool);
-    impl Com {
-        fn init() -> Com {
-            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
-            Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok())
-        }
-    }
-    impl Drop for Com {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { windows::Win32::System::Com::CoUninitialize() };
-            }
-        }
     }
 
     /// Owns a handle and closes it.
@@ -343,7 +323,7 @@ mod win {
         if !valid_pipe_name(name) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a Mopper pipe name"));
         }
-        let n = wide(name);
+        let n = platform::wide(name);
         let h = unsafe { CreateFileW(n.as_ptr(), FILE_GENERIC_READ | FILE_GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, std::ptr::null_mut()) };
         if h == INVALID_HANDLE_VALUE {
             return Err(last_error("open pipe"));
@@ -385,7 +365,7 @@ mod win {
 
     impl Server {
         fn create(name: &str) -> io::Result<Server> {
-            let n = wide(name);
+            let n = platform::wide(name);
             let pipe = unsafe {
                 CreateNamedPipeW(
                     n.as_ptr(),
@@ -498,39 +478,23 @@ mod win {
         }
     }
 
-    /// Mopper's own window, if it is in front (it is: the user just clicked
-    /// in it), so Windows puts the prompt over it.
-    fn own_window() -> HWND {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-        unsafe {
-            let w = GetForegroundWindow();
-            let mut pid = 0u32;
-            if !w.is_null() && GetWindowThreadProcessId(w, &mut pid) != 0 && pid == std::process::id() {
-                w
-            } else {
-                std::ptr::null_mut()
-            }
-        }
-    }
-
     /// Starts the helper as administrator. The consent prompt shows while
     /// this blocks. Returns the helper's process handle.
     fn start_elevated(exe: &std::path::Path, args: &[String]) -> Result<Owned, Failure> {
         use windows_sys::Win32::UI::Shell::*;
-        let file: Vec<u16> = {
-            use std::os::windows::ffi::OsStrExt;
-            exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-        };
-        let params = wide(&args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
-        let verb = wide("runas");
-        let _com = Com::init();
+        let file = platform::wide(exe);
+        let params = platform::wide(args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
+        let verb = platform::wide("runas");
+        // `ShellExecuteExW` can hand the work to shell extensions, which need
+        // COM on the calling thread; its documentation asks for this apartment.
+        let _com = platform::ComSta::try_init().ok();
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         // The usual way to start a program as administrator (Chromium's
         // LaunchElevatedProcess does the same), plus NOASYNC: this thread
         // has no message loop and ends soon after.
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
-        info.hwnd = own_window();
+        info.hwnd = platform::own_window();
         info.lpVerb = verb.as_ptr();
         info.lpFile = file.as_ptr();
         info.lpParameters = params.as_ptr();

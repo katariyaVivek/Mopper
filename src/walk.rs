@@ -337,12 +337,9 @@ pub fn list_dir(path: &Path, f: &mut impl FnMut(Entry<'_>)) -> std::io::Result<(
         let Ok(e) = e else { continue };
         let Ok(ft) = e.file_type() else { continue };
         let raw_name = e.file_name();
-        let secs = |t: std::io::Result<std::time::SystemTime>| {
-            t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
-        };
         let (size, mtime, ctime) = if ft.is_file() {
             match e.metadata() {
-                Ok(m) => (m.len(), secs(m.modified()), secs(m.created())),
+                Ok(m) => (m.len(), crate::model::unix_secs(m.modified()), crate::model::unix_secs(m.created())),
                 Err(_) => (0, 0, 0),
             }
         } else {

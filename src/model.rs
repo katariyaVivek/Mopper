@@ -98,6 +98,22 @@ pub struct Scope {
     pub only_files: &'static [&'static str],
 }
 
+impl Scope {
+    /// Unix timestamp cutoff for `min_age_days` relative to `now` (0 = no age limit).
+    pub fn cutoff_at(self, now: u64) -> u64 {
+        if self.min_age_days == 0 {
+            0
+        } else {
+            now.saturating_sub(self.min_age_days as u64 * 86_400)
+        }
+    }
+
+    /// Unix timestamp cutoff for `min_age_days` relative to now (0 = no age limit).
+    pub fn cutoff(self) -> u64 {
+        self.cutoff_at(now_unix())
+    }
+}
+
 impl Finding {
     /// This build can clean it: it comes from a rule this build cleans
     /// (`Rule::may_clean`), with the disposition that rule allows.
@@ -250,15 +266,22 @@ pub fn fmt_count(n: u64) -> String {
     out
 }
 
+/// Current Unix time in seconds (0 if the system clock is before the epoch).
+pub fn now_unix() -> u64 {
+    unix_secs(Ok(std::time::SystemTime::now()))
+}
+
+/// Unix time in seconds from a `SystemTime` result (0 on error or before the epoch).
+pub fn unix_secs(t: std::io::Result<std::time::SystemTime>) -> u64 {
+    t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
+}
+
 /// "3 days ago", "14 months ago" etc. from Unix seconds.
 pub fn fmt_age(unix: u64) -> String {
     if unix == 0 {
         return "unknown".into();
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = now_unix();
     let d = now.saturating_sub(unix);
     let day = 86_400;
     match d {
@@ -292,5 +315,35 @@ mod tests {
         assert_eq!(amount(452 * 1024 * 1024), "452\u{a0}MB");
         assert_eq!(fmt_count(1234567), "1,234,567");
         assert_eq!(fmt_count(12), "12");
+    }
+
+    #[test]
+    fn scope_cutoff_at_handles_zero_normal_and_overflow() {
+        let day = 86_400;
+        let zero = Scope { min_age_days: 0, only_files: &[] };
+        assert_eq!(zero.cutoff_at(0), 0);
+        assert_eq!(zero.cutoff_at(10 * day), 0);
+
+        let seven = Scope { min_age_days: 7, only_files: &[] };
+        assert_eq!(seven.cutoff_at(10 * day), 3 * day);
+        assert_eq!(seven.cutoff_at(7 * day), 0);
+        assert_eq!(seven.cutoff_at(3 * day), 0);
+
+        let huge = Scope { min_age_days: u32::MAX, only_files: &[] };
+        let span = u32::MAX as u64 * day;
+        assert_eq!(huge.cutoff_at(span + 42), 42);
+        assert_eq!(huge.cutoff_at(10 * day), 0);
+    }
+
+    #[test]
+    fn unix_secs_handles_errors_epoch_and_pre_epoch() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        assert_eq!(unix_secs(Err(std::io::Error::other("unreadable"))), 0);
+        assert_eq!(unix_secs(Ok(UNIX_EPOCH)), 0);
+        assert_eq!(unix_secs(Ok(UNIX_EPOCH + Duration::from_secs(12_345))), 12_345);
+        if let Some(before) = UNIX_EPOCH.checked_sub(Duration::from_secs(10)) {
+            assert_eq!(unix_secs(Ok(before)), 0);
+        }
     }
 }
