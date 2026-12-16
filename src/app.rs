@@ -141,6 +141,8 @@ struct Clicks {
     history_on: bool,
     history_forget: bool,
     history_open: bool,
+    history_open_folder: bool,
+    history_retry: bool,
     apps_open: bool,
     apps_all: bool,
     apps_query: Option<String>,
@@ -275,13 +277,20 @@ struct HistoryState {
     dir: Option<PathBuf>,
     state: history::Loaded,
     /// What changed since earlier days, worked out as each part of this scan
-    /// was kept, biggest growth first. Never re-sorted (decision 12).
+    /// was kept, biggest growth first.
     changes: Vec<history::Change>,
-    /// This scan's findings are in the history.
-    findings_kept: bool,
-    /// The drives of this scan whose sizes are in the history.
-    drives_kept: Vec<usize>,
-    /// What went wrong last, or that history was forgotten.
+    /// Keys already recorded and compared in this scan session, so
+    /// `remember()` can run again after *Retry as administrator* or after
+    /// scanning another drive without duplicating comparisons.
+    kept_keys: std::collections::HashSet<String>,
+    /// Whether `remember()` has processed this finished scan at least once.
+    recorded_once: bool,
+    /// Standard folders and catalog findings skipped because Windows refused
+    /// some subfolders, per drive.
+    skipped: Vec<history::Skipped>,
+    /// Save or delete error surfaced in the top-of-list warning card.
+    save_error: Option<String>,
+    /// Informational status note (e.g. history forgotten or skipped clean).
     note: Option<String>,
     /// *What grew* is open.
     open: bool,
@@ -422,8 +431,10 @@ impl MopperApp {
                 dir: history_dir,
                 state: history_state,
                 changes: vec![],
-                findings_kept: false,
-                drives_kept: vec![],
+                kept_keys: Default::default(),
+                recorded_once: false,
+                skipped: vec![],
+                save_error: None,
                 note: None,
                 open: false,
             },
@@ -503,12 +514,16 @@ impl MopperApp {
     fn finish_retry(&mut self) {
         let Some((h, jobs)) = self.retry.take() else { return };
         let result = h.join().unwrap_or_else(|_| Err(elevated::Failure::Failed("it stopped unexpectedly".into())));
+        let applied = matches!(&result, Ok(results) if results.len() == jobs.len());
         self.retry_note = Some(match result {
             Ok(results) if results.len() == jobs.len() => self.apply_retry(&jobs, &results),
             Ok(_) => "Mopper couldn't measure as administrator: the answer didn't match the question. Sizes marked ≥ are still at least that.".into(),
             Err(elevated::Failure::Declined) => "Windows didn't get permission, so nothing was measured. Sizes marked ≥ are still at least that.".into(),
             Err(elevated::Failure::Failed(e)) => format!("Mopper couldn't measure as administrator: {e}. Sizes marked ≥ are still at least that."),
         });
+        if applied {
+            self.remember();
+        }
     }
 
     /// Adds what the administrator could read: to the drive's folders and
@@ -588,9 +603,11 @@ impl MopperApp {
         self.unlisted.clear();
         self.retry_note = None;
         self.history.changes.clear();
-        self.history.findings_kept = false;
-        self.history.drives_kept.clear();
+        self.history.kept_keys.clear();
+        self.history.recorded_once = false;
+        self.history.skipped.clear();
         self.history.open = false;
+        self.history.save_error = None;
         self.history.note = None;
         self.apps_open = false;
         self.apps_all = false;
@@ -890,20 +907,16 @@ impl MopperApp {
 
     // ----------------------------------------------------------- history --
 
-    /// Puts this scan's sizes in the history, each part once: the findings
-    /// when the first pass ends, each drive once it has been walked. What
-    /// changed is worked out first, against earlier days only.
+    /// Puts this scan's complete sizes in the history, tracking recorded keys
+    /// per scan session so *Retry as administrator* or scanning another drive
+    /// can add newly complete measurements without duplicating comparisons.
     fn remember(&mut self) {
         let (Some(dir), history::Loaded::On(h)) = (&self.history.dir, &mut self.history.state) else { return };
         if !self.auto_done {
             return;
         }
         let now = (self.clock)();
-        let new_drives: Vec<usize> = (0..self.drives.len()).filter(|i| self.drives[*i].scanned() && !self.history.drives_kept.contains(i)).collect();
-        let findings = (!self.history.findings_kept).then_some(&self.findings[..]);
-        if findings.is_none() && new_drives.is_empty() {
-            return;
-        }
+        let scanned_drives: Vec<usize> = (0..self.drives.len()).filter(|i| self.drives[*i].scanned()).collect();
         let letters: Vec<String> = self.drives.iter().map(|d| d.letter()).collect();
         let views: Vec<history::DriveView> = self
             .drives
@@ -911,12 +924,33 @@ impl MopperApp {
             .zip(letters)
             .map(|(d, letter)| history::DriveView { letter, root: &d.info.root, total: d.info.total, free: d.info.free, tree: &d.tree, scanned: d.scanned() })
             .collect();
-        let current = history::measured(findings, &views, &new_drives, &self.dirs, now);
-        self.history.changes.extend(h.changes(&current, now, self.cal));
-        h.record(now, self.cal, current.into_iter().map(|c| c.size));
-        self.history.findings_kept = true;
-        self.history.drives_kept.extend(new_drives);
-        self.history.note = history::save(dir, h).err().map(|e| format!("Mopper couldn't save this scan to its history: {e}."));
+        let measured = history::measured(Some(&self.findings), &views, &scanned_drives, &self.dirs, now);
+        self.history.skipped = measured.skipped;
+        self.history.recorded_once = true;
+        let new_current: Vec<history::Current> = measured.current.into_iter().filter(|c| !self.history.kept_keys.contains(&c.size.key)).collect();
+        if new_current.is_empty() {
+            return;
+        }
+        let new_changes = h.changes(&new_current, now, self.cal);
+        let mut next = h.clone();
+        next.record(now, self.cal, new_current.iter().map(|c| c.size.clone()));
+        match history::save(dir, &next) {
+            Ok(()) => {
+                *h = next;
+                for c in &new_current {
+                    self.history.kept_keys.insert(c.size.key.clone());
+                }
+                for ch in new_changes {
+                    self.history.changes.retain(|existing| existing.key != ch.key);
+                    self.history.changes.push(ch);
+                }
+                self.history.changes.sort_by(|a, b| b.grew().cmp(&a.grew()).then(b.now.cmp(&a.now)));
+                self.history.save_error = None;
+            }
+            Err(e) => {
+                self.history.save_error = Some(format!("Mopper couldn't save this scan to its history: {e}."));
+            }
+        }
     }
 
     /// Notes what each cleaned finding had before and has left, so a later
@@ -925,15 +959,34 @@ impl MopperApp {
         let (Some(dir), history::Loaded::On(h)) = (&self.history.dir, &mut self.history.state) else { return };
         let now = (self.clock)();
         let mut any = false;
+        let mut skipped = 0usize;
         for &(i, before) in cleaned {
             let f = &self.findings[i];
             // Like sizes, only complete measurements are kept.
-            let Some((key, basis)) = history::key_of(f).filter(|_| f.unreadable == 0) else { continue };
+            let Some((key, basis)) = history::key_of(f) else { continue };
+            if f.unreadable > 0 {
+                skipped += 1;
+                continue;
+            }
             h.record_cleaned(now, self.cal, history::Cleaned { at: now, key, basis, before, left: f.bytes });
             any = true;
         }
         if any {
-            self.history.note = history::save(dir, h).err().map(|e| format!("Mopper couldn't save this cleaning to its history: {e}."));
+            match history::save(dir, h) {
+                Ok(()) => self.history.save_error = None,
+                Err(e) => {
+                    self.history.save_error = Some(format!("Mopper couldn't save this cleaning to its history: {e}."));
+                    return;
+                }
+            }
+        }
+        if skipped > 0 {
+            let msg = if skipped == 1 {
+                "1 cleaned item wasn't saved to history because Windows refused some subfolders inside it.".to_string()
+            } else {
+                format!("{skipped} cleaned items weren't saved to history because Windows refused some subfolders inside them.")
+            };
+            self.history.note = Some(msg);
         }
     }
 
@@ -948,10 +1001,67 @@ impl MopperApp {
         match history::save(&dir, &h) {
             Ok(()) => {
                 self.history.state = history::Loaded::On(h);
+                self.history.save_error = None;
                 self.history.note = None;
                 self.remember();
             }
-            Err(e) => self.history.note = Some(format!("Mopper couldn't turn history on: {e}. History stays off.")),
+            Err(e) => self.history.save_error = Some(format!("Mopper couldn't turn history on: {e}. History stays off.")),
+        }
+    }
+
+    /// *Try again*: reloads `history.txt` and records the current scan if
+    /// valid, or retries saving if a previous write failed (never overwriting
+    /// an unreadable file, decision 19).
+    fn retry_history(&mut self) {
+        let Some(dir) = self.history.dir.clone() else { return };
+        match &self.history.state {
+            history::Loaded::Unreadable(_) => {
+                self.history.state = history::load(&dir);
+                self.history.save_error = None;
+                self.history.note = None;
+                self.history.changes.clear();
+                self.history.kept_keys.clear();
+                self.history.recorded_once = false;
+                self.history.skipped.clear();
+                if matches!(self.history.state, history::Loaded::On(_)) {
+                    self.remember();
+                }
+            }
+            history::Loaded::On(h) => {
+                if let history::Loaded::Unreadable(why) = history::load(&dir) {
+                    self.history.state = history::Loaded::Unreadable(why);
+                    self.history.save_error = None;
+                    return;
+                }
+                match history::save(&dir, h) {
+                    Ok(()) => {
+                        self.history.save_error = None;
+                        self.remember();
+                    }
+                    Err(e) => {
+                        self.history.save_error = Some(format!("Mopper couldn't save this scan to its history: {e}."));
+                    }
+                }
+            }
+            history::Loaded::Off => {
+                match history::load(&dir) {
+                    history::Loaded::On(h) => {
+                        self.history.state = history::Loaded::On(h);
+                        self.history.save_error = None;
+                        self.history.note = None;
+                        self.remember();
+                    }
+                    history::Loaded::Unreadable(why) => {
+                        self.history.state = history::Loaded::Unreadable(why);
+                        self.history.save_error = None;
+                    }
+                    history::Loaded::Off => {
+                        if self.history.save_error.is_some() {
+                            self.turn_history_on();
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -961,17 +1071,20 @@ impl MopperApp {
         match history::forget(&dir) {
             Ok(()) => {
                 self.history.state = history::Loaded::Off;
+                self.history.save_error = None;
                 self.history.note = Some("History forgotten: Mopper deleted its history file, and history is off.".into());
             }
             Err(e) => {
                 // Say what is there now, whatever got deleted before the error.
                 self.history.state = history::load(&dir);
-                self.history.note = Some(format!("Mopper couldn't delete its history file: {e}."));
+                self.history.save_error = Some(format!("Mopper couldn't delete its history file: {e}."));
+                self.history.note = None;
             }
         }
         self.history.changes.clear();
-        self.history.findings_kept = false;
-        self.history.drives_kept.clear();
+        self.history.kept_keys.clear();
+        self.history.recorded_once = false;
+        self.history.skipped.clear();
         self.history.open = false;
     }
 
@@ -1390,6 +1503,14 @@ impl MopperApp {
         }
         if c.history_open {
             self.history.open = !self.history.open;
+        }
+        if c.history_open_folder {
+            if let Some(dir) = &self.history.dir {
+                platform::show_in_explorer(dir);
+            }
+        }
+        if c.history_retry {
+            self.retry_history();
         }
         if c.apps_open {
             self.apps_open = !self.apps_open;
@@ -1930,6 +2051,10 @@ impl MopperApp {
         egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_width(ui.available_width() - 6.0);
+            if matches!(self.history.state, history::Loaded::Unreadable(_)) || self.history.save_error.is_some() {
+                self.history_warning_card(ui, c);
+                ui.add_space(10.0);
+            }
             let grew = self.grew_rows();
             if !grew.is_empty() {
                 self.grew_block(ui, &grew, c);
@@ -1953,6 +2078,76 @@ impl MopperApp {
             self.history_block(ui, c);
             ui.add_space(16.0);
         });
+    }
+
+    /// Inline Caution-accented warning card at the top of the checklist when
+    /// `history.txt` can't be read or a history write failed.
+    fn history_warning_card(&self, ui: &mut Ui, c: &mut Clicks) {
+        let (title, body, show_forget) = match (&self.history.state, &self.history.save_error) {
+            (history::Loaded::Unreadable(why), _) => (
+                "History · can't be read",
+                format!("Mopper found a history file it can't use: {why}. The file was left as it is."),
+                true,
+            ),
+            (_, Some(err)) => (
+                "History · couldn't be saved",
+                err.clone(),
+                matches!(self.history.state, history::Loaded::On(_)),
+            ),
+            _ => return,
+        };
+        let resp = Frame::new()
+            .fill(DEEP)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(8.0)
+            .inner_margin(Margin { left: 16, right: 16, top: 12, bottom: 12 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(title).size(15.0).family(semi()).color(FOAM));
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
+                if let (history::Loaded::Unreadable(_), Some(err)) = (&self.history.state, &self.history.save_error) {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(err).size(12.0).color(MIST)).wrap());
+                }
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    if self.history.dir.is_some() && link(ui, "Open folder", 13.0) {
+                        c.history_open_folder = true;
+                    }
+                    if link(ui, "Try again", 13.0) {
+                        c.history_retry = true;
+                    }
+                    if show_forget && link(ui, "Forget history", 13.0) {
+                        c.history_forget = true;
+                    }
+                });
+            });
+        let r = resp.response.rect;
+        ui.painter().rect_filled(
+            Rect::from_min_size(r.min, Vec2::new(3.0, r.height())),
+            CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 },
+            CAUTION,
+        );
+    }
+
+    /// Plain-English coverage note for standard folders and catalog findings
+    /// skipped on the selected drive because Windows refused some subfolders.
+    /// Uses only Mopper's built-in standard folder labels and counts — never
+    /// raw folder paths from disk.
+    fn coverage_note(&self) -> Option<String> {
+        let skipped = self.history.skipped.iter().find(|s| s.drive == self.drive_sel && !s.is_empty())?;
+        let what = match (skipped.folders.is_empty(), skipped.findings) {
+            (false, 0) => skipped.folders.join(", "),
+            (false, n) => format!("{}, plus {}", skipped.folders.join(", "), plural(n as u64, "cache item", "cache items")),
+            (true, n) => plural(n as u64, "cache item", "cache items"),
+        };
+        let mut msg = format!("Not tracked yet because Windows refused some subfolders: {what}.");
+        if self.can_retry() {
+            msg.push_str(" Use Retry as administrator to include complete sizes.");
+        }
+        Some(msg)
     }
 
     /// *What grew* (decision 19): growth since earlier days, from the
@@ -2010,6 +2205,21 @@ impl MopperApp {
                     p.galley(Pos2::new(rect.min.x + cons_dx, rect.center().y - g.size().y / 2.0), g, MIST);
                 }
                 size_text(p, rect, &format!("+{}", amount(r.grew())), FOAM);
+            }
+            if let Some(note) = self.coverage_note() {
+                hline(ui);
+                ui.add_space(8.0);
+                small_wrapped(ui, &note, 28.0);
+                if self.can_retry() {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(28.0);
+                        if link(ui, "Retry as administrator", 12.0) {
+                            c.retry = true;
+                        }
+                    });
+                }
+                ui.add_space(8.0);
             }
         });
     }
@@ -2515,7 +2725,7 @@ impl MopperApp {
             (Some(dir), history::Loaded::On(h)) => {
                 title(ui, &format!("History · on since {}", history::date_text(h.since, now, self.cal)));
                 let on_drive: Vec<&history::Change> = self.history.changes.iter().filter(|c| c.drive == self.drive_sel).collect();
-                let status = if !self.history.findings_kept {
+                let status = if !self.history.recorded_once {
                     "Mopper adds this scan once it finishes.".to_string()
                 } else if on_drive.is_empty() {
                     "Mopper compares from your next scan on another day.".to_string()
@@ -2526,6 +2736,19 @@ impl MopperApp {
                     "What grew is at the top of this list.".to_string()
                 };
                 small_wrapped(ui, &format!("{status} Kept only on this PC, in {}.", dir.display()), indent);
+                if let Some(note) = self.coverage_note() {
+                    ui.add_space(4.0);
+                    small_wrapped(ui, &note, indent);
+                    if self.can_retry() {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(indent);
+                            if link(ui, "Retry as administrator", 12.0) {
+                                c.retry = true;
+                            }
+                        });
+                    }
+                }
                 ui.add_space(4.0);
                 if action(ui, "Forget history") {
                     c.history_forget = true;
@@ -2533,12 +2756,26 @@ impl MopperApp {
             }
             (Some(_), history::Loaded::Unreadable(why)) => {
                 title(ui, "History · can't be read");
-                small_wrapped(ui, &format!("Mopper found a history file it can't use: {why}. It leaves the file as it is. Forget history deletes it."), indent);
+                small_wrapped(ui, &format!("Mopper found a history file it can't use: {why}. The file was left as it is."), indent);
                 ui.add_space(4.0);
-                if action(ui, "Forget history") {
-                    c.history_forget = true;
-                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(indent);
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    if link(ui, "Open folder", 13.0) {
+                        c.history_open_folder = true;
+                    }
+                    if link(ui, "Try again", 13.0) {
+                        c.history_retry = true;
+                    }
+                    if link(ui, "Forget history", 13.0) {
+                        c.history_forget = true;
+                    }
+                });
             }
+        }
+        if let Some(err) = &self.history.save_error {
+            ui.add_space(4.0);
+            small_wrapped(ui, err, indent);
         }
         if let Some(n) = &self.history.note {
             ui.add_space(4.0);
@@ -4142,6 +4379,11 @@ mod tests {
         a.history.dir = Some(PathBuf::from(r"C:\Users\zzq\AppData\Local\Mopper"));
         v.push(("history off", a));
         v.push(("what grew open", grew_showcase()));
+        let mut a = grew_showcase();
+        a.history.state = history::Loaded::Unreadable("it was written by a newer Mopper, or it's damaged".into());
+        a.can_elevate = true;
+        a.drives[0].denied = vec![PathBuf::from(r"C:\Windows\Temp\locked")];
+        v.push(("history unreadable warning", a));
         let mut a = showcase();
         a.apps_open = true;
         a.apps_view = a.app_rows();
@@ -4175,7 +4417,8 @@ mod tests {
         a.cal = history::utc_date;
         a.history.dir = Some(PathBuf::from(r"C:\Users\zzq\AppData\Local\Mopper"));
         a.history.state = history::Loaded::On(history::History::new(1_765_000_000 - 400 * 86_400));
-        a.history.findings_kept = true;
+        a.history.recorded_once = true;
+        a.history.skipped = vec![history::Skipped { drive: 0, folders: vec!["Windows folder", "ProgramData"], findings: 1 }];
         let ch = |key: &str, label: &str, then: u64, now: u64, cleaned_from: Option<u64>| history::Change {
             key: key.into(),
             label: label.into(),
@@ -4617,6 +4860,194 @@ mod tests {
         later.open_row = Some(0);
         let text = painted(|ui| later.draw(ui)).join("\n");
         assert!(text.contains("Mopper cleaned this on Dec 6, from 2.93 KB down to 0 B. This scan measured 4.88 KB."), "{text}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retry_as_administrator_records_newly_complete_sizes_and_clears_gaps() {
+        let (base, mut dirs, ex) = setup("history-retry");
+        let root = PathBuf::from(r"C:\");
+        dirs.programdata = Some(root.join("ProgramData"));
+        dirs.windir = Some(root.join("Windows"));
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        const DAY0: u64 = 1_765_000_000;
+        const DAY3: u64 = DAY0 + 3 * 86_400;
+
+        // Seed history from 3 days earlier with smaller sizes for thumbnails, ProgramData, and Windows.
+        let mut h = history::History::new(DAY0);
+        let thumb_f = crate::clean::tests::finding_for(vec![root.join("Users").join("me").join("Explorer")], "thumbnails");
+        let (thumb_key, thumb_basis) = history::key_of(&thumb_f).unwrap();
+        let wt_f = crate::clean::tests::finding_for(vec![root.join("Windows").join("Temp")], "windows-temp");
+        let (wt_key, wt_basis) = history::key_of(&wt_f).unwrap();
+        let c_basis = b'C' as u64;
+        h.record(
+            DAY0,
+            history::utc_date,
+            [
+                history::Size { at: 0, key: thumb_key.clone(), basis: thumb_basis, bytes: 100 * MB_ },
+                history::Size { at: 0, key: wt_key.clone(), basis: wt_basis, bytes: 100 * MB_ },
+                history::Size { at: 0, key: "dir:programdata".into(), basis: c_basis, bytes: 1 * GB },
+                history::Size { at: 0, key: "dir:windows".into(), basis: c_basis, bytes: 10 * GB },
+            ],
+        );
+        history::save(&mopper, &h).unwrap();
+
+        let (mut app, _tx) = bare_app(dirs);
+        (app.clock, app.cal, app.auto_done, app.scans_running, app.can_elevate) = (|| DAY3, history::utc_date, true, 0, true);
+
+        let mut tree = node("root", 20 * GB);
+        let mut pd = node("ProgramData", 3 * GB);
+        pd.unreadable = 1;
+        let mut win = node("Windows", 15 * GB);
+        win.unreadable = 1;
+        tree.children = vec![win, pd];
+        tree.unreadable = 2;
+        let pd_locked = root.join("ProgramData").join("Locked");
+        let wt_locked = root.join("Windows").join("Temp").join("Locked");
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree,
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![pd_locked.clone(), wt_locked.clone()],
+        });
+
+        let mut f_thumb = thumb_f;
+        f_thumb.bytes = 500 * MB_; // +400 MB growth (already complete)
+        let mut f_wt = wt_f;
+        f_wt.bytes = 2 * GB;
+        f_wt.unreadable = 1;
+        f_wt.denied = vec![wt_locked.clone()];
+        for f in [f_thumb, f_wt] {
+            app.checked.push(f.default_selected());
+            app.outcome.push(None);
+            app.order[f.group as usize].push(app.findings.len());
+            app.findings.push(f);
+        }
+
+        // Initial remember(): records thumbnails and used:C:, skips ProgramData, Windows, and windows-temp.
+        app.remember();
+        assert_eq!(app.history.changes.len(), 1);
+        assert_eq!(app.history.changes[0].key, thumb_key);
+        assert_eq!(
+            app.history.skipped,
+            vec![history::Skipped { drive: 0, folders: vec!["ProgramData", "Windows folder"], findings: 1 }]
+        );
+        app.history.open = true;
+        let before_ui = painted(|ui| app.draw(ui)).join("\n");
+        assert!(before_ui.contains("Not tracked yet because Windows refused some subfolders: ProgramData, Windows folder, plus 1 cache item."), "{before_ui}");
+        assert!(before_ui.contains("Retry as administrator"), "{before_ui}");
+
+        // Retry as administrator resolves ProgramData and Windows/Temp completely.
+        fn fake_resolve(jobs: &[elevated::Job]) -> RetryResult {
+            Ok(jobs
+                .iter()
+                .map(|j| {
+                    if j.path.to_string_lossy().contains("ProgramData") {
+                        measured(2 * GB, 5, 0)
+                    } else {
+                        measured(1 * GB, 3, 0)
+                    }
+                })
+                .collect())
+        }
+        app.retry_fn = fake_resolve;
+        app.apply(Clicks { retry: true, ..Default::default() });
+        finish(&mut app);
+
+        // Newly complete sizes are now saved to history.txt, changes are merged & sorted by growth, no duplicates.
+        let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+        assert!(file.contains("\tdir:programdata\n"), "{file}");
+        assert!(file.contains("\tdir:windows\n"), "{file}");
+        assert!(file.contains("\trule:windows-temp\n"), "{file}");
+        let keys: Vec<&str> = app.history.changes.iter().map(|c| c.key.as_str()).collect();
+        // Windows: 10 GB -> 16 GB (+6 GB), ProgramData: 1 GB -> 5 GB (+4 GB), windows-temp: 100 MB -> 3 GB (+2.9 GB), thumbnails: 100 MB -> 500 MB (+400 MB)
+        assert_eq!(keys, vec!["dir:windows", "dir:programdata", "rule:windows-temp", "rule:thumbnails"]);
+        assert!(app.history.skipped.is_empty(), "all gaps resolved: {:?}", app.history.skipped);
+
+        // Calling remember() again does not duplicate comparisons.
+        app.remember();
+        assert_eq!(app.history.changes.len(), 4);
+
+        let after_ui = painted(|ui| app.draw(ui)).join("\n");
+        assert!(!after_ui.contains("Not tracked yet because Windows refused some subfolders"), "{after_ui}");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = ex;
+    }
+
+    #[test]
+    fn remember_cleaned_notes_when_unreadable_finding_is_skipped() {
+        let (base, dirs, ex) = setup("history-clean-skip");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 5000;
+        f.unreadable = 2;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done) = (|| 1_765_000_000, history::utc_date, true);
+        app.apply(Clicks { history_on: true, ..Default::default() });
+        app.remember_cleaned(&[(0, 5000)]);
+        assert_eq!(
+            app.history.note.as_deref(),
+            Some("1 cleaned item wasn't saved to history because Windows refused some subfolders inside it.")
+        );
+        assert!(app.history.save_error.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unreadable_history_shows_top_warning_card_and_recovers_on_try_again() {
+        let (base, dirs, ex) = setup("history-unreadable");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        std::fs::create_dir_all(&mopper).unwrap();
+        std::fs::write(mopper.join(history::FILE), "mopper-history 99\n").unwrap();
+
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 400 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) = (|| 1_765_000_000, history::utc_date, true, 0);
+        assert!(matches!(app.history.state, history::Loaded::Unreadable(_)));
+
+        // Top warning card appears immediately with Open folder, Try again, and Forget history.
+        let text = painted(|ui| app.draw(ui)).join("\n");
+        assert!(text.contains("History · can't be read"), "{text}");
+        assert!(text.contains("The file was left as it is."), "{text}");
+        assert!(text.contains("Open folder") && text.contains("Try again") && text.contains("Forget history"), "{text}");
+
+        // User fixes the file externally and clicks Try again.
+        let mut valid = history::History::new(1_765_000_000 - 2 * 86_400);
+        let (key, basis) = history::key_of(&app.findings[0]).unwrap();
+        valid.record(1_765_000_000 - 2 * 86_400, history::utc_date, [history::Size { at: 0, key, basis, bytes: 100 * MB_ }]);
+        history::save(&mopper, &valid).unwrap();
+
+        app.apply(Clicks { history_retry: true, ..Default::default() });
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert_eq!(app.history.changes.len(), 1);
+        assert_eq!(app.history.changes[0].grew(), 300 * MB_);
+        let after = painted(|ui| app.draw(ui)).join("\n");
+        assert!(!after.contains("History · can't be read"), "{after}");
+        assert!(after.contains("What grew"), "{after}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_error_shows_top_warning_card_and_recovers_on_try_again() {
+        let (base, dirs, ex) = setup("history-save-err");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 250 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) = (|| 1_765_000_000, history::utc_date, true, 0);
+        app.apply(Clicks { history_on: true, ..Default::default() });
+        app.history.save_error = Some("Mopper couldn't save this scan to its history: access denied.".into());
+        app.history.kept_keys.clear();
+
+        let text = painted(|ui| app.draw(ui)).join("\n");
+        assert!(text.contains("History · couldn't be saved"), "{text}");
+        assert!(text.contains("Open folder") && text.contains("Try again") && text.contains("Forget history"), "{text}");
+
+        app.apply(Clicks { history_retry: true, ..Default::default() });
+        assert!(app.history.save_error.is_none());
+        assert!(app.history.kept_keys.contains("rule:thumbnails"));
+        assert!(mopper.join(history::FILE).exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
