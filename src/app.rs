@@ -46,8 +46,12 @@ const SIZE_COL: f32 = 112.0;
 /// *Installed apps* shows its largest this many until *Show all*.
 const APPS_SHOWN: usize = 12;
 /// How long Windows must go on not listing an uninstalled app before Mopper
-/// looks for what it left.
+/// looks for what it left, or how long an app must stay listed after its
+/// uninstaller process exits before Mopper stops blocking.
 const SETTLE: Duration = Duration::from_secs(3);
+/// How long Mopper waits for an uninstaller before showing a reminder to
+/// click *Stop waiting* if it was cancelled or closed.
+const WAIT_REMINDER: Duration = Duration::from_secs(120);
 const ROW_H: f32 = 40.0;
 /// Minimum interactive target size (logical px) per WCAG 2.2 SC 2.5.8 Target Size (Minimum).
 const MIN_TARGET: f32 = 24.0;
@@ -153,6 +157,8 @@ struct Clicks {
     history_on: bool,
     history_forget: bool,
     history_open: bool,
+    history_open_folder: bool,
+    history_retry: bool,
     apps_open: bool,
     apps_all: bool,
     apps_query: Option<String>,
@@ -162,6 +168,7 @@ struct Clicks {
     uninstall_ask: Option<usize>,
     uninstall_go: bool,
     uninstall_stop: bool,
+    uninstall_check: bool,
     uninstall_close: bool,
     uninstall_clean: bool,
 }
@@ -216,10 +223,20 @@ enum Stage {
     /// "Uninstall it?", asked under its row.
     Ask,
     /// Windows is starting the uninstaller (its permission prompt may show).
-    Starting(std::thread::JoinHandle<Result<(), platform::NotStarted>>),
+    Starting(std::thread::JoinHandle<Result<Option<platform::UninstallProcess>, platform::NotStarted>>),
     /// The uninstaller runs; Mopper checks every second whether Windows
-    /// still lists the app, and since when it hasn't.
-    Waiting { checked: Instant, gone: Option<Instant> },
+    /// still lists the app and whether the started process has exited.
+    Waiting {
+        checked: Instant,
+        gone: Option<Instant>,
+        process: Option<platform::UninstallProcess>,
+        started: Instant,
+        exited: Option<Instant>,
+    },
+    /// The started uninstaller process closed while Windows still lists the
+    /// app (cancelled, repaired, failed, or handed off to another window).
+    /// Non-blocking: offers *Check again* and *Close*.
+    StillListed { checked_again: bool },
     /// Windows no longer lists it; Mopper looks for what it left.
     Looking(std::thread::JoinHandle<uninstall::Left>),
     /// What it left (finding indices, also under App leftovers), folders
@@ -288,13 +305,21 @@ struct HistoryState {
     dir: Option<PathBuf>,
     state: history::Loaded,
     /// What changed since earlier days, worked out as each part of this scan
-    /// was kept, biggest growth first. Never re-sorted (decision 12).
+    /// was kept, biggest growth first.
     changes: Vec<history::Change>,
-    /// This scan's findings are in the history.
-    findings_kept: bool,
-    /// The drives of this scan whose sizes are in the history.
-    drives_kept: Vec<usize>,
-    /// What went wrong last, or that history was forgotten.
+    /// Keys already recorded and compared in this scan session, so
+    /// `remember()` can run again after *Retry as administrator* or after
+    /// scanning another drive without duplicating comparisons.
+    kept_keys: std::collections::HashSet<String>,
+    /// Whether `remember()` has processed this finished scan at least once.
+    recorded_once: bool,
+    /// Standard folders and catalog findings skipped because Windows refused
+    /// some subfolders, per drive.
+    skipped: Vec<history::Skipped>,
+    /// Save or delete error surfaced in the top-of-list warning card.
+    save_error: Option<String>,
+    forget_pending: bool,
+    /// Informational status note (e.g. history forgotten or skipped clean).
     note: Option<String>,
     /// *What grew* is open.
     open: bool,
@@ -453,8 +478,11 @@ impl MopperApp {
                 dir: history_dir,
                 state: history_state,
                 changes: vec![],
-                findings_kept: false,
-                drives_kept: vec![],
+                kept_keys: Default::default(),
+                recorded_once: false,
+                skipped: vec![],
+                save_error: None,
+                forget_pending: false,
                 note: None,
                 open: false,
             },
@@ -536,12 +564,16 @@ impl MopperApp {
     fn finish_retry(&mut self) {
         let Some((h, jobs)) = self.retry.take() else { return };
         let result = h.join().unwrap_or_else(|_| Err(elevated::Failure::Failed("it stopped unexpectedly".into())));
+        let applied = matches!(&result, Ok(results) if results.len() == jobs.len());
         self.retry_note = Some(match result {
             Ok(results) if results.len() == jobs.len() => self.apply_retry(&jobs, &results),
             Ok(_) => "Mopper couldn't measure as administrator: the answer didn't match the question. Sizes marked ≥ are still at least that.".into(),
             Err(elevated::Failure::Declined) => "Windows didn't get permission, so nothing was measured. Sizes marked ≥ are still at least that.".into(),
             Err(elevated::Failure::Failed(e)) => format!("Mopper couldn't measure as administrator: {e}. Sizes marked ≥ are still at least that."),
         });
+        if applied {
+            self.remember();
+        }
     }
 
     /// Adds what the administrator could read: to the drive's folders and
@@ -627,9 +659,11 @@ impl MopperApp {
         self.unlisted.clear();
         self.retry_note = None;
         self.history.changes.clear();
-        self.history.findings_kept = false;
-        self.history.drives_kept.clear();
+        self.history.kept_keys.clear();
+        self.history.recorded_once = false;
+        self.history.skipped.clear();
         self.history.open = false;
+        self.history.save_error = None;
         self.history.note = None;
         self.apps_open = false;
         self.apps_all = false;
@@ -949,20 +983,17 @@ impl MopperApp {
 
     // ----------------------------------------------------------- history --
 
-    /// Puts this scan's sizes in the history, each part once: the findings
-    /// when the first pass ends, each drive once it has been walked. What
-    /// changed is worked out first, against earlier days only.
+    /// Puts this scan's complete sizes in the history, tracking recorded keys
+    /// per scan session so *Retry as administrator* or scanning another drive
+    /// can add newly complete measurements without duplicating comparisons.
     fn remember(&mut self) {
+        if self.history.forget_pending { return; }
         let (Some(dir), history::Loaded::On(h)) = (&self.history.dir, &mut self.history.state) else { return };
         if !self.auto_done {
             return;
         }
         let now = (self.clock)();
-        let new_drives: Vec<usize> = (0..self.drives.len()).filter(|i| self.drives[*i].scanned() && !self.history.drives_kept.contains(i)).collect();
-        let findings = (!self.history.findings_kept).then_some(&self.findings[..]);
-        if findings.is_none() && new_drives.is_empty() {
-            return;
-        }
+        let scanned_drives: Vec<usize> = (0..self.drives.len()).filter(|i| self.drives[*i].scanned()).collect();
         let letters: Vec<String> = self.drives.iter().map(|d| d.letter()).collect();
         let views: Vec<history::DriveView> = self
             .drives
@@ -970,35 +1001,77 @@ impl MopperApp {
             .zip(letters)
             .map(|(d, letter)| history::DriveView { letter, root: &d.info.root, total: d.info.total, free: d.info.free, tree: &d.tree, scanned: d.scanned() })
             .collect();
-        let current = history::measured(findings, &views, &new_drives, &self.dirs, now);
-        self.history.changes.extend(h.changes(&current, now, self.cal));
-        h.record(now, self.cal, current.into_iter().map(|c| c.size));
-        self.history.findings_kept = true;
-        self.history.drives_kept.extend(new_drives);
-        self.history.note = history::save(dir, h).err().map(|e| format!("Mopper couldn't save this scan to its history: {e}."));
+        let measured = history::measured(Some(&self.findings), &views, &scanned_drives, &self.dirs, now);
+        self.history.skipped = measured.skipped;
+        self.history.recorded_once = true;
+        let new_current: Vec<history::Current> = measured.current.into_iter().filter(|c| !self.history.kept_keys.contains(&c.size.key)).collect();
+        if new_current.is_empty() {
+            return;
+        }
+        let new_changes = h.changes(&new_current, now, self.cal);
+        let mut next = h.clone();
+        next.record(now, self.cal, new_current.iter().map(|c| c.size.clone()));
+        match history::save(dir, &next) {
+            Ok(()) => {
+                *h = next;
+                for c in &new_current {
+                    self.history.kept_keys.insert(c.size.key.clone());
+                }
+                for ch in new_changes {
+                    self.history.changes.retain(|existing| existing.key != ch.key);
+                    self.history.changes.push(ch);
+                }
+                self.history.changes.sort_by(|a, b| b.grew().cmp(&a.grew()).then(b.now.cmp(&a.now)));
+                self.history.save_error = None;
+            }
+            Err(e) => {
+                self.history.save_error = Some(format!("Mopper couldn't save this scan to its history: {e}."));
+            }
+        }
     }
 
     /// Notes what each cleaned finding had before and has left, so a later
     /// scan can say how much came back. `cleaned`: (finding, bytes before).
     fn remember_cleaned(&mut self, cleaned: &[(usize, u64)]) {
+        if self.history.forget_pending { return; }
         let (Some(dir), history::Loaded::On(h)) = (&self.history.dir, &mut self.history.state) else { return };
         let now = (self.clock)();
         let mut any = false;
+        let mut skipped = 0usize;
         for &(i, before) in cleaned {
             let f = &self.findings[i];
             // Like sizes, only complete measurements are kept.
-            let Some((key, basis)) = history::key_of(f).filter(|_| f.unreadable == 0) else { continue };
+            let Some((key, basis)) = history::key_of(f) else { continue };
+            if f.unreadable > 0 {
+                skipped += 1;
+                continue;
+            }
             h.record_cleaned(now, self.cal, history::Cleaned { at: now, key, basis, before, left: f.bytes });
             any = true;
         }
         if any {
-            self.history.note = history::save(dir, h).err().map(|e| format!("Mopper couldn't save this cleaning to its history: {e}."));
+            match history::save(dir, h) {
+                Ok(()) => self.history.save_error = None,
+                Err(e) => {
+                    self.history.save_error = Some(format!("Mopper couldn't save this cleaning to its history: {e}."));
+                    return;
+                }
+            }
+        }
+        if skipped > 0 {
+            let msg = if skipped == 1 {
+                "1 cleaned item wasn't saved to history because Windows refused some subfolders inside it.".to_string()
+            } else {
+                format!("{skipped} cleaned items weren't saved to history because Windows refused some subfolders inside them.")
+            };
+            self.history.note = Some(msg);
         }
     }
 
     /// *Turn on history*: creates the file now (that click is the consent),
     /// and keeps this scan if it has finished.
     fn turn_history_on(&mut self) {
+        if self.history.forget_pending { return; }
         let Some(dir) = self.history.dir.clone() else { return };
         if !matches!(self.history.state, history::Loaded::Off) {
             return;
@@ -1007,30 +1080,96 @@ impl MopperApp {
         match history::save(&dir, &h) {
             Ok(()) => {
                 self.history.state = history::Loaded::On(h);
+                self.history.save_error = None;
                 self.history.note = None;
                 self.remember();
             }
-            Err(e) => self.history.note = Some(format!("Mopper couldn't turn history on: {e}. History stays off.")),
+            Err(e) => self.history.save_error = Some(format!("Mopper couldn't turn history on: {e}. History stays off.")),
+        }
+    }
+
+    /// *Try again*: reloads `history.txt` and records the current scan if
+    /// valid, or retries saving if a previous write failed (never overwriting
+    /// an unreadable file, decision 19).
+    fn retry_history(&mut self) {
+        if self.history.forget_pending {
+            self.forget_history();
+            return;
+        }
+        let Some(dir) = self.history.dir.clone() else { return };
+        match &self.history.state {
+            history::Loaded::Unreadable(_) => {
+                self.history.state = history::load(&dir);
+                self.history.save_error = None;
+                self.history.note = None;
+                self.history.changes.clear();
+                self.history.kept_keys.clear();
+                self.history.recorded_once = false;
+                self.history.skipped.clear();
+                if matches!(self.history.state, history::Loaded::On(_)) {
+                    self.remember();
+                }
+            }
+            history::Loaded::On(h) => {
+                if let history::Loaded::Unreadable(why) = history::load(&dir) {
+                    self.history.state = history::Loaded::Unreadable(why);
+                    self.history.save_error = None;
+                    return;
+                }
+                match history::save(&dir, h) {
+                    Ok(()) => {
+                        self.history.save_error = None;
+                        self.remember();
+                    }
+                    Err(e) => {
+                        self.history.save_error = Some(format!("Mopper couldn't save this scan to its history: {e}."));
+                    }
+                }
+            }
+            history::Loaded::Off => {
+                match history::load(&dir) {
+                    history::Loaded::On(h) => {
+                        self.history.state = history::Loaded::On(h);
+                        self.history.save_error = None;
+                        self.history.note = None;
+                        self.remember();
+                    }
+                    history::Loaded::Unreadable(why) => {
+                        self.history.state = history::Loaded::Unreadable(why);
+                        self.history.save_error = None;
+                    }
+                    history::Loaded::Off => {
+                        if self.history.save_error.is_some() {
+                            self.turn_history_on();
+                        }
+                    }
+                }
+            }
         }
     }
 
     /// *Forget history*: deletes the file; history is off afterwards.
     fn forget_history(&mut self) {
         let Some(dir) = self.history.dir.clone() else { return };
-        match history::forget(&dir) {
+        let result = history::forget(&dir);
+        self.history.forget_pending = result.is_err();
+        match result {
             Ok(()) => {
                 self.history.state = history::Loaded::Off;
+                self.history.save_error = None;
                 self.history.note = Some("History forgotten: Mopper deleted its history file, and history is off.".into());
             }
             Err(e) => {
                 // Say what is there now, whatever got deleted before the error.
                 self.history.state = history::load(&dir);
-                self.history.note = Some(format!("Mopper couldn't delete its history file: {e}."));
+                self.history.save_error = Some(format!("Mopper couldn't delete its history file: {e}."));
+                self.history.note = None;
             }
         }
         self.history.changes.clear();
-        self.history.findings_kept = false;
-        self.history.drives_kept.clear();
+        self.history.kept_keys.clear();
+        self.history.recorded_once = false;
+        self.history.skipped.clear();
         self.history.open = false;
     }
 
@@ -1140,22 +1279,29 @@ impl MopperApp {
         let mut again = None;
         job.stage = match job.stage {
             Stage::Starting(h) if h.is_finished() => match h.join() {
-                Ok(Ok(())) => {
+                Ok(Ok(process)) => {
+                    let now = Instant::now();
                     again = Some(Duration::from_millis(1000));
-                    Stage::Waiting { checked: Instant::now(), gone: None }
+                    Stage::Waiting { checked: now, gone: None, process, started: now, exited: None }
                 }
                 Ok(Err(platform::NotStarted::Declined)) => Stage::Note(format!("You said no to Windows' prompt, so {name} wasn't uninstalled. Nothing changed.")),
                 Ok(Err(platform::NotStarted::Failed(why))) => Stage::Note(format!("Windows didn't start the uninstaller for {name}: {why}. Nothing changed.")),
                 Err(_) => Stage::Note(format!("Mopper couldn't tell whether the uninstaller for {name} started. If it did, Scan again finds what it left once it's done.")),
             },
-            Stage::Waiting { checked, gone } if checked.elapsed() >= Duration::from_secs(1) => {
+            Stage::Waiting { checked, gone, process, started, exited } if checked.elapsed() >= Duration::from_secs(1) => {
                 // Gone for good, not for a moment: an installer that rolls
                 // back lists the app again, and an uninstaller removes its
                 // entry near its end, while it may still be removing files.
+                // Likewise, if the started process closes while Windows still
+                // lists the app for SETTLE, exit the blocking wait so Mopper
+                // stays responsive and lets the user *Check again*.
+                let now = Instant::now();
+                let exited = exited.or_else(|| process.as_ref().is_some_and(platform::UninstallProcess::has_exited).then_some(now));
                 match (self.os.listed)(&job.app) {
+                    true if exited.is_some_and(|e| e.elapsed() >= SETTLE) => Stage::StillListed { checked_again: false },
                     true => {
                         again = Some(Duration::from_secs(1));
-                        Stage::Waiting { checked: Instant::now(), gone: None }
+                        Stage::Waiting { checked: now, gone: None, process, started, exited }
                     }
                     false if gone.is_some_and(|g| g.elapsed() >= SETTLE) => {
                         again = Some(Duration::from_millis(250));
@@ -1163,7 +1309,7 @@ impl MopperApp {
                     }
                     false => {
                         again = Some(Duration::from_secs(1));
-                        Stage::Waiting { checked: Instant::now(), gone: gone.or(Some(Instant::now())) }
+                        Stage::Waiting { checked: now, gone: gone.or(Some(now)), process, started, exited }
                     }
                 }
             }
@@ -1182,6 +1328,22 @@ impl MopperApp {
         };
         self.uninstall = Some(job);
         again
+    }
+
+    /// *Check again* after an uninstaller closed while Windows still listed
+    /// the app (e.g. a stub uninstaller that handed off to another window).
+    fn check_uninstall_again(&mut self) {
+        let Some(mut job) = self.uninstall.take() else { return };
+        if matches!(job.stage, Stage::StillListed { .. }) {
+            job.stage = if (self.os.listed)(&job.app) {
+                Stage::StillListed { checked_again: true }
+            } else {
+                // A stub can exit while its child is still installing or rolling back.
+                let now = Instant::now();
+                Stage::Waiting { checked: now, gone: Some(now), process: None, started: now, exited: None }
+            };
+        }
+        self.uninstall = Some(job);
     }
 
     /// Windows no longer lists the app: look for what it left, off the
@@ -1514,6 +1676,14 @@ impl MopperApp {
         if c.history_open {
             self.history.open = !self.history.open;
         }
+        if c.history_open_folder {
+            if let Some(dir) = &self.history.dir {
+                platform::show_in_explorer(dir);
+            }
+        }
+        if c.history_retry {
+            self.retry_history();
+        }
         if c.apps_open {
             self.apps_open = !self.apps_open;
             self.apps_query.clear();
@@ -1553,6 +1723,9 @@ impl MopperApp {
             if let Some(job) = self.uninstall.as_mut().filter(|j| matches!(j.stage, Stage::Waiting { .. })) {
                 job.stage = Stage::Note(format!("Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.", job.app.name));
             }
+        }
+        if c.uninstall_check {
+            self.check_uninstall_again();
         }
         if c.uninstall_close && !self.uninstall_busy() {
             self.uninstall = None;
@@ -2311,6 +2484,10 @@ impl MopperApp {
         egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_width(ui.available_width() - 6.0);
+            if matches!(self.history.state, history::Loaded::Unreadable(_)) || self.history.save_error.is_some() {
+                self.history_warning_card(ui, c);
+                ui.add_space(10.0);
+            }
             let grew = self.grew_rows();
             if !grew.is_empty() {
                 self.grew_block(ui, &grew, c);
@@ -2334,6 +2511,76 @@ impl MopperApp {
             self.history_block(ui, c);
             ui.add_space(16.0);
         });
+    }
+
+    /// Inline Caution-accented warning card at the top of the checklist when
+    /// `history.txt` can't be read or a history write failed.
+    fn history_warning_card(&self, ui: &mut Ui, c: &mut Clicks) {
+        let (title, body, show_forget) = match (&self.history.state, &self.history.save_error) {
+            (history::Loaded::Unreadable(why), _) => (
+                "History · can't be read",
+                format!("Mopper found a history file it can't use: {why}. The file was left as it is."),
+                true,
+            ),
+            (_, Some(err)) => (
+                "History · couldn't be saved",
+                err.clone(),
+                matches!(self.history.state, history::Loaded::On(_)),
+            ),
+            _ => return,
+        };
+        let resp = Frame::new()
+            .fill(DEEP)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(8.0)
+            .inner_margin(Margin { left: 16, right: 16, top: 12, bottom: 12 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(title).size(15.0).family(semi()).color(FOAM));
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
+                if let (history::Loaded::Unreadable(_), Some(err)) = (&self.history.state, &self.history.save_error) {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(err).size(12.0).color(MIST)).wrap());
+                }
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    if self.history.dir.is_some() && link(ui, "Open folder", 13.0) {
+                        c.history_open_folder = true;
+                    }
+                    if link(ui, "Try again", 13.0) {
+                        c.history_retry = true;
+                    }
+                    if show_forget && link(ui, "Forget history", 13.0) {
+                        c.history_forget = true;
+                    }
+                });
+            });
+        let r = resp.response.rect;
+        ui.painter().rect_filled(
+            Rect::from_min_size(r.min, Vec2::new(3.0, r.height())),
+            CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 },
+            CAUTION,
+        );
+    }
+
+    /// Plain-English coverage note for standard folders and catalog findings
+    /// skipped on the selected drive because Windows refused some subfolders.
+    /// Uses only Mopper's built-in standard folder labels and counts — never
+    /// raw folder paths from disk.
+    fn coverage_note(&self) -> Option<String> {
+        let skipped = self.history.skipped.iter().find(|s| s.drive == self.drive_sel && !s.is_empty())?;
+        let what = match (skipped.folders.is_empty(), skipped.findings) {
+            (false, 0) => skipped.folders.join(", "),
+            (false, n) => format!("{}, plus {}", skipped.folders.join(", "), plural(n as u64, "cache item", "cache items")),
+            (true, n) => plural(n as u64, "cache item", "cache items"),
+        };
+        let mut msg = format!("Not tracked yet because Windows refused some subfolders: {what}.");
+        if self.can_retry() {
+            msg.push_str(" Use Retry as administrator to include complete sizes.");
+        }
+        Some(msg)
     }
 
     /// *What grew* (decision 19): growth since earlier days, from the
@@ -2393,6 +2640,21 @@ impl MopperApp {
                     p.galley(Pos2::new(rect.min.x + cons_dx, rect.center().y - g.size().y / 2.0), g, MIST);
                 }
                 size_text(p, rect, &format!("+{}", amount(r.grew())), FOAM);
+            }
+            if let Some(note) = self.coverage_note() {
+                hline(ui);
+                ui.add_space(8.0);
+                small_wrapped(ui, &note, 28.0);
+                if self.can_retry() {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(28.0);
+                        if link(ui, "Retry as administrator", 12.0) {
+                            c.retry = true;
+                        }
+                    });
+                }
+                ui.add_space(8.0);
             }
         });
     }
@@ -2654,7 +2916,7 @@ impl MopperApp {
         let p = ui.painter();
         let busy = self.uninstall_busy();
         let this = self.uninstall.as_ref().is_some_and(|j| j.app == r.app);
-        let action = if r.gone || (this && !matches!(self.uninstall.as_ref().map(|j| &j.stage), Some(Stage::Note(_)))) {
+        let action = if r.gone || (this && !matches!(self.uninstall.as_ref().map(|j| &j.stage), Some(Stage::Note(_) | Stage::StillListed { .. }))) {
             None
         } else if r.app.source == AppSource::Store {
             Some(WinTool::InstalledApps.label())
@@ -2764,13 +3026,36 @@ impl MopperApp {
                     say(ui, &format!("Starting the uninstaller for {name}…"));
                     small(ui, "If Windows asks for permission, answer there.");
                 }
-                Stage::Waiting { .. } => {
+                Stage::Waiting { process, started, .. } => {
                     say(ui, &format!("Waiting for {name} to be uninstalled."));
                     small(ui, &format!("Follow its steps in its own window. Once Windows no longer lists {name}, Mopper looks for what it left."));
+                    if process.is_none() {
+                        small(ui, "Windows didn't tell Mopper which process started, so Mopper can't tell if you close it. Click Stop waiting if you cancelled or repaired it.");
+                    } else if started.elapsed() >= WAIT_REMINDER {
+                        small(ui, "Still waiting. If you cancelled, repaired, or already closed its window, click Stop waiting.");
+                    }
                     ui.add_space(2.0);
                     if link(ui, "Stop waiting", 13.0) {
                         c.uninstall_stop = true;
                     }
+                }
+                Stage::StillListed { checked_again } => {
+                    say(ui, &format!("The uninstaller for {name} closed, but Windows still lists it."));
+                    if *checked_again {
+                        small(ui, &format!("Checked just now — Windows still lists {name}. If its uninstaller is still open in another window, finish it there and click Check again."));
+                    } else {
+                        small(ui, "If you cancelled or repaired it, nothing more is needed. If it opened another window to finish uninstalling, click Check again once that window closes.");
+                    }
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        if link(ui, "Check again", 13.0) {
+                            c.uninstall_check = true;
+                        }
+                        if link(ui, "Close", 13.0) {
+                            c.uninstall_close = true;
+                        }
+                    });
                 }
                 Stage::Looking(_) => {
                     say(ui, &format!("Windows no longer lists {name}. Looking for what it left…"));
@@ -2953,7 +3238,7 @@ impl MopperApp {
             (Some(dir), history::Loaded::On(h)) => {
                 title(ui, &format!("History · on since {}", history::date_text(h.since, now, self.cal)));
                 let on_drive: Vec<&history::Change> = self.history.changes.iter().filter(|c| c.drive == self.drive_sel).collect();
-                let status = if !self.history.findings_kept {
+                let status = if !self.history.recorded_once {
                     "Mopper adds this scan once it finishes.".to_string()
                 } else if on_drive.is_empty() {
                     "Mopper compares from your next scan on another day.".to_string()
@@ -2964,6 +3249,19 @@ impl MopperApp {
                     "What grew is at the top of this list.".to_string()
                 };
                 small_wrapped(ui, &format!("{status} Kept only on this PC, in {}.", dir.display()), indent);
+                if let Some(note) = self.coverage_note() {
+                    ui.add_space(4.0);
+                    small_wrapped(ui, &note, indent);
+                    if self.can_retry() {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(indent);
+                            if link(ui, "Retry as administrator", 12.0) {
+                                c.retry = true;
+                            }
+                        });
+                    }
+                }
                 ui.add_space(4.0);
                 if action(ui, "Forget history") {
                     c.history_forget = true;
@@ -2971,12 +3269,26 @@ impl MopperApp {
             }
             (Some(_), history::Loaded::Unreadable(why)) => {
                 title(ui, "History · can't be read");
-                small_wrapped(ui, &format!("Mopper found a history file it can't use: {why}. It leaves the file as it is. Forget history deletes it."), indent);
+                small_wrapped(ui, &format!("Mopper found a history file it can't use: {why}. The file was left as it is."), indent);
                 ui.add_space(4.0);
-                if action(ui, "Forget history") {
-                    c.history_forget = true;
-                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(indent);
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    if link(ui, "Open folder", 13.0) {
+                        c.history_open_folder = true;
+                    }
+                    if link(ui, "Try again", 13.0) {
+                        c.history_retry = true;
+                    }
+                    if link(ui, "Forget history", 13.0) {
+                        c.history_forget = true;
+                    }
+                });
             }
+        }
+        if let Some(err) = &self.history.save_error {
+            ui.add_space(4.0);
+            small_wrapped(ui, err, indent);
         }
         if let Some(n) = &self.history.note {
             ui.add_space(4.0);
@@ -4426,7 +4738,7 @@ mod tests {
     /// declined while `UNINSTALL_DECLINE` is set, and the app is listed
     /// while `UNINSTALL_LISTED` is.
     const TEST_OS: uninstall::Os = uninstall::Os {
-        start: |_| if UNINSTALL_DECLINE.load(Ordering::SeqCst) { Err(platform::NotStarted::Declined) } else { Ok(()) },
+        start: |_| if UNINSTALL_DECLINE.load(Ordering::SeqCst) { Err(platform::NotStarted::Declined) } else { Ok(None) },
         listed: |_| UNINSTALL_LISTED.load(Ordering::SeqCst),
         apps: |_| vec![],
     };
@@ -4496,22 +4808,22 @@ mod tests {
         let waiting = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
         let stage = |app: &mut MopperApp, st: Stage| app.uninstall.as_mut().unwrap().stage = st;
         // Still listed: it waits.
-        stage(&mut app, Stage::Waiting { checked: due(), gone: None });
+        stage(&mut app, Stage::Waiting { checked: due(), gone: None, process: None, started: Instant::now(), exited: None });
         app.poll_uninstall();
         assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { gone: None, .. }));
         // Gone for a moment, then back (an installer rolling back): it waits on.
         UNINSTALL_LISTED.store(false, Ordering::SeqCst);
-        stage(&mut app, Stage::Waiting { checked: due(), gone: None });
+        stage(&mut app, Stage::Waiting { checked: due(), gone: None, process: None, started: Instant::now(), exited: None });
         app.poll_uninstall();
         assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { gone: Some(_), .. }), "not yet: gone only a moment");
         UNINSTALL_LISTED.store(true, Ordering::SeqCst);
-        stage(&mut app, Stage::Waiting { checked: due(), gone: Some(due()) });
+        stage(&mut app, Stage::Waiting { checked: due(), gone: Some(due()), process: None, started: Instant::now(), exited: None });
         app.poll_uninstall();
         assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { gone: None, .. }), "listed again: the wait starts over");
         // Gone for longer than SETTLE: it looks.
         UNINSTALL_LISTED.store(false, Ordering::SeqCst);
         let long_ago = Instant::now().checked_sub(SETTLE + Duration::from_secs(1)).unwrap();
-        stage(&mut app, Stage::Waiting { checked: due(), gone: Some(long_ago) });
+        stage(&mut app, Stage::Waiting { checked: due(), gone: Some(long_ago), process: None, started: Instant::now(), exited: None });
         app.poll_uninstall();
         assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Looking(_)));
         poll_until(&mut app, |s| matches!(s, Stage::Found { .. }));
@@ -4911,7 +5223,7 @@ mod tests {
     fn stop_waiting_leaves_the_app_as_it_is() {
         let (mut app, _events) = bare_app(KnownDirs::default());
         let a = InstalledApp { name: "Zzq".into(), removable: true, ..Default::default() };
-        app.uninstall = Some(UninstallJob { app: a, stage: Stage::Waiting { checked: Instant::now(), gone: None } });
+        app.uninstall = Some(UninstallJob { app: a, stage: Stage::Waiting { checked: Instant::now(), gone: None, process: None, started: Instant::now(), exited: None } });
         assert!(app.uninstall_busy() && !app.can_scan_again());
         app.apply(Clicks { uninstall_close: true, ..Default::default() });
         assert!(app.uninstall.is_some(), "Close isn't offered while waiting");
@@ -4919,6 +5231,190 @@ mod tests {
         let Some(Stage::Note(t)) = app.uninstall.as_ref().map(|j| &j.stage) else { panic!("no note") };
         assert_eq!(t, "Stopped waiting while Windows still lists Zzq. If you uninstall it later, Scan again finds what it left.");
         assert!(!app.uninstall_busy());
+    }
+
+    /// When the tracked uninstaller process exits while Windows still lists
+    /// the app, Mopper leaves `Stage::Waiting` after `SETTLE`, restores
+    /// `can_scan_again()`, and re-enables row *Uninstall* links.
+    #[test]
+    fn exited_uninstaller_recovers_after_settle_and_unblocks_ui() {
+        static LISTED: AtomicBool = AtomicBool::new(true);
+        const OS: uninstall::Os = uninstall::Os {
+            start: |_| Ok(None),
+            listed: |_| LISTED.load(Ordering::SeqCst),
+            apps: |_| vec![],
+        };
+        LISTED.store(true, Ordering::SeqCst);
+
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let paint = InstalledApp { name: "ZzqPaint".into(), publisher: "ZzqLabs".into(), removable: true, ..Default::default() };
+        let other = InstalledApp { name: "ZzqNotes".into(), publisher: "ZzqLabs".into(), removable: true, ..Default::default() };
+        (app.apps, app.apps_loaded, app.auto_done, app.scans_running, app.os) = (vec![paint.clone(), other.clone()], true, true, 0, OS);
+        app.apply(Clicks { apps_open: true, ..Default::default() });
+
+        let exited_flag = Arc::new(AtomicBool::new(false));
+        app.uninstall = Some(UninstallJob {
+            app: paint.clone(),
+            stage: Stage::Waiting {
+                checked: due(),
+                gone: None,
+                process: Some(platform::UninstallProcess::mock(exited_flag.clone())),
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        assert!(app.uninstall_busy() && !app.can_scan_again());
+
+        // Still running: stays in Waiting without recording an exit time.
+        app.poll_uninstall();
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { exited: None, .. }));
+        assert!(app.uninstall_busy() && !app.can_scan_again());
+
+        // Process exits while app is still listed: first tick records exit time, still waiting for SETTLE.
+        exited_flag.store(true, Ordering::SeqCst);
+        if let Stage::Waiting { checked, .. } = &mut app.uninstall.as_mut().unwrap().stage {
+            *checked = due();
+        }
+        app.poll_uninstall();
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { exited: Some(_), .. }));
+        assert!(app.uninstall_busy());
+
+        // Once SETTLE has elapsed after exit while still listed: transitions to non-blocking StillListed.
+        let long_ago = Instant::now().checked_sub(SETTLE + Duration::from_secs(1)).unwrap();
+        if let Stage::Waiting { checked, exited, .. } = &mut app.uninstall.as_mut().unwrap().stage {
+            *checked = due();
+            *exited = Some(long_ago);
+        }
+        assert!(app.poll_uninstall().is_none());
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::StillListed { checked_again: false }));
+        assert!(!app.uninstall_busy());
+        assert!(app.can_scan_again(), "Scan again is restored after exit recovery");
+
+        let panel = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(panel.iter().any(|t| t == "The uninstaller for ZzqPaint closed, but Windows still lists it."), "{panel:?}");
+        assert!(panel.iter().any(|t| t == "Check again") && panel.iter().any(|t| t == "Close"), "{panel:?}");
+        // Both rows' Uninstall links are available again.
+        let other_row = app.apps_view.iter().position(|r| r.app == other).unwrap();
+        app.apply(Clicks { uninstall_ask: Some(other_row), ..Default::default() });
+        assert_eq!(app.uninstall.as_ref().map(|j| j.app.name.as_str()), Some("ZzqNotes"));
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Ask));
+    }
+
+    /// Clicking *Check again* in `Stage::StillListed` re-checks `listed`:
+    /// if still listed it stays in `StillListed` with feedback, and once
+    /// `listed` turns `false` it starts `Stage::Looking` and offers leftovers.
+    #[test]
+    fn check_again_after_stub_uninstaller_starts_looking_and_offers_leftovers() {
+        static LISTED: AtomicBool = AtomicBool::new(true);
+        const OS: uninstall::Os = uninstall::Os {
+            start: |_| Ok(None),
+            listed: |_| LISTED.load(Ordering::SeqCst),
+            apps: |_| vec![],
+        };
+        LISTED.store(true, Ordering::SeqCst);
+
+        let (base, dirs, roaming) = leftover_setup("ui-uninstall-check-again");
+        let lo = roaming.join("ZzqStub");
+        write(&lo.join("settings.json"), 400);
+        settle();
+        let stub = InstalledApp {
+            name: "ZzqStub".into(),
+            publisher: "ZzqLabs".into(),
+            removable: true,
+            entry: Some(platform::AppEntry { machine: false, key: "ZzqStub".into() }),
+            ..Default::default()
+        };
+        let (mut app, _events) = bare_app(dirs);
+        app.drives.push(DriveState { info: test_drive(&base), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0), denied: vec![] });
+        (app.apps, app.apps_loaded, app.auto_done, app.scans_running, app.os) = (vec![stub.clone()], true, true, 0, OS);
+        app.apply(Clicks { apps_open: true, ..Default::default() });
+        app.uninstall = Some(UninstallJob { app: stub.clone(), stage: Stage::StillListed { checked_again: false } });
+
+        // Still listed: clicking Check again stays in StillListed and confirms it checked.
+        app.apply(Clicks { uninstall_check: true, ..Default::default() });
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::StillListed { checked_again: true }));
+        let rechecked = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(rechecked.iter().any(|t| t.starts_with("Checked just now — Windows still lists ZzqStub.")), "{rechecked:?}");
+
+        // Stub's child uninstaller finishes and removes the registry entry.
+        LISTED.store(false, Ordering::SeqCst);
+        app.apply(Clicks { uninstall_check: true, ..Default::default() });
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { gone: Some(_), .. }));
+        // A rollback must reset the absence timer.
+        LISTED.store(true, Ordering::SeqCst);
+        if let Stage::Waiting { checked, .. } = &mut app.uninstall.as_mut().unwrap().stage {
+            *checked = due();
+        }
+        app.poll_uninstall();
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { gone: None, .. }));
+        LISTED.store(false, Ordering::SeqCst);
+        if let Stage::Waiting { checked, gone, .. } = &mut app.uninstall.as_mut().unwrap().stage {
+            *checked = due();
+            *gone = Some(due() - SETTLE);
+        }
+        app.poll_uninstall();
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Looking(_)));
+        poll_until(&mut app, |s| matches!(s, Stage::Found { .. }));
+        let Some(Stage::Found { rows, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else { unreachable!() };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(app.findings[rows[0]].paths, vec![lo.clone()]);
+        assert!(app.apps_view[0].gone);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A null process handle falls back to 1-second registry polling with a
+    /// reminder and manual *Stop waiting*; a tracked process open past 2
+    /// minutes also shows a reminder while keeping *Stop waiting* available.
+    #[test]
+    fn null_process_handle_falls_back_to_registry_polling_and_stop_waiting() {
+        static LISTED: AtomicBool = AtomicBool::new(true);
+        const OS: uninstall::Os = uninstall::Os {
+            start: |_| Ok(None),
+            listed: |_| LISTED.load(Ordering::SeqCst),
+            apps: |_| vec![],
+        };
+        LISTED.store(true, Ordering::SeqCst);
+
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let a = InstalledApp { name: "ZzqNoHandle".into(), removable: true, ..Default::default() };
+        (app.apps, app.apps_loaded, app.auto_done, app.scans_running, app.os) = (vec![a.clone()], true, true, 0, OS);
+        app.apply(Clicks { apps_open: true, ..Default::default() });
+        app.apply(Clicks { uninstall_ask: Some(0), ..Default::default() });
+        app.apply(Clicks { uninstall_go: true, ..Default::default() });
+        poll_until(&mut app, |s| matches!(s, Stage::Waiting { .. }));
+
+        // Null handle: stays in Waiting across polls and shows the reminder copy.
+        if let Stage::Waiting { checked, process, .. } = &mut app.uninstall.as_mut().unwrap().stage {
+            assert!(process.is_none());
+            *checked = due();
+        }
+        assert!(app.poll_uninstall().is_some());
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { exited: None, .. }));
+        let no_handle = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(no_handle.iter().any(|t| t.contains("Windows didn't tell Mopper which process started")), "{no_handle:?}");
+        assert!(no_handle.iter().any(|t| t == "Stop waiting"), "{no_handle:?}");
+
+        // Manual Stop waiting works as before.
+        app.apply(Clicks { uninstall_stop: true, ..Default::default() });
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Note(_)));
+        assert!(!app.uninstall_busy());
+
+        // Tracked process open past 2 minutes shows the reminder copy.
+        let running = Arc::new(AtomicBool::new(false));
+        let old = Instant::now().checked_sub(WAIT_REMINDER + Duration::from_secs(5)).unwrap();
+        app.uninstall = Some(UninstallJob {
+            app: a,
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: Some(platform::UninstallProcess::mock(running)),
+                started: old,
+                exited: None,
+            },
+        });
+        let long_wait = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(long_wait.iter().any(|t| t.starts_with("Still waiting.")), "{long_wait:?}");
+        assert!(long_wait.iter().any(|t| t == "Stop waiting"), "{long_wait:?}");
     }
 
     /// A row a later build will clean (in this build, everything but the
@@ -5182,6 +5678,11 @@ mod tests {
         a.history.dir = Some(PathBuf::from(r"C:\Users\zzq\AppData\Local\Mopper"));
         v.push(("history off", a));
         v.push(("what grew open", grew_showcase()));
+        let mut a = grew_showcase();
+        a.history.state = history::Loaded::Unreadable("it was written by a newer Mopper, or it's damaged".into());
+        a.can_elevate = true;
+        a.drives[0].denied = vec![PathBuf::from(r"C:\Windows\Temp\locked")];
+        v.push(("history unreadable warning", a));
         let mut a = showcase();
         a.apps_open = true;
         a.apps_view = a.app_rows();
@@ -5200,7 +5701,11 @@ mod tests {
         a.apps_sizes_updated = true;
         v.push(("installed apps measuring and sort by size", a));
         v.push(("uninstall asking", uninstall_showcase(Stage::Ask)));
-        v.push(("uninstall waiting", uninstall_showcase(Stage::Waiting { checked: Instant::now(), gone: None })));
+        v.push((
+            "uninstall waiting",
+            uninstall_showcase(Stage::Waiting { checked: Instant::now(), gone: None, process: None, started: Instant::now(), exited: None }),
+        ));
+        v.push(("uninstall still listed", uninstall_showcase(Stage::StillListed { checked_again: false })));
         let found = || Stage::Found {
             rows: vec![5, 6],
             shared: vec![(PathBuf::from(r"C:\Users\zzq\AppData\Roaming\Zzq Very Long Publisher Name Incorporated International"), "Zzq Other App With A Very Long Name still uses it".into())],
@@ -5222,7 +5727,8 @@ mod tests {
         a.cal = history::utc_date;
         a.history.dir = Some(PathBuf::from(r"C:\Users\zzq\AppData\Local\Mopper"));
         a.history.state = history::Loaded::On(history::History::new(1_765_000_000 - 400 * 86_400));
-        a.history.findings_kept = true;
+        a.history.recorded_once = true;
+        a.history.skipped = vec![history::Skipped { drive: 0, folders: vec!["Windows folder", "ProgramData"], findings: 1 }];
         let ch = |key: &str, label: &str, then: u64, now: u64, cleaned_from: Option<u64>| history::Change {
             key: key.into(),
             label: label.into(),
@@ -6047,6 +6553,213 @@ mod tests {
         later.open_row = Some(0);
         let text = painted(|ui| later.draw(ui)).join("\n");
         assert!(text.contains("Mopper cleaned this on Dec 6, from 2.93 KB down to 0 B. This scan measured 4.88 KB."), "{text}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retry_as_administrator_records_newly_complete_sizes_and_clears_gaps() {
+        let (base, mut dirs, ex) = setup("history-retry");
+        let root = PathBuf::from(r"C:\");
+        dirs.programdata = Some(root.join("ProgramData"));
+        dirs.windir = Some(root.join("Windows"));
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        const DAY0: u64 = 1_765_000_000;
+        const DAY3: u64 = DAY0 + 3 * 86_400;
+
+        // Seed history from 3 days earlier with smaller sizes for thumbnails, ProgramData, and Windows.
+        let mut h = history::History::new(DAY0);
+        let thumb_f = crate::clean::tests::finding_for(vec![root.join("Users").join("me").join("Explorer")], "thumbnails");
+        let (thumb_key, thumb_basis) = history::key_of(&thumb_f).unwrap();
+        let wt_f = crate::clean::tests::finding_for(vec![root.join("Windows").join("Temp")], "windows-temp");
+        let (wt_key, wt_basis) = history::key_of(&wt_f).unwrap();
+        let c_basis = b'C' as u64;
+        h.record(
+            DAY0,
+            history::utc_date,
+            [
+                history::Size { at: 0, key: thumb_key.clone(), basis: thumb_basis, bytes: 100 * MB_ },
+                history::Size { at: 0, key: wt_key.clone(), basis: wt_basis, bytes: 100 * MB_ },
+                history::Size { at: 0, key: "dir:programdata".into(), basis: c_basis, bytes: 1 * GB },
+                history::Size { at: 0, key: "dir:windows".into(), basis: c_basis, bytes: 10 * GB },
+            ],
+        );
+        history::save(&mopper, &h).unwrap();
+
+        let (mut app, _tx) = bare_app(dirs);
+        (app.clock, app.cal, app.auto_done, app.scans_running, app.can_elevate) = (|| DAY3, history::utc_date, true, 0, true);
+
+        let mut tree = node("root", 20 * GB);
+        let mut pd = node("ProgramData", 3 * GB);
+        pd.unreadable = 1;
+        let mut win = node("Windows", 15 * GB);
+        win.unreadable = 1;
+        tree.children = vec![win, pd];
+        tree.unreadable = 2;
+        let pd_locked = root.join("ProgramData").join("Locked");
+        let wt_locked = root.join("Windows").join("Temp").join("Locked");
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree,
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![pd_locked.clone(), wt_locked.clone()],
+        });
+
+        let mut f_thumb = thumb_f;
+        f_thumb.bytes = 500 * MB_; // +400 MB growth (already complete)
+        let mut f_wt = wt_f;
+        f_wt.bytes = 2 * GB;
+        f_wt.unreadable = 1;
+        f_wt.denied = vec![wt_locked.clone()];
+        for f in [f_thumb, f_wt] {
+            app.checked.push(f.default_selected());
+            app.outcome.push(None);
+            app.order[f.group as usize].push(app.findings.len());
+            app.findings.push(f);
+        }
+
+        // Initial remember(): records thumbnails and used:C:, skips ProgramData, Windows, and windows-temp.
+        app.remember();
+        assert_eq!(app.history.changes.len(), 1);
+        assert_eq!(app.history.changes[0].key, thumb_key);
+        assert_eq!(
+            app.history.skipped,
+            vec![history::Skipped { drive: 0, folders: vec!["ProgramData", "Windows folder"], findings: 1 }]
+        );
+        app.history.open = true;
+        let before_ui = painted(|ui| app.draw(ui)).join("\n");
+        assert!(before_ui.contains("Not tracked yet because Windows refused some subfolders: ProgramData, Windows folder, plus 1 cache item."), "{before_ui}");
+        assert!(before_ui.contains("Retry as administrator"), "{before_ui}");
+
+        // Retry as administrator resolves ProgramData and Windows/Temp completely.
+        fn fake_resolve(jobs: &[elevated::Job]) -> RetryResult {
+            Ok(jobs
+                .iter()
+                .map(|j| {
+                    if j.path.to_string_lossy().contains("ProgramData") {
+                        measured(2 * GB, 5, 0)
+                    } else {
+                        measured(1 * GB, 3, 0)
+                    }
+                })
+                .collect())
+        }
+        app.retry_fn = fake_resolve;
+        app.apply(Clicks { retry: true, ..Default::default() });
+        finish(&mut app);
+
+        // Newly complete sizes are now saved to history.txt, changes are merged & sorted by growth, no duplicates.
+        let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+        assert!(file.contains("\tdir:programdata\n"), "{file}");
+        assert!(file.contains("\tdir:windows\n"), "{file}");
+        assert!(file.contains("\trule:windows-temp\n"), "{file}");
+        let keys: Vec<&str> = app.history.changes.iter().map(|c| c.key.as_str()).collect();
+        // Windows: 10 GB -> 16 GB (+6 GB), ProgramData: 1 GB -> 5 GB (+4 GB), windows-temp: 100 MB -> 3 GB (+2.9 GB), thumbnails: 100 MB -> 500 MB (+400 MB)
+        assert_eq!(keys, vec!["dir:windows", "dir:programdata", "rule:windows-temp", "rule:thumbnails"]);
+        assert!(app.history.skipped.is_empty(), "all gaps resolved: {:?}", app.history.skipped);
+
+        // Calling remember() again does not duplicate comparisons.
+        app.remember();
+        assert_eq!(app.history.changes.len(), 4);
+
+        let after_ui = painted(|ui| app.draw(ui)).join("\n");
+        assert!(!after_ui.contains("Not tracked yet because Windows refused some subfolders"), "{after_ui}");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = ex;
+    }
+
+    #[test]
+    fn remember_cleaned_notes_when_unreadable_finding_is_skipped() {
+        let (base, dirs, ex) = setup("history-clean-skip");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 5000;
+        f.unreadable = 2;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done) = (|| 1_765_000_000, history::utc_date, true);
+        app.apply(Clicks { history_on: true, ..Default::default() });
+        app.remember_cleaned(&[(0, 5000)]);
+        assert_eq!(
+            app.history.note.as_deref(),
+            Some("1 cleaned item wasn't saved to history because Windows refused some subfolders inside it.")
+        );
+        assert!(app.history.save_error.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retry_after_partial_forget_never_enables_history() {
+        let (base, dirs, ex) = setup("history-delete-retry");
+        let dir = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        let mut app = app_with(dirs, base.clone(), f);
+        app.turn_history_on();
+        assert!(dir.join(history::FILE).is_file());
+        std::fs::create_dir(dir.join("history.tmp")).unwrap();
+        app.forget_history();
+        assert!(app.history.forget_pending);
+        std::fs::remove_dir(dir.join("history.tmp")).unwrap();
+        app.retry_history();
+        assert!(!app.history.forget_pending);
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        assert!(!dir.join(history::FILE).exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn unreadable_history_shows_top_warning_card_and_recovers_on_try_again() {
+        let (base, dirs, ex) = setup("history-unreadable");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        std::fs::create_dir_all(&mopper).unwrap();
+        std::fs::write(mopper.join(history::FILE), "mopper-history 99\n").unwrap();
+
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 400 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) = (|| 1_765_000_000, history::utc_date, true, 0);
+        assert!(matches!(app.history.state, history::Loaded::Unreadable(_)));
+
+        // Top warning card appears immediately with Open folder, Try again, and Forget history.
+        let text = painted(|ui| app.draw(ui)).join("\n");
+        assert!(text.contains("History · can't be read"), "{text}");
+        assert!(text.contains("The file was left as it is."), "{text}");
+        assert!(text.contains("Open folder") && text.contains("Try again") && text.contains("Forget history"), "{text}");
+
+        // User fixes the file externally and clicks Try again.
+        let mut valid = history::History::new(1_765_000_000 - 2 * 86_400);
+        let (key, basis) = history::key_of(&app.findings[0]).unwrap();
+        valid.record(1_765_000_000 - 2 * 86_400, history::utc_date, [history::Size { at: 0, key, basis, bytes: 100 * MB_ }]);
+        history::save(&mopper, &valid).unwrap();
+
+        app.apply(Clicks { history_retry: true, ..Default::default() });
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert_eq!(app.history.changes.len(), 1);
+        assert_eq!(app.history.changes[0].grew(), 300 * MB_);
+        let after = painted(|ui| app.draw(ui)).join("\n");
+        assert!(!after.contains("History · can't be read"), "{after}");
+        assert!(after.contains("What grew"), "{after}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_error_shows_top_warning_card_and_recovers_on_try_again() {
+        let (base, dirs, ex) = setup("history-save-err");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 250 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) = (|| 1_765_000_000, history::utc_date, true, 0);
+        app.apply(Clicks { history_on: true, ..Default::default() });
+        app.history.save_error = Some("Mopper couldn't save this scan to its history: access denied.".into());
+        app.history.kept_keys.clear();
+
+        let text = painted(|ui| app.draw(ui)).join("\n");
+        assert!(text.contains("History · couldn't be saved"), "{text}");
+        assert!(text.contains("Open folder") && text.contains("Try again") && text.contains("Forget history"), "{text}");
+
+        app.apply(Clicks { history_retry: true, ..Default::default() });
+        assert!(app.history.save_error.is_none());
+        assert!(app.history.kept_keys.contains("rule:thumbnails"));
+        assert!(mopper.join(history::FILE).exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
