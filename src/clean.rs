@@ -54,7 +54,7 @@
 //! done.
 
 use crate::leftovers;
-use crate::model::{Action, Finding, Group};
+use crate::model::{unix_secs, Action, Finding, Group};
 use crate::platform::{self, is_within, norm, KnownDirs};
 use crate::rules::{self, Rule};
 use crate::walk::list_dir;
@@ -324,7 +324,7 @@ pub fn clean_logged(
         f,
         r: Receipt { measured: f.bytes, free_before: platform::free_space(drive_root), ..Default::default() },
         budget: f.reclaimable(),
-        cutoff: if f.scope.min_age_days == 0 { 0 } else { now_unix().saturating_sub(f.scope.min_age_days as u64 * 86_400) },
+        cutoff: f.scope.cutoff(),
         log,
         cancel,
         #[cfg(test)]
@@ -570,7 +570,7 @@ impl Run<'_> {
             if !meta.file_type().is_file() || is_reparse(&meta) {
                 continue;
             }
-            let (mtime, ctime) = (secs(meta.modified()), secs(meta.created()));
+            let (mtime, ctime) = (unix_secs(meta.modified()), unix_secs(meta.created()));
             if !rules::covers(f.scope.only_files, self.cutoff, &name, mtime, ctime) {
                 continue;
             }
@@ -854,7 +854,7 @@ impl Run<'_> {
                 self.r.changed.add(shown, meta.len());
                 return;
             }
-            let (mtime, ctime) = (secs(meta.modified()), secs(meta.created()));
+            let (mtime, ctime) = (unix_secs(meta.modified()), unix_secs(meta.created()));
             if !rules::covers(&[], self.cutoff, &shown, mtime, ctime) {
                 return; // too new for the age limit: the scan didn't count it either
             }
@@ -900,10 +900,6 @@ impl Run<'_> {
 /// `rel\name`, or `name` at the top.
 fn join(rel: &str, name: &str) -> String {
     if rel.is_empty() { name.to_string() } else { format!("{rel}{}{name}", std::path::MAIN_SEPARATOR) }
-}
-
-fn secs(t: std::io::Result<std::time::SystemTime>) -> u64 {
-    t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 
 /// A folder about to be recycled whole, read in full.
@@ -1067,7 +1063,7 @@ fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
         Ok(m) => m,
         Err(e) => return Removal::Failed(e),
     };
-    if !m.file_type().is_file() || !limits.allow(name, m.len(), m.mtime().max(0) as u64, secs(m.created())) {
+    if !m.file_type().is_file() || !limits.allow(name, m.len(), m.mtime().max(0) as u64, unix_secs(m.created())) {
         return Removal::Changed(m.len());
     }
     if m.nlink() > 1 {
@@ -1078,10 +1074,6 @@ fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
         Ok(()) => Removal::Deleted(m.len()),
         Err(e) => Removal::Failed(e),
     }
-}
-
-fn now_unix() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// A folder in its own right, not a junction or symbolic link.
@@ -1184,9 +1176,9 @@ fn final_path(h: std::os::windows::io::RawHandle) -> Option<PathBuf> {
 /// `p` with any 8.3 short names (e.g. RUNNER~1) written out in full.
 #[cfg(windows)]
 fn long_path(p: &Path) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
-    let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let w = platform::wide(p);
     let mut buf = vec![0u16; 1024];
     let n = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if n == 0 || n >= buf.len() {
@@ -1224,7 +1216,7 @@ fn denied(e: &std::io::Error) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::model::{Confidence, Group, Scope};
+    use crate::model::{now_unix, Confidence, Group, Scope};
 
     fn finding(paths: Vec<PathBuf>, rule: &'static str) -> Finding {
         let r = rules::by_id(rule).unwrap();
