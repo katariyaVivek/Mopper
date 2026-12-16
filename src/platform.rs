@@ -1330,6 +1330,7 @@ mod win {
             let mut e: PROCESSENTRY32W = std::mem::zeroed();
             e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
             let mut out = Vec::new();
+            let mut buf = vec![0u16; 32_768];
             let mut more = Process32FirstW(snap, &mut e) != 0;
             while more {
                 let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
@@ -1338,7 +1339,6 @@ mod win {
                 if e.th32ProcessID != 0 {
                     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
                     if !h.is_null() {
-                        let mut buf = vec![0u16; 32_768];
                         let mut len = buf.len() as u32;
                         if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0 {
                             path = Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])));
