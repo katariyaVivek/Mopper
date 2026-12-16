@@ -221,6 +221,21 @@ pub struct Proc {
     pub path: Option<PathBuf>,
 }
 
+/// Result of re-verifying an item immediately before it is recycled (inside
+/// `IFileOperationProgressSink::PreDeleteItem` on Windows).
+#[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum RecycleCheck {
+    Allow,
+    /// No longer a plain file/folder, bigger than allowed, or too new.
+    Changed(u64),
+    /// Has more than one name (a hard link).
+    Linked,
+    /// Cloud-only (OneDrive) file.
+    Cloud,
+    Failed(std::io::Error),
+}
+
 /// What happened when Mopper asked Windows to move one item to the Recycle
 /// Bin.
 #[derive(Debug)]
@@ -230,6 +245,15 @@ pub enum Recycled {
     /// Windows said it couldn't recycle the item (too big for the Bin, or the
     /// Bin is turned off for the drive), so Mopper stopped it: left in place.
     NoBin,
+    /// Re-verification inside `PreDeleteItem` stopped the operation because
+    /// the item changed or was swapped before it could be recycled.
+    Changed(u64),
+    /// Re-verification inside `PreDeleteItem` stopped the operation because
+    /// the item is (or contains) a hard link.
+    Linked,
+    /// Re-verification inside `PreDeleteItem` stopped the operation because
+    /// the item is (or contains) a cloud-only (OneDrive) file.
+    Cloud,
     /// Windows reported the item gone but not in the Bin. Mopper's check
     /// before each item exists so this can't happen; it is reported if it does.
     DeletedForGood,
@@ -1124,9 +1148,12 @@ mod win {
         /// (`TSF_DELETE_RECYCLE_IF_POSSIBLE`); when it can't — too big for
         /// the Bin, or the Bin is turned off for the drive — the callback
         /// stops the operation, so the item stays where it is instead of
-        /// being deleted for good. One item per operation, so stopping one
-        /// never stops another.
-        pub fn recycle(&self, path: &Path) -> Recycled {
+        /// being deleted for good. The callback also runs `check` on each
+        /// item's resolved filesystem path right before deletion, aborting
+        /// with `E_ABORT` if the item was swapped or modified. One item per
+        /// operation, so stopping one never stops another.
+        pub fn recycle(&self, path: &Path, check: impl Fn(&Path) -> RecycleCheck + Send + 'static) -> Recycled {
+            use std::os::windows::ffi::OsStringExt;
             use std::sync::{Arc, Mutex};
             use windows::core::{implement, Ref, HRESULT, HSTRING, PCWSTR};
             use windows::Win32::Foundation::E_ABORT;
@@ -1137,25 +1164,54 @@ mod win {
             struct State {
                 /// Windows said it can't recycle the item; Mopper stopped it.
                 no_bin: bool,
+                /// `check` rejected the item inside `PreDeleteItem`; Mopper stopped it.
+                rejected: Option<RecycleCheck>,
                 /// What Windows reported after trying: result, and whether
                 /// the item now exists in the Recycle Bin.
                 after: Option<(HRESULT, bool)>,
             }
 
             #[implement(IFileOperationProgressSink)]
-            struct Sink(Arc<Mutex<State>>);
+            struct Sink {
+                state: Arc<Mutex<State>>,
+                check: Box<dyn Fn(&Path) -> RecycleCheck + Send>,
+            }
 
             #[allow(non_snake_case)]
             impl IFileOperationProgressSink_Impl for Sink_Impl {
-                fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> windows::core::Result<()> {
+                fn PreDeleteItem(&self, flags: u32, item: Ref<IShellItem>) -> windows::core::Result<()> {
                     if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
-                        self.0.lock().unwrap_or_else(|p| p.into_inner()).no_bin = true;
+                        self.state.lock().unwrap_or_else(|p| p.into_inner()).no_bin = true;
                         return Err(E_ABORT.into());
                     }
-                    Ok(())
+                    let Some(shell_item) = item.as_ref() else {
+                        self.state.lock().unwrap_or_else(|p| p.into_inner()).rejected =
+                            Some(RecycleCheck::Failed(std::io::Error::other("Windows didn't identify the item to recycle")));
+                        return Err(E_ABORT.into());
+                    };
+                    let item_path = unsafe {
+                        let pwstr = match shell_item.GetDisplayName(SIGDN_FILESYSPATH) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                self.state.lock().unwrap_or_else(|p| p.into_inner()).rejected =
+                                    Some(RecycleCheck::Failed(hresult_error(e.code())));
+                                return Err(E_ABORT.into());
+                            }
+                        };
+                        let os = std::ffi::OsString::from_wide(pwstr.as_wide());
+                        CoTaskMemFree(Some(pwstr.0 as *const _));
+                        PathBuf::from(os)
+                    };
+                    match (self.check)(&item_path) {
+                        RecycleCheck::Allow => Ok(()),
+                        reject => {
+                            self.state.lock().unwrap_or_else(|p| p.into_inner()).rejected = Some(reject);
+                            Err(E_ABORT.into())
+                        }
+                    }
                 }
                 fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, hr: HRESULT, in_bin: Ref<IShellItem>) -> windows::core::Result<()> {
-                    self.0.lock().unwrap_or_else(|p| p.into_inner()).after = Some((hr, !in_bin.is_null()));
+                    self.state.lock().unwrap_or_else(|p| p.into_inner()).after = Some((hr, !in_bin.is_null()));
                     Ok(())
                 }
                 fn StartOperations(&self) -> windows::core::Result<()> { Ok(()) }
@@ -1182,15 +1238,24 @@ mod win {
                 // Windows can't recycle.
                 op.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD)?;
                 let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
-                let sink: IFileOperationProgressSink = Sink(state.clone()).into();
+                let sink: IFileOperationProgressSink = Sink { state: state.clone(), check: Box::new(check) }.into();
                 op.DeleteItem(&item, &sink)?;
                 let performed = op.PerformOperations();
                 let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false);
                 performed.map(|_| aborted).or_else(|e| if aborted { Ok(true) } else { Err(e) })
             })();
-            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
             if st.no_bin {
                 return Recycled::NoBin;
+            }
+            if let Some(reject) = st.rejected.take() {
+                return match reject {
+                    RecycleCheck::Allow => Recycled::Failed(std::io::Error::other("unexpected recycle check state")),
+                    RecycleCheck::Changed(n) => Recycled::Changed(n),
+                    RecycleCheck::Linked => Recycled::Linked,
+                    RecycleCheck::Cloud => Recycled::Cloud,
+                    RecycleCheck::Failed(e) => Recycled::Failed(e),
+                };
             }
             // The shell's own codes for "can't recycle this".
             let no_bin = |hr: HRESULT| [COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND].contains(&hr);
@@ -1367,13 +1432,20 @@ impl Recycler {
         Ok(Recycler)
     }
 
-    pub fn recycle(&self, path: &Path) -> Recycled {
+    pub fn recycle(&self, path: &Path, check: impl Fn(&Path) -> RecycleCheck + Send + 'static) -> Recycled {
         #[cfg(test)]
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static N: AtomicU64 = AtomicU64::new(0);
             if path.to_string_lossy().contains(TEST_NO_BIN) {
                 return Recycled::NoBin;
+            }
+            match check(path) {
+                RecycleCheck::Allow => {}
+                RecycleCheck::Changed(n) => return Recycled::Changed(n),
+                RecycleCheck::Linked => return Recycled::Linked,
+                RecycleCheck::Cloud => return Recycled::Cloud,
+                RecycleCheck::Failed(e) => return Recycled::Failed(e),
             }
             let bin = path.ancestors().skip(1).map(|a| a.join(TEST_BIN)).find(|b| b.is_dir());
             if let Some(bin) = bin {
@@ -1385,7 +1457,7 @@ impl Recycler {
                 };
             }
         }
-        let _ = path;
+        let _ = (path, check);
         Recycled::Failed(std::io::Error::new(std::io::ErrorKind::Unsupported, "Mopper only recycles on Windows"))
     }
 }
