@@ -280,6 +280,149 @@ pub fn is_within(child: &Path, parent: &Path) -> bool {
     c == p || (c.starts_with(&p) && (p.ends_with('\\') || c[p.len()..].starts_with('\\')))
 }
 
+// --------------------------------------------------- link & pin safety --
+
+/// Why a folder path didn't pass [`check_chain`].
+#[derive(Debug)]
+pub enum ChainError {
+    /// A component on the path is a junction or symbolic link.
+    Linked,
+    /// A component doesn't exist.
+    NotFound,
+    /// A component exists, but isn't a folder.
+    NotDir,
+    /// The path contains `.` or `..` components.
+    Invalid,
+    /// Another OS error while inspecting a component.
+    Io(std::io::Error),
+}
+
+#[cfg(windows)]
+pub fn is_reparse(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_reparse(m: &std::fs::Metadata) -> bool {
+    m.file_type().is_symlink()
+}
+
+/// `p` is written with plain names only (no `.` or `..`), and every folder on
+/// the way to it, from the drive down, is a real folder and not a link. This
+/// includes %LOCALAPPDATA% itself: if it is redirected, Mopper refuses.
+pub fn check_chain(p: &Path) -> Result<(), ChainError> {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => cur.push(c.as_os_str()),
+            Component::Normal(n) => {
+                cur.push(n);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(m) if is_reparse(&m) => return Err(ChainError::Linked),
+                    Ok(m) if m.file_type().is_dir() => {}
+                    Ok(_) => return Err(ChainError::NotDir),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ChainError::NotFound),
+                    Err(e) => return Err(ChainError::Io(e)),
+                }
+            }
+            Component::CurDir | Component::ParentDir => return Err(ChainError::Invalid),
+        }
+    }
+    Ok(())
+}
+
+/// A folder in its own right, not a junction or symbolic link.
+#[cfg(not(windows))]
+fn real_folder(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir() && !is_reparse(&m))
+}
+
+/// An open folder handle (Windows); nothing on other systems.
+#[cfg(windows)]
+pub type Held = std::fs::File;
+#[cfg(not(windows))]
+pub type Held = ();
+
+/// Why a folder couldn't be held.
+#[derive(Debug)]
+pub enum PinError {
+    /// Windows wouldn't open it (missing, or access refused).
+    Open(std::io::Error),
+    /// It isn't where, or what, it was: moved, replaced, or a link.
+    Moved,
+}
+
+/// Opens the folder without following links and without letting anyone
+/// delete or rename it while the handle is open, then asks Windows where the
+/// open folder really is. Fails with [`PinError::Moved`] if it isn't exactly `dir`.
+#[cfg(windows)]
+pub fn pin(dir: &Path) -> Result<Held, PinError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    const FILE_LIST_DIRECTORY: u32 = 0x1;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let h = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)
+        .map_err(PinError::Open)?;
+    let m = h.metadata().map_err(PinError::Open)?;
+    if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(PinError::Moved);
+    }
+    let real = final_path(h.as_raw_handle()).ok_or(PinError::Moved)?;
+    if norm(&real) == norm(&long_path(dir)) { Ok(h) } else { Err(PinError::Moved) }
+}
+
+/// Development fallback (Linux): the folder resolves to itself, with no link
+/// anywhere on the way. Nothing is held open.
+#[cfg(not(windows))]
+pub fn pin(dir: &Path) -> Result<Held, PinError> {
+    let real = std::fs::canonicalize(dir).map_err(PinError::Open)?;
+    if real_folder(dir) && norm(&real) == norm(dir) { Ok(()) } else { Err(PinError::Moved) }
+}
+
+/// Where an open handle really is, every junction and link resolved.
+#[cfg(windows)]
+pub fn final_path(h: std::os::windows::io::RawHandle) -> Option<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buf = vec![0u16; 1024];
+    // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS = 0.
+    let n = unsafe { GetFinalPathNameByHandleW(h as _, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..n]);
+    let s = match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    };
+    Some(PathBuf::from(s))
+}
+
+/// `p` with any 8.3 short names (e.g. RUNNER~1) written out in full.
+#[cfg(windows)]
+pub fn long_path(p: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return p.to_path_buf();
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
+}
+
 // ------------------------------------------------- drive classification --
 
 /// Storage bus types Windows reports (`STORAGE_BUS_TYPE`, ntddstor.h).
