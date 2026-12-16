@@ -74,7 +74,8 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   checkbox; its line gives the reason. A size with unreadable folders inside
   reads "≥ 1.2 GB".
 - **Opened row.** Consequence stated as observed fact plus what could happen;
-  *Why Mopper thinks this* (what was measured); kept personal data on one
+  *Why Mopper thinks this* (what was measured); selectable folder paths with
+  inline *Copy* (briefly *Copied*) links; kept personal data on one
   line ("Saved games kept · 80 MB"), which opens to each item with *Include
   it* / *Keep it* (decision 13; included data goes to the Recycle Bin with the
   rest) and *Show*; a receipt aligned under the size:
@@ -147,7 +148,8 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   checkboxes; not counted in "Free now". Actions open the matching Windows
   tool (decision 18): Storage settings, Recycle Bin, System Protection,
   Performance Options. Hibernation has no settings page, so its link shows
-  the `powercfg /h off` directions in place.
+  the `powercfg /h off` directions in place with an inline *Copy command*
+  (briefly *Copied*) link.
 
 ## Palette (contrast checked with the WCAG formula)
 
