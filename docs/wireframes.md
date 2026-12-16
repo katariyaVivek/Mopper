@@ -43,8 +43,12 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   on the left edge. A change under 1 px is not drawn; the amount is printed.
   The level animates once (300 ms) when it changes; nothing animates at idle.
 - **Largest on C:** independent folder figures by file size (not
-  occupancy), expanding in place one level at a time (Users → profiles).
-  Lower bounds show "≥" with the number of unreadable folders. When Windows
+  occupancy), expanding in place one level at a time up to 3 levels deep
+  (Users → profiles → subfolders; depth-3 rows are plain non-clickable
+  rows without disclosure triangles). Root lists past 5 entries and
+  subfolder lists past 6 entries end with inline *Show N more · <size>*
+  / *Show fewer* links. Lower bounds show "≥" with the number of
+  unreadable folders. When Windows
   refused folders outright, the list ends with a *Retry as administrator*
   link (13 px) and a 12 px Mist note: "Measures only the folders Windows
   refused. Windows asks first; Mopper changes nothing." While it measures,
