@@ -72,6 +72,12 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   a plain note for each kind of left file and, after recycling, that the
   space comes back when the Bin is emptied. A cleaned row keeps its
   place (decision 12) and its line reads "Cleaned: 440 MB deleted…".
+  When cleaning was refused because a program is running (`AppRunning` or
+  `RunningInside`), the collapsed row names the running app ("Not cleaned:
+  Google Chrome is running. Open to try again.") and the opened row's
+  *Nothing was cleaned* receipt includes an inline *Try again* button
+  (disabled while another clean or administrator retry is active) so the
+  user can close the program and retry that single row in place.
 - **What grew** (decision 19; only with history on, and only when something
   on the selected drive grew by 100 MB or more since an earlier day). A
   collapsed card above Windows-managed storage, built like it: "What grew ·
