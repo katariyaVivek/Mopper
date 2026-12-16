@@ -34,7 +34,6 @@ pub struct Job {
 pub struct Measured {
     pub bytes: u64,
     pub files: u64,
-    pub cloud_bytes: u64,
     pub newest: u64,
     /// Folders that even an administrator couldn't list: the folder
     /// itself, when `listed` is false, and any inside it.
@@ -59,7 +58,7 @@ pub enum Failure {
 #[cfg(any(windows, test))]
 const PIPE_PREFIX: &str = r"\\.\pipe\mopper-retry-";
 #[cfg(any(windows, test))]
-const MAGIC: &[u8; 8] = b"MOPRTRY1";
+const MAGIC: &[u8; 8] = b"MOPRTRY2";
 /// Far more than a real PC has; a bigger list is refused as malformed.
 #[cfg(any(windows, test))]
 const MAX_JOBS: usize = 100_000;
@@ -67,7 +66,7 @@ const MAX_JOBS: usize = 100_000;
 #[cfg(any(windows, test))]
 const MAX_PATH_UNITS: usize = 32_767;
 #[cfg(any(windows, test))]
-const RESULT_LEN: usize = 8 * 4 + 4 + 1;
+const RESULT_LEN: usize = 8 * 3 + 4 + 1;
 
 #[cfg(any(windows, test))]
 fn path_units(p: &std::path::Path) -> Vec<u16> {
@@ -172,7 +171,7 @@ fn write_results(w: &mut impl Write, results: &[Measured]) -> io::Result<()> {
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&(results.len() as u32).to_le_bytes());
     for m in results {
-        for v in [m.bytes, m.files, m.cloud_bytes, m.newest] {
+        for v in [m.bytes, m.files, m.newest] {
             buf.extend_from_slice(&v.to_le_bytes());
         }
         buf.extend_from_slice(&m.unreadable.to_le_bytes());
@@ -195,7 +194,7 @@ fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
     }
     (0..n)
         .map(|_| {
-            let (bytes, files, cloud_bytes, newest, unreadable) = (read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u32(r)?);
+            let (bytes, files, newest, unreadable) = (read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u32(r)?);
             let mut flag = [0u8; 1];
             r.read_exact(&mut flag)?;
             let listed = match flag[0] {
@@ -203,7 +202,7 @@ fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
                 1 => true,
                 _ => return Err(bad("answer flag")),
             };
-            Ok(Measured { bytes, files, cloud_bytes, newest, unreadable, listed })
+            Ok(Measured { bytes, files, newest, unreadable, listed })
         })
         .collect()
 }
@@ -216,11 +215,11 @@ fn measure(jobs: &[Job]) -> Vec<Measured> {
     jobs.iter()
         .map(|j| {
             let counters = Counters::default();
-            let w = Walker { cancel: &cancel, counters: &counters, keep_min: u64::MAX, keep_big_files: true, max_depth: usize::MAX, older_than: j.older_than, denied: None };
+            let w = Walker { cancel: &cancel, counters: &counters, keep_min: u64::MAX, max_depth: usize::MAX, older_than: j.older_than, denied: None };
             let n = w.walk(&j.path, String::new());
             // The walk marks the folder itself `denied` only when it couldn't
             // list it at all.
-            Measured { bytes: n.bytes, files: n.files, cloud_bytes: n.cloud_bytes, newest: n.newest, unreadable: n.unreadable, listed: !n.denied }
+            Measured { bytes: n.bytes, files: n.files, newest: n.newest, unreadable: n.unreadable, listed: !n.denied }
         })
         .collect()
 }
@@ -284,16 +283,13 @@ fn retry_with(_jobs: &[Job], _elevate: bool, _args: impl Fn(&str, u32) -> Vec<St
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::platform;
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Storage::FileSystem::*;
     use windows_sys::Win32::System::Pipes::*;
     use windows_sys::Win32::System::Threading::*;
     use windows_sys::Win32::System::IO::*;
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     fn last_error(what: &str) -> io::Error {
         let e = io::Error::last_os_error();
@@ -309,23 +305,6 @@ mod win {
             io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => "the measuring helper stopped before it answered".into(),
             _ => e.to_string(),
         })
-    }
-
-    /// `ShellExecuteExW` can hand the work to shell extensions, which need
-    /// COM on the calling thread; its documentation asks for this apartment.
-    struct Com(bool);
-    impl Com {
-        fn init() -> Com {
-            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
-            Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok())
-        }
-    }
-    impl Drop for Com {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { windows::Win32::System::Com::CoUninitialize() };
-            }
-        }
     }
 
     /// Owns a handle and closes it.
@@ -344,7 +323,7 @@ mod win {
         if !valid_pipe_name(name) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a Mopper pipe name"));
         }
-        let n = wide(name);
+        let n = platform::wide(name);
         let h = unsafe { CreateFileW(n.as_ptr(), FILE_GENERIC_READ | FILE_GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, std::ptr::null_mut()) };
         if h == INVALID_HANDLE_VALUE {
             return Err(last_error("open pipe"));
@@ -386,7 +365,7 @@ mod win {
 
     impl Server {
         fn create(name: &str) -> io::Result<Server> {
-            let n = wide(name);
+            let n = platform::wide(name);
             let pipe = unsafe {
                 CreateNamedPipeW(
                     n.as_ptr(),
@@ -499,39 +478,23 @@ mod win {
         }
     }
 
-    /// Mopper's own window, if it is in front (it is: the user just clicked
-    /// in it), so Windows puts the prompt over it.
-    fn own_window() -> HWND {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-        unsafe {
-            let w = GetForegroundWindow();
-            let mut pid = 0u32;
-            if !w.is_null() && GetWindowThreadProcessId(w, &mut pid) != 0 && pid == std::process::id() {
-                w
-            } else {
-                std::ptr::null_mut()
-            }
-        }
-    }
-
     /// Starts the helper as administrator. The consent prompt shows while
     /// this blocks. Returns the helper's process handle.
     fn start_elevated(exe: &std::path::Path, args: &[String]) -> Result<Owned, Failure> {
         use windows_sys::Win32::UI::Shell::*;
-        let file: Vec<u16> = {
-            use std::os::windows::ffi::OsStrExt;
-            exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-        };
-        let params = wide(&args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
-        let verb = wide("runas");
-        let _com = Com::init();
+        let file = platform::wide(exe);
+        let params = platform::wide(args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
+        let verb = platform::wide("runas");
+        // `ShellExecuteExW` can hand the work to shell extensions, which need
+        // COM on the calling thread; its documentation asks for this apartment.
+        let _com = platform::ComSta::try_init().ok();
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         // The usual way to start a program as administrator (Chromium's
         // LaunchElevatedProcess does the same), plus NOASYNC: this thread
         // has no message loop and ends soon after.
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
-        info.hwnd = own_window();
+        info.hwnd = platform::own_window();
         info.lpVerb = verb.as_ptr();
         info.lpFile = file.as_ptr();
         info.lpParameters = params.as_ptr();
@@ -614,14 +577,22 @@ pub(crate) mod tests {
         let mut buf = Vec::new();
         write_jobs(&mut buf, &jobs).unwrap();
         assert_eq!(read_jobs(&mut buf.as_slice()).unwrap(), jobs);
-        let results = vec![Measured { bytes: u64::MAX, files: 3, cloud_bytes: 4, newest: 5, unreadable: 6, listed: true }, Measured::default()];
+        let results = vec![Measured { bytes: u64::MAX, files: 3, newest: 5, unreadable: 6, listed: true }, Measured::default()];
         let mut out = Vec::new();
         write_results(&mut out, &results).unwrap();
+        assert_eq!(RESULT_LEN, 29);
+        assert_eq!(out.len(), 12 + results.len() * RESULT_LEN);
         assert_eq!(read_results(&mut out.as_slice(), 2).unwrap(), results);
         // Malformed: wrong count, cut short, wrong header, relative path,
         // absurd sizes.
         assert!(read_results(&mut out.as_slice(), 3).is_err());
         assert!(read_results(&mut &out[..out.len() - 1], 2).is_err());
+        let mut old_hdr = out.clone();
+        old_hdr[..8].copy_from_slice(b"MOPRTRY1");
+        assert!(read_results(&mut old_hdr.as_slice(), 2).is_err());
+        let mut old_jobs = buf.clone();
+        old_jobs[..8].copy_from_slice(b"MOPRTRY1");
+        assert!(read_jobs(&mut old_jobs.as_slice()).is_err());
         let mut odd = out.clone();
         *odd.last_mut().unwrap() = 2;
         assert!(read_results(&mut odd.as_slice(), 2).is_err(), "a flag is 0 or 1");
