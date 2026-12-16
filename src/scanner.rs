@@ -4,7 +4,7 @@
 //! cache walks first, then leftovers, then the full drive walk (C: first,
 //! other internal drives next, removable/network only on request — 7A).
 
-use crate::leftovers::{self, owner, personal_label, squash};
+use crate::leftovers::{self, personal_label, squash, OwnerIndex};
 use crate::model::*;
 use crate::pace;
 use crate::platform::{self, is_within, KnownDirs};
@@ -265,28 +265,21 @@ struct Measure {
 
 const WHOLE_FOLDER: Measure = Measure { preselect: true, rebuilt: true, scope: Scope { min_age_days: 0, only_files: &[] } };
 
-fn now_unix() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-fn older_than(scope: Scope) -> u64 {
-    if scope.min_age_days == 0 { 0 } else { now_unix().saturating_sub(scope.min_age_days as u64 * 86_400) }
-}
-
 /// Count only the named files directly inside each folder (e.g. Explorer's
 /// thumbcache_*.db), never the rest of the folder.
 pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
     let mut s = Sized { bytes: 0, files: 0, newest: 0, inside: Vec::new(), per_path: Vec::new(), too_new: 0, seen: Vec::new(), unreadable: 0, denied: Vec::new() };
-    let cutoff = older_than(scope);
+    let cutoff = scope.cutoff();
     for p in paths {
         let mut here = 0;
         let listed = list_dir(p, &mut |e| {
-            if !e.is_dir && !e.is_link && rules::covers(scope.only_files, cutoff, &e.name, e.mtime, e.ctime) {
+            if !e.is_dir && !e.is_link && e.with_name(|name| rules::covers(scope.only_files, cutoff, name, e.mtime, e.ctime)) {
                 here += e.size;
                 s.files += 1;
                 s.newest = s.newest.max(e.mtime);
-                s.seen.push((e.name.clone(), e.size));
-                s.inside.push((e.name, e.size));
+                let name = e.name_to_string();
+                s.seen.push((name.clone(), e.size));
+                s.inside.push((name, e.size));
             }
         });
         if listed.is_err() {
@@ -314,7 +307,7 @@ pub(crate) fn measure_paths(paths: &[PathBuf], scope: Scope, cancel: &std::sync:
     }
     let scratch = Counters::default();
     let denied = Mutex::new(Vec::new());
-    let w = Walker { cancel, counters: &scratch, keep_min: MB, older_than: older_than(scope), denied: Some(&denied) };
+    let w = Walker { cancel, counters: &scratch, keep_min: MB, max_depth: usize::MAX, older_than: scope.cutoff(), denied: Some(&denied) };
     let nodes: Vec<DirNode> = paths.par_iter().map(|p| w.walk(p, short_label(p))).collect();
     let mut inside: Vec<(String, u64)> = if nodes.len() == 1 {
         let n = &nodes[0];
@@ -468,12 +461,12 @@ fn caches(cx: &Ctx) -> Claimed {
 }
 
 fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
-    let mut apps = platform::installed_apps();
-    apps.extend(leftovers::shortcuts(&cx.dirs));
+    let apps = leftovers::known_apps(&cx.dirs);
     cx.send(ScanEvent::InstalledApps(apps.clone()));
+    let index = OwnerIndex::new(&apps);
     let candidates: Vec<_> = leftovers::candidates(&cx.dirs)
         .into_iter()
-        .filter(|c| squash(&c.name).len() >= 3 && owner(&c.path, &c.name, &apps).is_none())
+        .filter(|c| squash(&c.name).len() >= 3 && index.owner(&c.path, &c.name).is_none())
         .collect();
     // Only caches with a row of their own are taken out; a cache too small
     // for a row stays counted in the leftover, so its bytes don't vanish.
@@ -506,10 +499,24 @@ pub(crate) fn leftover_finding(
     let program_dirs = [&dirs.program_files, &dirs.program_files_x86, &dirs.local_appdata.as_ref().map(|l| l.join("Programs"))];
     let scratch = Counters::default();
     let denied = Mutex::new(Vec::new());
-    let w = Walker { cancel, counters: &scratch, keep_min: 0, older_than: 0, denied: Some(&denied) };
+    let inside: Vec<&(PathBuf, Option<u64>)> = listed_caches.iter().filter(|(p, _)| is_within(p, &c.path)).collect();
+    let max_depth = inside
+        .iter()
+        .filter(|(_, b)| b.is_none())
+        .map(|(p, _)| platform::rel_comps(p, &c.path).len())
+        .max()
+        .unwrap_or(0)
+        .max(4);
+    let w = Walker {
+        cancel,
+        counters: &scratch,
+        keep_min: 1,
+        max_depth,
+        older_than: 0,
+        denied: Some(&denied),
+    };
     let measured_at = now_unix();
     let tree = w.walk(&c.path, c.name.clone());
-    let inside: Vec<&(PathBuf, Option<u64>)> = listed_caches.iter().filter(|(p, _)| is_within(p, &c.path)).collect();
     let in_caches: u64 = inside
         .iter()
         .map(|(p, b)| {
@@ -607,11 +614,11 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
     let _ = list_dir(&d.root, &mut |e| {
         if e.is_dir {
             if !e.is_link {
-                dirs.push(e.name);
+                dirs.push(e.name_to_string());
             }
         } else {
             root_bytes += e.size;
-            files.push((e.name, e.size));
+            files.push((e.name_to_string(), e.size));
         }
     });
     files.sort_by(|a, b| b.1.cmp(&a.1));
@@ -619,7 +626,7 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
     cx.send(ScanEvent::DriveRootFiles { drive: i, files, bytes: root_bytes });
 
     let denied = Mutex::new(Vec::new());
-    let w = Walker { cancel: &cx.cancel, counters: &pr.counters, keep_min: MB, older_than: 0, denied: Some(&denied) };
+    let w = Walker { cancel: &cx.cancel, counters: &pr.counters, keep_min: MB, max_depth: usize::MAX, older_than: 0, denied: Some(&denied) };
     dirs.par_iter().for_each(|name| {
         let node = w.walk(&d.root.join(name), name.clone());
         if !cx.cancelled() {
@@ -833,5 +840,46 @@ pub(crate) mod tests {
         assert!(titles.iter().any(|t| t.contains("ZzqConsentApp")), "{titles:?}");
         assert!(after.iter().any(|e| matches!(e, ScanEvent::RecycleBin { drive: 1, .. })));
         assert!(!ext_after.is_empty());
+    }
+
+    #[test]
+    fn leftover_finding_handles_deep_folders_empty_dirs_depth4_personal_and_deep_unmeasured_cache() {
+        let base = std::env::temp_dir().join(format!("mopper-leftover-depth-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let app = local.join("ZzqDepthApp");
+
+        // Top-level empty folder (should be folded away, not listed in `inside`).
+        fs::create_dir_all(app.join("EmptyDir")).unwrap();
+        // Top-level file.
+        fs::write(app.join("top.bin"), vec![0u8; 100]).unwrap();
+        // Deep regular folder past depth 4 (depth 6): must still be counted in totals.
+        let deep_regular = app.join("d1/d2/d3/d4/d5/d6");
+        fs::create_dir_all(&deep_regular).unwrap();
+        fs::write(deep_regular.join("deep.bin"), vec![0u8; 1_500]).unwrap();
+        // Small personal folder at depth 4 (a/b/c/Saves): must be detected in `personal`.
+        let depth4_saves = app.join("a/b/c/Saves");
+        fs::create_dir_all(&depth4_saves).unwrap();
+        fs::write(depth4_saves.join("slot1.sav"), vec![0u8; 500]).unwrap();
+        // Deep unmeasured listed_caches path at depth 6: must be subtracted from `bytes`.
+        let deep_cache = app.join("c1/c2/c3/c4/c5/Cache");
+        fs::create_dir_all(&deep_cache).unwrap();
+        fs::write(deep_cache.join("entry.dat"), vec![0u8; 4_000]).unwrap();
+
+        let dirs = KnownDirs { local_appdata: Some(local), ..Default::default() };
+        let cand = leftovers::Candidate { name: "ZzqDepthApp".into(), path: app.clone(), place: "AppData\\Local".into() };
+        let cancel = AtomicBool::new(false);
+        let f = leftover_finding(&cand, &[], &[(deep_cache.clone(), None)], &dirs, &cancel, 0).expect("leftover finding");
+        fs::remove_dir_all(&base).unwrap();
+
+        // Total on disk is 100 + 1,500 + 500 + 4,000 = 6,100 B; minus 4,000 B deep cache = 2,100 B.
+        assert_eq!(f.bytes, 2_100);
+        assert_eq!(f.files, 4);
+        assert_eq!(f.exclude, vec![deep_cache]);
+        assert_eq!(f.personal.len(), 1, "depth-4 Saves folder must be detected: {:?}", f.personal);
+        assert_eq!(f.personal[0].path, depth4_saves);
+        assert_eq!(f.personal[0].bytes, 500);
+        assert!(!f.inside.iter().any(|(name, _)| name == "EmptyDir"), "empty folders should be folded: {:?}", f.inside);
+        assert!(f.inside.iter().any(|(name, bytes)| name == "Files" && *bytes == 100), "{:?}", f.inside);
     }
 }
