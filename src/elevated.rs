@@ -145,19 +145,32 @@ fn is_local_job_path(path: &std::path::Path) -> bool {
         let Some(Component::Prefix(prefix)) = comps.next() else {
             return false;
         };
-        if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
-            return false;
-        }
+        let drive = match prefix.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => d,
+            _ => return false,
+        };
         if !matches!(comps.next(), Some(Component::RootDir)) {
             return false;
         }
-        !comps.any(|c| matches!(c, Component::ParentDir) || matches!(c, Component::Normal(s) if s == ".."))
+        if comps.any(|c| matches!(c, Component::ParentDir) || matches!(c, Component::Normal(s) if s == "..")) {
+            return false;
+        }
+        // A mapped network share can also have a drive letter. Only accept
+        // known local drive kinds, refusing unavailable or unrecognized roots.
+        let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+        let kind = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+        local_drive_kind(kind)
     }
     #[cfg(not(windows))]
     {
         use std::path::Component;
         path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
     }
+}
+
+#[cfg(any(windows, test))]
+fn local_drive_kind(kind: u32) -> bool {
+    matches!(kind, 2 | 3 | 5 | 6) // removable, fixed, optical, RAM disk
 }
 
 /// The helper's side: reads the request and refuses anything malformed:
@@ -723,6 +736,10 @@ pub(crate) mod tests {
             read_jobs(&mut buf.as_slice())
         };
 
+        for kind in [0, 1, 4, 99] {
+            assert!(!local_drive_kind(kind));
+        }
+        assert!(local_drive_kind(3));
         // Local paths are accepted.
         assert!(roundtrip(std::env::temp_dir().join("mopper-local-ok")).is_ok());
         #[cfg(windows)]
