@@ -74,14 +74,14 @@ pub fn expand_vars(s: &str) -> String {
 }
 
 /// An uninstall command line split into the program and its arguments: a
-/// quoted program; else, for an unquoted path with spaces, the shortest run
-/// of words ending in `.exe` that is a file there (or the first such run,
-/// when none is, so the error names it). Unlike Windows, a line that names
-/// an `.exe` never runs another program: a stray `C:\Program.exe` is never
-/// picked for `C:\Program Files\...\unins000.exe`. A line with no `.exe`
-/// runs the shortest run of words that is a program file (`.exe` added when
-/// it has no extension, as Windows does), else its first word
-/// (`MsiExec`-style names Windows finds itself).
+/// quoted program; else, for an unquoted command split on ASCII whitespace
+/// (spaces and tabs), the unique prefix with an explicit file extension that
+/// is a file on disk (so a planted `C:\Program.exe` or `My.exe` cannot shadow
+/// a deeper `.exe`, `.bat`, `.cmd`, `.com`, `.msi`, or `.msc` uninstaller).
+/// When no such file exists, a line that names an `.exe` still falls back to
+/// its first `.exe` prefix so missing-file errors name it and bare names like
+/// `MsiExec.exe` keep working; otherwise extensionless prefixes are probed
+/// with `.exe` from longest to shortest, falling back to the first word.
 // Used on Windows; the Linux stand-ins need only part of it.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn split_command(cmd: &str) -> (String, String) {
@@ -98,23 +98,45 @@ fn split_command_with(cmd: &str, is_file: impl Fn(&str) -> bool) -> (String, Str
             None => (rest.to_string(), String::new()),
         };
     }
-    let words: Vec<&str> = cmd.split(' ').collect();
-    let split = |end: usize| (words[..end].join(" "), words[end..].join(" ").trim().to_string());
-    let exe: Vec<usize> = (1..=words.len()).filter(|&end| words[end - 1].to_lowercase().ends_with(".exe")).collect();
-    if let Some(&first) = exe.first() {
-        return split(exe.iter().copied().find(|&end| is_file(&words[..end].join(" "))).unwrap_or(first));
+    if cmd.is_empty() {
+        return (String::new(), String::new());
     }
-    for end in 1..=words.len() {
-        let prog = words[..end].join(" ");
-        let has_ext = Path::new(&prog).extension().is_some();
-        if !prog.is_empty() && has_ext && is_file(&prog) {
-            return split(end);
-        }
-        if !prog.is_empty() && !has_ext && is_file(&format!("{prog}.exe")) {
-            return (format!("{prog}.exe"), split(end).1);
+    let bytes = cmd.as_bytes();
+    let mut ends = Vec::new();
+    for i in 1..bytes.len() {
+        if bytes[i].is_ascii_whitespace() && !bytes[i - 1].is_ascii_whitespace() {
+            ends.push(i);
         }
     }
-    split(1)
+    ends.push(cmd.len());
+    let split = |end: usize| (cmd[..end].to_string(), cmd[end..].trim().to_string());
+    let has_ext = |p: &str| {
+        let name = p.rsplit(['\\', '/']).next().unwrap_or(p);
+        name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && !ext.bytes().any(|b| b.is_ascii_whitespace()))
+    };
+    let ends_with_exe = |p: &str| p.len() >= 4 && p.as_bytes()[p.len() - 4..].eq_ignore_ascii_case(b".exe");
+    // A filename argument can itself complete a different existing path.
+    // Do not guess which program the registry intended to launch.
+    let mut candidates = ends.iter().copied().filter(|&end| {
+        let prog = &cmd[..end];
+        has_ext(prog) && is_file(prog)
+    });
+    if let Some(end) = candidates.next() {
+        return if candidates.next().is_some() { Default::default() } else { split(end) };
+    }
+    if let Some(&first_exe) = ends.iter().find(|&&end| ends_with_exe(&cmd[..end])) {
+        return split(first_exe);
+    }
+    for &end in ends.iter().rev() {
+        let prog = &cmd[..end];
+        if !has_ext(prog) {
+            let with_exe = format!("{prog}.exe");
+            if is_file(&with_exe) {
+                return (with_exe, cmd[end..].trim().to_string());
+            }
+        }
+    }
+    split(ends[0])
 }
 
 /// Which OS system directory holds a built-in Windows binary.
@@ -221,6 +243,21 @@ pub struct Proc {
     pub path: Option<PathBuf>,
 }
 
+/// Result of re-verifying an item immediately before it is recycled (inside
+/// `IFileOperationProgressSink::PreDeleteItem` on Windows).
+#[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum RecycleCheck {
+    Allow,
+    /// No longer a plain file/folder, bigger than allowed, or too new.
+    Changed(u64),
+    /// Has more than one name (a hard link).
+    Linked,
+    /// Cloud-only (OneDrive) file.
+    Cloud,
+    Failed(std::io::Error),
+}
+
 /// What happened when Mopper asked Windows to move one item to the Recycle
 /// Bin.
 #[derive(Debug)]
@@ -230,6 +267,15 @@ pub enum Recycled {
     /// Windows said it couldn't recycle the item (too big for the Bin, or the
     /// Bin is turned off for the drive), so Mopper stopped it: left in place.
     NoBin,
+    /// Re-verification inside `PreDeleteItem` stopped the operation because
+    /// the item changed or was swapped before it could be recycled.
+    Changed(u64),
+    /// Re-verification inside `PreDeleteItem` stopped the operation because
+    /// the item is (or contains) a hard link.
+    Linked,
+    /// Re-verification inside `PreDeleteItem` stopped the operation because
+    /// the item is (or contains) a cloud-only (OneDrive) file.
+    Cloud,
     /// Windows reported the item gone but not in the Bin. Mopper's check
     /// before each item exists so this can't happen; it is reported if it does.
     DeletedForGood,
@@ -367,6 +413,149 @@ pub fn is_within_norm(child: &str, parent: &str) -> bool {
 /// True if `child` is `parent` or inside it (case-insensitive).
 pub fn is_within(child: &Path, parent: &Path) -> bool {
     is_within_norm(&norm(child), &norm(parent))
+}
+
+// --------------------------------------------------- link & pin safety --
+
+/// Why a folder path didn't pass [`check_chain`].
+#[derive(Debug)]
+pub enum ChainError {
+    /// A component on the path is a junction or symbolic link.
+    Linked,
+    /// A component doesn't exist.
+    NotFound,
+    /// A component exists, but isn't a folder.
+    NotDir,
+    /// The path contains `.` or `..` components.
+    Invalid,
+    /// Another OS error while inspecting a component.
+    Io(std::io::Error),
+}
+
+#[cfg(windows)]
+pub fn is_reparse(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_reparse(m: &std::fs::Metadata) -> bool {
+    m.file_type().is_symlink()
+}
+
+/// `p` is written with plain names only (no `.` or `..`), and every folder on
+/// the way to it, from the drive down, is a real folder and not a link. This
+/// includes %LOCALAPPDATA% itself: if it is redirected, Mopper refuses.
+pub fn check_chain(p: &Path) -> Result<(), ChainError> {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => cur.push(c.as_os_str()),
+            Component::Normal(n) => {
+                cur.push(n);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(m) if is_reparse(&m) => return Err(ChainError::Linked),
+                    Ok(m) if m.file_type().is_dir() => {}
+                    Ok(_) => return Err(ChainError::NotDir),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ChainError::NotFound),
+                    Err(e) => return Err(ChainError::Io(e)),
+                }
+            }
+            Component::CurDir | Component::ParentDir => return Err(ChainError::Invalid),
+        }
+    }
+    Ok(())
+}
+
+/// A folder in its own right, not a junction or symbolic link.
+#[cfg(not(windows))]
+fn real_folder(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir() && !is_reparse(&m))
+}
+
+/// An open folder handle (Windows); nothing on other systems.
+#[cfg(windows)]
+pub type Held = std::fs::File;
+#[cfg(not(windows))]
+pub type Held = ();
+
+/// Why a folder couldn't be held.
+#[derive(Debug)]
+pub enum PinError {
+    /// Windows wouldn't open it (missing, or access refused).
+    Open(std::io::Error),
+    /// It isn't where, or what, it was: moved, replaced, or a link.
+    Moved,
+}
+
+/// Opens the folder without following links and without letting anyone
+/// delete or rename it while the handle is open, then asks Windows where the
+/// open folder really is. Fails with [`PinError::Moved`] if it isn't exactly `dir`.
+#[cfg(windows)]
+pub fn pin(dir: &Path) -> Result<Held, PinError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    const FILE_LIST_DIRECTORY: u32 = 0x1;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let h = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)
+        .map_err(PinError::Open)?;
+    let m = h.metadata().map_err(PinError::Open)?;
+    if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(PinError::Moved);
+    }
+    let real = final_path(h.as_raw_handle()).ok_or(PinError::Moved)?;
+    if norm(&real) == norm(&long_path(dir)) { Ok(h) } else { Err(PinError::Moved) }
+}
+
+/// Development fallback (Linux): the folder resolves to itself, with no link
+/// anywhere on the way. Nothing is held open.
+#[cfg(not(windows))]
+pub fn pin(dir: &Path) -> Result<Held, PinError> {
+    let real = std::fs::canonicalize(dir).map_err(PinError::Open)?;
+    if real_folder(dir) && norm(&real) == norm(dir) { Ok(()) } else { Err(PinError::Moved) }
+}
+
+/// Where an open handle really is, every junction and link resolved.
+#[cfg(windows)]
+pub fn final_path(h: std::os::windows::io::RawHandle) -> Option<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buf = vec![0u16; 1024];
+    // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS = 0.
+    let n = unsafe { GetFinalPathNameByHandleW(h as _, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..n]);
+    let s = match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    };
+    Some(PathBuf::from(s))
+}
+
+/// `p` with any 8.3 short names (e.g. RUNNER~1) written out in full.
+#[cfg(windows)]
+pub fn long_path(p: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let w = wide(p);
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return p.to_path_buf();
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
 }
 
 // ------------------------------------------------- drive classification --
@@ -874,14 +1063,68 @@ mod win {
         Ok(s)
     }
 
+    /// Handle to a started uninstaller process, closed on drop.
+    #[derive(Debug)]
+    pub struct UninstallProcess(UninstallProcInner);
+
+    #[derive(Debug)]
+    enum UninstallProcInner {
+        Handle(windows_sys::Win32::Foundation::HANDLE),
+        #[cfg(test)]
+        Mock(std::sync::Arc<std::sync::atomic::AtomicBool>),
+    }
+
+    // Process handles are safe to move between threads (started on a worker
+    // thread, polled and dropped on the UI thread).
+    unsafe impl Send for UninstallProcess {}
+
+    impl UninstallProcess {
+        /// Non-blocking check: whether the uninstaller process has exited.
+        pub fn has_exited(&self) -> bool {
+            match &self.0 {
+                UninstallProcInner::Handle(h) => {
+                    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+                    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                    unsafe { WaitForSingleObject(*h, 0) == WAIT_OBJECT_0 }
+                }
+                #[cfg(test)]
+                UninstallProcInner::Mock(exited) => exited.load(std::sync::atomic::Ordering::SeqCst),
+            }
+        }
+
+        #[cfg(test)]
+        pub fn mock(exited: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+            Self(UninstallProcInner::Mock(exited))
+        }
+    }
+
+    impl Drop for UninstallProcess {
+        fn drop(&mut self) {
+            match self.0 {
+                UninstallProcInner::Handle(h) => {
+                    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+                    if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                        unsafe { CloseHandle(h) };
+                    }
+                }
+                #[cfg(test)]
+                UninstallProcInner::Mock(_) => {}
+            }
+        }
+    }
+
     /// Starts an uninstall command the way Windows does, over Mopper's
     /// window; Windows asks for permission first when the uninstaller needs
-    /// it. Returns once it has started (or the prompt was answered).
-    pub fn start_uninstaller(cmd: &str) -> Result<(), NotStarted> {
-        use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
+    /// it. Returns once it has started (or the prompt was answered), with a
+    /// handle to the started process when Windows provides one.
+    pub fn start_uninstaller(cmd: &str) -> Result<Option<UninstallProcess>, NotStarted> {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::UI::Shell::*;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         let (raw_file, params) = split_command(cmd);
+        if raw_file.is_empty() {
+            return Err(NotStarted::Failed("The uninstall command is empty or ambiguous. Use Windows Settings to uninstall this app.".into()));
+        }
         let file = resolve_uninstaller_exe_with(
             &raw_file,
             system_dir().ok().as_deref(),
@@ -896,8 +1139,9 @@ mod win {
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         // NOASYNC: this thread ends soon after. FLAG_NO_UI: Mopper says what
-        // went wrong itself.
-        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        // went wrong itself. NOCLOSEPROCESS: keep the process handle so Mopper
+        // can tell if the uninstaller closes while Windows still lists the app.
+        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS;
         info.hwnd = own_window();
         info.lpFile = file_w.as_ptr();
         if !params.is_empty() {
@@ -906,7 +1150,12 @@ mod win {
         info.nShow = SW_SHOWNORMAL;
         unsafe {
             if ShellExecuteExW(&mut info) != 0 {
-                Ok(())
+                let proc = if !info.hProcess.is_null() && info.hProcess != INVALID_HANDLE_VALUE {
+                    Some(UninstallProcess(UninstallProcInner::Handle(info.hProcess)))
+                } else {
+                    None
+                };
+                Ok(proc)
             } else if GetLastError() == ERROR_CANCELLED {
                 Err(NotStarted::Declined)
             } else {
@@ -1124,9 +1373,12 @@ mod win {
         /// (`TSF_DELETE_RECYCLE_IF_POSSIBLE`); when it can't — too big for
         /// the Bin, or the Bin is turned off for the drive — the callback
         /// stops the operation, so the item stays where it is instead of
-        /// being deleted for good. One item per operation, so stopping one
-        /// never stops another.
-        pub fn recycle(&self, path: &Path) -> Recycled {
+        /// being deleted for good. The callback also runs `check` on each
+        /// item's resolved filesystem path right before deletion, aborting
+        /// with `E_ABORT` if the item was swapped or modified. One item per
+        /// operation, so stopping one never stops another.
+        pub fn recycle(&self, path: &Path, check: impl Fn(&Path) -> RecycleCheck + Send + 'static) -> Recycled {
+            use std::os::windows::ffi::OsStringExt;
             use std::sync::{Arc, Mutex};
             use windows::core::{implement, Ref, HRESULT, HSTRING, PCWSTR};
             use windows::Win32::Foundation::E_ABORT;
@@ -1137,25 +1389,54 @@ mod win {
             struct State {
                 /// Windows said it can't recycle the item; Mopper stopped it.
                 no_bin: bool,
+                /// `check` rejected the item inside `PreDeleteItem`; Mopper stopped it.
+                rejected: Option<RecycleCheck>,
                 /// What Windows reported after trying: result, and whether
                 /// the item now exists in the Recycle Bin.
                 after: Option<(HRESULT, bool)>,
             }
 
             #[implement(IFileOperationProgressSink)]
-            struct Sink(Arc<Mutex<State>>);
+            struct Sink {
+                state: Arc<Mutex<State>>,
+                check: Box<dyn Fn(&Path) -> RecycleCheck + Send>,
+            }
 
             #[allow(non_snake_case)]
             impl IFileOperationProgressSink_Impl for Sink_Impl {
-                fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> windows::core::Result<()> {
+                fn PreDeleteItem(&self, flags: u32, item: Ref<IShellItem>) -> windows::core::Result<()> {
                     if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
-                        self.0.lock().unwrap_or_else(|p| p.into_inner()).no_bin = true;
+                        self.state.lock().unwrap_or_else(|p| p.into_inner()).no_bin = true;
                         return Err(E_ABORT.into());
                     }
-                    Ok(())
+                    let Some(shell_item) = item.as_ref() else {
+                        self.state.lock().unwrap_or_else(|p| p.into_inner()).rejected =
+                            Some(RecycleCheck::Failed(std::io::Error::other("Windows didn't identify the item to recycle")));
+                        return Err(E_ABORT.into());
+                    };
+                    let item_path = unsafe {
+                        let pwstr = match shell_item.GetDisplayName(SIGDN_FILESYSPATH) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                self.state.lock().unwrap_or_else(|p| p.into_inner()).rejected =
+                                    Some(RecycleCheck::Failed(hresult_error(e.code())));
+                                return Err(E_ABORT.into());
+                            }
+                        };
+                        let os = std::ffi::OsString::from_wide(pwstr.as_wide());
+                        CoTaskMemFree(Some(pwstr.0 as *const _));
+                        PathBuf::from(os)
+                    };
+                    match (self.check)(&item_path) {
+                        RecycleCheck::Allow => Ok(()),
+                        reject => {
+                            self.state.lock().unwrap_or_else(|p| p.into_inner()).rejected = Some(reject);
+                            Err(E_ABORT.into())
+                        }
+                    }
                 }
                 fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, hr: HRESULT, in_bin: Ref<IShellItem>) -> windows::core::Result<()> {
-                    self.0.lock().unwrap_or_else(|p| p.into_inner()).after = Some((hr, !in_bin.is_null()));
+                    self.state.lock().unwrap_or_else(|p| p.into_inner()).after = Some((hr, !in_bin.is_null()));
                     Ok(())
                 }
                 fn StartOperations(&self) -> windows::core::Result<()> { Ok(()) }
@@ -1182,15 +1463,24 @@ mod win {
                 // Windows can't recycle.
                 op.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD)?;
                 let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
-                let sink: IFileOperationProgressSink = Sink(state.clone()).into();
+                let sink: IFileOperationProgressSink = Sink { state: state.clone(), check: Box::new(check) }.into();
                 op.DeleteItem(&item, &sink)?;
                 let performed = op.PerformOperations();
                 let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false);
                 performed.map(|_| aborted).or_else(|e| if aborted { Ok(true) } else { Err(e) })
             })();
-            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
             if st.no_bin {
                 return Recycled::NoBin;
+            }
+            if let Some(reject) = st.rejected.take() {
+                return match reject {
+                    RecycleCheck::Allow => Recycled::Failed(std::io::Error::other("unexpected recycle check state")),
+                    RecycleCheck::Changed(n) => Recycled::Changed(n),
+                    RecycleCheck::Linked => Recycled::Linked,
+                    RecycleCheck::Cloud => Recycled::Cloud,
+                    RecycleCheck::Failed(e) => Recycled::Failed(e),
+                };
             }
             // The shell's own codes for "can't recycle this".
             let no_bin = |hr: HRESULT| [COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND].contains(&hr);
@@ -1240,7 +1530,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{Recycler, drives, free_space, harden_process_search_paths, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
+pub use win::{Recycler, UninstallProcess, drives, free_space, harden_process_search_paths, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
 #[cfg(windows)]
 pub(crate) use win::{ComSta, own_window, wide};
 
@@ -1321,11 +1611,39 @@ pub fn uninstall_command(e: &AppEntry) -> Result<String, String> {
     }
 }
 
+/// Stand-in for a Windows uninstaller process handle (development and tests on Linux).
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct UninstallProcess {
+    #[cfg(test)]
+    exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(windows))]
+impl UninstallProcess {
+    /// Non-blocking check: whether the uninstaller process has exited.
+    pub fn has_exited(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.exited.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub fn mock(exited: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { exited }
+    }
+}
+
 /// Dev stand-in: starts nothing. Deleting the marker file plays the part
 /// of the uninstaller finishing.
 #[cfg(not(windows))]
-pub fn start_uninstaller(_cmd: &str) -> Result<(), NotStarted> {
-    Ok(())
+pub fn start_uninstaller(_cmd: &str) -> Result<Option<UninstallProcess>, NotStarted> {
+    Ok(None)
 }
 
 /// Running programs from /proc (development and tests on Linux).
@@ -1367,13 +1685,20 @@ impl Recycler {
         Ok(Recycler)
     }
 
-    pub fn recycle(&self, path: &Path) -> Recycled {
+    pub fn recycle(&self, path: &Path, check: impl Fn(&Path) -> RecycleCheck + Send + 'static) -> Recycled {
         #[cfg(test)]
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static N: AtomicU64 = AtomicU64::new(0);
             if path.to_string_lossy().contains(TEST_NO_BIN) {
                 return Recycled::NoBin;
+            }
+            match check(path) {
+                RecycleCheck::Allow => {}
+                RecycleCheck::Changed(n) => return Recycled::Changed(n),
+                RecycleCheck::Linked => return Recycled::Linked,
+                RecycleCheck::Cloud => return Recycled::Cloud,
+                RecycleCheck::Failed(e) => return Recycled::Failed(e),
             }
             let bin = path.ancestors().skip(1).map(|a| a.join(TEST_BIN)).find(|b| b.is_dir());
             if let Some(bin) = bin {
@@ -1385,7 +1710,7 @@ impl Recycler {
                 };
             }
         }
-        let _ = path;
+        let _ = (path, check);
         Recycled::Failed(std::io::Error::new(std::io::ErrorKind::Unsupported, "Mopper only recycles on Windows"))
     }
 }
@@ -1530,27 +1855,68 @@ mod tests {
     /// words happen to name a file, MsiExec, rundll32.
     #[test]
     fn splits_uninstall_commands_as_windows_runs_them() {
-        let files = [r"C:\Program Files\Foo\unins000.exe", r"C:\Program Files\My.exe Tools\unins.exe", r"C:\Program.exe", r"C:\Apps\Tool\remove.exe", r"C:\Apps\Tool\remove"];
+        let files = [
+            r"C:\Program Files\Foo\unins000.exe",
+            r"C:\Program Files\My.exe Tools\unins.exe",
+            r"C:\Program Files\My.exe",
+            r"C:\Program Files\My App\uninstall.bat",
+            r"C:\Program Files\My App\uninstall.cmd",
+            r"C:\Program Files\My App\remove.exe",
+            r"C:\Program Files\My  App\unins.bat",
+            r"C:\Program.exe",
+            r"C:\Apps\Tool\remove.exe",
+            r"C:\Apps\Tool\remove",
+        ];
         let is_file = |p: &str| files.iter().any(|f| f.eq_ignore_ascii_case(p));
-        let cases: [(&str, &str, &str); 11] = [
+        let cases: [(&str, &str, &str); 18] = [
             (r#""C:\Program Files\Foo\unins000.exe" /SILENT"#, r"C:\Program Files\Foo\unins000.exe", "/SILENT"),
             (r"C:\Program Files\Foo\unins000.exe /x", r"C:\Program Files\Foo\unins000.exe", "/x"),
-            // Windows tries "C:\Program Files\My.exe" first; it isn't a file.
-            (r"C:\Program Files\My.exe Tools\unins.exe /u", r"C:\Program Files\My.exe Tools\unins.exe", "/u"),
+            // Two existing explicit executable paths are ambiguous.
+            (r"C:\Program Files\My.exe Tools\unins.exe /u", "", ""),
             // Gone: Windows would run C:\Program.exe here. Mopper names the gone one.
             (r"C:\Program Files\Bar\uninstall.exe", r"C:\Program Files\Bar\uninstall.exe", ""),
+            // Unquoted .bat / .cmd with spaces: planted C:\Program.exe and My.exe must not hijack it.
+            (r"C:\Program Files\My App\uninstall.bat /quiet", r"C:\Program Files\My App\uninstall.bat", "/quiet"),
+            (r"C:\Program Files\My App\uninstall.cmd /quiet", r"C:\Program Files\My App\uninstall.cmd", "/quiet"),
+            // Tab-separated .exe arguments: planted prefix .exe must not hijack it.
+            ("C:\\Program Files\\My App\\remove.exe\t/S", r"C:\Program Files\My App\remove.exe", "/S"),
+            // Consecutive spaces inside the path and mixed spaces/tabs before arguments.
+            ("C:\\Program Files\\My  App\\unins.bat  \t /quiet", r"C:\Program Files\My  App\unins.bat", "/quiet"),
+            // Extensionless deeper uninstaller: longest-first .exe probing beats planted C:\Program.exe.
+            (r"C:\Program Files\My App\remove /S", r"C:\Program Files\My App\remove.exe", "/S"),
             // No .exe named: as Windows does, .exe added.
             (r"C:\Apps\Tool\remove --all", r"C:\Apps\Tool\remove.exe", "--all"),
             ("MsiExec.exe /X{11111111-2222-3333-4444-555555555555}", "MsiExec.exe", "/X{11111111-2222-3333-4444-555555555555}"),
             ("rundll32.exe shell32.dll,Control_RunDLL", "rundll32.exe", "shell32.dll,Control_RunDLL"),
             (r"  C:\Gone\Setup.EXE  --uninstall --force ", r"C:\Gone\Setup.EXE", "--uninstall --force"),
+            ("C:\\Gone\\Setup.EXE\t\t--uninstall", r"C:\Gone\Setup.EXE", "--uninstall"),
             ("nothing here", "nothing", "here"),
             (r#""C:\unterminated quote"#, r"C:\unterminated quote", ""),
             (r"C:\Program Files (x86)\Zzq\unins.exe", r"C:\Program Files (x86)\Zzq\unins.exe", ""),
+            ("   \t  ", "", ""),
         ];
         for (cmd, prog, args) in cases {
             assert_eq!(split_command_with(cmd, is_file), (prog.to_string(), args.to_string()), "{cmd}");
         }
+
+        assert_eq!(split_command_with(r"C:\Tool.exe data.msi", |_| true), (String::new(), String::new()));
+        // End-to-end filesystem check with split_command against planted prefix .exe.
+        let dir = std::env::temp_dir().join(format!("mopper-split-cmd-test-{}", std::process::id()));
+        let app_dir = dir.join("My App");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let planted = dir.join("My.exe");
+        let bat = app_dir.join("uninstall.bat");
+        let exe = app_dir.join("unins.exe");
+        std::fs::write(&planted, b"").unwrap();
+        std::fs::write(&bat, b"").unwrap();
+        std::fs::write(&exe, b"").unwrap();
+
+        let bat_s = bat.to_string_lossy().into_owned();
+        let exe_s = exe.to_string_lossy().into_owned();
+        assert_eq!(split_command(&format!("{bat_s} /quiet")), (bat_s, "/quiet".to_string()));
+        assert_eq!(split_command(&format!("{exe_s}\t/S")), (exe_s, "/S".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1728,11 +2094,15 @@ mod tests {
         let cmd = cmd.unwrap();
         assert!(!cmd.contains('%') && cmd.to_lowercase().contains(r"\system32\reg.exe"), "{cmd}");
         assert!(still_listed(&entry));
-        assert_eq!(start_uninstaller(&cmd), Ok(()));
+        let proc = start_uninstaller(&cmd).unwrap().expect("ShellExecuteExW returned a process handle");
         let start = std::time::Instant::now();
         while still_listed(&entry) {
             assert!(start.elapsed() < std::time::Duration::from_secs(60), "the uninstaller never removed the entry");
             std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        while !proc.has_exited() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the uninstaller process never exited");
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(uninstall_command(&entry), Err("Windows no longer lists it".to_string()));
 
@@ -1750,6 +2120,22 @@ mod tests {
             Err(NotStarted::Failed(why)) => assert!(why.starts_with("the uninstaller Windows lists for it isn't there any more"), "{why}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// `start_uninstaller` returns a process handle whose `has_exited()`
+    /// transitions from `false` to `true` after the launched command exits.
+    #[cfg(windows)]
+    #[test]
+    fn uninstaller_process_reports_exit_after_command_finishes() {
+        let cmd = expand_vars(r#""%SystemRoot%\System32\PING.EXE" -n 3 127.0.0.1"#);
+        let proc = start_uninstaller(&cmd).unwrap().expect("ShellExecuteExW returned a process handle");
+        assert!(!proc.has_exited(), "process should still be running right after launch");
+        let start = std::time::Instant::now();
+        while !proc.has_exited() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(15), "test process never exited");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(proc.has_exited());
     }
 
     #[test]
