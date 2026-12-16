@@ -1077,9 +1077,9 @@ fn final_path(h: std::os::windows::io::RawHandle) -> Option<PathBuf> {
 /// `p` with any 8.3 short names (e.g. RUNNER~1) written out in full.
 #[cfg(windows)]
 fn long_path(p: &Path) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
-    let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let w = platform::wide(p);
     let mut buf = vec![0u16; 1024];
     let n = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if n == 0 || n >= buf.len() {
