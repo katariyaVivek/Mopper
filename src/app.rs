@@ -15,6 +15,7 @@ use crate::model::*;
 use crate::platform::{self, is_within, AppSource, InstalledApp, KnownDirs, WinTool};
 use crate::scanner::{Command, Scan};
 use crate::uninstall;
+use crate::walk;
 use eframe::egui::{
     self,
     epaint::text::VariationCoords,
@@ -47,6 +48,8 @@ const ROW_RIGHT_RESERVE: f32 = 40.0 + SIZE_COL + 12.0;
 const ROW_MID_MIN_W: f32 = 60.0;
 /// *Installed apps* shows its largest this many until *Show all*.
 const APPS_SHOWN: usize = 12;
+/// *Inspected folder* shows its largest this many child folders until *Show all*.
+const INSPECT_CHILDREN_SHOWN: usize = 12;
 /// How long Windows must go on not listing an uninstalled app before Mopper
 /// looks for what it left, or how long an app must stay listed after its
 /// uninstaller process exits before Mopper stops blocking.
@@ -227,6 +230,94 @@ struct Clicks {
     uninstall_check: bool,
     uninstall_close: bool,
     uninstall_clean: bool,
+    choose_folder: bool,
+    inspect: Option<PathBuf>,
+    inspect_confirm: bool,
+    inspect_close: bool,
+    inspect_child: Option<String>,
+    inspect_breadcrumb: Option<PathBuf>,
+    inspect_show_all: bool,
+}
+
+/// A running `mopper-inspect` thread. Dropping it cancels the walk.
+struct InspectWalk {
+    handle: Option<std::thread::JoinHandle<(DirNode, Vec<(String, u64)>)>>,
+    cancel: Arc<AtomicBool>,
+    counters: Arc<walk::Counters>,
+}
+
+impl Drop for InspectWalk {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+enum InspectStage {
+    /// Target is on an unscanned external/network drive or an unlisted path:
+    /// nothing has been read yet; wait for explicit confirmation.
+    NeedConsent { drive_label: Option<String>, drive_kind: Option<DriveKind> },
+    /// Background `mopper-inspect` walk is running with `keep_min = 0`.
+    Measuring { preview: Option<DirNode>, walk: InspectWalk },
+    /// Full subtree measured with `keep_min = 0` (no depth cap, small folders kept).
+    Ready { root_node: DirNode, big_files: Vec<(String, u64)> },
+    /// User dropped a file: explain it in place and offer its parent folder.
+    File { size: u64 },
+    /// Target itself is a symbolic link or junction: never followed.
+    Link,
+    /// Path missing or inaccessible.
+    Error(String),
+}
+
+struct InspectedFolder {
+    root_path: PathBuf,
+    rel_path: Vec<String>,
+    show_all: bool,
+    stage: InspectStage,
+}
+
+impl InspectedFolder {
+    fn current_path(&self) -> PathBuf {
+        let mut p = self.root_path.clone();
+        for c in &self.rel_path {
+            p.push(c);
+        }
+        p
+    }
+
+    fn current_node(&self) -> Option<&DirNode> {
+        let root = match &self.stage {
+            InspectStage::Ready { root_node, .. } => Some(root_node),
+            InspectStage::Measuring { preview: Some(p), .. } => Some(p),
+            _ => None,
+        }?;
+        node_at(root, &self.rel_path)
+    }
+
+    fn refresh_big_files(&mut self) {
+        let path = self.current_path();
+        if let InspectStage::Ready { big_files, .. } = &mut self.stage {
+            *big_files = top_direct_files(&path);
+        }
+    }
+
+    fn is_measuring(&self) -> bool {
+        matches!(self.stage, InspectStage::Measuring { .. })
+    }
+}
+
+/// Largest direct files in a single directory (at most 5), ignoring cloud-only
+/// placeholders. Used only for the on-demand *Inspected folder* card so
+/// `DirNode` stays lean for full-drive scans.
+fn top_direct_files(path: &Path) -> Vec<(String, u64)> {
+    let mut big: Vec<(String, u64)> = Vec::new();
+    let _ = walk::list_dir(path, &mut |e| {
+        if !e.is_dir && !e.cloud {
+            big.push((e.name_to_string(), e.size));
+        }
+    });
+    big.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    big.truncate(5);
+    big
 }
 
 /// Sort order for *Installed apps* (explicit user choice; defaults to Largest).
@@ -508,6 +599,12 @@ pub struct MopperApp {
     uninstall: Option<UninstallJob>,
     /// How Mopper reaches Windows to uninstall; tests swap it.
     os: uninstall::Os,
+    /// On-demand folder inspector card (read-only, unlimited depth).
+    inspected: Option<InspectedFolder>,
+    /// Non-blocking native folder picker thread (`mopper-pick`).
+    picker: Option<std::thread::JoinHandle<Option<PathBuf>>>,
+    /// How to pick a folder: `platform::pick_folder`; tests swap it.
+    pick_fn: fn() -> Option<PathBuf>,
     /// Brief "Copied" confirmation on the last clicked copy link: (key, when).
     copied: Option<(String, Instant)>,
 }
@@ -595,6 +692,173 @@ impl MopperApp {
             uninstall: None,
             os: uninstall::WINDOWS,
             copied: None,
+            inspected: None,
+            picker: None,
+            pick_fn: platform::pick_folder,
+        }
+    }
+
+    /// Whether inspecting `path` requires explicit consent before touching the
+    /// filesystem (decision 7): unscanned removable/network/other drives and
+    /// unlisted paths (e.g. `\\server\share`) wait for a one-click confirmation.
+    fn drive_needs_consent(&self, path: &Path) -> Option<(Option<String>, Option<DriveKind>)> {
+        let matched = self
+            .drives
+            .iter()
+            .filter(|d| is_within(path, &d.info.root))
+            .max_by_key(|d| platform::norm(&d.info.root).len());
+        match matched {
+            Some(d) if d.info.kind == DriveKind::Internal || d.status != DriveStatus::NotScanned => None,
+            Some(d) => {
+                let label = if d.info.label.is_empty() {
+                    d.letter()
+                } else {
+                    format!("{} {}", d.letter(), d.info.label)
+                };
+                Some((Some(label), Some(d.info.kind)))
+            }
+            None => Some((None, None)),
+        }
+    }
+
+    /// Reuse cached `DriveState.tree` data only as an immediate preview when
+    /// the folder is already above 1 MiB.
+    fn cached_preview(&self, path: &Path) -> Option<DirNode> {
+        let d = self
+            .drives
+            .iter()
+            .filter(|d| is_within(path, &d.info.root))
+            .max_by_key(|d| platform::norm(&d.info.root).len())?;
+        let rel = platform::rel_comps(path, &d.info.root);
+        let node = if rel.is_empty() { Some(&d.tree) } else { node_at(&d.tree, &rel) }?;
+        (node.bytes >= 1024 * 1024).then(|| node.clone())
+    }
+
+    /// Open `raw_path` in the in-place *Inspected folder* card. Cancels any
+    /// previous inspection walk and frees its temporary `DirNode`.
+    fn open_inspect(&mut self, raw_path: PathBuf, confirmed: bool) {
+        self.inspected = None;
+        let path = platform::normalize_inspect_path(&raw_path);
+        if !confirmed {
+            if let Some((drive_label, drive_kind)) = self.drive_needs_consent(&path) {
+                self.inspected = Some(InspectedFolder {
+                    root_path: path,
+                    rel_path: vec![],
+                    show_all: false,
+                    stage: InspectStage::NeedConsent { drive_label, drive_kind },
+                });
+                return;
+            }
+        }
+        // Check from the root down. Looking up the leaf first would follow
+        // a junction in an ancestor before we had a chance to refuse it.
+        let kind = if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            platform::PathKind::Unreadable("Choose an absolute path without parent traversal.".into())
+        } else {
+            let mut kind = platform::PathKind::Dir;
+            for entry in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+                kind = platform::inspect_path_kind(entry);
+                if !matches!(kind, platform::PathKind::Dir) { break; }
+            }
+            kind
+        };
+        let stage = match kind {
+            platform::PathKind::Link => InspectStage::Link,
+            platform::PathKind::File(size) => InspectStage::File { size },
+            platform::PathKind::NotFound => InspectStage::Error("That folder wasn't found.".into()),
+            platform::PathKind::Unreadable(e) => InspectStage::Error(format!("Couldn't open that folder: {e}")),
+            platform::PathKind::Dir => {
+                let preview = self.cached_preview(&path);
+                let cancel = Arc::new(AtomicBool::new(false));
+                let counters = Arc::new(walk::Counters::default());
+                let c_flag = cancel.clone();
+                let c_cnt = counters.clone();
+                let walk_path = path.clone();
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let repaint = repaint_window();
+                match std::thread::Builder::new().name("mopper-inspect".into()).spawn(move || {
+                    let w = walk::Walker { cancel: &c_flag, counters: &c_cnt, keep_min: 0, max_depth: usize::MAX, older_than: 0, denied: None };
+                    let node = w.walk(&walk_path, name);
+                    let big_files = if c_flag.load(Relaxed) { Vec::new() } else { top_direct_files(&walk_path) };
+                    repaint();
+                    (node, big_files)
+                }) {
+                    Ok(handle) => InspectStage::Measuring { preview, walk: InspectWalk { handle: Some(handle), cancel, counters } },
+                    Err(e) => InspectStage::Error(format!("Couldn't start measuring that folder: {e}")),
+                }
+            }
+        };
+        self.inspected = Some(InspectedFolder { root_path: path, rel_path: vec![], show_all: false, stage });
+    }
+
+    fn close_inspect(&mut self) {
+        // Dropping `InspectWalk` sets its cancel flag and frees any `DirNode`.
+        self.inspected = None;
+    }
+
+    fn navigate_breadcrumb(&mut self, target: PathBuf) {
+        let target = platform::normalize_inspect_path(&target);
+        if let Some(insp) = self.inspected.as_mut() {
+            if is_within(&target, &insp.root_path) && matches!(insp.stage, InspectStage::Ready { .. } | InspectStage::Measuring { preview: Some(_), .. }) {
+                insp.rel_path = platform::rel_comps(&target, &insp.root_path);
+                insp.show_all = false;
+                insp.refresh_big_files();
+                return;
+            }
+        }
+        self.open_inspect(target, false);
+    }
+
+    fn start_pick_folder(&mut self) {
+        if self.picker.is_some() {
+            return;
+        }
+        let pick = self.pick_fn;
+        let repaint = repaint_window();
+        if let Ok(h) = std::thread::Builder::new().name("mopper-pick".into()).spawn(move || {
+            let chosen = pick();
+            repaint();
+            chosen
+        }) {
+            self.picker = Some(h);
+        }
+    }
+
+    /// Poll the non-blocking folder picker and `mopper-inspect` thread.
+    /// Returns `Some(Duration)` only while a walk is actively running so idle
+    /// repaints stay at zero.
+    fn poll_inspect(&mut self) -> Option<Duration> {
+        if self.picker.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(h) = self.picker.take() {
+                if let Ok(Some(path)) = h.join() {
+                    self.open_inspect(path, false);
+                }
+            }
+        }
+        let finished = matches!(
+            &self.inspected,
+            Some(InspectedFolder { stage: InspectStage::Measuring { walk, .. }, .. })
+                if walk.handle.as_ref().is_some_and(|h| h.is_finished())
+        );
+        if finished {
+            if let Some(insp) = self.inspected.as_mut() {
+                let old = std::mem::replace(&mut insp.stage, InspectStage::Error(String::new()));
+                if let InspectStage::Measuring { mut walk, .. } = old {
+                    insp.stage = match walk.handle.take().map(|h| h.join()) {
+                        Some(Ok((root_node, big_files))) => InspectStage::Ready { root_node, big_files },
+                        _ => InspectStage::Error("Measuring that folder stopped unexpectedly.".into()),
+                    };
+                }
+            }
+            return None;
+        }
+        if self.inspected.as_ref().is_some_and(|i| i.is_measuring()) {
+            Some(Duration::from_millis(250))
+        } else {
+            None
         }
     }
 
@@ -1848,6 +2112,9 @@ impl MopperApp {
         if let Some(after) = self.poll_uninstall() {
             ui.ctx().request_repaint_after(after);
         }
+        if let Some(after) = self.poll_inspect() {
+            ui.ctx().request_repaint_after(after);
+        }
         if let Some((_, at)) = &self.copied {
             let elapsed = at.elapsed();
             if elapsed >= COPIED_FOR {
@@ -1867,6 +2134,14 @@ impl MopperApp {
         self.sync_folder_explanations();
         let sel = self.selection();
         let mut c = Clicks::default();
+        let (hovering_files, dropped_path) = ui.ctx().input(|i| {
+            let hovering = !i.raw.hovered_files.is_empty();
+            let dropped = i.raw.dropped_files.first().map(|f| f.path().to_path_buf());
+            (hovering, dropped)
+        });
+        if let Some(path) = dropped_path {
+            c.inspect = Some(path);
+        }
 
         egui::Panel::top("header")
             .resizable(false)
@@ -1901,6 +2176,9 @@ impl MopperApp {
                     self.checklist(ui, &mut c, true);
                 }
             });
+        if hovering_files {
+            drop_overlay(ui.ctx());
+        }
         // Consume any one-shot scroll target drawn this frame before applying new clicks.
         self.scroll_to_row = None;
         if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) && self.can_scan_again() {
@@ -1918,6 +2196,8 @@ impl MopperApp {
                 self.directions = None;
             } else if !self.open_folder.is_empty() {
                 self.open_folder.clear();
+            } else if self.inspected.is_some() {
+                c.inspect_close = true;
             }
         }
         self.apply_with_ctx(c, Some(ui.ctx()));
@@ -2148,6 +2428,35 @@ impl MopperApp {
         }
         if c.uninstall_clean {
             self.clean_left();
+        }
+        if c.choose_folder {
+            self.start_pick_folder();
+        }
+        if let Some(path) = c.inspect {
+            self.open_inspect(path, false);
+        }
+        if c.inspect_confirm {
+            if let Some(path) = self.inspected.as_ref().map(|i| i.root_path.clone()) {
+                self.open_inspect(path, true);
+            }
+        }
+        if c.inspect_close {
+            self.close_inspect();
+        }
+        if let Some(child) = c.inspect_child {
+            if let Some(insp) = self.inspected.as_mut() {
+                insp.rel_path.push(child);
+                insp.show_all = false;
+                insp.refresh_big_files();
+            }
+        }
+        if let Some(target) = c.inspect_breadcrumb {
+            self.navigate_breadcrumb(target);
+        }
+        if c.inspect_show_all {
+            if let Some(insp) = self.inspected.as_mut() {
+                insp.show_all = !insp.show_all;
+            }
         }
     }
 
@@ -2712,39 +3021,46 @@ impl MopperApp {
                 DriveStatus::Stopped => "Scan stopped",
             };
             ui.label(RichText::new(empty).size(13.0).color(MIST));
-            return;
-        }
-        const ROOT_LIMIT: usize = 5;
-        let visible = if self.largest_all { items.len() } else { items.len().min(ROOT_LIMIT) };
-        for (name, bytes, is_dir, unreadable) in &items[..visible] {
-            let path = vec![name.clone()];
-            let open = *is_dir && self.open_folder.first() == Some(name);
-            if folder_row(ui, name, *bytes, *unreadable > 0, *is_dir, open, 0) && *is_dir {
-                c.folder = Some(path.clone());
-            }
-            if *unreadable > 0 {
-                small_note(ui, &format!("{unreadable} folder{} couldn't be read", if *unreadable == 1 { "" } else { "s" }), 22.0);
-            }
-            if open {
-                self.folder_detail(ui, d, &path, c, 1);
-            }
-        }
-        if items.len() > ROOT_LIMIT {
-            let text = if self.largest_all {
-                "Show fewer".to_string()
-            } else {
-                let hidden = &items[ROOT_LIMIT..];
-                let hidden_bytes: u64 = hidden.iter().map(|item| item.1).sum();
-                format!("Show {} more · {}", hidden.len(), amount(hidden_bytes))
-            };
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.add_space(6.0);
-                if link(ui, &text, 12.0) {
-                    c.largest_all = true;
+        } else {
+            const ROOT_LIMIT: usize = 5;
+            let visible = if self.largest_all { items.len() } else { items.len().min(ROOT_LIMIT) };
+            for (name, bytes, is_dir, unreadable) in &items[..visible] {
+                let path = vec![name.clone()];
+                let open = *is_dir && self.open_folder.first() == Some(name);
+                if folder_row(ui, name, *bytes, *unreadable > 0, *is_dir, open, 0) && *is_dir {
+                    c.folder = Some(path.clone());
                 }
-            });
+                if *unreadable > 0 {
+                    small_note(ui, &format!("{unreadable} folder{} couldn't be read", if *unreadable == 1 { "" } else { "s" }), 22.0);
+                }
+                if open {
+                    self.folder_detail(ui, d, &path, c, 1);
+                }
+            }
+            if items.len() > ROOT_LIMIT {
+                let text = if self.largest_all {
+                    "Show fewer".to_string()
+                } else {
+                    let hidden = &items[ROOT_LIMIT..];
+                    let hidden_bytes: u64 = hidden.iter().map(|item| item.1).sum();
+                    format!("Show {} more · {}", hidden.len(), amount(hidden_bytes))
+                };
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    if link(ui, &text, 12.0) {
+                        c.largest_all = true;
+                    }
+                });
+            }
         }
+        ui.add_space(10.0);
+        if self.picker.is_some() {
+            ui.label(RichText::new("Choosing folder…").size(13.0).color(MIST));
+        } else if link(ui, "Choose folder…", 13.0) {
+            c.choose_folder = true;
+        }
+        ui.label(RichText::new("or drag any folder here").size(12.0).color(MIST));
         self.retry_block(ui, c);
     }
 
@@ -2840,13 +3156,42 @@ impl MopperApp {
                 &fallback
             }
         };
-        let first = ex.consequence.split(". ").next().unwrap_or("").trim_end_matches('.');
-        if !first.is_empty() {
-            let r = small_wrapped(ui, &format!("{first}."), indent);
-            let why = ex.evidence.join("\n");
-            if !why.is_empty() {
-                r.on_hover_text(format!("{}\n\n{why}", ex.badge));
-            }
+        if !ex.badge.is_empty() {
+            let color = match ex.verdict {
+                knowledge::Verdict::Keep => SHALLOWS,
+                knowledge::Verdict::Personal => SAFE,
+                knowledge::Verdict::AppData => FOAM,
+                knowledge::Verdict::Review => CAUTION,
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                Frame::new()
+                    .stroke(Stroke::new(1.0, color))
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::symmetric(8, 1))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&ex.badge).size(12.0).color(color));
+                    });
+            });
+            ui.add_space(2.0);
+        }
+        if !ex.consequence.is_empty() {
+            ui.horizontal_top(|ui| {
+                ui.add_space(indent);
+                ui.add(egui::Label::new(RichText::new(&ex.consequence).size(12.0).color(FOAM)).wrap());
+            });
+            ui.add_space(2.0);
+        }
+        for line in &ex.evidence {
+            ui.horizontal_top(|ui| {
+                ui.add_space(indent);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("·").size(12.0).color(MIST));
+                ui.add(egui::Label::new(RichText::new(line).size(12.0).color(MIST)).wrap());
+            });
+        }
+        if !ex.evidence.is_empty() {
+            ui.add_space(2.0);
         }
         if ex.verdict == knowledge::Verdict::Personal {
             small_note(ui, "Your own files. Mopper never selects these.", indent);
@@ -2887,6 +3232,10 @@ impl MopperApp {
         }
         ui.horizontal(|ui| {
             ui.add_space(indent);
+            if link(ui, "Inspect", 12.0) {
+                c.inspect = Some(full.clone());
+            }
+            ui.label(RichText::new("·").size(12.0).color(MIST));
             if link(ui, "Show in Explorer", 12.0) {
                 c.explorer = Some(full.clone());
             }
@@ -3023,6 +3372,10 @@ impl MopperApp {
         egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_width(ui.available_width() - 6.0);
+            if self.inspected.is_some() {
+                self.inspected_block(ui, c);
+                ui.add_space(10.0);
+            }
             if let Some(d) = self.drives.get(self.drive_sel) {
                 if matches!(d.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) {
                     self.drive_prompt_card(ui, d, c);
@@ -3056,6 +3409,273 @@ impl MopperApp {
             self.history_block(ui, c);
             ui.add_space(16.0);
         });
+    }
+
+    /// *Inspected folder*: read-only, unlimited-depth inspection card at the
+    /// top of the checklist (drag-and-drop, *Choose folder…*, or *Inspect*
+    /// from *Largest on C:*). Information only: no checkboxes, never alters
+    /// *Free now* totals.
+    fn inspected_block(&self, ui: &mut Ui, c: &mut Clicks) {
+        let Some(insp) = &self.inspected else { return };
+        let current_path = insp.current_path();
+        let is_file = matches!(insp.stage, InspectStage::File { .. });
+        let cx = knowledge::Context { dirs: &self.dirs, apps: &self.apps, apps_loaded: self.apps_loaded };
+        let ex = knowledge::explain(&current_path, is_file, &cx);
+        let crumbs = platform::ancestor_paths(&current_path);
+        let title = crumbs
+            .last()
+            .map(|(label, _)| label.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current_path.display().to_string());
+
+        let (size_str, size_color) = match &insp.stage {
+            InspectStage::NeedConsent { .. } => ("Not measured".to_string(), MIST),
+            InspectStage::Link => ("Link".to_string(), MIST),
+            InspectStage::Error(_) => (String::new(), MIST),
+            InspectStage::File { size } => (amount(*size), FOAM),
+            InspectStage::Ready { .. } | InspectStage::Measuring { .. } => match insp.current_node() {
+                Some(n) if n.unreadable > 0 => (format!("≥\u{a0}{}", amount(n.bytes)), FOAM),
+                Some(n) => (amount(n.bytes), FOAM),
+                None => ("Measuring…".to_string(), MIST),
+            },
+        };
+
+        Frame::new()
+            .fill(DEEP)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(8.0)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                // Row 1: Eyebrow label + Close link
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Inspected folder").size(12.0).color(MIST));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if link(ui, "Close", 13.0) {
+                            c.inspect_close = true;
+                        }
+                    });
+                });
+
+                // Row 2: Clickable ancestor breadcrumbs (unlimited depth, wrapped cleanly)
+                if !crumbs.is_empty() {
+                    let last_idx = crumbs.len() - 1;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                        for (idx, (label, full_path)) in crumbs.iter().enumerate() {
+                            if idx > 0 {
+                                ui.label(RichText::new("›").size(12.0).color(MIST));
+                            }
+                            if idx == last_idx {
+                                ui.label(RichText::new(label).size(12.0).color(FOAM));
+                            } else {
+                                let r = ui.add(
+                                    egui::Label::new(RichText::new(label).size(12.0).color(MIST))
+                                        .sense(Sense::click()),
+                                );
+                                if r.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if r.clicked() {
+                                    c.inspect_breadcrumb = Some(full_path.clone());
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // Row 3: Folder name + verdict badge + fixed 112 px size column
+                let row_w = ui.available_width();
+                let left_w = (row_w - SIZE_COL - 12.0).max(80.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                            ui.add(egui::Label::new(RichText::new(&title).size(18.0).family(semi()).color(FOAM)).wrap());
+                            if matches!(insp.stage, InspectStage::Ready { .. } | InspectStage::Measuring { .. } | InspectStage::File { .. }) {
+                                Frame::new()
+                                    .fill(CURRENT)
+                                    .stroke(Stroke::new(1.0, SHORE))
+                                    .corner_radius(4.0)
+                                    .inner_margin(Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(&ex.badge).size(11.0).color(MIST));
+                                    });
+                            }
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(SIZE_COL, 24.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if !size_str.is_empty() {
+                                ui.label(RichText::new(&size_str).size(16.0).family(semi()).color(size_color));
+                            }
+                        },
+                    );
+                });
+
+                // Stage-specific body
+                match &insp.stage {
+                    InspectStage::NeedConsent { drive_label, drive_kind } => {
+                        let where_text = match (drive_label, drive_kind) {
+                            (Some(lbl), Some(k)) => format!("This folder is on {lbl} ({}), which Mopper hasn't scanned.", kind_name(*k).to_lowercase()),
+                            (Some(lbl), None) => format!("This folder is on {lbl}, which Mopper hasn't scanned."),
+                            _ => "This folder isn't on a scanned drive.".to_string(),
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{where_text} Measuring it reads only this folder and changes nothing."))
+                                    .size(13.0)
+                                    .color(MIST),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if button(ui, "Measure this folder", true, true) {
+                                c.inspect_confirm = true;
+                            }
+                        });
+                    }
+                    InspectStage::Link => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("This folder is a symbolic link or junction. Mopper does not follow links so nothing is counted twice, and read zero files inside its target.")
+                                    .size(13.0)
+                                    .color(MIST),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    InspectStage::Error(msg) => {
+                        ui.add(egui::Label::new(RichText::new(msg).size(13.0).color(CAUTION)).wrap());
+                    }
+                    InspectStage::File { .. } | InspectStage::Measuring { .. } | InspectStage::Ready { .. } => {
+                        // Consequence first (decision 8)
+                        ui.add(egui::Label::new(RichText::new(&ex.consequence).size(13.0).color(MIST)).wrap());
+
+                        // Why Mopper thinks this (evidence box)
+                        let node_opt = insp.current_node();
+                        let extra_unreadable = node_opt.map_or(0, |n| n.unreadable);
+                        if !ex.evidence.is_empty() || extra_unreadable > 0 {
+                            Frame::new()
+                                .fill(ABYSS)
+                                .stroke(Stroke::new(1.0, SHORE))
+                                .corner_radius(6.0)
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.label(RichText::new("Why Mopper thinks this").size(12.0).family(semi()).color(FOAM));
+                                    for line in &ex.evidence {
+                                        ui.add(egui::Label::new(RichText::new(line).size(12.0).color(MIST)).wrap());
+                                    }
+                                    if extra_unreadable > 0 {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{} couldn't be read, so this size is a lower bound.",
+                                                    plural(extra_unreadable as u64, "folder", "folders")
+                                                ))
+                                                .size(12.0)
+                                                .color(MIST),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                        }
+
+                        // Live progress while measuring
+                        if let InspectStage::Measuring { preview, walk } = &insp.stage {
+                            let files = walk.counters.files.load(Relaxed);
+                            let status = if preview.is_some() {
+                                format!("Showing cached overview while measuring exact contents… {} scanned", files_text(files))
+                            } else {
+                                format!("Measuring folder… {} scanned", files_text(files))
+                            };
+                            ui.label(RichText::new(status).size(12.0).color(MIST));
+                        }
+
+                        // Child folders, top direct files, and Files and small folders summary
+                        if let Some(node) = node_opt {
+                            let shown = if insp.show_all {
+                                node.children.len()
+                            } else {
+                                node.children.len().min(INSPECT_CHILDREN_SHOWN)
+                            };
+                            let big_files: &[(String, u64)] = match &insp.stage {
+                                InspectStage::Ready { big_files, .. } => big_files,
+                                _ => &[],
+                            };
+                            let big_sum: u64 = big_files.iter().map(|(_, b)| *b).sum();
+                            let rest_other = node.other_bytes.saturating_sub(big_sum);
+                            let has_rows = !node.children.is_empty() || !big_files.is_empty() || rest_other > 0;
+                            if has_rows {
+                                ui.add_space(2.0);
+                                for child in node.children.iter().take(shown) {
+                                    hline(ui);
+                                    let sz = if child.unreadable > 0 {
+                                        format!("≥\u{a0}{}", amount(child.bytes))
+                                    } else {
+                                        amount(child.bytes)
+                                    };
+                                    if inspect_item_row(ui, &child.name, &sz, true) {
+                                        c.inspect_child = Some(child.name.clone());
+                                    }
+                                }
+                                if node.children.len() > INSPECT_CHILDREN_SHOWN {
+                                    hline(ui);
+                                    ui.add_space(6.0);
+                                    let label = if insp.show_all {
+                                        "Show fewer".to_string()
+                                    } else {
+                                        format!("Show all {} folders", fmt_count(node.children.len() as u64))
+                                    };
+                                    if link(ui, &label, 12.0) {
+                                        c.inspect_show_all = true;
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                                for (fname, fbytes) in big_files {
+                                    hline(ui);
+                                    inspect_item_row(ui, fname, &amount(*fbytes), false);
+                                }
+                                if rest_other > 0 {
+                                    hline(ui);
+                                    inspect_item_row(ui, "Files and small folders", &amount(rest_other), false);
+                                }
+                            } else if matches!(insp.stage, InspectStage::Ready { .. }) {
+                                ui.label(RichText::new("Empty folder.").size(12.0).color(MIST));
+                            }
+                        }
+                    }
+                }
+
+                // Bottom action row: Show in Explorer (+ Inspect parent folder for dropped files)
+                if !matches!(insp.stage, InspectStage::Error(_)) {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        if link(ui, "Show in Explorer", 13.0) {
+                            c.explorer = Some(current_path.clone());
+                        }
+                        if is_file {
+                            if let Some(parent) = current_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                                ui.label(RichText::new("·").size(13.0).color(MIST));
+                                if link(ui, "Inspect parent folder", 13.0) {
+                                    c.inspect = Some(parent.to_path_buf());
+                                }
+                            }
+                        }
+                    });
+                }
+            });
     }
 
     /// In-place prompt at the top of the checklist when the selected drive
@@ -4715,6 +5335,66 @@ fn mini_tank(p: &egui::Painter, r: Rect, d: &DriveState) {
     let inner = r.shrink(2.0);
     p.rect_filled(Rect::from_min_max(Pos2::new(inner.min.x, inner.max.y - inner.height() * frac), inner.max), 2.0, WATER);
     p.rect_stroke(r, 3.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
+}
+
+/// One row inside the *Inspected folder* card. Reserves `SIZE_COL` on the right
+/// first so sizes never truncate or clip.
+fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
+    let h = if is_dir { 34.0 } else { 30.0 };
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), h),
+        if is_dir { Sense::click() } else { Sense::hover() },
+    );
+    let p = ui.painter();
+    if is_dir && resp.hovered() {
+        p.rect_filled(rect, 4.0, CURRENT);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let name_x = if is_dir {
+        let c = Pos2::new(rect.min.x + 10.0, rect.center().y);
+        let pts = vec![
+            c + Vec2::new(-2.0, -4.0),
+            c + Vec2::new(3.0, 0.0),
+            c + Vec2::new(-2.0, 4.0),
+        ];
+        p.add(Shape::convex_polygon(pts, MIST, Stroke::NONE));
+        rect.min.x + 24.0
+    } else {
+        rect.min.x + 24.0
+    };
+    let size_right = rect.max.x - 4.0;
+    let name_w = (size_right - SIZE_COL - 12.0 - name_x).max(40.0);
+    let color = if is_dir { FOAM } else { MIST };
+    let ng = trunc(p, name, 13.0, color, name_w, false);
+    let cut = ng.elided;
+    p.galley(Pos2::new(name_x, rect.center().y - ng.size().y / 2.0), ng, color);
+    p.text(Pos2::new(size_right, rect.center().y), Align2::RIGHT_CENTER, size, FontId::proportional(13.0), color);
+    let resp = if cut { resp.on_hover_text(name) } else { resp };
+    is_dir && resp.clicked()
+}
+
+/// Water-styled drop overlay shown while dragging files/folders over Mopper.
+fn drop_overlay(ctx: &egui::Context) {
+    let screen = ctx.content_rect();
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-overlay")));
+    p.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(ABYSS.r(), ABYSS.g(), ABYSS.b(), 210));
+    let card = Rect::from_center_size(screen.center(), Vec2::new(420.0f32.min(screen.width() - 32.0), 116.0));
+    p.rect_filled(card, 10.0, DEEP);
+    p.rect_stroke(card, 10.0, Stroke::new(2.0, SHALLOWS), egui::StrokeKind::Inside);
+    p.text(
+        Pos2::new(card.center().x, card.center().y - 12.0),
+        Align2::CENTER_CENTER,
+        "Drop a folder to inspect it",
+        FontId::new(18.0, semi()),
+        FOAM,
+    );
+    p.text(
+        Pos2::new(card.center().x, card.center().y + 16.0),
+        Align2::CENTER_CENTER,
+        "Mopper measures only that folder and changes nothing.",
+        FontId::proportional(13.0),
+        MIST,
+    );
 }
 
 /// One line of the largest-folders list. Returns true when clicked.
@@ -7638,6 +8318,253 @@ mod tests {
         assert!(app.can_scan_again());
     }
 
+    fn wait_inspect(app: &mut MopperApp) {
+        let start = Instant::now();
+        while app.poll_inspect().is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10), "inspect walk never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Dropping a symbolic link reports that the folder is a link and reads
+    /// zero files inside its target.
+    #[test]
+    fn inspect_refuses_symlinks_without_reading_target() {
+        let base = std::env::temp_dir().join(format!("mopper-inspect-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("real-target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("secret.bin"), vec![0u8; 4096]).unwrap();
+        let link_path = base.join("alias-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link_path).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&target, &link_path).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        app.drain_events();
+
+        crate::walk::LISTED.lock().unwrap().clear();
+        app.open_inspect(link_path.join("secret.bin"), false);
+        assert!(matches!(app.inspected.as_ref().map(|i| &i.stage), Some(InspectStage::Link)));
+        app.open_inspect(link_path.clone(), false);
+        assert!(matches!(app.inspected.as_ref().map(|i| &i.stage), Some(InspectStage::Link)));
+        let listed_in_target: Vec<PathBuf> = crate::walk::LISTED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| is_within(p, &target))
+            .cloned()
+            .collect();
+        assert!(listed_in_target.is_empty(), "must read zero files inside symlink target: {listed_in_target:?}");
+
+        let text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(text.contains("symbolic link or junction"), "{text}");
+        assert!(text.contains("zero files"), "{text}");
+        assert!(app.poll_inspect().is_none(), "no idle repaints for link");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Dropping a folder on an unscanned USB or network drive does not read
+    /// the drive until the user confirms the inline *Measure this folder* prompt.
+    #[test]
+    fn inspect_gates_unscanned_external_and_network_drives_until_confirmed() {
+        let base = std::env::temp_dir().join(format!("mopper-inspect-consent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let usb_root = base.join("usb");
+        let net_root = base.join("net");
+        let usb_folder = usb_root.join("Photos");
+        let net_folder = net_root.join("Shared");
+        std::fs::create_dir_all(&usb_folder).unwrap();
+        std::fs::create_dir_all(&net_folder).unwrap();
+        std::fs::write(usb_folder.join("pic.jpg"), vec![0u8; 2048]).unwrap();
+        std::fs::write(net_folder.join("doc.txt"), vec![0u8; 1024]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut usb = test_drive(&usb_root);
+        usb.kind = DriveKind::Removable;
+        usb.label = "Backup USB".into();
+        let mut net = test_drive(&net_root);
+        net.kind = DriveKind::Network;
+        net.label = "NAS".into();
+        tx.send(ScanEvent::Drives(vec![usb, net])).unwrap();
+        app.drain_events();
+
+        // Unscanned removable drive: gated before reading anything.
+        crate::walk::LISTED.lock().unwrap().clear();
+        app.open_inspect(usb_folder.clone(), false);
+        assert!(matches!(app.inspected.as_ref().map(|i| &i.stage), Some(InspectStage::NeedConsent { drive_kind: Some(DriveKind::Removable), .. })));
+        let listed_before: Vec<PathBuf> = crate::walk::LISTED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| is_within(p, &usb_root))
+            .cloned()
+            .collect();
+        assert!(listed_before.is_empty(), "must not read unscanned USB before consent: {listed_before:?}");
+        let prompt_text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(prompt_text.contains("Measure this folder"), "{prompt_text}");
+
+        // Confirming reads only that folder and completes.
+        app.apply(Clicks { inspect_confirm: true, ..Default::default() });
+        wait_inspect(&mut app);
+        assert!(matches!(app.inspected.as_ref().map(|i| &i.stage), Some(InspectStage::Ready { .. })));
+        assert_eq!(app.inspected.as_ref().and_then(|i| i.current_node()).map(|n| n.bytes), Some(2048));
+        assert!(app.poll_inspect().is_none(), "no idle repaints after completion");
+
+        // Unscanned network drive: also gated before reading anything.
+        crate::walk::LISTED.lock().unwrap().clear();
+        app.open_inspect(net_folder.clone(), false);
+        assert!(matches!(app.inspected.as_ref().map(|i| &i.stage), Some(InspectStage::NeedConsent { drive_kind: Some(DriveKind::Network), .. })));
+        let listed_net: Vec<PathBuf> = crate::walk::LISTED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| is_within(p, &net_root))
+            .cloned()
+            .collect();
+        assert!(listed_net.is_empty(), "must not read unscanned network drive before consent: {listed_net:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Inspecting a deep folder (depth 5+) and folders smaller than 1 MiB shows
+    /// exact explanation from `knowledge::explain`, lists small children with no
+    /// depth cap, navigates via breadcrumbs, and closing frees state with zero
+    /// idle repaints.
+    #[test]
+    fn inspect_measures_deep_and_small_folders_with_unlimited_breadcrumbs() {
+        let base = std::env::temp_dir().join(format!("mopper-inspect-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let local = base.join("Users").join("Alex").join("AppData").join("Local");
+        let app_dir = local.join("Blender Foundation");
+        let deep = app_dir.join("Blender").join("4.2").join("cache").join("tiny");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("shader.bin"), vec![0u8; 512]).unwrap();
+        std::fs::write(app_dir.join("config.txt"), vec![0u8; 256]).unwrap();
+
+        let dirs = KnownDirs {
+            userprofile: Some(base.join("Users").join("Alex")),
+            local_appdata: Some(local.clone()),
+            ..Default::default()
+        };
+        let (mut app, tx) = bare_app(dirs);
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        tx.send(ScanEvent::InstalledApps(vec![InstalledApp {
+            name: "Blender".into(),
+            publisher: "Blender Foundation".into(),
+            location: Some(base.join("Program Files").join("Blender Foundation")),
+            ..Default::default()
+        }]))
+        .unwrap();
+        app.drain_events();
+
+        app.open_inspect(app_dir.clone(), false);
+        wait_inspect(&mut app);
+
+        let text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(text.contains("Inspected folder"), "{text}");
+        assert!(text.contains("Blender Foundation"), "{text}");
+        assert!(text.contains("Blender data"), "{text}");
+        assert!(text.contains("Why Mopper thinks this"), "{text}");
+        assert!(text.contains("768 B"), "{text}");
+        assert!(text.contains("Blender"), "{text}");
+        assert!(text.contains("config.txt"), "{text}");
+        assert!(text.contains("Show in Explorer"), "{text}");
+
+        // Drill down 4 levels deeper inside the card (no depth cap, all < 1 MiB).
+        for child in ["Blender", "4.2", "cache", "tiny"] {
+            app.apply(Clicks { inspect_child: Some(child.into()), ..Default::default() });
+        }
+        assert_eq!(app.inspected.as_ref().unwrap().current_path(), deep);
+        assert_eq!(app.inspected.as_ref().and_then(|i| i.current_node()).map(|n| n.bytes), Some(512));
+
+        // Click ancestor breadcrumb back to `Blender`.
+        app.apply(Clicks { inspect_breadcrumb: Some(app_dir.join("Blender")), ..Default::default() });
+        assert_eq!(app.inspected.as_ref().unwrap().current_path(), app_dir.join("Blender"));
+        assert_eq!(app.inspected.as_ref().and_then(|i| i.current_node()).map(|n| n.bytes), Some(512));
+
+        // Close card: frees DirNode and returns to zero idle repaints.
+        app.apply(Clicks { inspect_close: true, ..Default::default() });
+        assert!(app.inspected.is_none());
+        assert!(app.poll_inspect().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Dropping a file explains it in place and offers to inspect its parent folder.
+    #[test]
+    fn inspect_file_explains_in_place_and_offers_parent() {
+        let base = std::env::temp_dir().join(format!("mopper-inspect-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("pagefile.sys");
+        std::fs::write(&file, vec![0u8; 1536]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        app.drain_events();
+
+        app.open_inspect(file.clone(), false);
+        assert!(matches!(app.inspected.as_ref().map(|i| &i.stage), Some(InspectStage::File { size: 1536 })));
+        let text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(text.contains("pagefile.sys"), "{text}");
+        assert!(text.contains("1.50 KB"), "{text}");
+        assert!(text.contains("Inspect parent folder"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// *Choose folder…* opens the picker on a non-blocking thread and inspects
+    /// the returned folder in place; *Choose folder…* and *Inspect* appear in
+    /// both wide and narrow layouts.
+    #[test]
+    fn choose_folder_picker_and_inspect_links_work() {
+        static PICK_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        fn fake_pick() -> Option<PathBuf> {
+            PICK_DIR.lock().unwrap().clone()
+        }
+
+        let base = std::env::temp_dir().join(format!("mopper-inspect-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("Picked");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.bin"), vec![0u8; 2048]).unwrap();
+        *PICK_DIR.lock().unwrap() = Some(sub.clone());
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        app.pick_fn = fake_pick;
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        tx.send(ScanEvent::DriveChild {
+            drive: 0,
+            node: DirNode { name: "Picked".into(), bytes: 2048, files: 1, other_bytes: 2048, ..Default::default() },
+        })
+        .unwrap();
+        app.drain_events();
+        app.open_folder = vec!["Picked".into()];
+        app.details_open = true;
+
+        let wide = painted(|ui| app.left_column(ui, &mut Clicks::default())).join("\n");
+        let narrow = painted(|ui| app.narrow_strip(ui, &mut Clicks::default())).join("\n");
+        assert!(wide.contains("Choose folder…") && wide.contains("Inspect"), "{wide}");
+        assert!(narrow.contains("Choose folder…") && narrow.contains("Inspect"), "{narrow}");
+
+        app.apply(Clicks { choose_folder: true, ..Default::default() });
+        let start = Instant::now();
+        while app.picker.is_some() {
+            app.poll_inspect();
+            assert!(start.elapsed() < Duration::from_secs(5), "picker never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_inspect(&mut app);
+        assert_eq!(app.inspected.as_ref().map(|i| i.current_path()), Some(sub));
+        assert_eq!(app.inspected.as_ref().and_then(|i| i.current_node()).map(|n| n.bytes), Some(2048));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     fn click_at(ctx: &egui::Context, size: Vec2, pos: Pos2, draw: &mut impl FnMut(&mut Ui)) -> egui::FullOutput {
         let mut press = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -10333,6 +11260,74 @@ mod tests {
         });
         assert_eq!(app.scan_again_blocker(), Some("Available once the app being uninstalled is done."));
         assert_eq!(app.clean_blocker(), Some("Available once the app being uninstalled is done."));
+    }
+
+    #[test]
+    fn folder_detail_renders_badge_full_consequence_and_evidence_read_only() {
+        let root = PathBuf::from("/c");
+        let dirs = KnownDirs {
+            userprofile: Some(root.join("Users").join("a")),
+            local_appdata: Some(root.join("Users").join("a").join("AppData").join("Local")),
+            ..Default::default()
+        };
+        let (mut app, _tx) = bare_app(dirs);
+        app.apps_loaded = true;
+        let tree = DirNode {
+            children: vec![DirNode {
+                name: "Users".into(),
+                bytes: 2 << 30,
+                children: vec![DirNode {
+                    name: "a".into(),
+                    bytes: 2 << 30,
+                    children: vec![DirNode {
+                        name: "AppData".into(),
+                        bytes: 2 << 30,
+                        children: vec![DirNode {
+                            name: "Local".into(),
+                            bytes: 2 << 30,
+                            children: vec![
+                                DirNode { name: "D3DSCache".into(), bytes: 1 << 30, ..Default::default() },
+                                DirNode { name: "MysteryApp".into(), bytes: 500 << 20, ..Default::default() },
+                            ],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let d = DriveState {
+            info: test_drive(&root),
+            tree,
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        };
+
+        // 1. Rule-matched folder: shows badge, full multi-sentence consequence, evidence, Show in Explorer, and no cleanup actions.
+        let path: Vec<String> = ["Users", "a", "AppData", "Local", "D3DSCache"].into_iter().map(str::to_string).collect();
+        let text = painted(|ui| app.folder_detail(ui, &d, &path, &mut Clicks::default(), 1));
+        assert!(text.iter().any(|s| s == "DirectX shader cache"), "missing badge: {text:?}");
+        assert!(
+            text.iter().any(|s| s.contains("Games and apps rebuild shaders") && s.contains("Caches & temporary files")),
+            "consequence was truncated or missing: {text:?}"
+        );
+        assert!(text.iter().any(|s| s.contains("DirectX stores compiled shaders in D3DSCache")), "missing evidence: {text:?}");
+        assert!(text.iter().any(|s| s == "Show in Explorer"), "missing Show in Explorer: {text:?}");
+        assert!(!text.iter().any(|s| s.contains("Delete") || s.contains("Recycle") || s.contains("Clean")), "inspector must be read-only: {text:?}");
+
+        // 2. Unrecognized folder: shows full consequence including portable app caveat without splitting on ". ".
+        let path2: Vec<String> = ["Users", "a", "AppData", "Local", "MysteryApp"].into_iter().map(str::to_string).collect();
+        let text2 = painted(|ui| app.folder_detail(ui, &d, &path2, &mut Clicks::default(), 1));
+        assert!(text2.iter().any(|s| s == "Possibly left behind"), "missing badge: {text2:?}");
+        assert!(
+            text2.iter().any(|s| s.contains("portable app") && s.contains("command-line tool")),
+            "portable app caveat was truncated: {text2:?}"
+        );
+        assert!(text2.iter().any(|s| s == "Show in Explorer"), "missing Show in Explorer: {text2:?}");
     }
 
     #[test]

@@ -84,6 +84,17 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   *Nothing was cleaned* receipt includes an inline *Try again* button
   (disabled while another clean or administrator retry is active) so the
   user can close the program and review and confirm that single row in the dock.
+- **Inspected folder** (opened in place at the top of the checklist when you
+  drop a folder/file onto the window, pick one with *Choose folder…* under
+  *Largest on C:* or *Drive details*, or click *Inspect* on a folder row).
+  Built as an information-only card on Deep with a Shoreline border and *Close*
+  link: clickable ancestor breadcrumbs, folder name + verdict badge with a
+  fixed 112 px size column, consequence first, a *Why Mopper thinks this*
+  evidence box on Abyss, sorted child folders (clickable to any depth, paged
+  with *Show all*), top `big_files`, *Files and small folders*, and *Show in
+  Explorer*. No checkboxes; never changes *Free now*. Links are refused without
+  reading their target; folders on unscanned external or network drives show an
+  inline *Measure this folder* confirmation before reading.
 - **What grew** (decision 19; only with history on, and only when something
   on the selected drive grew by 100 MB or more since an earlier day). A
   collapsed card above Windows-managed storage, built like it: "What grew ·
