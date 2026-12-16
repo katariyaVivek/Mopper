@@ -10,8 +10,11 @@ use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-pub struct Entry {
-    pub name: String,
+pub struct Entry<'a> {
+    #[cfg(windows)]
+    raw_name: &'a [u16],
+    #[cfg(not(windows))]
+    raw_name: &'a std::ffi::OsStr,
     pub is_dir: bool,
     /// Junction or symlink: not followed, so nothing is counted twice.
     pub is_link: bool,
@@ -22,6 +25,85 @@ pub struct Entry {
     pub ctime: u64,
     /// Cloud-only placeholder: listed with a size but not stored on this PC.
     pub cloud: bool,
+}
+
+impl Entry<'_> {
+    /// Decodes the entry name to an owned `String` (lossy for invalid sequences).
+    #[cfg(windows)]
+    pub fn name_to_string(&self) -> String {
+        String::from_utf16_lossy(self.raw_name)
+    }
+
+    /// Decodes the entry name to an owned `String` (lossy for invalid sequences).
+    #[cfg(not(windows))]
+    pub fn name_to_string(&self) -> String {
+        self.raw_name.to_string_lossy().into_owned()
+    }
+
+    /// Passes the entry name as `&str` to `f` without allocating when possible
+    /// (lossy for invalid sequences).
+    #[cfg(windows)]
+    pub fn with_name<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        // MAX_PATH is 260 UTF-16 code units; worst-case UTF-8 is 3 bytes/unit (780 bytes).
+        let mut buf = [0u8; 780];
+        let mut pos = 0;
+        let mut fits = true;
+        for r in char::decode_utf16(self.raw_name.iter().copied()) {
+            let c = r.unwrap_or(char::REPLACEMENT_CHARACTER);
+            let n = c.len_utf8();
+            if pos + n > buf.len() {
+                fits = false;
+                break;
+            }
+            c.encode_utf8(&mut buf[pos..pos + n]);
+            pos += n;
+        }
+        if fits {
+            f(std::str::from_utf8(&buf[..pos]).unwrap())
+        } else {
+            let owned = String::from_utf16_lossy(self.raw_name);
+            f(&owned)
+        }
+    }
+
+    /// Passes the entry name as `&str` to `f` without allocating when possible
+    /// (lossy for invalid sequences).
+    #[cfg(not(windows))]
+    pub fn with_name<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        match self.raw_name.to_str() {
+            Some(s) => f(s),
+            None => {
+                let owned = self.raw_name.to_string_lossy();
+                f(&owned)
+            }
+        }
+    }
+
+    /// Joins this entry's raw name onto `dir`.
+    #[cfg(windows)]
+    pub fn join_to(&self, dir: &Path) -> PathBuf {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buf = [0u8; 780];
+        let mut pos = 0;
+        for r in char::decode_utf16(self.raw_name.iter().copied()) {
+            let Ok(c) = r else {
+                return dir.join(std::ffi::OsString::from_wide(self.raw_name));
+            };
+            let n = c.len_utf8();
+            if pos + n > buf.len() {
+                return dir.join(std::ffi::OsString::from_wide(self.raw_name));
+            }
+            c.encode_utf8(&mut buf[pos..pos + n]);
+            pos += n;
+        }
+        dir.join(std::str::from_utf8(&buf[..pos]).unwrap())
+    }
+
+    /// Joins this entry's raw name onto `dir`.
+    #[cfg(not(windows))]
+    pub fn join_to(&self, dir: &Path) -> PathBuf {
+        dir.join(self.raw_name)
+    }
 }
 
 #[derive(Default)]
@@ -39,8 +121,6 @@ pub struct Walker<'a> {
     pub counters: &'a Counters,
     /// Folders smaller than this are folded into their parent.
     pub keep_min: u64,
-    /// Whether to keep the largest individual files (`big_files`) per folder.
-    pub keep_big_files: bool,
     /// Maximum child depth retained as `DirNode`s (0 folds all children into
     /// `other_bytes`). Deeper folders are still walked for totals.
     pub max_depth: usize,
@@ -54,8 +134,6 @@ pub struct Walker<'a> {
     pub denied: Option<&'a std::sync::Mutex<Vec<PathBuf>>>,
 }
 
-const BIG_FILES: usize = 5;
-
 impl Walker<'_> {
     pub fn walk(&self, path: &Path, name: String) -> DirNode {
         self.walk_at(path, name, 0)
@@ -68,9 +146,8 @@ impl Walker<'_> {
         }
         let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
         let mut files = 0u64;
-        let mut big: Vec<(String, u64)> = Vec::new();
         let mut seen = 0u64;
-        let res = list_dir(path, &mut |e: Entry| {
+        let res = list_dir(path, &mut |e| {
             seen += 1;
             // Links are never followed, and a link to a file holds nothing
             // itself: neither is counted, and cleanup never touches either.
@@ -78,24 +155,20 @@ impl Walker<'_> {
                 return;
             }
             if e.is_dir {
-                subdirs.push((path.join(&e.name), e.name));
+                subdirs.push((e.join_to(path), e.name_to_string()));
                 return;
             }
-            if !crate::rules::covers(&[], self.older_than, &e.name, e.mtime, e.ctime) {
+            if !crate::rules::covers(&[], self.older_than, "", e.mtime, e.ctime) {
                 self.counters.too_new.fetch_add(e.size, Relaxed);
                 return;
             }
             files += 1;
             node.newest = node.newest.max(e.mtime);
             if e.cloud {
-                node.cloud_bytes += e.size;
                 return;
             }
             node.bytes += e.size;
             node.other_bytes += e.size;
-            if self.keep_big_files && e.size >= self.keep_min {
-                big.push((e.name, e.size));
-            }
         });
         if let Err(e) = res {
             node.denied = true;
@@ -109,11 +182,6 @@ impl Walker<'_> {
         self.counters.files.fetch_add(files, Relaxed);
         self.counters.dirs.fetch_add(1, Relaxed);
         self.counters.bytes.fetch_add(node.bytes, Relaxed);
-        if self.keep_big_files {
-            big.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-            big.truncate(BIG_FILES);
-            node.big_files = big;
-        }
 
         let next_depth = depth.saturating_add(1);
         let children: Vec<DirNode> = if subdirs.len() > 1 {
@@ -124,7 +192,6 @@ impl Walker<'_> {
         for c in children {
             node.bytes += c.bytes;
             node.files += c.files;
-            node.cloud_bytes += c.cloud_bytes;
             node.newest = node.newest.max(c.newest);
             // Kept even when the child is folded away, so totals can say "at least".
             node.unreadable += c.unreadable;
@@ -142,7 +209,7 @@ impl Walker<'_> {
 }
 
 /// Unix seconds from a Windows FILETIME (100 ns ticks since 1601).
-#[allow(dead_code)]
+#[cfg(windows)]
 pub fn filetime_to_unix(ft: u64) -> u64 {
     (ft / 10_000_000).saturating_sub(11_644_473_600)
 }
@@ -161,39 +228,61 @@ fn trace(path: &Path) {
 #[inline(always)]
 fn trace(_: &Path) {}
 
+/// Writes a Windows `FindFirstFileExW` wildcard pattern (`\\?\<path>\*\0`)
+/// into `buf`, reusing its capacity. Paths already starting with `\\`
+/// (UNC `\\server\share` or `\\?\...`) are not given another prefix.
+#[cfg(any(windows, test))]
+fn write_windows_search_pattern(wide_units: impl Iterator<Item = u16>, buf: &mut Vec<u16>) {
+    buf.clear();
+    let mut it = wide_units;
+    let first = it.next();
+    let second = it.next();
+    // Long-path prefix so deep folders (node_modules…) are not skipped.
+    let has_prefix = first == Some(b'\\' as u16) && second == Some(b'\\' as u16);
+    if !has_prefix {
+        buf.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+    }
+    if let Some(c) = first {
+        buf.push(c);
+    }
+    if let Some(c) = second {
+        buf.push(c);
+    }
+    buf.extend(it);
+    if buf.last() != Some(&(b'\\' as u16)) {
+        buf.push(b'\\' as u16);
+    }
+    buf.push(b'*' as u16);
+    buf.push(0);
+}
+
 #[cfg(windows)]
-pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
+thread_local! {
+    static WIDE_PATTERN: std::cell::RefCell<Vec<u16>> = std::cell::RefCell::new(Vec::with_capacity(268));
+}
+
+#[cfg(windows)]
+pub fn list_dir(path: &Path, f: &mut impl FnMut(Entry<'_>)) -> std::io::Result<()> {
     crate::pace::obey();
     trace(path);
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::*;
 
-    let s = path.as_os_str();
-    let mut wide: Vec<u16> = Vec::with_capacity(s.len() + 8);
-    let raw: Vec<u16> = s.encode_wide().collect();
-    // Long-path prefix so deep folders (node_modules…) are not skipped.
-    let has_prefix = raw.starts_with(&[b'\\' as u16, b'\\' as u16]);
-    if !has_prefix {
-        wide.extend("\\\\?\\".encode_utf16());
-    }
-    wide.extend_from_slice(&raw);
-    if wide.last() != Some(&(b'\\' as u16)) {
-        wide.push(b'\\' as u16);
-    }
-    wide.push(b'*' as u16);
-    wide.push(0);
-
     unsafe {
         let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
-        let h = FindFirstFileExW(
-            wide.as_ptr(),
-            FindExInfoBasic,
-            &mut data as *mut _ as *mut _,
-            FindExSearchNameMatch,
-            std::ptr::null(),
-            FIND_FIRST_EX_LARGE_FETCH,
-        );
+        let h = WIDE_PATTERN.with(|cell| {
+            let mut wide = cell.borrow_mut();
+            write_windows_search_pattern(path.as_os_str().encode_wide(), &mut wide);
+            FindFirstFileExW(
+                wide.as_ptr(),
+                FindExInfoBasic,
+                &mut data as *mut _ as *mut _,
+                FindExSearchNameMatch,
+                std::ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        });
         if h == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::from_raw_os_error(GetLastError() as i32));
         }
@@ -217,7 +306,7 @@ pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
                 let ct = ((data.ftCreationTime.dwHighDateTime as u64) << 32)
                     | data.ftCreationTime.dwLowDateTime as u64;
                 f(Entry {
-                    name: String::from_utf16_lossy(name16),
+                    raw_name: name16,
                     is_dir,
                     is_link,
                     size: ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64,
@@ -241,26 +330,23 @@ pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn list_dir(path: &Path, f: &mut dyn FnMut(Entry)) -> std::io::Result<()> {
+pub fn list_dir(path: &Path, f: &mut impl FnMut(Entry<'_>)) -> std::io::Result<()> {
     crate::pace::obey();
     trace(path);
     for e in std::fs::read_dir(path)? {
         let Ok(e) = e else { continue };
         let Ok(ft) = e.file_type() else { continue };
-        let name = e.file_name().to_string_lossy().into_owned();
-        let secs = |t: std::io::Result<std::time::SystemTime>| {
-            t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
-        };
+        let raw_name = e.file_name();
         let (size, mtime, ctime) = if ft.is_file() {
             match e.metadata() {
-                Ok(m) => (m.len(), secs(m.modified()), secs(m.created())),
+                Ok(m) => (m.len(), crate::model::unix_secs(m.modified()), crate::model::unix_secs(m.created())),
                 Err(_) => (0, 0, 0),
             }
         } else {
             (0, 0, 0)
         };
         f(Entry {
-            name,
+            raw_name: raw_name.as_os_str(),
             is_dir: ft.is_dir(),
             is_link: ft.is_symlink(),
             size,
@@ -290,14 +376,14 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
-        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1000, keep_big_files: true, max_depth: usize::MAX, older_than: 0, denied: None };
+        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1000, max_depth: usize::MAX, older_than: 0, denied: None };
         let n = w.walk(&dir, "root".into());
         assert_eq!(n.bytes, 250_007);
         assert_eq!(n.files, 4);
         assert_eq!(n.children.len(), 1, "small folder folded away");
         assert_eq!(n.children[0].name, "big");
         assert_eq!(n.other_bytes, 7);
-        assert_eq!(n.children[0].child("inner").unwrap().big_files[0].1, 200_000);
+        assert_eq!(n.children[0].child("inner").unwrap().bytes, 200_000);
         assert_eq!(counters.files.load(Relaxed), 4);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -328,7 +414,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 0, keep_big_files: true, max_depth: usize::MAX, older_than: now - 7 * 86_400, denied: None };
+        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 0, max_depth: usize::MAX, older_than: now - 7 * 86_400, denied: None };
         let n = w.walk(&dir, "t".into());
         eprintln!("AGE: creation times known here: {birth_known}; counted {} B in {} file(s); left out as too new {} B", n.bytes, n.files, counters.too_new.load(Relaxed));
         let expected = match (cfg!(windows), birth_known) {
@@ -341,7 +427,139 @@ mod tests {
     }
 
     #[test]
-    fn skips_big_files_and_folds_beyond_max_depth_without_losing_totals() {
+    fn entry_name_helpers_handle_ascii_unicode_and_malformed() {
+        let base = Path::new("/tmp/mopper-base");
+
+        #[cfg(not(windows))]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let ascii = Entry {
+                raw_name: OsStr::new("thumbcache_256.db"),
+                is_dir: false,
+                is_link: false,
+                size: 0,
+                mtime: 0,
+                ctime: 0,
+                cloud: false,
+            };
+            assert_eq!(ascii.name_to_string(), "thumbcache_256.db");
+            assert_eq!(ascii.with_name(|s| s.to_owned()), "thumbcache_256.db");
+            assert_eq!(ascii.join_to(base), base.join("thumbcache_256.db"));
+
+            let unicode = Entry {
+                raw_name: OsStr::new("résumé-日本語.txt"),
+                ..ascii
+            };
+            assert_eq!(unicode.name_to_string(), "résumé-日本語.txt");
+            assert_eq!(unicode.with_name(|s| s.to_owned()), "résumé-日本語.txt");
+            assert_eq!(unicode.join_to(base), base.join("résumé-日本語.txt"));
+
+            let bad_raw = OsStr::from_bytes(b"bad-\xff-name.tmp");
+            let malformed = Entry { raw_name: bad_raw, ..ascii };
+            assert_eq!(malformed.name_to_string(), "bad-\u{FFFD}-name.tmp");
+            assert_eq!(malformed.with_name(|s| s.to_owned()), "bad-\u{FFFD}-name.tmp");
+            assert_eq!(malformed.join_to(base), base.join(bad_raw));
+        }
+
+        #[cfg(windows)]
+        {
+            let ascii_u16: Vec<u16> = "thumbcache_256.db".encode_utf16().collect();
+            let ascii = Entry {
+                raw_name: &ascii_u16,
+                is_dir: false,
+                is_link: false,
+                size: 0,
+                mtime: 0,
+                ctime: 0,
+                cloud: false,
+            };
+            assert_eq!(ascii.name_to_string(), "thumbcache_256.db");
+            assert_eq!(ascii.with_name(|s| s.to_owned()), "thumbcache_256.db");
+            assert_eq!(ascii.join_to(base), base.join("thumbcache_256.db"));
+
+            let unicode_u16: Vec<u16> = "résumé-日本語.txt".encode_utf16().collect();
+            let unicode = Entry { raw_name: &unicode_u16, ..ascii };
+            assert_eq!(unicode.name_to_string(), "résumé-日本語.txt");
+            assert_eq!(unicode.with_name(|s| s.to_owned()), "résumé-日本語.txt");
+            assert_eq!(unicode.join_to(base), base.join("résumé-日本語.txt"));
+
+            let bad_u16: Vec<u16> = vec![b'b' as u16, 0xD800, b'd' as u16];
+            let malformed = Entry { raw_name: &bad_u16, ..ascii };
+            assert_eq!(malformed.name_to_string(), "b\u{FFFD}d");
+            assert_eq!(malformed.with_name(|s| s.to_owned()), "b\u{FFFD}d");
+            use std::os::windows::ffi::OsStringExt;
+            assert_eq!(malformed.join_to(base), base.join(std::ffi::OsString::from_wide(&bad_u16)));
+        }
+    }
+
+    #[test]
+    fn windows_search_pattern_handles_prefixes_and_reuses_buffer() {
+        let mut buf = Vec::new();
+        let decode = |b: &[u16]| {
+            assert_eq!(b.last(), Some(&0), "pattern must be NUL-terminated");
+            String::from_utf16(&b[..b.len() - 1]).unwrap()
+        };
+
+        write_windows_search_pattern(r"C:\Users\me".encode_utf16(), &mut buf);
+        assert_eq!(decode(&buf), r"\\?\C:\Users\me\*");
+
+        write_windows_search_pattern(r"C:\".encode_utf16(), &mut buf);
+        assert_eq!(decode(&buf), r"\\?\C:\*");
+
+        write_windows_search_pattern(r"\\?\C:\Users\me".encode_utf16(), &mut buf);
+        assert_eq!(decode(&buf), r"\\?\C:\Users\me\*");
+
+        write_windows_search_pattern(r"\\server\share".encode_utf16(), &mut buf);
+        assert_eq!(decode(&buf), r"\\server\share\*");
+
+        write_windows_search_pattern("".encode_utf16(), &mut buf);
+        assert_eq!(decode(&buf), r"\\?\*");
+
+        let long_path = format!(r"C:\{}", "a".repeat(300));
+        write_windows_search_pattern(long_path.encode_utf16(), &mut buf);
+        assert_eq!(decode(&buf), format!(r"\\?\{}\*", long_path));
+        let cap_after_long = buf.capacity();
+
+        // Subsequent shorter path reuses the same allocation.
+        write_windows_search_pattern(r"D:\tmp".encode_utf16(), &mut buf);
+        assert_eq!(decode(&buf), r"\\?\D:\tmp\*");
+        assert_eq!(buf.capacity(), cap_after_long);
+    }
+
+    #[test]
+    fn skips_small_files_and_supports_keep_min_max() {
+        let dir = std::env::temp_dir().join(format!("mopper-small-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        for i in 0..20 {
+            fs::write(dir.join(format!("small_{i}.txt")), vec![0u8; 10]).unwrap();
+        }
+        fs::write(dir.join("large.bin"), vec![0u8; 5_000]).unwrap();
+        fs::write(dir.join("sub/tiny.txt"), vec![0u8; 25]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let counters = Counters::default();
+        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1_000, max_depth: usize::MAX, older_than: 0, denied: None };
+        let n = w.walk(&dir, "root".into());
+        assert_eq!(n.bytes, 5_225);
+        assert_eq!(n.files, 22);
+        assert!(n.children.is_empty(), "sub folder below keep_min is folded");
+
+        // As in elevated::measure (keep_min = u64::MAX), no folders are kept.
+        let counters2 = Counters::default();
+        let w2 = Walker { cancel: &cancel, counters: &counters2, keep_min: u64::MAX, max_depth: usize::MAX, older_than: 0, denied: None };
+        let n2 = w2.walk(&dir, "root".into());
+        assert_eq!(n2.bytes, 5_225);
+        assert_eq!(n2.files, 22);
+        assert!(n2.children.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folds_beyond_max_depth_without_losing_totals() {
         let dir = std::env::temp_dir().join(format!("mopper-depth-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("a/b/c")).unwrap();
@@ -374,7 +592,6 @@ mod tests {
             cancel: &cancel,
             counters: &counters,
             keep_min: 1,
-            keep_big_files: false,
             max_depth: 2,
             older_than: 0,
             denied: None,
@@ -391,18 +608,15 @@ mod tests {
         assert_eq!(n.bytes, 1_000);
         assert_eq!(n.files, 4);
         assert_eq!(n.newest, expected_newest);
-        assert!(n.big_files.is_empty(), "big_files must be skipped when keep_big_files is false");
         // Empty top-level folder is folded away; only "a" remains at depth 1.
         assert_eq!(n.children.len(), 1);
         assert_eq!(n.other_bytes, 100);
         let a = &n.children[0];
         assert_eq!(a.name, "a");
-        assert!(a.big_files.is_empty());
         // "b" at depth 2 is retained, while "c" at depth 3 is folded into b.other_bytes.
         assert_eq!(a.children.len(), 1);
         let b = &a.children[0];
         assert_eq!(b.name, "b");
-        assert!(b.big_files.is_empty());
         assert!(b.children.is_empty(), "depth 3 child must be folded at max_depth=2");
         assert_eq!(b.bytes, 700);
         assert_eq!(b.other_bytes, 700);
