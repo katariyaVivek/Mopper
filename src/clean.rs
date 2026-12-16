@@ -2867,6 +2867,129 @@ pub(crate) mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    /// With `DECISION_28` off (the shipped default), every developer cache
+    /// rule is read-only: `Finding::cleanable()` is false and `clean_logged`
+    /// refuses with `Refused::NotCleanable` without touching any file.
+    #[test]
+    fn developer_caches_are_refused_when_decision_28_is_off() {
+        let base = std::env::temp_dir().join(format!("mopper-dev-off-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let roaming = base.join("Roaming");
+        let profile = base.join("Profile");
+        let cases: &[(&str, PathBuf)] = &[
+            ("npm-cache", local.join("npm-cache")),
+            ("pip-cache", local.join("pip").join("Cache")),
+            ("cargo-cache", profile.join(".cargo").join("registry").join("cache")),
+            ("nuget-cache", profile.join(".nuget").join("packages")),
+            ("gradle-cache", profile.join(".gradle").join("caches")),
+            ("yarn-cache", local.join("Yarn").join("Cache")),
+            ("pnpm-cache", local.join("pnpm-cache")),
+            ("uv-cache", local.join("uv").join("cache")),
+            ("playwright-browsers", local.join("ms-playwright")),
+        ];
+        for (_, dir) in cases {
+            write(&dir.join("cached.bin"), 64);
+        }
+        settle();
+        let dirs = KnownDirs {
+            local_appdata: Some(local),
+            appdata: Some(roaming),
+            userprofile: Some(profile),
+            ..Default::default()
+        };
+        for (id, dir) in cases {
+            let mut f = finding(vec![dir.clone()], id);
+            scan(&mut f);
+            assert!(!f.cleanable(), "{id} must not be cleanable when DECISION_28 is false");
+            let res = clean_logged(&f, &dirs, &base, &Mutex::new(Log::default()));
+            assert_eq!(res.unwrap_err(), Refused::NotCleanable, "{id} must be refused");
+            assert!(dir.join("cached.bin").exists(), "{id} file must remain untouched");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// With `DECISION_28` enabled in unit tests, `clean_logged` deletes only
+    /// files inside allowed cache subdirectories, refuses while a `close_first`
+    /// toolchain executable runs, and refuses if any parent folder is a link.
+    #[test]
+    fn developer_cache_cleanup_respects_scope_close_first_and_links() {
+        let base = std::env::temp_dir().join(format!("mopper-dev-on-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let profile = base.join("Profile");
+
+        let gradle_caches = profile.join(".gradle").join("caches");
+        let gradle_props = profile.join(".gradle").join("gradle.properties");
+        write(&gradle_caches.join("modules").join("dep.jar"), 120);
+        write(&gradle_props, 40);
+
+        let pip_cache = local.join("pip").join("Cache");
+        let pip_ini = local.join("pip").join("pip.ini");
+        write(&pip_cache.join("wheel.whl"), 90);
+        write(&pip_ini, 25);
+
+        settle();
+        let dirs = KnownDirs {
+            local_appdata: Some(local.clone()),
+            userprofile: Some(profile.clone()),
+            ..Default::default()
+        };
+
+        rules::with_dev_cache_cleanup(true, || {
+            // 1. Refused while close_first executable (`java.exe`) is running.
+            let mut f_gradle = finding(vec![gradle_caches.clone()], "gradle-cache");
+            scan(&mut f_gradle);
+            assert!(f_gradle.cleanable());
+            let child = run_as(&base.join("bin"), "java.exe");
+            let refused = clean_logged(&f_gradle, &dirs, &base, &Mutex::new(Log::default()));
+            let left_while_running = gradle_caches.join("modules").join("dep.jar").exists();
+            stop(child);
+            let start = std::time::Instant::now();
+            while platform::running_processes().unwrap().iter().any(|p| p.name.eq_ignore_ascii_case("java.exe")) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(
+                matches!(&refused, Err(Refused::AppRunning { app, exe }) if app == "Gradle" && exe.eq_ignore_ascii_case("java.exe")),
+                "{refused:?}"
+            );
+            assert!(left_while_running, "cache file must stay untouched while java.exe runs");
+
+            // 2. After closing java.exe, deletes only inside `.gradle\caches`,
+            // leaving `.gradle\gradle.properties` untouched.
+            let r = clean_logged(&f_gradle, &dirs, &base, &Mutex::new(Log::default())).unwrap();
+            assert_eq!((r.deleted.files, r.deleted.bytes), (1, 120));
+            assert!(!gradle_caches.join("modules").join("dep.jar").exists());
+            assert!(gradle_props.exists(), "gradle.properties must not be touched");
+
+            // 3. pip-cache deletes only inside `pip\Cache`, leaving `pip\pip.ini`.
+            let mut f_pip = finding(vec![pip_cache.clone()], "pip-cache");
+            scan(&mut f_pip);
+            let r_pip = clean_logged(&f_pip, &dirs, &base, &Mutex::new(Log::default())).unwrap();
+            assert_eq!((r_pip.deleted.files, r_pip.deleted.bytes), (1, 90));
+            assert!(!pip_cache.join("wheel.whl").exists());
+            assert!(pip_ini.exists(), "pip.ini must not be touched");
+
+            // 4. Parent folder replaced by a symlink/junction is refused.
+            let real_gradle = base.join("real-gradle");
+            write(&gradle_caches.join("keep.jar"), 80);
+            settle();
+            let dot_gradle = profile.join(".gradle");
+            redirect(&dot_gradle, &real_gradle);
+            let mut f_linked = finding(vec![gradle_caches.clone()], "gradle-cache");
+            f_linked.bytes = 80;
+            f_linked.files = 1;
+            f_linked.measured_at = now_unix();
+            let linked = clean_logged(&f_linked, &dirs, &base, &Mutex::new(Log::default()));
+            unlink(&dot_gradle);
+            assert!(matches!(linked, Err(Refused::Linked(_))), "{linked:?}");
+            assert!(real_gradle.join("caches").join("keep.jar").exists(), "linked target must never be deleted");
+        });
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn batch_refreshes_authorization_for_each_finding() {
         let (base, dirs, roaming) = leftover_setup("batch-reuse");
