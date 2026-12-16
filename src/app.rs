@@ -143,12 +143,44 @@ struct Clicks {
     history_open: bool,
     apps_open: bool,
     apps_all: bool,
+    apps_query: Option<String>,
+    apps_sort: Option<AppSort>,
     /// *Uninstall* on a row of *Installed apps* (index into `apps_view`).
     uninstall_ask: Option<usize>,
     uninstall_go: bool,
     uninstall_stop: bool,
     uninstall_close: bool,
     uninstall_clean: bool,
+}
+
+/// Sort order for *Installed apps* (explicit user choice; defaults to Largest).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AppSort {
+    #[default]
+    Largest,
+    NameAsc,
+    NameDesc,
+}
+
+impl AppSort {
+    const ALL: [AppSort; 3] = [AppSort::Largest, AppSort::NameAsc, AppSort::NameDesc];
+
+    fn label(self) -> &'static str {
+        match self {
+            AppSort::Largest => "Largest",
+            AppSort::NameAsc => "Name A-Z",
+            AppSort::NameDesc => "Name Z-A",
+        }
+    }
+}
+
+/// Filtered and sorted indices into `MopperApp::apps_view`.
+struct VisibleApps {
+    rows: Vec<usize>,
+    matches: usize,
+    total: usize,
+    filtering: bool,
+    job_row: Option<usize>,
 }
 
 /// An app in *Installed apps*, as listed when the card was opened.
@@ -328,6 +360,9 @@ pub struct MopperApp {
     /// Its rows, listed when it was opened, largest first; never re-sorted
     /// while it stays open (decision 12).
     apps_view: Vec<AppRow>,
+    /// Live search text and explicit sort order inside *Installed apps*.
+    apps_query: String,
+    apps_sort: AppSort,
     uninstall: Option<UninstallJob>,
     /// How Mopper reaches Windows to uninstall; tests swap it.
     os: uninstall::Os,
@@ -397,6 +432,8 @@ impl MopperApp {
             apps_open: false,
             apps_all: false,
             apps_view: vec![],
+            apps_query: String::new(),
+            apps_sort: AppSort::Largest,
             uninstall: None,
             os: uninstall::WINDOWS,
         }
@@ -556,7 +593,10 @@ impl MopperApp {
         self.history.open = false;
         self.history.note = None;
         self.apps_open = false;
+        self.apps_all = false;
         self.apps_view.clear();
+        self.apps_query.clear();
+        self.apps_sort = AppSort::Largest;
         self.uninstall = None;
         self.scans_running = 1;
         match self.scan.commands.send(Command::Rescan) {
@@ -1353,6 +1393,8 @@ impl MopperApp {
         }
         if c.apps_open {
             self.apps_open = !self.apps_open;
+            self.apps_query.clear();
+            self.apps_sort = AppSort::Largest;
             if self.apps_open {
                 // Listed once, as it opens: rows don't move while you read.
                 self.apps_view = self.app_rows();
@@ -1361,6 +1403,12 @@ impl MopperApp {
         }
         if c.apps_all {
             self.apps_all = !self.apps_all;
+        }
+        if let Some(q) = c.apps_query {
+            self.apps_query = q;
+        }
+        if let Some(s) = c.apps_sort {
+            self.apps_sort = s;
         }
         if let Some(r) = c.uninstall_ask {
             self.ask_uninstall(r);
@@ -1975,6 +2023,154 @@ impl MopperApp {
         self.apps.iter().filter(|a| a.removable && a.source != AppSource::Shortcut).count()
     }
 
+    /// Filters and sorts indices into `apps_view` without mutating the
+    /// underlying snapshot, keeping any active uninstall job visible.
+    fn visible_apps(&self) -> VisibleApps {
+        let total = self.apps_view.len();
+        let needle = self.apps_query.trim().to_lowercase();
+        let filtering = !needle.is_empty();
+        let job_row = self.uninstall.as_ref().and_then(|j| self.apps_view.iter().position(|r| r.app == j.app));
+
+        let mut indices: Vec<usize> = (0..total)
+            .filter(|&k| {
+                if !filtering {
+                    return true;
+                }
+                let app = &self.apps_view[k].app;
+                app.name.to_lowercase().contains(&needle) || app.publisher.to_lowercase().contains(&needle)
+            })
+            .collect();
+
+        indices.sort_by(|&a, &b| {
+            let (ra, rb) = (&self.apps_view[a], &self.apps_view[b]);
+            match self.apps_sort {
+                AppSort::Largest => rb
+                    .size
+                    .map(|s| s.0)
+                    .cmp(&ra.size.map(|s| s.0))
+                    .then_with(|| ra.app.name.to_lowercase().cmp(&rb.app.name.to_lowercase()))
+                    .then_with(|| a.cmp(&b)),
+                AppSort::NameAsc => ra
+                    .app
+                    .name
+                    .to_lowercase()
+                    .cmp(&rb.app.name.to_lowercase())
+                    .then_with(|| ra.app.publisher.to_lowercase().cmp(&rb.app.publisher.to_lowercase()))
+                    .then_with(|| a.cmp(&b)),
+                AppSort::NameDesc => rb
+                    .app
+                    .name
+                    .to_lowercase()
+                    .cmp(&ra.app.name.to_lowercase())
+                    .then_with(|| rb.app.publisher.to_lowercase().cmp(&ra.app.publisher.to_lowercase()))
+                    .then_with(|| a.cmp(&b)),
+            }
+        });
+
+        let matches = indices.len();
+        let mut rows = if filtering || self.apps_all {
+            indices
+        } else {
+            indices.into_iter().take(APPS_SHOWN).collect()
+        };
+        if let Some(jr) = job_row {
+            if !rows.contains(&jr) {
+                rows.push(jr);
+            }
+        }
+
+        VisibleApps { rows, matches, total, filtering, job_row }
+    }
+
+    fn apps_toolbar(&self, ui: &mut Ui, visible: &VisibleApps, c: &mut Clicks) {
+        let sort_item = |ui: &mut Ui, sort: AppSort, c: &mut Clicks| {
+            let active = self.apps_sort == sort;
+            let text = if active {
+                RichText::new(sort.label()).size(13.0).family(semi()).color(SHALLOWS)
+            } else {
+                RichText::new(sort.label()).size(13.0).color(MIST)
+            };
+            let r = ui.add(egui::Label::new(text).sense(Sense::click()));
+            if r.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if r.clicked() && !active {
+                c.apps_sort = Some(sort);
+            }
+        };
+
+        let search_controls = |ui: &mut Ui, input_w: f32, c: &mut Clicks| {
+            let mut query = self.apps_query.clone();
+            let has_text = !query.is_empty();
+            Frame::new()
+                .fill(ABYSS)
+                .stroke(Stroke::new(1.0, SHORE))
+                .corner_radius(6.0)
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let clear_w = if has_text { 36.0 } else { 0.0 };
+                        let edit_w = (input_w - clear_w).max(96.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut query)
+                                .id_salt("apps_search")
+                                .hint_text(RichText::new("Filter by name or publisher").size(13.0).color(MIST))
+                                .font(FontId::proportional(13.0))
+                                .text_color(FOAM)
+                                .frame(Frame::NONE)
+                                .desired_width(edit_w),
+                        );
+                        if has_text && link(ui, "Clear", 12.0) {
+                            query.clear();
+                        }
+                    });
+                });
+            if query != self.apps_query {
+                c.apps_query = Some(query);
+            }
+            if visible.filtering {
+                let unit = if visible.total == 1 { "app" } else { "apps" };
+                let summary = format!("{} of {} {unit}", fmt_count(visible.matches as u64), fmt_count(visible.total as u64));
+                ui.label(RichText::new(summary).size(12.0).color(MIST));
+            }
+        };
+
+        Frame::new()
+            .fill(DEEP)
+            .inner_margin(Margin { left: 28, right: 40, top: 8, bottom: 8 })
+            .show(ui, |ui| {
+                let avail = ui.available_width();
+                ui.set_width(avail);
+                if avail >= 520.0 {
+                    let input_w = 220.0f32.min((avail - 310.0).max(150.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        search_controls(ui, input_w, c);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            for sort in AppSort::ALL.into_iter().rev() {
+                                sort_item(ui, sort, c);
+                            }
+                        });
+                    });
+                } else {
+                    let input_w = (avail - 110.0).max(140.0).min(240.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        search_controls(ui, input_w, c);
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        for sort in AppSort::ALL {
+                            sort_item(ui, sort, c);
+                        }
+                    });
+                }
+            });
+    }
+
     /// *Installed apps* (decision 27): uninstall an app with its own
     /// uninstaller, then clean what it left, all in place under its row.
     fn apps_block(&self, ui: &mut Ui, c: &mut Clicks) {
@@ -2006,21 +2202,33 @@ impl MopperApp {
             if !open {
                 return;
             }
-            let job_row = self.uninstall.as_ref().and_then(|j| self.apps_view.iter().position(|r| r.app == j.app));
-            let shown = if self.apps_all { self.apps_view.len() } else { self.apps_view.len().min(APPS_SHOWN) };
+            let visible = self.visible_apps();
+            hline(ui);
+            self.apps_toolbar(ui, &visible, c);
+            if visible.filtering && visible.matches == 0 {
+                hline(ui);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(28.0);
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let q = self.apps_query.trim();
+                    ui.label(RichText::new(format!("No apps match \"{q}\"")).size(13.0).color(MIST));
+                    if link(ui, "Clear search", 13.0) {
+                        c.apps_query = Some(String::new());
+                    }
+                });
+                ui.add_space(10.0);
+            }
             let ready = self.auto_done && !self.restarting;
-            for (k, r) in self.apps_view.iter().enumerate() {
-                // The app being uninstalled stays in view even past the first rows.
-                if k >= shown && job_row != Some(k) {
-                    continue;
-                }
+            for &k in &visible.rows {
+                let r = &self.apps_view[k];
                 hline(ui);
                 self.app_row(ui, k, r, ready, c);
-                if job_row == Some(k) {
+                if visible.job_row == Some(k) {
                     self.uninstall_panel(ui, c);
                 }
             }
-            if self.apps_view.len() > APPS_SHOWN {
+            if !visible.filtering && self.apps_view.len() > APPS_SHOWN {
                 hline(ui);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -3562,6 +3770,141 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    #[test]
+    fn installed_apps_search_filters_name_and_publisher_and_bypasses_row_cap() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        app.apps_loaded = true;
+        app.auto_done = true;
+        app.scans_running = 0;
+        app.apps_open = true;
+        let mk = |name: &str, publisher: &str, size: Option<u64>| AppRow {
+            app: InstalledApp { name: name.into(), publisher: publisher.into(), removable: true, ..Default::default() },
+            size: size.map(|b| (b, false)),
+            gone: false,
+        };
+        // 13 measured apps so the unmeasured ones sit past APPS_SHOWN (12).
+        for i in 0..13 {
+            app.apps_view.push(mk(&format!("Measured App {i:02}"), "Contoso Ltd", Some((20 - i as u64) * 1024 * 1024)));
+        }
+        app.apps_view.push(mk("Zoom Workplace", "Zoom Communications, Inc.", Some(412 * 1024 * 1024)));
+        app.apps_view.push(mk("Zoom Outlook Plugin", "Zoom Communications, Inc.", None));
+        app.apps_view.push(mk("Alpha Notes", "Acme Software", None));
+        let snapshot_names: Vec<String> = app.apps_view.iter().map(|r| r.app.name.clone()).collect();
+
+        // Default view caps at APPS_SHOWN (12) and shows toolbar controls.
+        let v = app.visible_apps();
+        assert!(!v.filtering);
+        assert_eq!(v.rows.len(), APPS_SHOWN);
+        let initial = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(initial.iter().any(|t| t == "Largest") && initial.iter().any(|t| t == "Name A-Z") && initial.iter().any(|t| t == "Name Z-A"), "{initial:?}");
+        assert!(initial.iter().any(|t| t == "Show all 16"), "{initial:?}");
+        assert!(!initial.iter().any(|t| t == "Clear"), "no Clear link when query is empty: {initial:?}");
+
+        // Case-insensitive search by name finds both measured and unmeasured apps past row 12.
+        app.apply(Clicks { apps_query: Some("zOoM".into()), ..Default::default() });
+        let v = app.visible_apps();
+        assert!(v.filtering);
+        assert_eq!((v.matches, v.total), (2, 16));
+        let names: Vec<&str> = v.rows.iter().map(|&k| app.apps_view[k].app.name.as_str()).collect();
+        assert_eq!(names, vec!["Zoom Workplace", "Zoom Outlook Plugin"]);
+        let filtered = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(filtered.iter().any(|t| t == "Clear"), "{filtered:?}");
+        assert!(filtered.iter().any(|t| t == "2 of 16 apps"), "{filtered:?}");
+        assert!(filtered.iter().any(|t| t == "Zoom Outlook Plugin") && filtered.iter().any(|t| t == "not measured"), "{filtered:?}");
+        assert!(!filtered.iter().any(|t| t.starts_with("Show all")), "row cap bypassed during search: {filtered:?}");
+
+        // Case-insensitive search by publisher finds unmeasured app past row 12.
+        app.apply(Clicks { apps_query: Some("ACME".into()), ..Default::default() });
+        let v = app.visible_apps();
+        assert_eq!(v.matches, 1);
+        assert_eq!(app.apps_view[v.rows[0]].app.name, "Alpha Notes");
+
+        // Zero matches shows empty state with Clear search link.
+        app.apply(Clicks { apps_query: Some("no-such-program".into()), ..Default::default() });
+        let empty = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(empty.iter().any(|t| t == "No apps match \"no-such-program\""), "{empty:?}");
+        assert!(empty.iter().any(|t| t == "Clear search"), "{empty:?}");
+        assert!(empty.iter().any(|t| t == "0 of 16 apps"), "{empty:?}");
+
+        // Underlying apps_view snapshot was never mutated.
+        let after_names: Vec<String> = app.apps_view.iter().map(|r| r.app.name.clone()).collect();
+        assert_eq!(after_names, snapshot_names);
+    }
+
+    #[test]
+    fn installed_apps_sort_order_and_index_stability_and_job_pinning() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        app.apps_loaded = true;
+        app.auto_done = true;
+        app.scans_running = 0;
+        app.apps_open = true;
+        let mk = |name: &str, publisher: &str, size: Option<u64>| AppRow {
+            app: InstalledApp { name: name.into(), publisher: publisher.into(), removable: true, ..Default::default() },
+            size: size.map(|b| (b, false)),
+            gone: false,
+        };
+        // Stored in Largest order as app_rows() produces: measured desc, then unmeasured asc.
+        app.apps_view = vec![
+            mk("Delta Tool", "Delta Corp", Some(500 * 1024 * 1024)),
+            mk("Beta App", "Beta Inc", Some(100 * 1024 * 1024)),
+            mk("Alpha Unmeasured", "Alpha LLC", None),
+            mk("Zulu Unmeasured", "Zulu LLC", None),
+        ];
+        let names = |a: &MopperApp| a.visible_apps().rows.into_iter().map(|k| a.apps_view[k].app.name.clone()).collect::<Vec<_>>();
+
+        // Default: Largest (measured desc, unmeasured at bottom).
+        assert_eq!(app.apps_sort, AppSort::Largest);
+        assert_eq!(names(&app), vec!["Delta Tool", "Beta App", "Alpha Unmeasured", "Zulu Unmeasured"]);
+
+        // Name A-Z places unmeasured apps in alphabetical order instead of at the bottom.
+        app.apply(Clicks { apps_sort: Some(AppSort::NameAsc), ..Default::default() });
+        assert_eq!(names(&app), vec!["Alpha Unmeasured", "Beta App", "Delta Tool", "Zulu Unmeasured"]);
+
+        // Name Z-A reverses alphabetical order deterministically.
+        app.apply(Clicks { apps_sort: Some(AppSort::NameDesc), ..Default::default() });
+        assert_eq!(names(&app), vec!["Zulu Unmeasured", "Delta Tool", "Beta App", "Alpha Unmeasured"]);
+
+        // Index stability: filtering + sorting still maps Uninstall click to the exact app in apps_view.
+        app.apply(Clicks { apps_query: Some("alpha".into()), ..Default::default() });
+        let visible = app.visible_apps();
+        assert_eq!(visible.rows, vec![2]);
+        app.apply(Clicks { uninstall_ask: Some(visible.rows[0]), ..Default::default() });
+        assert_eq!(app.uninstall.as_ref().map(|j| j.app.name.as_str()), Some("Alpha Unmeasured"));
+
+        // Active-job pinning: changing query to a different app keeps the active uninstall row & panel visible.
+        app.apply(Clicks { apps_query: Some("delta".into()), ..Default::default() });
+        let visible = app.visible_apps();
+        assert_eq!(visible.matches, 1);
+        assert_eq!(visible.rows, vec![0, 2]);
+        let pinned = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(pinned.iter().any(|t| t == "Delta Tool"), "{pinned:?}");
+        assert!(pinned.iter().any(|t| t == "Alpha Unmeasured"), "{pinned:?}");
+        assert!(pinned.iter().any(|t| t == "Uninstall Alpha Unmeasured"), "{pinned:?}");
+
+        // Even with zero matches, both the empty state and the active uninstall panel stay visible.
+        app.apply(Clicks { apps_query: Some("nomatch".into()), ..Default::default() });
+        let empty_pinned = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(empty_pinned.iter().any(|t| t == "No apps match \"nomatch\""), "{empty_pinned:?}");
+        assert!(empty_pinned.iter().any(|t| t == "Uninstall Alpha Unmeasured"), "{empty_pinned:?}");
+
+        // Closing the card resets search query and sort mode to defaults.
+        app.apply(Clicks { apps_open: true, ..Default::default() });
+        assert!(!app.apps_open);
+        assert!(app.apps_query.is_empty());
+        assert_eq!(app.apps_sort, AppSort::Largest);
+
+        // Scan again also resets search query and sort mode.
+        app.apps_open = true;
+        app.apps_query = "beta".into();
+        app.apps_sort = AppSort::NameAsc;
+        app.uninstall = None;
+        app.apply(Clicks { scan_again: true, ..Default::default() });
+        assert!(!app.apps_open);
+        assert!(app.apps_view.is_empty());
+        assert!(app.apps_query.is_empty());
+        assert_eq!(app.apps_sort, AppSort::Largest);
+    }
+
     /// *Stop waiting* while Windows still lists the app ends the wait and
     /// says how to find its leftovers later.
     #[test]
@@ -3800,6 +4143,12 @@ mod tests {
         a.apps_open = true;
         a.apps_view = a.app_rows();
         v.push(("installed apps open", a));
+        let mut a = showcase();
+        a.apps_open = true;
+        a.apps_view = a.app_rows();
+        a.apps_query = "zzq".into();
+        a.apps_sort = AppSort::NameAsc;
+        v.push(("installed apps filtered", a));
         v.push(("uninstall asking", uninstall_showcase(Stage::Ask)));
         v.push(("uninstall waiting", uninstall_showcase(Stage::Waiting { checked: Instant::now(), gone: None })));
         let found = || Stage::Found {
