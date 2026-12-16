@@ -17,7 +17,8 @@
 use crate::walk::{Counters, Walker};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 
 /// One folder to measure, with the rule's age limit (Unix time; 0 = count
 /// everything), so it is measured exactly as the scan would have.
@@ -43,23 +44,71 @@ pub struct Measured {
     pub listed: bool,
 }
 
-/// Why nothing was measured.
+/// Why measuring as administrator did not finish all folders.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     /// The consent prompt was declined.
     Declined,
+    /// Stopped at the user's request before all folders finished.
+    Cancelled,
+    /// The helper stopped responding before finishing.
+    TimedOut,
     /// Anything else, in words.
     Failed(String),
+}
+
+/// Cooperative cancel handle shared between the UI thread and an in-flight
+/// elevated retry. On Windows, cancelling also signals a kernel event to wake
+/// `WaitForMultipleObjects` immediately.
+#[derive(Clone)]
+pub struct RetryCancel {
+    flag: Arc<AtomicBool>,
+    #[cfg(windows)]
+    event: Arc<win::CancelEvent>,
+}
+
+impl Default for RetryCancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RetryCancel {
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            event: Arc::new(win::CancelEvent::new()),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Relaxed);
+        #[cfg(windows)]
+        self.event.signal();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Relaxed)
+    }
+
+    pub fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
 }
 
 /// Prefix of every pipe name; the helper connects to nothing else.
 pub const PIPE_PREFIX: &str = r"\\.\pipe\mopper-retry-";
 const MAGIC: &[u8; 8] = b"MOPRTRY1";
+/// Single-byte cancel signal sent from parent to helper over the duplex pipe.
+pub const CANCEL_BYTE: u8 = 0x18;
 /// Far more than a real PC has; a bigger list is refused as malformed.
 const MAX_JOBS: usize = 100_000;
 /// Windows' longest path, in UTF-16 units.
 const MAX_PATH_UNITS: usize = 32_767;
 const RESULT_LEN: usize = 8 * 4 + 4 + 1;
+/// Bounded idle timeout for each pipe I/O wait (milliseconds).
+const IO_TIMEOUT_MS: u32 = 60_000;
 
 fn path_units(p: &std::path::Path) -> Vec<u16> {
     #[cfg(windows)]
@@ -150,61 +199,114 @@ pub fn read_jobs(r: &mut impl Read) -> io::Result<Vec<Job>> {
     Ok(jobs)
 }
 
-/// The helper's answer: one result per folder, in the order asked.
-pub fn write_results(w: &mut impl Write, results: &[Measured]) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(12 + results.len() * RESULT_LEN);
-    buf.extend_from_slice(MAGIC);
-    buf.extend_from_slice(&(results.len() as u32).to_le_bytes());
-    for m in results {
-        for v in [m.bytes, m.files, m.cloud_bytes, m.newest] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        buf.extend_from_slice(&m.unreadable.to_le_bytes());
-        buf.push(m.listed as u8);
-    }
+/// Writes the streaming answer header: magic + total expected folder count.
+pub fn write_result_header(w: &mut impl Write, count: usize) -> io::Result<()> {
+    let mut buf = [0u8; 12];
+    buf[..8].copy_from_slice(MAGIC);
+    buf[8..12].copy_from_slice(&(count as u32).to_le_bytes());
     w.write_all(&buf)?;
     w.flush()
 }
 
-/// Mopper's side: exactly `n` results, or an error.
-pub fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
+/// Writes a single folder measurement record and flushes immediately so the
+/// parent receives live per-folder progress.
+pub fn write_one_result(w: &mut impl Write, m: &Measured) -> io::Result<()> {
+    let mut buf = [0u8; RESULT_LEN];
+    buf[0..8].copy_from_slice(&m.bytes.to_le_bytes());
+    buf[8..16].copy_from_slice(&m.files.to_le_bytes());
+    buf[16..24].copy_from_slice(&m.cloud_bytes.to_le_bytes());
+    buf[24..32].copy_from_slice(&m.newest.to_le_bytes());
+    buf[32..36].copy_from_slice(&m.unreadable.to_le_bytes());
+    buf[36] = m.listed as u8;
+    w.write_all(&buf)?;
+    w.flush()
+}
+
+/// Reads and validates the streaming answer header.
+pub fn read_result_header(r: &mut impl Read, expected: usize) -> io::Result<()> {
     let mut m = [0u8; 8];
     r.read_exact(&mut m)?;
     if &m != MAGIC {
         return Err(bad("answer header"));
     }
-    if read_u32(r)? as usize != n {
+    if read_u32(r)? as usize != expected {
         return Err(bad("answer count"));
     }
-    (0..n)
-        .map(|_| {
-            let (bytes, files, cloud_bytes, newest, unreadable) = (read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u32(r)?);
-            let mut flag = [0u8; 1];
-            r.read_exact(&mut flag)?;
-            let listed = match flag[0] {
-                0 => false,
-                1 => true,
-                _ => return Err(bad("answer flag")),
-            };
-            Ok(Measured { bytes, files, cloud_bytes, newest, unreadable, listed })
-        })
-        .collect()
+    Ok(())
+}
+
+/// Reads and validates a single streamed `Measured` record.
+pub fn read_one_result(r: &mut impl Read) -> io::Result<Measured> {
+    let (bytes, files, cloud_bytes, newest, unreadable) = (read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u32(r)?);
+    let mut flag = [0u8; 1];
+    r.read_exact(&mut flag)?;
+    let listed = match flag[0] {
+        0 => false,
+        1 => true,
+        _ => return Err(bad("answer flag")),
+    };
+    Ok(Measured { bytes, files, cloud_bytes, newest, unreadable, listed })
+}
+
+/// Writes the cooperative cancel signal byte to the pipe.
+pub fn write_cancel(w: &mut impl Write) -> io::Result<()> {
+    w.write_all(&[CANCEL_BYTE])?;
+    w.flush()
+}
+
+/// The helper's answer: one result per folder, in the order asked.
+pub fn write_results(w: &mut impl Write, results: &[Measured]) -> io::Result<()> {
+    write_result_header(w, results.len())?;
+    for m in results {
+        write_one_result(w, m)?;
+    }
+    Ok(())
+}
+
+/// Mopper's side: exactly `n` results, or an error.
+pub fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
+    read_result_header(r, n)?;
+    (0..n).map(|_| read_one_result(r)).collect()
+}
+
+/// Lists each folder the way the scan does, streaming each completed folder to
+/// `on_measured` and checking `cancel` between folders and inside `Walker::walk`.
+/// Never emits a half-walked folder if `cancel` is triggered mid-walk.
+pub fn measure_streaming(
+    jobs: &[Job],
+    cancel: &AtomicBool,
+    mut on_measured: impl FnMut(usize, Measured) -> io::Result<()>,
+) -> io::Result<usize> {
+    let mut completed = 0usize;
+    for (idx, j) in jobs.iter().enumerate() {
+        if cancel.load(Relaxed) {
+            break;
+        }
+        let counters = Counters::default();
+        let w = Walker { cancel, counters: &counters, keep_min: u64::MAX, keep_big_files: true, max_depth: usize::MAX, older_than: j.older_than, denied: None };
+        let n = w.walk(&j.path, String::new());
+        if cancel.load(Relaxed) {
+            break;
+        }
+        // The walk marks the folder itself `denied` only when it couldn't
+        // list it at all.
+        let m = Measured { bytes: n.bytes, files: n.files, cloud_bytes: n.cloud_bytes, newest: n.newest, unreadable: n.unreadable, listed: !n.denied };
+        on_measured(idx, m)?;
+        completed += 1;
+    }
+    Ok(completed)
 }
 
 /// Lists each folder the way the scan does, without keeping a tree: links
 /// are not followed, nothing is opened except to list it.
 pub fn measure(jobs: &[Job]) -> Vec<Measured> {
     let cancel = AtomicBool::new(false);
-    jobs.iter()
-        .map(|j| {
-            let counters = Counters::default();
-            let w = Walker { cancel: &cancel, counters: &counters, keep_min: u64::MAX, keep_big_files: true, max_depth: usize::MAX, older_than: j.older_than, denied: None };
-            let n = w.walk(&j.path, String::new());
-            // The walk marks the folder itself `denied` only when it couldn't
-            // list it at all.
-            Measured { bytes: n.bytes, files: n.files, cloud_bytes: n.cloud_bytes, newest: n.newest, unreadable: n.unreadable, listed: !n.denied }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(jobs.len());
+    let _ = measure_streaming(jobs, &cancel, |_, m| {
+        out.push(m);
+        Ok(())
+    });
+    out
 }
 
 /// Whether *Retry as administrator* can help: on Windows, when Mopper isn't
@@ -233,13 +335,43 @@ pub fn valid_pipe_name(name: &str) -> bool {
 fn serve_one(pipe: &str, parent: u32) -> io::Result<()> {
     let mut f = win::connect(pipe, parent)?;
     let jobs = read_jobs(&mut f)?;
-    let results = measure(&jobs);
-    write_results(&mut f, &results)
+    let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher = win::spawn_cancel_watcher(&f, cancel.clone(), done.clone());
+    let res = (|| -> io::Result<()> {
+        write_result_header(&mut f, jobs.len())?;
+        measure_streaming(&jobs, &cancel, |_, m| write_one_result(&mut f, &m))?;
+        Ok(())
+    })();
+    done.store(true, Relaxed);
+    if let Some(h) = watcher {
+        let _ = h.join();
+    }
+    res
 }
 
 #[cfg(not(windows))]
 fn serve_one(_pipe: &str, _parent: u32) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "only on Windows"))
+}
+
+/// Measures `jobs` as administrator, streaming each completed folder to
+/// `on_measured` and stopping promptly if `cancel` is triggered.
+pub fn retry_streaming(
+    jobs: &[Job],
+    cancel: &RetryCancel,
+    mut on_measured: impl FnMut(usize, Measured),
+) -> Result<usize, Failure> {
+    retry_streaming_with(jobs, true, cancel, |pipe, pid| vec!["--measure-as-admin".into(), pipe.into(), pid.to_string()], &mut on_measured)
+}
+
+/// Function-pointer-friendly wrapper around `retry_streaming` for `MopperApp`.
+pub fn retry_streaming_dyn(
+    jobs: &[Job],
+    cancel: &RetryCancel,
+    on_measured: &mut dyn FnMut(usize, Measured),
+) -> Result<usize, Failure> {
+    retry_streaming_with(jobs, true, cancel, |pipe, pid| vec!["--measure-as-admin".into(), pipe.into(), pid.to_string()], on_measured)
 }
 
 /// Measures `jobs` as administrator: asks Windows (the consent prompt),
@@ -252,13 +384,32 @@ pub fn retry(jobs: &[Job]) -> Result<Vec<Measured>, Failure> {
 /// `retry`, with how the helper is started: `elevate` false starts it as a
 /// normal child (tests), and `args` gives its command line (tests run the
 /// test binary's helper instead of `--measure-as-admin`).
-#[cfg(windows)]
 pub(crate) fn retry_with(jobs: &[Job], elevate: bool, args: impl Fn(&str, u32) -> Vec<String>) -> Result<Vec<Measured>, Failure> {
-    win::retry(jobs, elevate, &args)
+    let cancel = RetryCancel::new();
+    let mut out = Vec::with_capacity(jobs.len());
+    retry_streaming_with(jobs, elevate, &cancel, args, &mut |_, m| out.push(m))?;
+    Ok(out)
+}
+
+#[cfg(windows)]
+pub(crate) fn retry_streaming_with(
+    jobs: &[Job],
+    elevate: bool,
+    cancel: &RetryCancel,
+    args: impl Fn(&str, u32) -> Vec<String>,
+    on_measured: &mut dyn FnMut(usize, Measured),
+) -> Result<usize, Failure> {
+    win::retry_streaming(jobs, elevate, cancel, &args, on_measured)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn retry_with(_jobs: &[Job], _elevate: bool, _args: impl Fn(&str, u32) -> Vec<String>) -> Result<Vec<Measured>, Failure> {
+pub(crate) fn retry_streaming_with(
+    _jobs: &[Job],
+    _elevate: bool,
+    _cancel: &RetryCancel,
+    _args: impl Fn(&str, u32) -> Vec<String>,
+    _on_measured: &mut dyn FnMut(usize, Measured),
+) -> Result<usize, Failure> {
     Err(Failure::Failed("measuring as administrator only works on Windows".into()))
 }
 
@@ -317,6 +468,63 @@ mod win {
                 unsafe { CloseHandle(self.0) };
             }
         }
+    }
+
+    /// Manual-reset Windows event used to wake `WaitForMultipleObjects` on cancel.
+    pub(super) struct CancelEvent(HANDLE);
+    // SAFETY: A Windows event HANDLE can be signalled and waited on from any thread.
+    unsafe impl Send for CancelEvent {}
+    unsafe impl Sync for CancelEvent {}
+    impl CancelEvent {
+        pub(super) fn new() -> Self {
+            let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            Self(h)
+        }
+        pub(super) fn signal(&self) {
+            if !self.0.is_null() {
+                unsafe { SetEvent(self.0) };
+            }
+        }
+        pub(super) fn handle(&self) -> HANDLE {
+            self.0
+        }
+    }
+    impl Drop for CancelEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    /// Watches the helper's pipe with non-blocking `PeekNamedPipe` so a parent
+    /// cancel byte or disconnect sets `cancel = true` without blocking `WriteFile`.
+    pub(super) fn spawn_cancel_watcher(
+        pipe: &std::fs::File,
+        cancel: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        use std::os::windows::io::AsRawHandle;
+        let raw = pipe.as_raw_handle() as usize;
+        std::thread::Builder::new()
+            .name("mopper-retry-watch".into())
+            .spawn(move || {
+                let h = raw as HANDLE;
+                let mut byte = [0u8; 1];
+                let mut read = 0u32;
+                let mut avail = 0u32;
+                while !done.load(Relaxed) && !cancel.load(Relaxed) {
+                    let ok = unsafe {
+                        PeekNamedPipe(h, byte.as_mut_ptr() as *mut _, 1, &mut read, &mut avail, std::ptr::null_mut())
+                    };
+                    if ok == 0 || (avail > 0 && (read == 0 || byte[0] == CANCEL_BYTE)) {
+                        cancel.store(true, Relaxed);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            })
+            .ok()
     }
 
     /// The helper's end: the pipe Mopper (`parent`) created, opened for
@@ -398,26 +606,42 @@ mod win {
             ov
         }
 
-        /// Waits for the helper to connect, or for it to end first, at most
+        /// Waits for the helper to connect, or for cancel / helper exit, at most
         /// `timeout_ms`. Returns the connected client's process ID.
-        fn accept(&self, helper: HANDLE, timeout_ms: u32) -> io::Result<u32> {
+        fn accept(&self, helper: HANDLE, cancel: &RetryCancel, timeout_ms: u32) -> io::Result<u32> {
+            if cancel.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
             let mut ov = self.overlapped();
             unsafe {
                 if ConnectNamedPipe(self.pipe.0, &mut ov) == 0 {
                     match GetLastError() {
                         ERROR_PIPE_CONNECTED => {}
                         ERROR_IO_PENDING => {
-                            let handles = [self.event.0, helper];
-                            let w = WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms);
+                            let cancel_h = cancel.event.handle();
+                            let w = if !cancel_h.is_null() {
+                                let handles = [self.event.0, cancel_h, helper];
+                                WaitForMultipleObjects(3, handles.as_ptr(), 0, timeout_ms)
+                            } else {
+                                let handles = [self.event.0, helper];
+                                WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms)
+                            };
                             if w != WAIT_OBJECT_0 {
                                 CancelIoEx(self.pipe.0, &ov);
                                 let mut n = 0;
                                 GetOverlappedResult(self.pipe.0, &ov, &mut n, 1);
-                                return Err(io::Error::other(match w {
-                                    x if x == WAIT_OBJECT_0 + 1 => "the measuring helper ended before it connected".to_string(),
-                                    WAIT_TIMEOUT => "the measuring helper didn't connect in time".to_string(),
-                                    _ => format!("waiting for the measuring helper: {}", io::Error::last_os_error()),
-                                }));
+                                DisconnectNamedPipe(self.pipe.0);
+                                let helper_idx = if !cancel_h.is_null() { WAIT_OBJECT_0 + 2 } else { WAIT_OBJECT_0 + 1 };
+                                if !cancel_h.is_null() && w == WAIT_OBJECT_0 + 1 {
+                                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                                }
+                                return Err(if w == WAIT_TIMEOUT {
+                                    io::Error::new(io::ErrorKind::TimedOut, "the measuring helper didn't connect in time")
+                                } else if w == helper_idx {
+                                    io::Error::new(io::ErrorKind::BrokenPipe, "the measuring helper ended before it connected")
+                                } else {
+                                    io::Error::other(format!("waiting for the measuring helper: {}", io::Error::last_os_error()))
+                                });
                             }
                             let mut n = 0;
                             if GetOverlappedResult(self.pipe.0, &ov, &mut n, 0) == 0 {
@@ -435,9 +659,13 @@ mod win {
             }
         }
 
-        /// One read or write; waits as long as it takes (the pipe breaking,
-        /// when the helper ends, completes it with an error).
-        fn io(&self, buf: *mut u8, len: u32, write: bool) -> io::Result<usize> {
+        /// One read or write with bounded `WaitForMultipleObjects` watching the
+        /// overlapped I/O event, parent cancel event, and helper process handle.
+        fn io(&self, buf: *mut u8, len: u32, write: bool, helper: HANDLE, cancel: &RetryCancel, timeout_ms: u32) -> io::Result<usize> {
+            if cancel.is_cancelled() {
+                unsafe { DisconnectNamedPipe(self.pipe.0) };
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
             let mut ov = self.overlapped();
             let mut n = 0u32;
             unsafe {
@@ -446,7 +674,34 @@ mod win {
                     if GetLastError() != ERROR_IO_PENDING {
                         return Err(last_error(if write { "write" } else { "read" }));
                     }
-                    if GetOverlappedResult(self.pipe.0, &ov, &mut n, 1) == 0 {
+                    let cancel_h = cancel.event.handle();
+                    let w = if !cancel_h.is_null() {
+                        let handles = [self.event.0, cancel_h, helper];
+                        WaitForMultipleObjects(3, handles.as_ptr(), 0, timeout_ms)
+                    } else {
+                        let handles = [self.event.0, helper];
+                        WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms)
+                    };
+                    if w != WAIT_OBJECT_0 {
+                        CancelIoEx(self.pipe.0, &ov);
+                        let mut ignored = 0u32;
+                        GetOverlappedResult(self.pipe.0, &ov, &mut ignored, 1);
+                        let helper_idx = if !cancel_h.is_null() { WAIT_OBJECT_0 + 2 } else { WAIT_OBJECT_0 + 1 };
+                        if !cancel_h.is_null() && w == WAIT_OBJECT_0 + 1 {
+                            DisconnectNamedPipe(self.pipe.0);
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                        }
+                        if w == WAIT_TIMEOUT {
+                            DisconnectNamedPipe(self.pipe.0);
+                            return Err(io::Error::new(io::ErrorKind::TimedOut, "the measuring helper timed out"));
+                        }
+                        if w == helper_idx {
+                            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the measuring helper stopped before it answered"));
+                        }
+                        DisconnectNamedPipe(self.pipe.0);
+                        return Err(last_error(if write { "write" } else { "read" }));
+                    }
+                    if GetOverlappedResult(self.pipe.0, &ov, &mut n, 0) == 0 {
                         return Err(last_error(if write { "write" } else { "read" }));
                     }
                 }
@@ -455,17 +710,24 @@ mod win {
         }
     }
 
-    impl Read for &Server {
+    struct ServerIo<'a> {
+        server: &'a Server,
+        helper: HANDLE,
+        cancel: &'a RetryCancel,
+        timeout_ms: u32,
+    }
+
+    impl Read for ServerIo<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let len = buf.len().min(u32::MAX as usize) as u32;
-            self.io(buf.as_mut_ptr(), len, false)
+            self.server.io(buf.as_mut_ptr(), len, false, self.helper, self.cancel, self.timeout_ms)
         }
     }
 
-    impl Write for &Server {
+    impl Write for ServerIo<'_> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let len = buf.len().min(u32::MAX as usize) as u32;
-            self.io(buf.as_ptr() as *mut u8, len, true)
+            self.server.io(buf.as_ptr() as *mut u8, len, true, self.helper, self.cancel, self.timeout_ms)
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
@@ -532,7 +794,26 @@ mod win {
         Ok(Owned(info.hProcess))
     }
 
-    pub(super) fn retry(jobs: &[Job], elevate: bool, args: &dyn Fn(&str, u32) -> Vec<String>) -> Result<Vec<Measured>, Failure> {
+    fn map_io_err(e: io::Error, cancel: &RetryCancel) -> Failure {
+        if cancel.is_cancelled() || e.kind() == io::ErrorKind::Interrupted {
+            Failure::Cancelled
+        } else if e.kind() == io::ErrorKind::TimedOut {
+            Failure::TimedOut
+        } else {
+            lost(e)
+        }
+    }
+
+    pub(super) fn retry_streaming(
+        jobs: &[Job],
+        elevate: bool,
+        cancel: &RetryCancel,
+        args: &dyn Fn(&str, u32) -> Vec<String>,
+        on_measured: &mut dyn FnMut(usize, Measured),
+    ) -> Result<usize, Failure> {
+        if cancel.is_cancelled() {
+            return Err(Failure::Cancelled);
+        }
         let fail = |e: io::Error| Failure::Failed(e.to_string());
         let exe = std::env::current_exe().map_err(fail)?;
         let name = pipe_name();
@@ -562,13 +843,24 @@ mod win {
         };
         let result = (|| {
             let expected = unsafe { GetProcessId(helper.0) };
-            let client = server.accept(helper.0, 60_000).map_err(lost)?;
+            let client = server.accept(helper.0, cancel, IO_TIMEOUT_MS).map_err(|e| map_io_err(e, cancel))?;
             if expected == 0 || client != expected {
                 return Err(Failure::Failed("a different program connected, so Mopper sent it nothing".into()));
             }
-            let mut s = &server;
-            write_jobs(&mut s, jobs).map_err(lost)?;
-            read_results(&mut s, jobs.len()).map_err(lost)
+            let mut s = ServerIo { server: &server, helper: helper.0, cancel, timeout_ms: IO_TIMEOUT_MS };
+            write_jobs(&mut s, jobs).map_err(|e| map_io_err(e, cancel))?;
+            read_result_header(&mut s, jobs.len()).map_err(|e| map_io_err(e, cancel))?;
+            let mut completed = 0usize;
+            for idx in 0..jobs.len() {
+                if cancel.is_cancelled() {
+                    let _ = write_cancel(&mut s);
+                    return Err(Failure::Cancelled);
+                }
+                let m = read_one_result(&mut s).map_err(|e| map_io_err(e, cancel))?;
+                on_measured(idx, m);
+                completed += 1;
+            }
+            Ok(completed)
         })();
         unsafe {
             DisconnectNamedPipe(server.pipe.0);
@@ -704,5 +996,58 @@ pub(crate) mod tests {
         eprintln!("RETRY RUNAS: {r:?}");
         assert_eq!(r.unwrap()[0].bytes, 999);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn streaming_framing_and_cooperative_cancel_stop_between_folders() {
+        // 1. Streaming framing round-trip.
+        let sample = vec![
+            Measured { bytes: 1234, files: 5, cloud_bytes: 67, newest: 890, unreadable: 0, listed: true },
+            Measured { bytes: 0, files: 0, cloud_bytes: 0, newest: 0, unreadable: 1, listed: false },
+        ];
+        let mut buf = Vec::new();
+        write_result_header(&mut buf, sample.len()).unwrap();
+        for m in &sample {
+            write_one_result(&mut buf, m).unwrap();
+        }
+        let mut cursor = buf.as_slice();
+        read_result_header(&mut cursor, sample.len()).unwrap();
+        let mut back = Vec::new();
+        for _ in 0..sample.len() {
+            back.push(read_one_result(&mut cursor).unwrap());
+        }
+        assert_eq!(back, sample);
+
+        // Cancel byte framing.
+        let mut cbuf = Vec::new();
+        write_cancel(&mut cbuf).unwrap();
+        assert_eq!(cbuf, vec![CANCEL_BYTE]);
+
+        // 2. Cooperative cancel stops measure_streaming between folders without emitting unstarted ones.
+        let base = std::env::temp_dir().join(format!("mopper-elev-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for d in ["one", "two", "three"] {
+            fs::create_dir_all(base.join(d)).unwrap();
+            fs::write(base.join(d).join("f.bin"), vec![1u8; 250]).unwrap();
+        }
+        let jobs = vec![
+            Job { path: base.join("one"), older_than: 0 },
+            Job { path: base.join("two"), older_than: 0 },
+            Job { path: base.join("three"), older_than: 0 },
+        ];
+        let cancel = AtomicBool::new(false);
+        let mut got = Vec::new();
+        let count = measure_streaming(&jobs, &cancel, |idx, m| {
+            got.push((idx, m));
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, 0);
+        assert_eq!(got[0].1.bytes, 250);
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        let _ = fs::remove_dir_all(&base);
     }
 }

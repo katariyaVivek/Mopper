@@ -19,7 +19,7 @@ use eframe::egui::{
     FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, TextFormat, Ui, Vec2,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,7 @@ enum DriveStatus {
     NotScanned,
     Queued,
     Scanning(Instant),
+    Stopped,
     Done(f32),
 }
 
@@ -86,7 +87,18 @@ enum RetryTarget {
     Finding(usize),
 }
 
-type RetryResult = Result<Vec<elevated::Measured>, elevated::Failure>;
+type RetryFn = fn(&[elevated::Job], &elevated::RetryCancel, &mut dyn FnMut(usize, elevated::Measured)) -> Result<usize, elevated::Failure>;
+
+/// An in-flight *Retry as administrator* streaming per-folder measurements.
+struct RetryState {
+    handle: std::thread::JoinHandle<Result<usize, elevated::Failure>>,
+    jobs: Vec<RetryJob>,
+    rx: std::sync::mpsc::Receiver<(usize, elevated::Measured)>,
+    results: Vec<Option<elevated::Measured>>,
+    done: usize,
+    cancel: elevated::RetryCancel,
+    cancelling: bool,
+}
 
 impl DriveState {
     fn letter(&self) -> String {
@@ -136,8 +148,10 @@ struct Clicks {
     personal: Option<(usize, usize)>,
     details: bool,
     clean: Option<CleanClick>,
+    stop_scan: bool,
     scan_again: bool,
     retry: bool,
+    retry_cancel: bool,
     history_on: bool,
     history_forget: bool,
     history_open: bool,
@@ -222,6 +236,7 @@ enum CleanClick {
     Ask,
     Confirm,
     Cancel,
+    Stop,
 }
 
 /// Cleaning happens in place, in the dock (decision 17): a first click asks,
@@ -229,10 +244,13 @@ enum CleanClick {
 enum CleanState {
     Idle,
     Confirm,
-    /// The cleaner thread, and for each finding it was given what it has
-    /// deleted and recycled so far (logged as it goes, so it is known even if
-    /// it stops partway).
-    Running(std::thread::JoinHandle<CleanResult>, Vec<(usize, CleanLog)>),
+    /// The cleaner thread, per-finding progress logs, and cooperative cancel flag.
+    Running {
+        handle: std::thread::JoinHandle<CleanResult>,
+        logs: Vec<(usize, CleanLog)>,
+        cancel: Arc<AtomicBool>,
+        stopping: bool,
+    },
 }
 
 /// What the cleaner has done so far for one finding, as it logs it.
@@ -243,6 +261,8 @@ struct CleanResult {
     outcomes: Vec<(usize, Result<Receipt, String>)>,
     /// The drive's Recycle Bin, read again after something was recycled.
     bin: Option<u64>,
+    /// True if cleanup was cooperatively stopped by the user.
+    stopped: bool,
 }
 
 /// What is ticked on the selected drive, by disposition (decision 10):
@@ -335,6 +355,10 @@ pub struct MopperApp {
     /// Scans not yet finished: the first pass, then each drive the user
     /// opted in to. *Scan again* waits for none.
     scans_running: u32,
+    /// True after the user stopped a scan early (until a new scan finishes or restarts).
+    scan_stopped: bool,
+    /// True after the user clicked Stop on an active scan while waiting for it to halt.
+    stopping_scan: bool,
     /// *Scan again* was clicked and the scanner hasn't started over yet:
     /// what it sends until then belongs to the last scan and is dropped.
     restarting: bool,
@@ -344,12 +368,12 @@ pub struct MopperApp {
     /// *Retry as administrator* can help here (Windows, not already
     /// administrator).
     can_elevate: bool,
-    /// *Retry as administrator* in progress, and what it measures.
-    retry: Option<(std::thread::JoinHandle<RetryResult>, Vec<RetryJob>)>,
+    /// *Retry as administrator* in progress, streaming per-folder updates.
+    retry: Option<RetryState>,
     /// What the last retry did, in words.
     retry_note: Option<String>,
-    /// How to measure as administrator: `elevated::retry`; tests swap it.
-    retry_fn: fn(&[elevated::Job]) -> RetryResult,
+    /// How to measure as administrator: `elevated::retry_streaming_dyn`; tests swap it.
+    retry_fn: RetryFn,
     history: HistoryState,
     /// The time now and a time's calendar date on this PC; tests fix both.
     clock: fn() -> u64,
@@ -412,12 +436,14 @@ impl MopperApp {
             last_clean: None,
             unlisted: vec![],
             scans_running: 1,
+            scan_stopped: false,
+            stopping_scan: false,
             restarting: false,
             reselect: None,
             can_elevate: elevated::available(),
             retry: None,
             retry_note: None,
-            retry_fn: elevated::retry,
+            retry_fn: elevated::retry_streaming_dyn,
             history: HistoryState {
                 dir: history_dir,
                 state: history_state,
@@ -439,9 +465,47 @@ impl MopperApp {
         }
     }
 
-    /// Nothing is being scanned or cleaned, so a new scan can start.
+    /// Why *Scan again* is currently unavailable, if anything blocks it.
+    fn scan_again_blocker(&self) -> Option<&'static str> {
+        if self.restarting || self.scans_running > 0 {
+            Some("Available once the scan that's running finishes.")
+        } else if matches!(self.clean_state, CleanState::Running { .. }) {
+            Some("Available once the cleaning that's running finishes.")
+        } else if matches!(self.clean_state, CleanState::Confirm) {
+            Some("Cancel or confirm the pending cleanup first.")
+        } else if self.retry.is_some() {
+            Some("Available once measuring as administrator finishes.")
+        } else if self.uninstall_busy() {
+            Some("Available once the app being uninstalled is done.")
+        } else {
+            None
+        }
+    }
+
+    /// Why Clean or Recycle is currently blocked by another background operation.
+    fn clean_blocker(&self) -> Option<&'static str> {
+        if matches!(self.clean_state, CleanState::Running { .. }) {
+            Some("Available once the cleaning that's running finishes.")
+        } else if self.retry.is_some() {
+            Some("Available once measuring as administrator finishes.")
+        } else if self.uninstall_busy() {
+            Some("Available once the app being uninstalled is done.")
+        } else {
+            None
+        }
+    }
+
+    /// Nothing is being scanned, cleaned, retried or uninstalled, so a new scan can start.
     fn can_scan_again(&self) -> bool {
-        self.scans_running == 0 && !self.restarting && matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() && !self.uninstall_busy()
+        self.scan_again_blocker().is_none()
+    }
+
+    /// Cooperatively stop the active scan pass.
+    fn stop_scan(&mut self) {
+        if self.scans_running > 0 && !self.restarting && !self.stopping_scan {
+            self.stopping_scan = true;
+            self.scan.stop();
+        }
     }
 
     /// The folders *Retry as administrator* measures (decision 20): every
@@ -481,34 +545,137 @@ impl MopperApp {
             return;
         }
         let jobs = self.retry_jobs();
+        let count = jobs.len();
         let list: Vec<elevated::Job> = jobs.iter().map(|j| j.job.clone()).collect();
         let measure = self.retry_fn;
+        let cancel = elevated::RetryCancel::new();
+        let cancel_worker = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
         let ctx = crate::UI_CTX.get().cloned();
         let spawned = std::thread::Builder::new().name("mopper-retry".into()).spawn(move || {
-            let r = measure(&list);
-            if let Some(c) = ctx {
+            let r = measure(&list, &cancel_worker, &mut |idx, m| {
+                let _ = tx.send((idx, m));
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            });
+            if let Some(c) = &ctx {
                 c.request_repaint();
             }
             r
         });
         match spawned {
-            Ok(h) => {
-                self.retry = Some((h, jobs));
+            Ok(handle) => {
+                self.retry = Some(RetryState {
+                    handle,
+                    jobs,
+                    rx,
+                    results: vec![None; count],
+                    done: 0,
+                    cancel,
+                    cancelling: false,
+                });
                 self.retry_note = None;
             }
             Err(e) => self.retry_note = Some(format!("Mopper couldn't start measuring ({e}). Sizes marked ≥ are still at least that.")),
         }
     }
 
+    fn drain_retry(&mut self) {
+        let Some(r) = &mut self.retry else { return };
+        while let Ok((idx, m)) = r.rx.try_recv() {
+            if let Some(slot) = r.results.get_mut(idx) {
+                if slot.is_none() {
+                    r.done += 1;
+                }
+                *slot = Some(m);
+            }
+        }
+    }
+
+    fn cancel_retry(&mut self) {
+        if let Some(r) = &mut self.retry {
+            r.cancel.cancel();
+            r.cancelling = true;
+        }
+    }
+
     fn finish_retry(&mut self) {
-        let Some((h, jobs)) = self.retry.take() else { return };
-        let result = h.join().unwrap_or_else(|_| Err(elevated::Failure::Failed("it stopped unexpectedly".into())));
+        self.drain_retry();
+        let Some(mut state) = self.retry.take() else { return };
+        let result = state.handle.join().unwrap_or_else(|_| Err(elevated::Failure::Failed("it stopped unexpectedly".into())));
+        while let Ok((idx, m)) = state.rx.try_recv() {
+            if let Some(slot) = state.results.get_mut(idx) {
+                if slot.is_none() {
+                    state.done += 1;
+                }
+                *slot = Some(m);
+            }
+        }
+        let total = state.jobs.len();
         self.retry_note = Some(match result {
-            Ok(results) if results.len() == jobs.len() => self.apply_retry(&jobs, &results),
+            Ok(completed) if completed == total && state.results.iter().all(Option::is_some) => {
+                let all: Vec<elevated::Measured> = state.results.into_iter().map(Option::unwrap).collect();
+                self.apply_retry(&state.jobs, &all)
+            }
             Ok(_) => "Mopper couldn't measure as administrator: the answer didn't match the question. Sizes marked ≥ are still at least that.".into(),
             Err(elevated::Failure::Declined) => "Windows didn't get permission, so nothing was measured. Sizes marked ≥ are still at least that.".into(),
-            Err(elevated::Failure::Failed(e)) => format!("Mopper couldn't measure as administrator: {e}. Sizes marked ≥ are still at least that."),
+            Err(elevated::Failure::Cancelled) => self.apply_retry_partial(&state.jobs, &state.results, "Cancelled measuring as administrator"),
+            Err(elevated::Failure::TimedOut) => self.apply_retry_partial(&state.jobs, &state.results, "Measuring as administrator timed out"),
+            Err(elevated::Failure::Failed(e)) => {
+                if state.done > 0 {
+                    let prefix = format!("Measuring as administrator stopped early ({e})");
+                    self.apply_retry_partial(&state.jobs, &state.results, &prefix)
+                } else {
+                    format!("Mopper couldn't measure as administrator: {e}. Sizes marked ≥ are still at least that.")
+                }
+            }
         });
+    }
+
+    /// Applies any completed folder measurements from a cancelled or timed-out
+    /// retry, leaving unmeasured folders in `denied` so `≥` bounds stay accurate.
+    fn apply_retry_partial(&mut self, jobs: &[RetryJob], results: &[Option<elevated::Measured>], prefix: &str) -> String {
+        let on_drive = |j: &RetryJob| j.targets.iter().any(|t| matches!(t, RetryTarget::Drive(_)));
+        let drive_paths: std::collections::HashSet<&PathBuf> = jobs.iter().filter(|j| on_drive(j)).map(|j| &j.job.path).collect();
+        let (mut completed, mut read, mut added) = (0usize, 0u64, 0u64);
+        for (j, opt) in jobs.iter().zip(results) {
+            let Some(m) = opt else { continue };
+            completed += 1;
+            if on_drive(j) || !drive_paths.contains(&j.job.path) {
+                let got = m.listed || m.files > 0;
+                read += got as u64;
+                added += m.bytes;
+            }
+            for t in &j.targets {
+                match *t {
+                    RetryTarget::Drive(i) => {
+                        if let Some(d) = self.drives.get_mut(i) {
+                            add_measured(&mut d.tree, &d.info.root, &j.job.path, m);
+                            d.denied.retain(|p| *p != j.job.path);
+                        }
+                    }
+                    RetryTarget::Finding(i) => {
+                        if let Some(f) = self.findings.get_mut(i) {
+                            f.bytes += m.bytes;
+                            f.files += m.files;
+                            f.newest = f.newest.max(m.newest);
+                            f.unreadable = (f.unreadable + m.unreadable).saturating_sub(1);
+                            f.denied.retain(|p| *p != j.job.path);
+                        }
+                    }
+                }
+            }
+        }
+        if completed == 0 {
+            return format!("{prefix}. Sizes marked ≥ are still at least that.");
+        }
+        let of = format!("{completed} of {} {}", jobs.len(), if jobs.len() == 1 { "folder" } else { "folders" });
+        if read == 0 {
+            format!("{prefix} after {of}. Sizes marked ≥ are still at least that.")
+        } else {
+            format!("{prefix} after {of}: added {} from completed folders. Remaining sizes marked ≥ are still at least that.", amount(added))
+        }
     }
 
     /// Adds what the administrator could read: to the drive's folders and
@@ -599,6 +766,8 @@ impl MopperApp {
         self.apps_sort = AppSort::Largest;
         self.uninstall = None;
         self.scans_running = 1;
+        self.scan_stopped = false;
+        self.stopping_scan = false;
         match self.scan.commands.send(Command::Rescan) {
             Ok(()) => self.restarting = true,
             // The scanner thread has stopped (it only does when Mopper
@@ -673,8 +842,24 @@ impl MopperApp {
                 ScanEvent::Done => {
                     self.auto_done = true;
                     self.scans_running = self.scans_running.saturating_sub(1);
+                    if self.scans_running == 0 {
+                        self.stopping_scan = false;
+                    }
                     self.phase = "Scan complete".into();
                     self.remember();
+                }
+                ScanEvent::Stopped => {
+                    self.scans_running = self.scans_running.saturating_sub(1);
+                    for d in &mut self.drives {
+                        if matches!(d.status, DriveStatus::Scanning(_) | DriveStatus::Queued) {
+                            d.status = DriveStatus::Stopped;
+                        }
+                    }
+                    self.scan_stopped = true;
+                    if self.scans_running == 0 {
+                        self.stopping_scan = false;
+                        self.phase = "Scan stopped".into();
+                    }
                 }
                 // Only expected while restarting, where it is handled above.
                 ScanEvent::Restarted => {}
@@ -769,18 +954,25 @@ impl MopperApp {
         let ctx = crate::UI_CTX.get().cloned();
         let logs: Vec<(usize, CleanLog)> = jobs.iter().map(|j| (j.0, CleanLog::default())).collect();
         let theirs: Vec<CleanLog> = logs.iter().map(|l| l.1.clone()).collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
         let spawned = std::thread::Builder::new().name("mopper-clean".into()).spawn(move || {
-            let outcomes: Vec<(usize, Result<Receipt, String>)> =
-                jobs.into_iter().zip(theirs).map(|((i, f), log)| (i, clean::clean_logged(&f, &dirs, &root, &log).map_err(|e| e.text()))).collect();
+            let mut outcomes: Vec<(usize, Result<Receipt, String>)> = Vec::with_capacity(jobs.len());
+            for ((i, f), log) in jobs.into_iter().zip(theirs) {
+                if cancel_worker.load(Relaxed) {
+                    break;
+                }
+                outcomes.push((i, clean::clean_logged(&f, &dirs, &root, &log, &cancel_worker).map_err(|e| e.text())));
+            }
             let recycled = outcomes.iter().any(|(_, r)| r.as_ref().is_ok_and(|r| !r.recycled.is_empty()));
             let bin = recycled.then(|| platform::recycle_bin(&root));
             if let Some(c) = ctx {
                 c.request_repaint();
             }
-            CleanResult { outcomes, bin }
+            CleanResult { outcomes, bin, stopped: cancel_worker.load(Relaxed) }
         });
         match spawned {
-            Ok(handle) => self.clean_state = CleanState::Running(handle, logs),
+            Ok(handle) => self.clean_state = CleanState::Running { handle, logs, cancel, stopping: false },
             Err(e) => {
                 self.clean_state = CleanState::Idle;
                 self.last_clean = Some(Cleaned { drive: self.drive_sel, refused: 1, ..Default::default() });
@@ -792,12 +984,12 @@ impl MopperApp {
     }
 
     fn finish_cleaning(&mut self) {
-        let CleanState::Running(h, logs) = std::mem::replace(&mut self.clean_state, CleanState::Idle) else { return };
-        let Ok(result) = h.join() else {
+        let CleanState::Running { handle, logs, .. } = std::mem::replace(&mut self.clean_state, CleanState::Idle) else { return };
+        let Ok(result) = handle.join() else {
             self.after_stop(&logs);
             return;
         };
-        let mut sum = Cleaned { drive: self.drive_sel, ..Default::default() };
+        let mut sum = Cleaned { drive: self.drive_sel, stopped: result.stopped, ..Default::default() };
         let mut cleaned = Vec::new();
         for (i, res) in result.outcomes {
             match &res {
@@ -816,6 +1008,9 @@ impl MopperApp {
                     sum.recycled += r.recycled.bytes;
                     sum.left += r.left().0;
                     sum.problems += r.problems.len();
+                    if r.stopped {
+                        sum.stopped = true;
+                    }
                 }
                 Err(_) => sum.refused += 1,
             }
@@ -874,14 +1069,14 @@ impl MopperApp {
     /// What the cleaner was given, and its drive: the dock's selection, or
     /// what an uninstalled app left.
     fn cleaning(&self) -> Option<(u64, usize)> {
-        let CleanState::Running(_, logs) = &self.clean_state else { return None };
+        let CleanState::Running { logs, .. } = &self.clean_state else { return None };
         let first = logs.first().map_or(self.drive_sel, |(i, _)| self.drive_of(&self.findings[*i]));
         Some((logs.iter().map(|(i, _)| self.reclaimable(*i)).sum(), first))
     }
 
     /// What the cleaner has logged so far, for the dock while it runs.
     fn progress(&self) -> (u64, u64) {
-        let CleanState::Running(_, logs) = &self.clean_state else { return (0, 0) };
+        let CleanState::Running { logs, .. } = &self.clean_state else { return (0, 0) };
         logs.iter().fold((0, 0), |(d, r), (_, l)| {
             let l = l.lock().unwrap_or_else(|p| p.into_inner());
             (d + l.deleted.bytes, r + l.recycled.bytes)
@@ -1094,7 +1289,7 @@ impl MopperApp {
         // Caches with a row of their own stay with that row, as in a scan;
         // what is in them now is what cleaning the leftover leaves.
         let listed: Vec<(PathBuf, Option<u64>)> = self.findings.iter().filter(|f| f.group == Group::CachesTemp).flat_map(|f| f.paths.iter().map(|p| (p.clone(), None))).collect();
-        let (app, apps_now, cancel, ctx) = (app.clone(), self.os.apps, self.scan.cancel.clone(), crate::UI_CTX.get().cloned());
+        let (app, apps_now, cancel, ctx) = (app.clone(), self.os.apps, self.scan.shutdown.clone(), crate::UI_CTX.get().cloned());
         let name = app.name.clone();
         match std::thread::Builder::new().name("mopper-left".into()).spawn(move || {
             let now = apps_now(&dirs);
@@ -1143,7 +1338,7 @@ impl MopperApp {
     fn clean_left(&mut self) {
         let Some(UninstallJob { stage: Stage::Found { rows, .. }, .. }) = &self.uninstall else { return };
         let rows: Vec<usize> = rows.iter().copied().filter(|&i| self.outcome[i].is_none() && self.findings[i].cleanable()).collect();
-        if rows.is_empty() || self.retry.is_some() {
+        if rows.is_empty() || self.clean_blocker().is_some() {
             return;
         }
         if matches!(self.clean_state, CleanState::Confirm) {
@@ -1232,8 +1427,8 @@ impl MopperApp {
     /// without eframe.
     fn draw(&mut self, ui: &mut Ui) {
         self.drain_events();
-        if let CleanState::Running(h, _) = &self.clean_state {
-            if h.is_finished() {
+        if let CleanState::Running { handle, .. } = &self.clean_state {
+            if handle.is_finished() {
                 self.finish_cleaning();
             } else {
                 // Often enough for the progress line; the thread also wakes
@@ -1241,8 +1436,9 @@ impl MopperApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
         }
-        if let Some((h, _)) = &self.retry {
-            if h.is_finished() {
+        if self.retry.is_some() {
+            self.drain_retry();
+            if self.retry.as_ref().is_some_and(|r| r.handle.is_finished()) {
                 self.finish_retry();
             } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -1310,9 +1506,15 @@ impl MopperApp {
             self.last_clean = None;
         }
         match c.clean {
-            Some(CleanClick::Ask) if matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() => self.clean_state = CleanState::Confirm,
+            Some(CleanClick::Ask) if matches!(self.clean_state, CleanState::Idle) && self.clean_blocker().is_none() => self.clean_state = CleanState::Confirm,
             Some(CleanClick::Cancel) if matches!(self.clean_state, CleanState::Confirm) => self.clean_state = CleanState::Idle,
             Some(CleanClick::Confirm) if matches!(self.clean_state, CleanState::Confirm) && !selection_changed => self.start_cleaning(),
+            Some(CleanClick::Stop) => {
+                if let CleanState::Running { cancel, stopping, .. } = &mut self.clean_state {
+                    cancel.store(true, Relaxed);
+                    *stopping = true;
+                }
+            }
             _ => {}
         }
         if let Some(i) = c.toggle_check {
@@ -1370,17 +1572,24 @@ impl MopperApp {
                 if self.scan.commands.send(Command::ScanDrive(d)).is_ok() {
                     s.status = DriveStatus::Queued;
                     self.scans_running += 1;
+                    self.stopping_scan = false;
                 }
             }
         }
         if c.details {
             self.details_open = !self.details_open;
         }
+        if c.stop_scan {
+            self.stop_scan();
+        }
         if c.scan_again {
             self.scan_again();
         }
         if c.retry {
             self.start_retry();
+        }
+        if c.retry_cancel {
+            self.cancel_retry();
         }
         if c.history_on {
             self.turn_history_on();
@@ -1446,9 +1655,36 @@ impl MopperApp {
         let pill = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 20.0, y - 11.0), Vec2::new(g.size().x + 20.0, 22.0));
         p.rect_stroke(pill, 11.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
         p.galley(Pos2::new(pill.min.x + 10.0, y - g.size().y / 2.0), g, MIST);
-        let sg = p.layout_no_wrap(self.status_line(), FontId::proportional(13.0), MIST);
-        let status_x = pill.min.x - 12.0 - sg.size().x;
-        p.galley(Pos2::new(status_x, y - sg.size().y / 2.0), sg, MIST);
+        let mut right_edge = pill.min.x - 12.0;
+        if self.scans_running > 0 && !self.restarting {
+            let stop_label = if self.stopping_scan { "Stopping" } else { "Stop" };
+            let stop_color = if self.stopping_scan { MIST } else { SHALLOWS };
+            let stop_g = p.layout_no_wrap(stop_label.into(), FontId::proportional(13.0), stop_color);
+            let stop_r = Rect::from_min_size(Pos2::new(right_edge - stop_g.size().x, y - stop_g.size().y / 2.0), stop_g.size());
+            if stop_r.min.x >= name.max.x + 24.0 {
+                p.galley(stop_r.min, stop_g, stop_color);
+                if !self.stopping_scan
+                    && ui.interact(stop_r.expand(4.0), ui.scope_id().with("stop-scan"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                {
+                    c.stop_scan = true;
+                }
+                right_edge = stop_r.min.x - 10.0;
+            }
+        }
+        let status_max_w = (right_edge - (name.max.x + 16.0)).max(0.0);
+        let status_text = self.status_line();
+        let sg = {
+            let g = p.layout_no_wrap(status_text.clone(), FontId::proportional(13.0), MIST);
+            if g.size().x <= status_max_w {
+                g
+            } else {
+                trunc(p, &status_text, 13.0, MIST, status_max_w, false)
+            }
+        };
+        let status_x = right_edge - sg.size().x;
+        if status_x >= name.max.x + 12.0 {
+            p.galley(Pos2::new(status_x, y - sg.size().y / 2.0), sg, MIST);
+        }
         if self.can_scan_again() {
             let lg = p.layout_no_wrap("Scan again".into(), FontId::proportional(13.0), SHALLOWS);
             let lr = Rect::from_min_size(Pos2::new(status_x - 16.0 - lg.size().x, y - lg.size().y / 2.0), lg.size());
@@ -1494,6 +1730,13 @@ impl MopperApp {
                 format!("{} · {} files · {:.0} s{tail}", sel.letter(), fmt_count(sel.tree.files), s)
             }
             DriveStatus::NotScanned => format!("{} not scanned", sel.letter()),
+            DriveStatus::Stopped => {
+                if sel.tree.files > 0 {
+                    format!("{} · {} files · stopped", sel.letter(), fmt_count(sel.tree.files))
+                } else {
+                    format!("{} · stopped", sel.letter())
+                }
+            }
             _ => self.phase.clone(),
         }
     }
@@ -1508,8 +1751,10 @@ impl MopperApp {
         let sel = self.selection();
         // What the button cleans, by disposition.
         let (now, rec) = (sel.can_now, sel.can_rec);
-        let running = matches!(self.clean_state, CleanState::Running(..));
+        let running = matches!(self.clean_state, CleanState::Running { .. });
+        let stopping = matches!(self.clean_state, CleanState::Running { stopping: true, .. });
         let confirm = matches!(self.clean_state, CleanState::Confirm);
+        let clean_block = self.clean_blocker();
 
         let label = if running {
             "Cleaning…".to_string()
@@ -1534,7 +1779,7 @@ impl MopperApp {
                 (n, r) => format!("Free {} now · Recycle {}", amount(n), amount(r)),
             }
         };
-        let enabled = !running && now + rec > 0 && self.retry.is_none();
+        let enabled = clean_block.is_none() && now + rec > 0;
         let p = ui.painter().clone();
         let g = p.layout_no_wrap(label, FontId::new(15.0, semi()), if enabled { FOAM } else { MIST });
         let b = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 40.0, y - 22.0), Vec2::new(g.size().x + 40.0, 44.0));
@@ -1547,7 +1792,9 @@ impl MopperApp {
         let r = ui.interact(b, ui.scope_id().with("clean"), if enabled { Sense::click() } else { Sense::hover() });
         let r = if enabled {
             r.on_hover_cursor(egui::CursorIcon::PointingHand)
-        } else if sel.later() > 0 && !running {
+        } else if let Some(why) = clean_block {
+            r.on_hover_text(why)
+        } else if sel.later() > 0 {
             r.on_hover_text(LATER_BUILD)
         } else {
             r
@@ -1556,6 +1803,19 @@ impl MopperApp {
             c.clean = Some(if confirm { CleanClick::Confirm } else { CleanClick::Ask });
         }
         let mut right_edge = b.min.x;
+        if running {
+            let stop_label = if stopping { "Stopping" } else { "Stop" };
+            let sg = p.layout_no_wrap(stop_label.into(), FontId::proportional(15.0), if stopping { MIST } else { FOAM });
+            let sb = Rect::from_min_size(Pos2::new(b.min.x - 12.0 - sg.size().x - 32.0, y - 22.0), Vec2::new(sg.size().x + 32.0, 44.0));
+            p.rect_stroke(sb, 8.0, Stroke::new(1.0, if stopping { SHORE } else { OUTLINE }), egui::StrokeKind::Inside);
+            p.galley(sb.center() - sg.size() / 2.0, sg, MIST);
+            if !stopping
+                && ui.interact(sb, ui.scope_id().with("stop-clean"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+            {
+                c.clean = Some(CleanClick::Stop);
+            }
+            right_edge = sb.min.x;
+        }
         if confirm {
             let cg = p.layout_no_wrap("Cancel".into(), FontId::proportional(15.0), FOAM);
             let cb = Rect::from_min_size(Pos2::new(b.min.x - 12.0 - cg.size().x - 32.0, y - 22.0), Vec2::new(cg.size().x + 32.0, 44.0));
@@ -1571,7 +1831,8 @@ impl MopperApp {
         // After cleaning, the numbers on screen are what's left of the last
         // scan; Scan again measures afresh.
         if done.is_some() && !confirm {
-            let can = self.can_scan_again();
+            let scan_block = self.scan_again_blocker();
+            let can = scan_block.is_none();
             let sg = p.layout_no_wrap("Scan again".into(), FontId::proportional(15.0), if can { FOAM } else { MIST });
             let sb = Rect::from_min_size(Pos2::new(right_edge - 12.0 - sg.size().x - 32.0, y - 22.0), Vec2::new(sg.size().x + 32.0, 44.0));
             p.rect_stroke(sb, 8.0, Stroke::new(1.0, if can { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
@@ -1581,8 +1842,8 @@ impl MopperApp {
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     c.scan_again = true;
                 }
-            } else {
-                r.on_hover_text("Available once the scan that's running finishes.");
+            } else if let Some(why) = scan_block {
+                r.on_hover_text(why);
             }
             right_edge = sb.min.x;
         }
@@ -1752,8 +2013,12 @@ impl MopperApp {
 
     /// Largest folders (and big root files) by file size, opening in place.
     fn largest(&self, ui: &mut Ui, d: &DriveState, c: &mut Clicks) {
-        let done = d.scanned();
-        let title = format!("Largest on {} · {}", d.letter(), if done { "file sizes" } else { "so far" });
+        let subtitle = match d.status {
+            DriveStatus::Done(_) => "file sizes",
+            DriveStatus::Stopped => "stopped",
+            _ => "so far",
+        };
+        let title = format!("Largest on {} · {subtitle}", d.letter());
         ui.label(RichText::new(title).size(12.0).color(MIST));
         ui.add_space(4.0);
         let mut items: Vec<(String, u64, bool, u32)> = d.tree.children.iter().map(|n| (n.name.clone(), n.bytes, true, n.unreadable)).collect();
@@ -1761,7 +2026,12 @@ impl MopperApp {
         items.sort_by(|a, b| b.1.cmp(&a.1));
         items.truncate(5);
         if items.is_empty() {
-            ui.label(RichText::new(if d.info.kind == DriveKind::Internal { "Measuring…" } else { "Not scanned" }).size(13.0).color(MIST));
+            let empty = match d.status {
+                DriveStatus::Stopped => "Scan stopped",
+                DriveStatus::NotScanned => "Not scanned",
+                _ => "Measuring…",
+            };
+            ui.label(RichText::new(empty).size(13.0).color(MIST));
             return;
         }
         for (name, bytes, is_dir, unreadable) in items {
@@ -1783,9 +2053,32 @@ impl MopperApp {
     /// Folders Windows didn't let Mopper read (decision 20): offer to
     /// measure just those as administrator, and say what came of it.
     fn retry_block(&self, ui: &mut Ui, c: &mut Clicks) {
-        if self.retry.is_some() {
+        if let Some(r) = &self.retry {
             ui.add_space(6.0);
-            small_wrapped(ui, "Measuring as administrator…", 0.0);
+            let total = r.jobs.len();
+            let unit = if total == 1 { "folder" } else { "folders" };
+            let status = format!("Measuring as administrator · {} of {} {unit}…", r.done, total);
+            small_wrapped(ui, &status, 0.0);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let cancel_label = if r.cancelling { "Cancelling…" } else { "Cancel" };
+                let cancel_w = ui.painter().layout_no_wrap(cancel_label.into(), FontId::proportional(12.0), SHALLOWS).size().x;
+                let bar_w = (ui.available_width() - cancel_w - 10.0).max(40.0);
+                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 6.0), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(bar_rect, 3.0, DEEP);
+                p.rect_stroke(bar_rect, 3.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
+                let frac = if total == 0 { 0.0 } else { (r.done as f32 / total as f32).clamp(0.0, 1.0) };
+                if frac > 0.0 {
+                    let fill_w = (bar_rect.width() * frac).max(4.0).min(bar_rect.width());
+                    p.rect_filled(Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())), 3.0, SHALLOWS);
+                }
+                if r.cancelling {
+                    ui.label(RichText::new(cancel_label).size(12.0).color(MIST));
+                } else if link(ui, cancel_label, 12.0) {
+                    c.retry_cancel = true;
+                }
+            });
         } else if self.can_retry() {
             ui.add_space(6.0);
             if link(ui, "Retry as administrator", 13.0) {
@@ -1860,7 +2153,7 @@ impl MopperApp {
             p.galley(Pos2::new(x, rect.min.y + 4.0), p.layout_job(job), FOAM);
             let sub = format!("{} free of {}", amount(d.info.free), amount(d.info.total));
             p.text(Pos2::new(x, rect.min.y + 32.0), Align2::LEFT_CENTER, sub, FontId::proportional(13.0), MIST);
-            if d.status == DriveStatus::NotScanned {
+            if matches!(d.status, DriveStatus::NotScanned | DriveStatus::Stopped) {
                 let r = Rect::from_min_size(Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0), Vec2::new(48.0, 24.0));
                 let b = ui.interact(r, ui.scope_id().with(("scan", i)), Sense::click());
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, "Scan", FontId::proportional(13.0), SHALLOWS);
@@ -2369,8 +2662,9 @@ impl MopperApp {
         let found: u64 = rows.iter().map(|&i| self.findings[i].bytes).sum();
         let waiting: Vec<usize> = rows.iter().copied().filter(|&i| self.outcome[i].is_none()).collect();
         let to_clean: Vec<usize> = waiting.iter().copied().filter(|&i| self.findings[i].cleanable()).collect();
-        let running = matches!(self.clean_state, CleanState::Running(..));
-        let mine_running = running && matches!(&self.clean_state, CleanState::Running(_, logs) if logs.iter().any(|(i, _)| rows.contains(i)));
+        let running = matches!(self.clean_state, CleanState::Running { .. });
+        let stopping = matches!(self.clean_state, CleanState::Running { stopping: true, .. });
+        let mine_running = matches!(&self.clean_state, CleanState::Running { logs, .. } if logs.iter().any(|(i, _)| rows.contains(i)));
         if rows.is_empty() {
             say(ui, &format!("{name} is uninstalled. Mopper found nothing it left in AppData, ProgramData or Program Files."));
         } else if waiting.len() == rows.len() && !mine_running {
@@ -2378,7 +2672,14 @@ impl MopperApp {
             say(ui, &format!("{name} is uninstalled. It left {} in {folders}.", amount(found)));
         } else if mine_running {
             let (d, r) = self.progress();
-            say(ui, &format!("Recycling what {name} left… {} so far.", amount(d + r)));
+            ui.horizontal(|ui| {
+                say(ui, &format!("Recycling what {name} left… {} so far.", amount(d + r)));
+                ui.add_space(12.0);
+                let stop_label = if stopping { "Stopping" } else { "Stop" };
+                if button(ui, stop_label, false, !stopping) {
+                    c.clean = Some(CleanClick::Stop);
+                }
+            });
         } else {
             say(ui, &format!("{name} is uninstalled. {}", self.left_result(rows)));
         }
@@ -2425,7 +2726,8 @@ impl MopperApp {
                 "Send them to the Recycle Bin? You can restore them from there. Anything that looks like your own files stays where it is. They're also listed under App leftovers."
             });
             ui.add_space(4.0);
-            let can = !running && self.retry.is_none();
+            let block = self.clean_blocker();
+            let can = block.is_none();
             ui.horizontal(|ui| {
                 if button(ui, &format!("Recycle {}", amount(total)), true, can) {
                     c.uninstall_clean = true;
@@ -2435,8 +2737,8 @@ impl MopperApp {
                     c.uninstall_close = true;
                 }
             });
-            if running {
-                small(ui, "Available once the cleaning that's running finishes.");
+            if let Some(why) = block {
+                small(ui, why);
             }
         } else if !waiting.is_empty() && to_clean.is_empty() {
             small(ui, &format!("{LATER_SHORT}: they're listed under App leftovers, and Mopper leaves them where they are."));
@@ -2654,8 +2956,8 @@ impl MopperApp {
         if idx.is_empty() {
             hline(ui);
             let msg = match g {
-                Group::CachesTemp if !self.auto_done => "Looking…",
-                Group::Leftovers if !self.apps_loaded => "Checked after caches, once the installed-app list is read.",
+                Group::CachesTemp if !self.auto_done && !self.scan_stopped => "Looking…",
+                Group::Leftovers if !self.apps_loaded && !self.scan_stopped => "Checked after caches, once the installed-app list is read.",
                 _ => "Nothing found here.",
             };
             note_row(ui, msg);
@@ -2698,7 +3000,7 @@ impl MopperApp {
                 }
             });
         }
-        if g == Group::CachesTemp && !self.auto_done {
+        if g == Group::CachesTemp && !self.auto_done && !self.scan_stopped {
             hline(ui);
             note_row(ui, "Still looking…");
         }
@@ -3457,7 +3759,7 @@ mod tests {
     fn bare_app(dirs: KnownDirs) -> (MopperApp, std::sync::mpsc::Sender<ScanEvent>) {
         let (events_tx, events) = std::sync::mpsc::channel();
         let (commands, _commands_rx) = std::sync::mpsc::channel();
-        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), shutdown: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
         (MopperApp::with(scan, dirs), events_tx)
     }
 
@@ -3541,7 +3843,7 @@ mod tests {
         stop_after(&ex, 1);
         app.start_cleaning();
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
             assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -3579,8 +3881,8 @@ mod tests {
         app.apply(Clicks { clean: Some(CleanClick::Ask), ..Default::default() });
         app.apply(Clicks { clean: Some(CleanClick::Confirm), ..Default::default() });
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
-            assert!(matches!(app.clean_state, CleanState::Running(..)), "cleaning didn't start");
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running { .. }), "cleaning didn't start");
             assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -3739,8 +4041,8 @@ mod tests {
 
         app.apply(Clicks { uninstall_clean: true, ..Default::default() });
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
-            assert!(matches!(app.clean_state, CleanState::Running(..)), "cleaning didn't start");
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running { .. }), "cleaning didn't start");
             assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -4164,6 +4466,32 @@ mod tests {
         a.outcome[5] = Some(Ok(busy_receipt()));
         a.outcome[6] = Some(Err("Zzq is running".into()));
         v.push(("uninstall recycled", a));
+        let mut a = showcase();
+        a.scans_running = 1;
+        a.auto_done = false;
+        a.drives[0].status = DriveStatus::Scanning(Instant::now());
+        a.phase = "Scanning C:".into();
+        v.push(("scanning with stop", a));
+        let mut a = showcase();
+        a.clean_state = CleanState::Running {
+            handle: std::thread::spawn(|| CleanResult { outcomes: Vec::new(), bin: None, stopped: false }),
+            logs: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        v.push(("cleaning with stop", a));
+        let mut a = showcase();
+        let (_rtx, rrx) = std::sync::mpsc::channel();
+        a.retry = Some(RetryState {
+            handle: std::thread::spawn(|| Ok(2)),
+            rx: rrx,
+            jobs: Vec::new(),
+            results: vec![None; 5],
+            done: 2,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        v.push(("retrying as administrator", a));
         v
     }
 
@@ -4413,29 +4741,34 @@ mod tests {
 
     /// As on a real PC: System Volume Information is SYSTEM's alone, so an
     /// administrator is refused it too.
-    fn fake_allowed(jobs: &[elevated::Job]) -> RetryResult {
-        Ok(jobs
-            .iter()
-            .map(|j| match j.path.file_name().and_then(|n| n.to_str()) {
+    fn fake_allowed(jobs: &[elevated::Job], _cancel: &elevated::RetryCancel, on_one: &mut dyn FnMut(usize, elevated::Measured)) -> Result<usize, elevated::Failure> {
+        for (i, j) in jobs.iter().enumerate() {
+            let m = match j.path.file_name().and_then(|n| n.to_str()) {
                 Some("System Volume Information") => refused(),
                 Some("Recovery") => measured(12 * GB, 40, 0),
                 _ => measured(2 * GB, 7, 1),
-            })
-            .collect())
+            };
+            on_one(i, m);
+        }
+        Ok(jobs.len())
     }
 
-    fn fake_all_refused(jobs: &[elevated::Job]) -> RetryResult {
-        Ok(jobs.iter().map(|_| refused()).collect())
+    fn fake_all_refused(jobs: &[elevated::Job], _cancel: &elevated::RetryCancel, on_one: &mut dyn FnMut(usize, elevated::Measured)) -> Result<usize, elevated::Failure> {
+        for i in 0..jobs.len() {
+            on_one(i, refused());
+        }
+        Ok(jobs.len())
     }
 
-    fn fake_declined(_: &[elevated::Job]) -> RetryResult {
+    fn fake_declined(_: &[elevated::Job], _: &elevated::RetryCancel, _: &mut dyn FnMut(usize, elevated::Measured)) -> Result<usize, elevated::Failure> {
         Err(elevated::Failure::Declined)
     }
 
     fn finish(app: &mut MopperApp) {
         let start = Instant::now();
-        while app.retry.as_ref().is_some_and(|(h, _)| !h.is_finished()) {
+        while app.retry.as_ref().is_some_and(|r| !r.handle.is_finished()) {
             assert!(start.elapsed() < Duration::from_secs(10), "retry never finished");
+            app.drain_retry();
             std::thread::sleep(Duration::from_millis(5));
         }
         app.finish_retry();
@@ -4510,7 +4843,7 @@ mod tests {
         eprintln!("RETRY UI: while measuring {during:?}");
         eprintln!("RETRY UI: after {after:?}");
         eprintln!("RETRY UI: drive {} B, {} unreadable; never-cleaned row {} B, {} unreadable; cleaned row {} B, {} unreadable", t.bytes, t.unreadable, wt.bytes, wt.unreadable, ut.bytes, ut.unreadable);
-        assert!(during.iter().any(|t| t == "Measuring as administrator…") && no_rescan && no_clean_ask, "{during:?}");
+        assert!(during.iter().any(|t| t.starts_with("Measuring as administrator · ")) && during.iter().any(|t| t == "Cancel") && no_rescan && no_clean_ask, "{during:?}");
         assert_eq!((t.bytes, t.unreadable), (24 * GB, 2));
         assert_eq!(t.child("Recovery").map(|s| (s.bytes, s.denied)), Some((12 * GB, false)));
         assert_eq!(t.child("System Volume Information").map(|s| (s.bytes, s.denied)), Some((0, true)));
@@ -4638,7 +4971,7 @@ mod tests {
         app.checked[i] = true;
         app.start_cleaning();
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
             assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -4671,7 +5004,7 @@ mod tests {
     fn scan_again_drops_the_last_scans_events_and_keeps_the_drive() {
         let (events_tx, events) = std::sync::mpsc::channel();
         let (commands, commands_rx) = std::sync::mpsc::channel();
-        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), shutdown: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
         let mut app = MopperApp::with(scan, KnownDirs::default());
         let (c, d) = (PathBuf::from(r"C:\"), PathBuf::from(r"D:\"));
         let row = |p: &std::path::Path, bytes| {
@@ -4716,6 +5049,7 @@ mod tests {
         let sent: Vec<String> = commands_rx.try_iter().map(|c| match c {
             Command::ScanDrive(i) => format!("ScanDrive({i})"),
             Command::Rescan => "Rescan".into(),
+            Command::Stop => "Stop".into(),
         }).collect();
         let sizes: Vec<u64> = app.findings.iter().map(|f| f.bytes).collect();
         eprintln!("RESCAN EVENTS: commands {sent:?}; rows after {sizes:?}; drive {} of {}; still scanning {}", app.drive_sel, app.drives.len(), app.scans_running);
@@ -4875,5 +5209,267 @@ mod tests {
             assert_eq!(color, FOAM.gamma_multiply(0.75));
             assert!(contrast_ratio(color, WATER) >= 3.0);
         }
+    }
+
+    #[test]
+    fn stopping_a_scan_marks_drives_stopped_skips_history_and_allows_rescan() {
+        let (base, mut dirs, ex) = setup("ui-stop-scan");
+        dirs.userprofile = Some(base.join("me"));
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scan = Scan {
+            events,
+            commands,
+            cancel: cancel.clone(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        events_tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        events_tx.send(ScanEvent::Finding(crate::clean::tests::finding_for(vec![ex.clone()], "thumbnails"))).unwrap();
+        app.drain_events();
+
+        // While scanning: header shows Stop, Scan again is blocked with a clear reason.
+        let header_scanning = painted(|ui| app.header(ui, &mut Clicks::default()));
+        assert!(header_scanning.iter().any(|t| t == "Stop"), "{header_scanning:?}");
+        assert!(!app.can_scan_again());
+        assert_eq!(app.scan_again_blocker(), Some("Available once the scan that's running finishes."));
+
+        // Clicking Stop sets cancel, sends Command::Stop, and shows Stopping…
+        app.apply(Clicks { stop_scan: true, ..Default::default() });
+        assert!(app.stopping_scan);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::Stop)));
+        let header_stopping = painted(|ui| app.header(ui, &mut Clicks::default()));
+        assert!(header_stopping.iter().any(|t| t == "Stopping"), "{header_stopping:?}");
+
+        // Scanner emits ScanEvent::Stopped: drive becomes Stopped, history is not written, Scan again is enabled.
+        events_tx.send(ScanEvent::Stopped).unwrap();
+        app.drain_events();
+        assert_eq!(app.scans_running, 0);
+        assert!(app.scan_stopped);
+        assert!(!app.stopping_scan);
+        assert!(matches!(app.drives[0].status, DriveStatus::Stopped));
+        assert!(app.can_scan_again());
+        let header_stopped = painted(|ui| app.header(ui, &mut Clicks::default()));
+        assert!(header_stopped.iter().any(|t| t.ends_with(" · stopped")), "{header_stopped:?}");
+        assert!(header_stopped.iter().any(|t| t == "Scan again"), "{header_stopped:?}");
+
+        // Opt-in history must never record a stopped/incomplete scan.
+        app.history.state = history::Loaded::On(history::History::new(1_765_000_000));
+        app.remember();
+        assert!(!app.history.findings_kept);
+        assert!(!mopper.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stopping_a_cleanup_batch_cancels_between_findings_and_leaves_remaining_untouched() {
+        let (base, dirs, ex) = setup("ui-stop-clean");
+        let f0_dir = ex.clone();
+        fs_write(&f0_dir.join("thumbcache_16.db"), 100);
+        let f1_dir = dirs.local_appdata.clone().unwrap().join("Temp");
+        std::fs::create_dir_all(&f1_dir).unwrap();
+        let f1_file = f1_dir.join("old.tmp");
+        fs_write(&f1_file, 200);
+
+        let f0 = scanned(vec![f0_dir.clone()]);
+        let mut f1 = crate::clean::tests::finding_for(vec![f1_dir.clone()], "thumbnails");
+        f1.bytes = 200;
+        f1.files = 1;
+
+        let (mut app, _tx) = bare_app(dirs);
+        app.drives.push(DriveState { info: test_drive(&base), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0), denied: vec![] });
+        for (idx, f) in [f0, f1].into_iter().enumerate() {
+            app.order[f.group as usize].push(idx);
+            app.checked.push(true);
+            app.outcome.push(None);
+            app.findings.push(f);
+        }
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        // Test dock Stop -> Stopping transition using a gated running state.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let cancel_clone = cancel_flag.clone();
+        app.clean_state = CleanState::Running {
+            handle: std::thread::spawn(move || {
+                let _ = rx.recv();
+                let mut r = Receipt::stopped_partway(100, clean::Log::default());
+                r.problems.push("You stopped cleaning. Above is what Mopper logged before it stopped.".into());
+                CleanResult {
+                    outcomes: vec![(0, Ok(r))],
+                    bin: None,
+                    stopped: cancel_clone.load(Ordering::Relaxed),
+                }
+            }),
+            logs: Vec::new(),
+            cancel: cancel_flag.clone(),
+            stopping: false,
+        };
+
+        let dock_running = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        assert!(dock_running.iter().any(|t| t == "Stop"), "{dock_running:?}");
+
+        app.apply(Clicks { clean: Some(CleanClick::Stop), ..Default::default() });
+        assert!(cancel_flag.load(Ordering::Relaxed));
+        let dock_stopping = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        assert!(dock_stopping.iter().any(|t| t == "Stopping"), "{dock_stopping:?}");
+
+        let _ = tx.send(());
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.finish_cleaning();
+
+        // Finding 0 recorded a stopped partial receipt; finding 1 was never started and stays checked & intact on disk.
+        assert!(app.last_clean.as_ref().is_some_and(|c| c.stopped));
+        assert!(matches!(app.outcome[0], Some(Ok(ref r)) if r.stopped));
+        assert!(app.outcome[1].is_none(), "unstarted finding must remain untouched");
+        assert!(app.checked[1], "unstarted finding stays checked");
+        assert!(f1_file.exists(), "unstarted finding's files remain on disk");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn streaming_retry_shows_live_progress_and_applies_partial_results_on_cancel() {
+        use std::sync::Mutex;
+        static GATE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+        static SENT_ONE: AtomicBool = AtomicBool::new(false);
+
+        fn fake_streaming_cancel(
+            jobs: &[elevated::Job],
+            cancel: &elevated::RetryCancel,
+            on_one: &mut dyn FnMut(usize, elevated::Measured),
+        ) -> Result<usize, elevated::Failure> {
+            // Measure Recovery (index 1) first or index 0 (System Volume Information -> refused) and index 1 (Recovery -> 12 GB).
+            for (i, j) in jobs.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(elevated::Failure::Cancelled);
+                }
+                if j.path.file_name().and_then(|n| n.to_str()) == Some("Recovery") {
+                    on_one(i, measured(12 * GB, 40, 0));
+                    SENT_ONE.store(true, Ordering::SeqCst);
+                    if let Some(rx) = GATE.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(elevated::Failure::Cancelled);
+                    }
+                }
+            }
+            Ok(jobs.len())
+        }
+
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        *GATE.lock().unwrap() = Some(gate_rx);
+        SENT_ONE.store(false, Ordering::SeqCst);
+
+        let (mut app, _root) = retry_app();
+        app.retry_fn = fake_streaming_cancel;
+        app.apply(Clicks { retry: true, ..Default::default() });
+
+        let start = Instant::now();
+        while !SENT_ONE.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.drain_retry();
+
+        let during = painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default()));
+        assert!(during.iter().any(|t| t == "Measuring as administrator · 1 of 4 folders…"), "{during:?}");
+        assert!(during.iter().any(|t| t == "Cancel"), "{during:?}");
+
+        // Cancel mid-retry.
+        app.apply(Clicks { retry_cancel: true, ..Default::default() });
+        assert!(app.retry.as_ref().is_some_and(|r| r.cancelling && r.cancel.is_cancelled()));
+        let cancelling = painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default()));
+        assert!(cancelling.iter().any(|t| t == "Cancelling…"), "{cancelling:?}");
+
+        let _ = gate_tx.send(());
+        finish(&mut app);
+
+        // Recovery (12 GB) was applied, while unmeasured folders stay denied so user can retry them later.
+        assert_eq!(app.drives[0].tree.child("Recovery").map(|c| (c.bytes, c.denied)), Some((12 * GB, false)));
+        assert_eq!(app.drives[0].tree.child("System Volume Information").map(|c| c.denied), Some(true));
+        assert!(app.can_retry(), "unmeasured folders remain retryable after cancel");
+        let note = app.retry_note.as_deref().map(sp).unwrap_or_default();
+        assert!(note.contains("Cancelled measuring as administrator") && note.contains("12.0 GB"), "{note:?}");
+
+        // TimedOut failure note is also clear and non-destructive.
+        fn fake_timed_out(
+            _: &[elevated::Job],
+            _: &elevated::RetryCancel,
+            _: &mut dyn FnMut(usize, elevated::Measured),
+        ) -> Result<usize, elevated::Failure> {
+            Err(elevated::Failure::TimedOut)
+        }
+        app.retry_fn = fake_timed_out;
+        app.apply(Clicks { retry: true, ..Default::default() });
+        finish(&mut app);
+        let timeout_note = app.retry_note.as_deref().unwrap_or_default();
+        assert!(timeout_note.contains("timed out"), "{timeout_note:?}");
+    }
+
+    #[test]
+    fn lockout_explanations_match_active_operations() {
+        let mut app = showcase();
+        assert_eq!(app.scan_again_blocker(), None);
+        assert_eq!(app.clean_blocker(), None);
+
+        // Scan running
+        app.scans_running = 1;
+        assert_eq!(app.scan_again_blocker(), Some("Available once the scan that's running finishes."));
+        assert_eq!(app.clean_blocker(), None);
+        app.scans_running = 0;
+
+        // Cleaning confirming
+        app.clean_state = CleanState::Confirm;
+        assert_eq!(app.scan_again_blocker(), Some("Cancel or confirm the pending cleanup first."));
+        app.clean_state = CleanState::Idle;
+
+        // Retry as administrator active
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.retry = Some(RetryState {
+            handle: std::thread::spawn(|| Ok(0)),
+            rx,
+            jobs: Vec::new(),
+            results: vec![None; 3],
+            done: 1,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        assert_eq!(app.scan_again_blocker(), Some("Available once measuring as administrator finishes."));
+        assert_eq!(app.clean_blocker(), Some("Available once measuring as administrator finishes."));
+
+        // Uninstall Found panel shows inline lockout note while retry is active.
+        let mut u = uninstall_showcase(Stage::Found { rows: vec![5], shared: vec![], elsewhere: None });
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        u.retry = Some(RetryState {
+            handle: std::thread::spawn(|| Ok(0)),
+            rx: rx2,
+            jobs: Vec::new(),
+            results: vec![None; 3],
+            done: 1,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        let panel = painted(|ui| u.apps_block(ui, &mut Clicks::default()));
+        assert!(panel.iter().any(|t| t == "Available once measuring as administrator finishes."), "{panel:?}");
+        app.retry = None;
+
+        // Uninstall waiting
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp { name: "Zzq".into(), removable: true, ..Default::default() },
+            stage: Stage::Waiting { checked: Instant::now(), gone: None },
+        });
+        assert_eq!(app.scan_again_blocker(), Some("Available once the app being uninstalled is done."));
+        assert_eq!(app.clean_blocker(), Some("Available once the app being uninstalled is done."));
     }
 }

@@ -24,6 +24,9 @@ pub enum Command {
     /// Start over: list the drives and known folders again and scan as at
     /// start. Drives that wait for *Scan* wait again (decision 7).
     Rescan,
+    /// Acknowledge a cooperative stop so the scanner clears its pass-cancel
+    /// flag and stays ready for `Rescan` or `ScanDrive`.
+    Stop,
 }
 
 /// Live progress of the drive walk, read by the UI every frame.
@@ -37,13 +40,26 @@ pub struct Progress {
 pub struct Scan {
     pub events: Receiver<ScanEvent>,
     pub commands: Sender<Command>,
+    /// Cancels the active scan pass (checked by `Walker` and phase boundaries).
     pub cancel: Arc<AtomicBool>,
+    /// Exits the scanner thread when Mopper closes.
+    pub shutdown: Arc<AtomicBool>,
     pub progress: Arc<Progress>,
+}
+
+impl Scan {
+    /// Cooperatively stop the active scan pass while keeping the scanner
+    /// thread alive for a later `Rescan` or `ScanDrive`.
+    pub fn stop(&self) {
+        self.cancel.store(true, Relaxed);
+        let _ = self.commands.send(Command::Stop);
+    }
 }
 
 impl Drop for Scan {
     fn drop(&mut self) {
-        // Closing Mopper stops the scan (decision 5A).
+        // Closing Mopper stops the scan and exits the scanner thread (decision 5A).
+        self.shutdown.store(true, Relaxed);
         self.cancel.store(true, Relaxed);
     }
 }
@@ -54,6 +70,7 @@ pub(crate) struct Ctx {
     tx: Mutex<Sender<ScanEvent>>,
     repaint: Repaint,
     cancel: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     progress: Arc<Progress>,
     pub(crate) dirs: KnownDirs,
 }
@@ -64,7 +81,10 @@ impl Ctx {
         (self.repaint)();
     }
     fn cancelled(&self) -> bool {
-        self.cancel.load(Relaxed)
+        self.cancel.load(Relaxed) || self.shutdown.load(Relaxed)
+    }
+    fn shutting_down(&self) -> bool {
+        self.shutdown.load(Relaxed)
     }
 }
 
@@ -72,11 +92,13 @@ pub fn start(repaint: Repaint) -> Scan {
     let (tx, events) = channel();
     let (commands, cmd_rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(AtomicBool::new(false));
     let progress = Arc::new(Progress { drive: AtomicUsize::new(usize::MAX), ..Default::default() });
     let cx = Ctx {
         tx: Mutex::new(tx),
         repaint,
         cancel: cancel.clone(),
+        shutdown: shutdown.clone(),
         progress: progress.clone(),
         dirs: KnownDirs::default(),
     };
@@ -84,7 +106,7 @@ pub fn start(repaint: Repaint) -> Scan {
         .name("mopper-scan".into())
         .spawn(move || run(cx, cmd_rx))
         .expect("spawn scanner");
-    Scan { events, commands, cancel, progress }
+    Scan { events, commands, cancel, shutdown, progress }
 }
 
 /// Scan settings. Defaults are the product's; the `MOPPER_*` variables exist
@@ -140,11 +162,15 @@ pub(crate) fn serve(mut cx: Ctx, commands: Receiver<Command>, list_drives: impl 
     let (mut drives, mut all_dirs) = first_pass(&mut cx, &pool, &tune, list_drives(), known());
     // Removable and network drives are scanned only when asked (decision 7A).
     loop {
-        if cx.cancelled() {
+        if cx.shutting_down() {
             break;
         }
         match commands.recv_timeout(Duration::from_millis(250)) {
             Ok(Command::ScanDrive(i)) => {
+                if cx.cancelled() {
+                    cx.send(ScanEvent::Stopped);
+                    continue;
+                }
                 if let Some(d) = drives.get(i) {
                     pace::set_active(true);
                     pool.install(|| opted_in(&mut cx, &all_dirs, i, d));
@@ -152,12 +178,20 @@ pub(crate) fn serve(mut cx: Ctx, commands: Receiver<Command>, list_drives: impl 
                 }
                 // Sent even for a drive that isn't listed, so the window
                 // never waits for a scan that won't happen.
-                cx.send(ScanEvent::Done);
+                if cx.cancelled() {
+                    cx.send(ScanEvent::Stopped);
+                } else {
+                    cx.send(ScanEvent::Done);
+                }
             }
             Ok(Command::Rescan) => {
+                cx.cancel.store(false, Relaxed);
                 // Everything sent before this belongs to the last scan.
                 cx.send(ScanEvent::Restarted);
                 (drives, all_dirs) = first_pass(&mut cx, &pool, &tune, list_drives(), known());
+            }
+            Ok(Command::Stop) => {
+                cx.cancel.store(false, Relaxed);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -178,17 +212,22 @@ fn first_pass(cx: &mut Ctx, pool: &rayon::ThreadPool, tune: &Tuning, drives: Vec
     let cx: &Ctx = cx;
     pace::set_active(true);
     pool.install(|| {
-        targeted(cx);
-        if cx.cancelled() {
-            return;
+        if !cx.cancelled() {
+            targeted(cx);
         }
-        for (i, d) in drives.iter().enumerate() {
-            if d.kind == DriveKind::Internal && tune.wants(d) && !cx.cancelled() {
-                walk_drive(cx, i, d);
+        if !cx.cancelled() {
+            for (i, d) in drives.iter().enumerate() {
+                if d.kind == DriveKind::Internal && tune.wants(d) && !cx.cancelled() {
+                    walk_drive(cx, i, d);
+                }
             }
         }
         pace::set_active(false);
-        cx.send(ScanEvent::Done);
+        if cx.cancelled() {
+            cx.send(ScanEvent::Stopped);
+        } else {
+            cx.send(ScanEvent::Done);
+        }
     });
     (drives, all_dirs)
 }
@@ -222,9 +261,15 @@ fn targeted(cx: &Ctx) {
 /// Everything read on a drive after the user clicks Scan for it: its
 /// Recycle Bin, known folders that live there, then the whole drive.
 fn opted_in(cx: &mut Ctx, all: &KnownDirs, i: usize, d: &Drive) {
+    if cx.cancelled() {
+        return;
+    }
     if d.kind != DriveKind::Internal {
         if d.kind != DriveKind::Network {
             cx.send(ScanEvent::RecycleBin { drive: i, bytes: platform::recycle_bin(&d.root) });
+        }
+        if cx.cancelled() {
+            return;
         }
         let here = all.only_on(std::slice::from_ref(&d.root));
         if !here.is_empty() {
@@ -375,6 +420,9 @@ fn caches(cx: &Ctx) -> Claimed {
         }
         let measured_at = now_unix();
         let s = size_paths(cx, &paths, k.m);
+        if cx.cancelled() {
+            return;
+        }
         // Record each path with exactly the bytes counted for it, so a
         // leftover folder around it can subtract them (no double counting).
         let listed = s.bytes >= MB;
@@ -485,7 +533,9 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
             return;
         }
         if let Some(f) = leftover_finding(c, &apps, &listed, &cx.dirs, &cx.cancel, MB) {
-            cx.send(ScanEvent::Finding(f));
+            if !cx.cancelled() {
+                cx.send(ScanEvent::Finding(f));
+            }
         }
     });
 }
@@ -609,6 +659,9 @@ fn find_personal(node: &DirNode, path: &Path, depth: u32, out: &mut Vec<Personal
 }
 
 fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
+    if cx.cancelled() {
+        return;
+    }
     let started = Instant::now();
     let pr = &cx.progress;
     for c in [&pr.counters.files, &pr.counters.dirs, &pr.counters.bytes, &pr.counters.denied] {
@@ -669,6 +722,7 @@ pub(crate) mod tests {
             tx: Mutex::new(tx),
             repaint: Arc::new(|| {}),
             cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Progress::default()),
             dirs,
         };
@@ -707,7 +761,7 @@ pub(crate) mod tests {
     pub(crate) fn serving(drives: Vec<Drive>, dirs: KnownDirs) -> (Scan, std::thread::JoinHandle<()>) {
         let (cx, events) = ctx(KnownDirs::default());
         let (commands, cmd_rx) = channel();
-        let scan = Scan { events, commands, cancel: cx.cancel.clone(), progress: cx.progress.clone() };
+        let scan = Scan { events, commands, cancel: cx.cancel.clone(), shutdown: cx.shutdown.clone(), progress: cx.progress.clone() };
         let h = std::thread::spawn(move || serve(cx, cmd_rx, move || drives.clone(), move || dirs.clone()));
         (scan, h)
     }
@@ -785,6 +839,7 @@ pub(crate) mod tests {
                 ScanEvent::Drives(d) => format!("Drives({})", d.len()),
                 ScanEvent::Unlisted(u) => format!("Unlisted({:?})", u.iter().map(|x| x.0).collect::<Vec<_>>()),
                 ScanEvent::Done => "Done".into(),
+                ScanEvent::Stopped => "Stopped".into(),
                 ScanEvent::Restarted => "Restarted".into(),
             })
             .collect()
@@ -890,5 +945,69 @@ pub(crate) mod tests {
         assert_eq!(f.personal[0].bytes, 500);
         assert!(!f.inside.iter().any(|(name, _)| name == "EmptyDir"), "empty folders should be folded: {:?}", f.inside);
         assert!(f.inside.iter().any(|(name, bytes)| name == "Files" && *bytes == 100), "{:?}", f.inside);
+    }
+
+    #[test]
+    fn stopping_a_scan_emits_stopped_and_keeps_the_scanner_ready_for_rescan() {
+        let base = std::env::temp_dir().join(format!("mopper-stop-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let ex = local.join("Microsoft").join("Windows").join("Explorer");
+        fs::create_dir_all(&ex).unwrap();
+        fs::write(ex.join("thumbcache_32.db"), vec![0u8; 4096]).unwrap();
+        let dirs = KnownDirs { local_appdata: Some(local), ..Default::default() };
+        let drive = Drive {
+            root: base.clone(),
+            label: "StopTest".into(),
+            kind: DriveKind::Internal,
+            total: 1 << 30,
+            free: 1 << 29,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+
+        // 1. Cancelled mid-pass: emits Stopped, never DriveDone or Done.
+        let (mut cx, rx) = ctx(dirs.clone());
+        cx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let tune = Tuning::from_env();
+        first_pass(&mut cx, &pool, &tune, vec![drive.clone()], dirs.clone());
+        let evs: Vec<ScanEvent> = rx.try_iter().collect();
+        assert!(evs.iter().any(|e| matches!(e, ScanEvent::Stopped)), "expected Stopped: {:?}", summary(&evs));
+        assert!(!evs.iter().any(|e| matches!(e, ScanEvent::DriveDone { .. } | ScanEvent::Done)), "must not emit DriveDone/Done when stopped: {:?}", summary(&evs));
+
+        // 2. Full scanner thread: stop() keeps the thread alive so Rescan completes cleanly.
+        let (scan, h) = serving(vec![drive], dirs);
+        // Drain initial pass to Done (or Stopped).
+        let mut saw_end = false;
+        let start = Instant::now();
+        while !saw_end {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            if let Ok(e) = scan.events.recv_timeout(std::time::Duration::from_millis(20)) {
+                if matches!(e, ScanEvent::Done | ScanEvent::Stopped) {
+                    saw_end = true;
+                }
+            }
+        }
+        scan.stop();
+        scan.commands.send(Command::Rescan).unwrap();
+        let mut restarted = false;
+        let mut done = false;
+        let start = Instant::now();
+        while !done {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            if let Ok(e) = scan.events.recv_timeout(std::time::Duration::from_millis(20)) {
+                match e {
+                    ScanEvent::Restarted => restarted = true,
+                    ScanEvent::Done if restarted => done = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(restarted && done);
+        drop(scan);
+        h.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 }
