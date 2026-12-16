@@ -58,11 +58,13 @@
 
 use crate::leftovers;
 use crate::model::{unix_secs, Action, Finding, Group};
-use crate::platform::{self, is_within, norm, KnownDirs};
+#[cfg(windows)]
+use crate::platform::{final_path, long_path};
+use crate::platform::{self, check_chain, is_reparse, is_within, norm, pin, ChainError, Held, KnownDirs, PinError};
 use crate::rules::{self, Rule};
 use crate::walk::list_dir;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
@@ -1280,127 +1282,14 @@ fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
     }
 }
 
-/// A folder in its own right, not a junction or symbolic link.
-#[cfg(not(windows))]
-fn real_folder(p: &Path) -> bool {
-    fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir() && !is_reparse(&m))
-}
-
 /// `p` is written with plain names only (no `.` or `..`), and every folder on
 /// the way to it, from the drive down, is a real folder and not a link. This
 /// includes %LOCALAPPDATA% itself: if it is redirected, Mopper refuses.
 fn chain(p: &Path) -> Result<(), Refused> {
-    let mut cur = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::Prefix(_) | Component::RootDir => cur.push(c.as_os_str()),
-            Component::Normal(n) => {
-                cur.push(n);
-                match fs::symlink_metadata(&cur) {
-                    Ok(m) if is_reparse(&m) => return Err(Refused::Linked(p.to_path_buf())),
-                    Ok(m) if m.file_type().is_dir() => {}
-                    _ => return Err(Refused::FolderChanged(p.to_path_buf())),
-                }
-            }
-            Component::CurDir | Component::ParentDir => return Err(Refused::FolderChanged(p.to_path_buf())),
-        }
-    }
-    Ok(())
-}
-
-/// Opens the folder without following links and without letting anyone
-/// delete or rename it while the handle is open, then asks Windows where the
-/// open folder really is. `None` if it isn't exactly `dir`.
-/// An open folder handle (Windows); nothing on other systems.
-#[cfg(windows)]
-type Held = fs::File;
-#[cfg(not(windows))]
-type Held = ();
-
-#[cfg(windows)]
-fn pin(dir: &Path) -> Result<Held, PinError> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::AsRawHandle;
-    const FILE_LIST_DIRECTORY: u32 = 0x1;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const FILE_SHARE_READ: u32 = 0x1;
-    const FILE_SHARE_WRITE: u32 = 0x2;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    let h = fs::OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(dir)
-        .map_err(PinError::Open)?;
-    let m = h.metadata().map_err(PinError::Open)?;
-    if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(PinError::Moved);
-    }
-    let real = final_path(h.as_raw_handle()).ok_or(PinError::Moved)?;
-    if norm(&real) == norm(&long_path(dir)) { Ok(h) } else { Err(PinError::Moved) }
-}
-
-/// Development fallback (Linux): the folder resolves to itself, with no link
-/// anywhere on the way. Nothing is held open.
-#[cfg(not(windows))]
-fn pin(dir: &Path) -> Result<Held, PinError> {
-    let real = fs::canonicalize(dir).map_err(PinError::Open)?;
-    if real_folder(dir) && norm(&real) == norm(dir) { Ok(()) } else { Err(PinError::Moved) }
-}
-
-/// Why a folder couldn't be held.
-#[derive(Debug)]
-enum PinError {
-    /// Windows wouldn't open it (missing, or access refused).
-    Open(std::io::Error),
-    /// It isn't where, or what, it was: moved, replaced, or a link.
-    Moved,
-}
-
-/// Where an open handle really is, every junction and link resolved.
-#[cfg(windows)]
-fn final_path(h: std::os::windows::io::RawHandle) -> Option<PathBuf> {
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-    let mut buf = vec![0u16; 1024];
-    // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS = 0.
-    let n = unsafe { GetFinalPathNameByHandleW(h as _, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
-    if n == 0 || n >= buf.len() {
-        return None;
-    }
-    let s = String::from_utf16_lossy(&buf[..n]);
-    let s = match s.strip_prefix(r"\\?\UNC\") {
-        Some(rest) => format!(r"\\{rest}"),
-        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
-    };
-    Some(PathBuf::from(s))
-}
-
-/// `p` with any 8.3 short names (e.g. RUNNER~1) written out in full.
-#[cfg(windows)]
-fn long_path(p: &Path) -> PathBuf {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
-    let w = platform::wide(p);
-    let mut buf = vec![0u16; 1024];
-    let n = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n == 0 || n >= buf.len() {
-        return p.to_path_buf();
-    }
-    PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
-}
-
-#[cfg(windows)]
-fn is_reparse(m: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse(m: &fs::Metadata) -> bool {
-    m.file_type().is_symlink()
+    check_chain(p).map_err(|e| match e {
+        ChainError::Linked => Refused::Linked(p.to_path_buf()),
+        _ => Refused::FolderChanged(p.to_path_buf()),
+    })
 }
 
 /// Open in another program, or locked: sharing violation (32) or lock
@@ -2028,7 +1917,10 @@ pub(crate) mod tests {
         assert!(!ex.join(&log.deleted.names[0].0).exists(), "the logged file is really gone");
         assert_eq!(after.len(), 2);
         assert_eq!(head, "Cleaning stopped partway");
-        assert_eq!(line.iter().map(|l| l.replace('\u{a0}', " ")).collect::<Vec<_>>(), vec!["Before it stopped: deleted 100 B. Scan again to see what's left".to_string()]);
+        assert_eq!(
+            line.iter().map(|l| l.replace('\u{a0}', " ")).collect::<Vec<_>>(),
+            vec!["Before it stopped: deleted 100 B".to_string(), "Scan again to see what's left".to_string()]
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
