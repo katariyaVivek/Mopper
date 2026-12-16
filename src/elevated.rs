@@ -119,8 +119,35 @@ pub fn write_jobs(w: &mut impl Write, jobs: &[Job]) -> io::Result<()> {
     w.flush()
 }
 
+/// Returns true only for local drive paths without parent-directory traversal.
+/// On Windows this requires a `Disk` (`C:\...`) or `VerbatimDisk` (`\\?\C:\...`)
+/// prefix followed by a root directory, rejecting UNC shares, device namespaces,
+/// volume GUID paths, drive-relative paths, and `..` components.
+fn is_local_job_path(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut comps = path.components();
+        let Some(Component::Prefix(prefix)) = comps.next() else {
+            return false;
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+            return false;
+        }
+        if !matches!(comps.next(), Some(Component::RootDir)) {
+            return false;
+        }
+        !comps.any(|c| matches!(c, Component::ParentDir) || matches!(c, Component::Normal(s) if s == ".."))
+    }
+    #[cfg(not(windows))]
+    {
+        use std::path::Component;
+        path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+    }
+}
+
 /// The helper's side: reads the request and refuses anything malformed:
-/// a wrong header, too many folders, an over-long or relative path.
+/// a wrong header, too many folders, an over-long or non-local path.
 pub fn read_jobs(r: &mut impl Read) -> io::Result<Vec<Job>> {
     let mut m = [0u8; 8];
     r.read_exact(&mut m)?;
@@ -142,8 +169,8 @@ pub fn read_jobs(r: &mut impl Read) -> io::Result<Vec<Job>> {
         r.read_exact(&mut raw)?;
         let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let path = path_from_units(&units)?;
-        if !path.is_absolute() {
-            return Err(bad("relative path"));
+        if !is_local_job_path(&path) {
+            return Err(bad("non-local path"));
         }
         jobs.push(Job { path, older_than });
     }
@@ -267,6 +294,8 @@ mod win {
     use super::*;
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::*;
+    use windows_sys::Win32::Security::Authorization::*;
+    use windows_sys::Win32::Security::*;
     use windows_sys::Win32::Storage::FileSystem::*;
     use windows_sys::Win32::System::Pipes::*;
     use windows_sys::Win32::System::Threading::*;
@@ -319,6 +348,74 @@ mod win {
         }
     }
 
+    /// Owns a buffer allocated by Win32 (`LocalAlloc`) and frees it with `LocalFree`.
+    struct LocalAllocMem(HLOCAL);
+    impl Drop for LocalAllocMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    /// Formats the current process token's user SID as an SDDL SID string (e.g. `S-1-5-21-...`).
+    fn current_user_sid() -> io::Result<String> {
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(last_error("open process token"));
+        }
+        let token = Owned(token);
+
+        let mut needed = 0u32;
+        unsafe {
+            GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        }
+        if needed < std::mem::size_of::<TOKEN_USER>() as u32 {
+            return Err(last_error("token user size"));
+        }
+
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let buf_bytes = (buf.len() * std::mem::size_of::<usize>()) as u32;
+        if unsafe { GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), buf_bytes, &mut needed) } == 0 {
+            return Err(last_error("token user"));
+        }
+
+        let sid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+        if sid.is_null() {
+            return Err(io::Error::other("token user SID is null"));
+        }
+
+        let mut sid_ptr: windows_sys::core::PWSTR = std::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(sid, &mut sid_ptr) } == 0 || sid_ptr.is_null() {
+            return Err(last_error("format user sid"));
+        }
+        let _sid_mem = LocalAllocMem(sid_ptr.cast());
+
+        let mut len = 0usize;
+        unsafe {
+            while *sid_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_ptr, len);
+            String::from_utf16(slice).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-16 user SID"))
+        }
+    }
+
+    /// Builds a protected DACL granting full access only to `SYSTEM`,
+    /// `BUILTIN\Administrators`, and the current process user.
+    fn pipe_security_descriptor() -> io::Result<LocalAllocMem> {
+        let user_sid = current_user_sid()?;
+        let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})"));
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0
+            || sd.is_null()
+        {
+            return Err(last_error("pipe security descriptor"));
+        }
+        Ok(LocalAllocMem(sd))
+    }
+
     /// The helper's end: the pipe Mopper (`parent`) created, opened for
     /// ordinary blocking reads and writes.
     pub(super) fn connect(name: &str, parent: u32) -> io::Result<std::fs::File> {
@@ -368,6 +465,12 @@ mod win {
     impl Server {
         fn create(name: &str) -> io::Result<Server> {
             let n = wide(name);
+            let sd = pipe_security_descriptor()?;
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: 0,
+            };
             let pipe = unsafe {
                 CreateNamedPipeW(
                     n.as_ptr(),
@@ -377,9 +480,10 @@ mod win {
                     64 * 1024,
                     64 * 1024,
                     0,
-                    std::ptr::null(),
+                    &sa,
                 )
             };
+            drop(sd);
             if pipe == INVALID_HANDLE_VALUE {
                 return Err(last_error("create pipe"));
             }
@@ -618,6 +722,48 @@ pub(crate) mod tests {
         long.extend_from_slice(&0u64.to_le_bytes());
         long.extend_from_slice(&(MAX_PATH_UNITS as u32 + 1).to_le_bytes());
         assert!(read_jobs(&mut long.as_slice()).is_err());
+    }
+
+    #[test]
+    fn read_jobs_accepts_local_paths_and_rejects_unc_device_and_relative_paths() {
+        let roundtrip = |p: PathBuf| {
+            let mut buf = Vec::new();
+            write_jobs(&mut buf, &[Job { path: p, older_than: 0 }]).unwrap();
+            read_jobs(&mut buf.as_slice())
+        };
+
+        // Local paths are accepted.
+        assert!(roundtrip(std::env::temp_dir().join("mopper-local-ok")).is_ok());
+        #[cfg(windows)]
+        {
+            for ok in [r"C:\", r"C:\Windows\System32", r"\\?\C:\", r"\\?\C:\Windows\System32"] {
+                assert!(roundtrip(PathBuf::from(ok)).is_ok(), "expected local path to be accepted: {ok}");
+            }
+        }
+
+        // UNC, verbatim UNC, device namespace, relative, and parent-traversal paths are rejected.
+        for bad in [
+            r"\\server\share\dir",
+            r"\\?\UNC\server\share\dir",
+            r"\\.\PhysicalDrive0",
+            r"\\.\pipe\mopper-retry-1",
+            r"\\.\C:\Windows",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\dir",
+            r"C:relative",
+            r"\Windows",
+            "relative",
+            r"relative\sub",
+        ] {
+            assert!(roundtrip(PathBuf::from(bad)).is_err(), "expected non-local path to be rejected: {bad}");
+        }
+
+        assert!(roundtrip(std::env::temp_dir().join("a").join("..").join("b")).is_err());
+        #[cfg(windows)]
+        {
+            for bad in [r"C:\Windows\..\System32", r"\\?\C:\Windows\..\System32"] {
+                assert!(roundtrip(PathBuf::from(bad)).is_err(), "expected traversal path to be rejected: {bad}");
+            }
+        }
     }
 
     #[test]
