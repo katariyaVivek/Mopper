@@ -392,7 +392,7 @@ impl MopperApp {
                 note: None,
                 open: false,
             },
-            clock: || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            clock: now_unix,
             cal: history::local_date,
             apps_open: false,
             apps_all: false,
@@ -421,9 +421,9 @@ impl MopperApp {
         for (i, d) in self.drives.iter().enumerate() {
             d.denied.iter().for_each(|p| add(p, 0, RetryTarget::Drive(i)));
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let now = (self.clock)();
         for (i, f) in self.findings.iter().enumerate().filter(|(_, f)| f.hold().is_some()) {
-            let older_than = if f.scope.min_age_days == 0 { 0 } else { now.saturating_sub(f.scope.min_age_days as u64 * 86_400) };
+            let older_than = f.scope.cutoff_at(now);
             f.denied.iter().for_each(|p| add(p, older_than, RetryTarget::Finding(i)));
         }
         v
@@ -4087,6 +4087,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         app.finish_retry();
+    }
+
+    #[test]
+    fn retry_jobs_uses_app_clock_for_scope_cutoffs() {
+        const DAY: u64 = 86_400;
+        let (mut app, _) = retry_app();
+        app.clock = || 20 * DAY;
+        let jobs = app.retry_jobs();
+        let expected = app.findings[0].scope.cutoff_at(20 * DAY);
+        assert_eq!(expected, (20 - app.findings[0].scope.min_age_days as u64) * DAY);
+        let finding_job = jobs.iter().find(|j| j.targets == vec![RetryTarget::Finding(0)]).unwrap();
+        assert_eq!(finding_job.job.older_than, expected);
+        for j in jobs.iter().filter(|j| j.targets == vec![RetryTarget::Drive(0)]) {
+            assert_eq!(j.job.older_than, 0);
+        }
     }
 
     /// Decision 20 in the window: only refused folders are asked for (each
