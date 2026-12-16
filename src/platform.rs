@@ -179,6 +179,7 @@ impl AppSource {
 #[derive(Clone, Debug, Default)]
 pub struct KnownDirs {
     pub local_appdata: Option<PathBuf>,
+    pub locallow_appdata: Option<PathBuf>,
     pub appdata: Option<PathBuf>,
     pub programdata: Option<PathBuf>,
     pub program_files: Option<PathBuf>,
@@ -191,15 +192,22 @@ pub struct KnownDirs {
 impl KnownDirs {
     pub fn from_env() -> Self {
         let get = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let local_appdata = get("LOCALAPPDATA");
+        let userprofile = get("USERPROFILE");
+        let locallow_appdata = userprofile
+            .as_ref()
+            .map(|p| p.join("AppData").join("LocalLow"))
+            .or_else(|| local_appdata.as_ref().and_then(|p| p.parent().map(|a| a.join("LocalLow"))));
         KnownDirs {
-            local_appdata: get("LOCALAPPDATA"),
+            local_appdata,
+            locallow_appdata,
             appdata: get("APPDATA"),
             programdata: get("ProgramData").or_else(|| get("PROGRAMDATA")),
             program_files: get("ProgramFiles").or_else(|| get("PROGRAMFILES")),
             program_files_x86: get("ProgramFiles(x86)").or_else(|| get("PROGRAMFILES(X86)")),
             windir: get("SystemRoot").or_else(|| get("windir")),
             temp: get("TEMP").or_else(|| get("TMP")),
-            userprofile: get("USERPROFILE"),
+            userprofile,
         }
     }
 
@@ -211,6 +219,7 @@ impl KnownDirs {
         let keep = |p: &Option<PathBuf>| p.clone().filter(|p| roots.iter().any(|r| is_within(p, r)));
         KnownDirs {
             local_appdata: keep(&self.local_appdata),
+            locallow_appdata: keep(&self.locallow_appdata),
             appdata: keep(&self.appdata),
             programdata: keep(&self.programdata),
             program_files: keep(&self.program_files),
@@ -227,6 +236,7 @@ impl KnownDirs {
     pub fn outside(&self, roots: &[PathBuf]) -> Vec<(&'static str, PathBuf)> {
         [
             ("AppData\\Local", &self.local_appdata),
+            ("AppData\\LocalLow", &self.locallow_appdata),
             ("AppData\\Roaming", &self.appdata),
             ("ProgramData", &self.programdata),
             ("Program Files", &self.program_files),
@@ -241,15 +251,26 @@ impl KnownDirs {
     }
 
     pub fn is_empty(&self) -> bool {
-        [&self.local_appdata, &self.appdata, &self.programdata, &self.program_files, &self.program_files_x86, &self.windir, &self.temp, &self.userprofile]
-            .iter()
-            .all(|p| p.is_none())
+        [
+            &self.local_appdata,
+            &self.locallow_appdata,
+            &self.appdata,
+            &self.programdata,
+            &self.program_files,
+            &self.program_files_x86,
+            &self.windir,
+            &self.temp,
+            &self.userprofile,
+        ]
+        .iter()
+        .all(|p| p.is_none())
     }
 
     /// Expand a `%NAME%` prefix used in the rule catalog.
     pub fn expand(&self, var: &str) -> Option<&Path> {
         let p = match var {
             "LOCALAPPDATA" => &self.local_appdata,
+            "LOCALAPPDATALOW" => &self.locallow_appdata,
             "APPDATA" => &self.appdata,
             "PROGRAMDATA" => &self.programdata,
             "PROGRAMFILES" => &self.program_files,
@@ -1493,6 +1514,21 @@ mod tests {
         let off = dirs.outside(&[r"C:\".into(), r"E:\".into()]);
         eprintln!("ON NO DRIVE: {off:?}");
         assert_eq!(off, vec![("AppData\\Roaming", PathBuf::from(r"\\server\profiles\A\AppData\Roaming"))]);
+    }
+
+    #[test]
+    fn locallow_appdata_respects_drive_consent() {
+        let dirs = KnownDirs {
+            local_appdata: Some(r"C:\Users\A\AppData\Local".into()),
+            locallow_appdata: Some(r"E:\Users\A\AppData\LocalLow".into()),
+            ..Default::default()
+        };
+        let c = dirs.only_on(&[r"C:\".into()]);
+        assert!(c.locallow_appdata.is_none());
+        let e = dirs.only_on(&[r"E:\".into()]);
+        assert_eq!(e.locallow_appdata.as_deref(), Some(Path::new(r"E:\Users\A\AppData\LocalLow")));
+        assert!(!e.is_empty());
+        assert_eq!(dirs.expand("LOCALAPPDATALOW"), Some(Path::new(r"E:\Users\A\AppData\LocalLow")));
     }
 
     /// The bus, hot-plug answer and resulting kind for this PC's drives.

@@ -3,7 +3,7 @@
 //! inspector shows, so the explanation is reviewed together with the rule.
 
 use crate::model::Action;
-use crate::platform::KnownDirs;
+use crate::platform::{is_within, rel_comps, KnownDirs};
 use crate::walk::list_dir;
 use std::path::{Path, PathBuf};
 
@@ -349,6 +349,45 @@ pub fn covers(only_files: &[&str], older_than: u64, name: &str, mtime: u64, ctim
     lower.ends_with(".db") && only_files.iter().any(|p| lower.starts_with(p))
 }
 
+/// Pure, synchronous path matcher against [`RULES`] without filesystem I/O.
+///
+/// Matches `%VAR%` prefixes and `*` wildcard components case-insensitively.
+/// For whole-folder rules (`only_files` empty), matches both the rule's target
+/// folder and any path inside it. For file-filtered rules (like `thumbnails`),
+/// matches the target folder itself or a directly contained matching file.
+pub fn match_path(path: &Path, dirs: &KnownDirs) -> Option<&'static Rule> {
+    RULES.iter().find(|rule| {
+        rule.patterns.iter().any(|pattern| pattern_matches(path, pattern, rule.only_files, dirs))
+    })
+}
+
+fn pattern_matches(path: &Path, pattern: &str, only_files: &[&str], dirs: &KnownDirs) -> bool {
+    let mut parts = pattern.split('\\');
+    let Some(first) = parts.next() else { return false };
+    let var = first.trim_matches('%');
+    let Some(base) = dirs.expand(var) else { return false };
+    if !is_within(path, base) {
+        return false;
+    }
+    let rel = rel_comps(path, base);
+    let pat: Vec<&str> = parts.filter(|s| !s.is_empty()).collect();
+    if rel.len() < pat.len() {
+        return false;
+    }
+    for (p, r) in pat.iter().zip(rel.iter()) {
+        if *p != "*" && !p.eq_ignore_ascii_case(r) {
+            return false;
+        }
+    }
+    if only_files.is_empty() || rel.len() == pat.len() {
+        true
+    } else if rel.len() == pat.len() + 1 {
+        covers(only_files, 0, &rel[pat.len()], 0, 0)
+    } else {
+        false
+    }
+}
+
 /// Expand a pattern to the folders that exist on this PC.
 pub fn expand(pattern: &str, dirs: &KnownDirs) -> Vec<PathBuf> {
     let mut parts = pattern.split('\\');
@@ -629,5 +668,36 @@ mod tests {
         // Old change time, but created recently (unpacked from an archive).
         assert!(!covers(&[], 1000, "a.tmp", 999, 1000), "a newly created file passed the age limit");
         assert!(covers(&[], 1000, "a.tmp", 999, 999));
+    }
+
+    #[test]
+    fn matches_paths_statically_without_disk_io() {
+        let dirs = KnownDirs {
+            local_appdata: Some(r"C:\Users\a\AppData\Local".into()),
+            temp: Some(r"C:\Users\a\AppData\Local\Temp".into()),
+            windir: Some(r"C:\Windows".into()),
+            programdata: Some(r"C:\ProgramData".into()),
+            program_files_x86: Some(r"C:\Program Files (x86)".into()),
+            ..Default::default()
+        };
+        let id = |p: &str| match_path(Path::new(p), &dirs).map(|r| r.id);
+        assert_eq!(id(r"C:\Users\a\AppData\Local\Temp"), Some("user-temp"));
+        assert_eq!(id(r"c:/users/a/appdata/local/temp/nested"), Some("user-temp"));
+        assert_eq!(id(r"C:\Windows\Temp"), Some("windows-temp"));
+        assert_eq!(id(r"C:\Windows\SoftwareDistribution\Download"), Some("update-downloads"));
+        assert_eq!(id(r"C:\Users\a\AppData\Local\D3DSCache"), Some("d3d-shaders"));
+        assert_eq!(id(r"C:\Users\a\AppData\Local\CrashDumps"), Some("crash-dumps"));
+        assert_eq!(id(r"C:\Users\a\AppData\Local\NVIDIA\DXCache"), Some("nvidia-shaders"));
+        assert_eq!(id(r"C:\Users\a\AppData\Local\Mozilla\Firefox\Profiles\abc.default\cache2"), Some("firefox"));
+        assert_eq!(id(r"C:\Users\a\AppData\Local\Packages\MyApp_123\AC\INetCache"), Some("store-app-caches"));
+        assert_eq!(id(r"C:\Program Files (x86)\Steam\steamapps\shadercache"), Some("steam-shaders"));
+        // File-filtered rule matches the Explorer folder and thumbcache_*.db, not unrelated subfolders.
+        assert_eq!(id(r"C:\Users\a\AppData\Local\Microsoft\Windows\Explorer"), Some("thumbnails"));
+        assert_eq!(id(r"C:\Users\a\AppData\Local\Microsoft\Windows\Explorer\thumbcache_96.db"), Some("thumbnails"));
+        assert_eq!(id(r"C:\Users\a\AppData\Local\Microsoft\Windows\Explorer\Subfolder"), None);
+        // Non-matches
+        assert_eq!(id(r"C:\Users\a\AppData\Local\NVIDIA"), None);
+        assert_eq!(id(r"C:\Users\a\AppData\Local\Programs"), None);
+        assert_eq!(id(r"C:\Users\a\AppData\Local\OldThing"), None);
     }
 }

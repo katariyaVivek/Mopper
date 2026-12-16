@@ -9,41 +9,186 @@ use crate::platform::{is_within_norm, norm, AppSource, InstalledApp, KnownDirs};
 use crate::walk::list_dir;
 use std::path::{Path, PathBuf};
 
+/// Why a folder name is never treated as an app leftover, shared between
+/// leftover discovery (`candidates`) and the folder inspector (`knowledge::explain`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectedKind {
+    WindowsComponent,
+    PerUserPrograms,
+    HardwareVendor,
+    DeveloperRuntime,
+    GenericName,
+    Mopper,
+}
+
 /// Folders that belong to Windows itself, to shared runtimes, or to tools
 /// that never appear in the installed-programs list.
-const NEVER_LEFTOVER: &[&str] = &[
+const PROTECTED: &[(&str, ProtectedKind)] = &[
+    // Per-user Programs container
+    ("programs", ProtectedKind::PerUserPrograms),
     // Windows and system components
-    "microsoft", "windows", "packages", "temp", "programs", "comms", "connecteddevicesplatform",
-    "crashdumps", "d3dscache", "peerdistrepub", "publishers", "virtualstore",
-    "placeholdertilelogofolder", "diagnostics", "elevateddiagnostics", "history", "microsoft help",
-    "packagemanagement", "microsoft.net", "microsoft sdks", "microsoft update health tools",
-    "common files", "uninstall information", "internet explorer", "modifiablewindowsapps",
-    "windowsapps", "windows nt", "windows mail", "windows media player", "windows photo viewer",
-    "windows portable devices", "windows security", "windowspowershell", "windows sidebar",
-    "windows defender", "windows defender advanced threat protection", "windows kits",
-    "reference assemblies", "msbuild", "dotnet", "iis", "iis express", "package cache",
-    "ssh", "usoprivate", "usoshared", "softwaredistribution", "windowsholographicdevices",
-    "microsoftedge", "microsoft office", "application data", "desktop", "documents",
-    "start menu", "templates", "cache", "caches", "logs", "fontconfig", "identities",
-    "deviceupdate", "regid.1991-06.com.microsoft", "msecache", "installer", "system32",
+    ("microsoft", ProtectedKind::WindowsComponent),
+    ("windows", ProtectedKind::WindowsComponent),
+    ("packages", ProtectedKind::WindowsComponent),
+    ("temp", ProtectedKind::WindowsComponent),
+    ("comms", ProtectedKind::WindowsComponent),
+    ("connecteddevicesplatform", ProtectedKind::WindowsComponent),
+    ("crashdumps", ProtectedKind::WindowsComponent),
+    ("d3dscache", ProtectedKind::WindowsComponent),
+    ("peerdistrepub", ProtectedKind::WindowsComponent),
+    ("publishers", ProtectedKind::WindowsComponent),
+    ("virtualstore", ProtectedKind::WindowsComponent),
+    ("placeholdertilelogofolder", ProtectedKind::WindowsComponent),
+    ("diagnostics", ProtectedKind::WindowsComponent),
+    ("elevateddiagnostics", ProtectedKind::WindowsComponent),
+    ("history", ProtectedKind::WindowsComponent),
+    ("microsoft help", ProtectedKind::WindowsComponent),
+    ("packagemanagement", ProtectedKind::WindowsComponent),
+    ("microsoft.net", ProtectedKind::WindowsComponent),
+    ("microsoft sdks", ProtectedKind::WindowsComponent),
+    ("microsoft update health tools", ProtectedKind::WindowsComponent),
+    ("common files", ProtectedKind::WindowsComponent),
+    ("uninstall information", ProtectedKind::WindowsComponent),
+    ("internet explorer", ProtectedKind::WindowsComponent),
+    ("modifiablewindowsapps", ProtectedKind::WindowsComponent),
+    ("windowsapps", ProtectedKind::WindowsComponent),
+    ("windows nt", ProtectedKind::WindowsComponent),
+    ("windows mail", ProtectedKind::WindowsComponent),
+    ("windows media player", ProtectedKind::WindowsComponent),
+    ("windows photo viewer", ProtectedKind::WindowsComponent),
+    ("windows portable devices", ProtectedKind::WindowsComponent),
+    ("windows security", ProtectedKind::WindowsComponent),
+    ("windowspowershell", ProtectedKind::WindowsComponent),
+    ("windows sidebar", ProtectedKind::WindowsComponent),
+    ("windows defender", ProtectedKind::WindowsComponent),
+    ("windows defender advanced threat protection", ProtectedKind::WindowsComponent),
+    ("windows kits", ProtectedKind::WindowsComponent),
+    ("reference assemblies", ProtectedKind::WindowsComponent),
+    ("msbuild", ProtectedKind::WindowsComponent),
+    ("dotnet", ProtectedKind::WindowsComponent),
+    ("iis", ProtectedKind::WindowsComponent),
+    ("iis express", ProtectedKind::WindowsComponent),
+    ("package cache", ProtectedKind::WindowsComponent),
+    ("ssh", ProtectedKind::WindowsComponent),
+    ("usoprivate", ProtectedKind::WindowsComponent),
+    ("usoshared", ProtectedKind::WindowsComponent),
+    ("softwaredistribution", ProtectedKind::WindowsComponent),
+    ("windowsholographicdevices", ProtectedKind::WindowsComponent),
+    ("microsoftedge", ProtectedKind::WindowsComponent),
+    ("microsoft office", ProtectedKind::WindowsComponent),
+    ("application data", ProtectedKind::WindowsComponent),
+    ("desktop", ProtectedKind::WindowsComponent),
+    ("documents", ProtectedKind::WindowsComponent),
+    ("start menu", ProtectedKind::WindowsComponent),
+    ("templates", ProtectedKind::WindowsComponent),
+    ("fontconfig", ProtectedKind::WindowsComponent),
+    ("identities", ProtectedKind::WindowsComponent),
+    ("deviceupdate", ProtectedKind::WindowsComponent),
+    ("regid.1991-06.com.microsoft", ProtectedKind::WindowsComponent),
+    ("msecache", ProtectedKind::WindowsComponent),
+    ("installer", ProtectedKind::WindowsComponent),
+    ("system32", ProtectedKind::WindowsComponent),
+    ("speech", ProtectedKind::WindowsComponent),
     // Package managers and runtimes used from the command line
-    "npm", "npm-cache", "pip", "pypa", "nuget", "yarn", "pnpm", "node-gyp", "go-build", "conda",
-    "jedi", "pnpm-cache", "pnpm-state", "deno", "uv", "rustup", "cargo", "gradle", "gtk-3.0",
-    "squirreltemp", "speech", "sun", "oracle", "java",
+    ("npm", ProtectedKind::DeveloperRuntime),
+    ("npm-cache", ProtectedKind::DeveloperRuntime),
+    ("pip", ProtectedKind::DeveloperRuntime),
+    ("pypa", ProtectedKind::DeveloperRuntime),
+    ("nuget", ProtectedKind::DeveloperRuntime),
+    ("yarn", ProtectedKind::DeveloperRuntime),
+    ("pnpm", ProtectedKind::DeveloperRuntime),
+    ("node-gyp", ProtectedKind::DeveloperRuntime),
+    ("go-build", ProtectedKind::DeveloperRuntime),
+    ("conda", ProtectedKind::DeveloperRuntime),
+    ("jedi", ProtectedKind::DeveloperRuntime),
+    ("pnpm-cache", ProtectedKind::DeveloperRuntime),
+    ("pnpm-state", ProtectedKind::DeveloperRuntime),
+    ("deno", ProtectedKind::DeveloperRuntime),
+    ("uv", ProtectedKind::DeveloperRuntime),
+    ("rustup", ProtectedKind::DeveloperRuntime),
+    ("cargo", ProtectedKind::DeveloperRuntime),
+    ("gradle", ProtectedKind::DeveloperRuntime),
+    ("gtk-3.0", ProtectedKind::DeveloperRuntime),
+    ("squirreltemp", ProtectedKind::DeveloperRuntime),
+    ("sun", ProtectedKind::DeveloperRuntime),
+    ("oracle", ProtectedKind::DeveloperRuntime),
+    ("java", ProtectedKind::DeveloperRuntime),
     // Developer download caches (Electron, Playwright), not apps
-    "electron", "electron-builder", "ms-playwright",
+    ("electron", ProtectedKind::DeveloperRuntime),
+    ("electron-builder", ProtectedKind::DeveloperRuntime),
+    ("ms-playwright", ProtectedKind::DeveloperRuntime),
     // Hardware vendors whose drivers are often listed under other names
-    "intel", "amd", "nvidia", "nvidia corporation", "realtek", "dell", "hp", "lenovo", "asus",
+    ("intel", ProtectedKind::HardwareVendor),
+    ("amd", ProtectedKind::HardwareVendor),
+    ("nvidia", ProtectedKind::HardwareVendor),
+    ("nvidia corporation", ProtectedKind::HardwareVendor),
+    ("realtek", ProtectedKind::HardwareVendor),
+    ("dell", ProtectedKind::HardwareVendor),
+    ("hp", ProtectedKind::HardwareVendor),
+    ("lenovo", ProtectedKind::HardwareVendor),
+    ("asus", ProtectedKind::HardwareVendor),
     // Generic names that say nothing about which app made them
-    "data", "config", "configs", "settings", "tmp", "log", "downloads", "download", "backup",
-    "backups", "plugins", "common", "shared", "update", "updates", "updater", "crashpad",
-    "crash reports", "crashreports", "user", "users", "default", "app", "apps", "bin", "lib",
-    "tools", "local", "roaming", "locallow", "storage", "files", "media", "assets", "resources",
-    "profiles", "extensions", "addons", "cache2", "temporary files", "setup", "install",
+    ("cache", ProtectedKind::GenericName),
+    ("caches", ProtectedKind::GenericName),
+    ("logs", ProtectedKind::GenericName),
+    ("data", ProtectedKind::GenericName),
+    ("config", ProtectedKind::GenericName),
+    ("configs", ProtectedKind::GenericName),
+    ("settings", ProtectedKind::GenericName),
+    ("tmp", ProtectedKind::GenericName),
+    ("log", ProtectedKind::GenericName),
+    ("downloads", ProtectedKind::GenericName),
+    ("download", ProtectedKind::GenericName),
+    ("backup", ProtectedKind::GenericName),
+    ("backups", ProtectedKind::GenericName),
+    ("plugins", ProtectedKind::GenericName),
+    ("common", ProtectedKind::GenericName),
+    ("shared", ProtectedKind::GenericName),
+    ("update", ProtectedKind::GenericName),
+    ("updates", ProtectedKind::GenericName),
+    ("updater", ProtectedKind::GenericName),
+    ("crashpad", ProtectedKind::GenericName),
+    ("crash reports", ProtectedKind::GenericName),
+    ("crashreports", ProtectedKind::GenericName),
+    ("user", ProtectedKind::GenericName),
+    ("users", ProtectedKind::GenericName),
+    ("default", ProtectedKind::GenericName),
+    ("app", ProtectedKind::GenericName),
+    ("apps", ProtectedKind::GenericName),
+    ("bin", ProtectedKind::GenericName),
+    ("lib", ProtectedKind::GenericName),
+    ("tools", ProtectedKind::GenericName),
+    ("local", ProtectedKind::GenericName),
+    ("roaming", ProtectedKind::GenericName),
+    ("locallow", ProtectedKind::GenericName),
+    ("storage", ProtectedKind::GenericName),
+    ("files", ProtectedKind::GenericName),
+    ("media", ProtectedKind::GenericName),
+    ("assets", ProtectedKind::GenericName),
+    ("resources", ProtectedKind::GenericName),
+    ("profiles", ProtectedKind::GenericName),
+    ("extensions", ProtectedKind::GenericName),
+    ("addons", ProtectedKind::GenericName),
+    ("cache2", ProtectedKind::GenericName),
+    ("temporary files", ProtectedKind::GenericName),
+    ("setup", ProtectedKind::GenericName),
+    ("install", ProtectedKind::GenericName),
     // Mopper itself: its own folder holds the opt-in history (decision 19),
     // and Mopper is never listed among installed apps.
-    "mopper",
+    ("mopper", ProtectedKind::Mopper),
 ];
+
+/// Returns the protected category for a top-level folder name, if it is never
+/// treated as an app leftover.
+pub fn protected_kind(name: &str) -> Option<ProtectedKind> {
+    let lower = name.to_lowercase();
+    PROTECTED.iter().find(|&&(n, _)| n == lower).map(|&(_, kind)| kind)
+}
+
+#[cfg(test)]
+pub(crate) fn protected_entries() -> &'static [(&'static str, ProtectedKind)] {
+    PROTECTED
+}
 
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -252,12 +397,11 @@ pub fn candidates(dirs: &KnownDirs) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
     for (base, place) in places {
         let _ = list_dir(&base, &mut |e| {
-            let lower = e.name.to_lowercase();
             if !e.is_dir
                 || e.is_link
                 || e.name.starts_with('.')
                 || e.name.starts_with('{')
-                || NEVER_LEFTOVER.contains(&lower.as_str())
+                || protected_kind(&e.name).is_some()
             {
                 return;
             }
@@ -329,8 +473,14 @@ mod tests {
     #[test]
     fn generic_names_are_never_leftovers() {
         for n in ["Data", "Config", "Updates", "Crashpad", "User"] {
-            assert!(NEVER_LEFTOVER.contains(&n.to_lowercase().as_str()), "{n}");
+            assert_eq!(protected_kind(n), Some(ProtectedKind::GenericName), "{n}");
         }
+        assert_eq!(protected_kind("Programs"), Some(ProtectedKind::PerUserPrograms));
+        assert_eq!(protected_kind("D3DSCache"), Some(ProtectedKind::WindowsComponent));
+        assert_eq!(protected_kind("NVIDIA"), Some(ProtectedKind::HardwareVendor));
+        assert_eq!(protected_kind("pip"), Some(ProtectedKind::DeveloperRuntime));
+        assert_eq!(protected_kind("Mopper"), Some(ProtectedKind::Mopper));
+        assert_eq!(protected_kind("OldThing"), None);
     }
 
     #[test]

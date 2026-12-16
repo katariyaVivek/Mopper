@@ -1,8 +1,9 @@
 //! Explains any folder or file you click: what it is, what removing it would
 //! do, and how Mopper knows. Consequence first, evidence second (decision 8).
 
-use crate::leftovers::{owner, squash};
+use crate::leftovers::{owner, protected_kind, ProtectedKind};
 use crate::platform::{comps, is_within, norm, rel_comps, InstalledApp, KnownDirs};
+use crate::rules;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +41,66 @@ pub struct Context<'a> {
     pub apps_loaded: bool,
 }
 
+fn explain_protected(kind: ProtectedKind, top: &str, place: &str) -> Explanation {
+    match kind {
+        ProtectedKind::WindowsComponent => {
+            if top.eq_ignore_ascii_case("microsoft") || top.eq_ignore_ascii_case("packages") {
+                ex(
+                    Verdict::AppData,
+                    "Windows & Microsoft apps",
+                    "Settings and data for Windows and Microsoft apps. Deleting files here can reset or break them. Mopper lists what's safe to clean under Caches & temporary files.",
+                    &[&format!("It's inside the {top} folder in {place}.")],
+                )
+            } else {
+                ex(
+                    Verdict::Keep,
+                    "Part of Windows",
+                    "Used by Windows or built-in Microsoft components. Deleting files here can reset or break Windows features. Mopper lists any parts that are safe to clean under Caches & temporary files.",
+                    &[&format!("“{top}” is a known Windows component folder in {place}.")],
+                )
+            }
+        }
+        ProtectedKind::PerUserPrograms => ex(
+            Verdict::Keep,
+            "Installed apps (for you)",
+            "Apps installed just for your account live in subfolders here. Deleting this folder would remove or break them. Open it to see which app is using the space, or uninstall apps from Settings › Apps.",
+            &[&format!("“{top}” in {place} holds apps installed for your account only.")],
+        ),
+        ProtectedKind::HardwareVendor => ex(
+            Verdict::Keep,
+            "Hardware & driver data",
+            "Settings, caches or support files for your PC's graphics or hardware drivers. Deleting the whole folder can reset driver settings or break companion software. Mopper lists safe shader caches under Caches & temporary files.",
+            &[&format!("“{top}” is a known hardware or graphics vendor folder in {place}, whose drivers are often listed under different names.")],
+        ),
+        ProtectedKind::DeveloperRuntime => ex(
+            Verdict::AppData,
+            "Developer tool or runtime",
+            "Data, packages or caches for a developer runtime or command-line tool. Removing it can break builds or require re-downloading packages, and these tools often don't appear in Windows' installed-programs list.",
+            &[&format!("“{top}” is a known developer tool, package manager or runtime folder in {place}.")],
+        ),
+        ProtectedKind::GenericName => ex(
+            Verdict::Review,
+            "Generic folder name",
+            format!("“{top}” is too generic a name to tell which app created it. It could belong to an active app or a tool you still use, so Mopper doesn't treat it as a leftover. Open it and look for an app name or files you recognise."),
+            &[&format!("“{top}” is a generic folder name in {place} that says nothing about which app owns it.")],
+        ),
+        ProtectedKind::Mopper => ex(
+            Verdict::AppData,
+            "Mopper",
+            "Mopper's own folder on this PC, used only if you turn on opt-in scan history. Removing it clears your saved history; you can also remove it anytime with Forget history.",
+            &[&format!("“{top}” in {place} is Mopper's own data folder.")],
+        ),
+    }
+}
+
+fn app_evidence(top: &str, app: &InstalledApp, place: Option<&str>) -> String {
+    let pub_part = if app.publisher.is_empty() { String::new() } else { format!(" by {}", app.publisher) };
+    match place {
+        Some(p) => format!("The folder name “{top}” in {p} matches {}{pub_part} {}.", app.name, app.source.place()),
+        None => format!("The folder name “{top}” matches {}{pub_part} {}.", app.name, app.source.place()),
+    }
+}
+
 pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
     let parts = comps(path);
     let name = parts.last().cloned().unwrap_or_default();
@@ -60,6 +121,23 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
                 &["swapfile.sys in the root of a drive is managed by Windows."]),
             _ => {}
         }
+    }
+
+    // Known cleanup rules (static path match, no disk I/O).
+    if let Some(rule) = rules::match_path(path, d) {
+        let consequence = if rule.cleanup {
+            format!("{} Mopper lists this under Caches & temporary files.", rule.consequence)
+        } else if !rule.hold.is_empty() {
+            format!("{} {}", rule.consequence, rule.hold)
+        } else {
+            rule.consequence.to_string()
+        };
+        return ex(
+            Verdict::Review,
+            rule.title,
+            consequence,
+            &[rule.evidence, &format!("Matches Mopper's “{}” rule for {}.", rule.title, rule.app)],
+        );
     }
 
     // Windows itself.
@@ -117,11 +195,119 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
         }
     }
 
-    // Installed apps.
+    // Per-user Programs container (AppData\Local\Programs): handle before
+    // installed-app location/owner checks so Programs itself is never
+    // attributed to a single child app, while subfolders still match theirs.
+    if let Some(local) = &d.local_appdata {
+        let programs = local.join("Programs");
+        if norm(path) == norm(&programs) {
+            return ex(
+                Verdict::Keep,
+                "Installed apps (for you)",
+                "Apps installed just for your account live in subfolders here. Deleting this folder would remove or break all of them. Open it to see which app is using the space, or uninstall apps from Settings › Apps.",
+                &["AppData\\Local\\Programs is where Windows apps install when they install for your account only."],
+            );
+        }
+    }
+
+    // Installed apps (exact install location match).
     if let Some(app) = cx.apps.iter().find(|a| a.location.as_deref().is_some_and(|l| is_within(path, l))) {
         return ex(Verdict::AppData, &format!("Part of {}", app.name),
             format!("This is part of {}. Deleting files here can break it. To remove it, uninstall {} — Mopper will look for its leftovers afterwards.", app.name, app.name),
             &[&format!("Windows lists {} as installed at {}.", app.name, app.location.as_deref().unwrap().display())]);
+    }
+
+    // Subfolders inside Program Files / Program Files (x86).
+    for (pf, label) in [(&d.program_files, "Program Files"), (&d.program_files_x86, "Program Files (x86)")] {
+        let Some(pf) = pf else { continue };
+        if is_within(path, pf) {
+            let top = rel_comps(path, pf).into_iter().next().unwrap_or_else(|| name.clone());
+            let top_lower = top.to_lowercase();
+            match top_lower.as_str() {
+                "common files" => {
+                    return ex(
+                        Verdict::Keep,
+                        "Shared app files",
+                        "Shared libraries and components used by multiple installed apps and Windows features. Deleting files here can break apps that depend on them.",
+                        &[&format!("Common Files inside {label} holds shared components for installed apps.")],
+                    );
+                }
+                "windowsapps" | "modifiablewindowsapps" => {
+                    return ex(
+                        Verdict::Keep,
+                        "Microsoft Store apps",
+                        "Installed Microsoft Store apps live here. Windows manages this folder; to free space, uninstall apps from Settings › Apps.",
+                        &[&format!("{top} inside {label} is where Windows stores Microsoft Store apps.")],
+                    );
+                }
+                "dotnet" => {
+                    return ex(
+                        Verdict::Keep,
+                        ".NET runtime",
+                        "The Microsoft .NET runtime used by apps and developer tools. Removing it can stop apps built on .NET from running.",
+                        &[&format!("dotnet inside {label} holds installed .NET runtimes and SDKs.")],
+                    );
+                }
+                _ => {}
+            }
+            if let Some(kind) = protected_kind(&top) {
+                return explain_protected(kind, &top, label);
+            }
+            let top_path = pf.join(&top);
+            if let Some(app) = owner(&top_path, &top, cx.apps) {
+                return ex(
+                    Verdict::AppData,
+                    &format!("Part of {}", app.name),
+                    format!("This is part of {}, which is installed. Deleting files here can break it. To remove it, uninstall {} from Settings › Apps.", app.name, app.name),
+                    &[&app_evidence(&top, app, Some(label))],
+                );
+            }
+            if cx.apps_loaded {
+                return ex(
+                    Verdict::Review,
+                    "Possibly left behind",
+                    format!("Mopper couldn't match “{top}” to an installed app. It may be left over from an app you removed — or belong to a portable app, a driver or a command-line tool. Open it and look for an app name you recognise."),
+                    &[
+                        &format!("No Mopper cleanup rule or protected Windows, driver or runtime category matched “{top}”."),
+                        &format!("“{top}” matched none of the {}.", crate::leftovers::compared_with(cx.apps)),
+                        &format!("It's in {label}, where apps installed for everyone live."),
+                    ],
+                );
+            }
+        }
+    }
+
+    // Subfolders inside AppData\Local\Programs.
+    if let Some(local) = &d.local_appdata {
+        let programs = local.join("Programs");
+        if is_within(path, &programs) {
+            let top = rel_comps(path, &programs).into_iter().next().unwrap_or_else(|| name.clone());
+            let place = "your per-user Programs folder";
+            if let Some(kind) = protected_kind(&top) {
+                return explain_protected(kind, &top, place);
+            }
+            let top_path = programs.join(&top);
+            if let Some(app) = owner(&top_path, &top, cx.apps) {
+                return ex(
+                    Verdict::AppData,
+                    &format!("Part of {}", app.name),
+                    format!("This is part of {}, which is installed for your account. Deleting files here can break it. To remove it, uninstall {} from Settings › Apps.", app.name, app.name),
+                    &[&app_evidence(&top, app, Some(place))],
+                );
+            }
+            if cx.apps_loaded {
+                return ex(
+                    Verdict::Review,
+                    "Possibly left behind",
+                    format!("Mopper couldn't match “{top}” to an installed app. It may be left over from an app you removed — or belong to a portable app, a game launcher or a command-line tool. Open it and look for an app name you recognise."),
+                    &[
+                        &format!("No Mopper cleanup rule or protected Windows, driver or runtime category matched “{top}”."),
+                        &format!("“{top}” matched none of the {}.", crate::leftovers::compared_with(cx.apps)),
+                        "It's in your per-user Programs folder, where per-user apps install.",
+                    ],
+                );
+            }
+        }
     }
 
     // The user's profile.
@@ -131,35 +317,66 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
                 "Your personal folders and every app's settings. Open it to see what's using the space.",
                 &["This is your user profile folder."]);
         }
-        if rel_comps(path, home).len() == 1 {
-            let personal = |what: &str| ex(Verdict::Personal, "Your files",
-                format!("{what} Mopper never recommends removing them. Deleted files are gone for good unless you have a backup."),
-                &["It's one of the standard personal folders in your user profile."]);
-            match lname.as_str() {
-                "documents" => return personal("Your documents."),
-                "desktop" => return personal("Files on your desktop."),
-                "pictures" => return personal("Your photos and images."),
-                "videos" => return personal("Your videos."),
-                "music" => return personal("Your music."),
-                "downloads" => return ex(Verdict::Personal, "Your downloads",
-                    "Things you downloaded — often old installers, ZIP files and videos. Open it and sort by size to review what you still need.",
-                    &["Downloads is the default save location for web browsers."]),
-                "appdata" => return ex(Verdict::AppData, "App settings & data",
+        let rel = rel_comps(path, home);
+        if let Some(first_raw) = rel.first() {
+            let first = first_raw.to_lowercase();
+            if rel.len() == 1 && first == "appdata" {
+                return ex(Verdict::AppData, "App settings & data",
                     "Settings, caches and data for every app you use. Deleting it would reset or break most apps. Mopper lists what's safe to clean inside it.",
-                    &["AppData holds per-user app data (Local, LocalLow and Roaming)."]),
-                n if n.starts_with("onedrive") => return ex(Verdict::Personal, "Synced with OneDrive",
-                    "These files sync with OneDrive. Deleting them here deletes them from OneDrive and your other devices too. To save space without deleting, choose Free up space on a folder in File Explorer.",
-                    &["The folder name and location match OneDrive's sync folder."]),
-                _ => {}
+                    &["AppData holds per-user app data (Local, LocalLow and Roaming)."]);
+            }
+            if first != "appdata" {
+                let personal = |what: &str| ex(Verdict::Personal, "Your files",
+                    format!("{what} Mopper never recommends removing them. Deleted files are gone for good unless you have a backup."),
+                    &["It's one of the standard personal folders in your user profile."]);
+                match first.as_str() {
+                    "documents" => return personal("Your documents."),
+                    "desktop" => return personal("Files on your desktop."),
+                    "pictures" => return personal("Your photos and images."),
+                    "videos" => return personal("Your videos."),
+                    "music" => return personal("Your music."),
+                    "3d objects" => return personal("Your 3D files."),
+                    "contacts" | "favorites" | "links" | "searches" => return personal("Standard Windows folder for your personal items."),
+                    "saved games" => return ex(Verdict::Personal, "Saved games",
+                        "Game save files stored in your Windows profile. Mopper never recommends removing them. Deleting files here can permanently lose your game progress unless you have a backup.",
+                        &["Saved Games is a standard Windows folder where games store save data."]),
+                    "downloads" => return ex(Verdict::Personal, "Your downloads",
+                        "Things you downloaded — often old installers, ZIP files and videos. Open it and sort by size to review what you still need.",
+                        &["Downloads is the default save location for web browsers."]),
+                    n if n.starts_with("onedrive") => return ex(Verdict::Personal, "Synced with OneDrive",
+                        "These files sync with OneDrive. Deleting them here deletes them from OneDrive and your other devices too. To save space without deleting, choose Free up space on a folder in File Explorer.",
+                        &["The folder name and location match OneDrive's sync folder."]),
+                    ".vscode" => return ex(Verdict::AppData, "VS Code extensions & settings",
+                        "Extensions and local settings for Visual Studio Code. Removing it deletes installed extensions; VS Code recreates the folder when it runs.",
+                        &[".vscode in your user profile is where Visual Studio Code stores extensions and local data."]),
+                    ".cargo" => return ex(Verdict::AppData, "Rust (Cargo) tools & cache",
+                        "Rust packages, downloaded crate caches and tools installed with Cargo. Removing it deletes cached downloads and tools installed with cargo install; Cargo downloads crates again when you build.",
+                        &[".cargo in your user profile is the Rust Cargo home folder."]),
+                    ".rustup" => return ex(Verdict::AppData, "Rust toolchains (rustup)",
+                        "Installed Rust compilers and toolchains managed by rustup. Deleting it breaks Rust builds until you reinstall toolchains; manage toolchains with rustup instead.",
+                        &[".rustup in your user profile is where rustup stores Rust toolchains."]),
+                    ".ssh" => return ex(Verdict::Personal, "SSH keys & config",
+                        "Your SSH private keys, known hosts and connection settings. Deleting these can lock you out of remote servers and Git repositories.",
+                        &[".ssh in your user profile stores SSH keys and configuration."]),
+                    ".gradle" | ".m2" | ".npm" | ".nuget" | ".android" | ".conda" | ".cache" => return ex(Verdict::AppData, "Developer tool or runtime",
+                        "Packages, caches or configuration for a developer tool or runtime. Removing it can break builds or require re-downloading packages.",
+                        &[&format!("{first_raw} in your user profile is a known developer tool or runtime folder.")]),
+                    _ => {}
+                }
             }
         }
     }
 
     // App data folders under AppData / ProgramData.
+    let locallow = d
+        .locallow_appdata
+        .clone()
+        .or_else(|| d.userprofile.as_ref().map(|h| h.join("AppData").join("LocalLow")));
     let app_roots = [
-        (&d.appdata, "Roaming AppData"),
-        (&d.local_appdata, "Local AppData"),
-        (&d.programdata, "ProgramData"),
+        (d.appdata.as_deref(), "Roaming AppData"),
+        (d.local_appdata.as_deref(), "Local AppData"),
+        (locallow.as_deref(), "LocalLow AppData"),
+        (d.programdata.as_deref(), "ProgramData"),
     ];
     for (root, place) in app_roots {
         let Some(root) = root else { continue };
@@ -170,31 +387,40 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
         }
         if is_within(path, root) {
             // The app folder is the first component below the root.
-            let top = rel_comps(path, root).into_iter().next().unwrap_or(name.clone());
-            let top_path = root.join(&top);
-            if squash(&top) == "microsoft" || squash(&top) == "packages" {
-                return ex(Verdict::AppData, "Windows & Microsoft apps",
-                    "Settings and data for Windows and Microsoft apps. Deleting files here can reset or break them. Mopper lists what's safe to clean under Caches & temporary files.",
-                    &[&format!("It's inside the {top} folder in {place}.")]);
+            let top = rel_comps(path, root).into_iter().next().unwrap_or_else(|| name.clone());
+            if let Some(kind) = protected_kind(&top) {
+                return explain_protected(kind, &top, place);
             }
+            let top_path = root.join(&top);
             if let Some(app) = owner(&top_path, &top, cx.apps) {
                 return ex(Verdict::AppData, &format!("{} data", app.name),
                     format!("Settings and data for {}, which is installed. Deleting it resets the app and may delete things it stores here, such as sign-ins, projects or saves.", app.name),
-                    &[&format!("The folder name “{top}” matches {}{} {}.",
-                        app.name, if app.publisher.is_empty() { String::new() } else { format!(" by {}", app.publisher) }, app.source.place())]);
+                    &[&app_evidence(&top, app, None)]);
             }
             if cx.apps_loaded {
                 return ex(Verdict::Review, "Possibly left behind",
                     format!("Mopper couldn't match “{top}” to an installed app. It may be left over from an app you removed — or belong to a portable app, a game launcher or a command-line tool. Open it and look for an app name you recognise."),
-                    &[&format!("“{top}” matched none of the {}.", crate::leftovers::compared_with(cx.apps)),
-                      &format!("It's in {place}, where apps keep their own data.")]);
+                    &[
+                        &format!("No Mopper cleanup rule or protected Windows, driver or runtime category matched “{top}”."),
+                        &format!("“{top}” matched none of the {}.", crate::leftovers::compared_with(cx.apps)),
+                        &format!("It's in {place}, where apps keep their own data."),
+                    ]);
             }
         }
     }
 
-    ex(Verdict::Review, "Not identified",
-        "Mopper doesn't know which app created this. Removing it could break that app or delete files someone needs. Open it and look for names or file types you recognise.",
-        &["No Mopper rule, installed app or Windows folder matches this location."])
+    let mut evidence = vec!["No Mopper cleanup rule, Windows folder or protected category matches this location.".to_string()];
+    if cx.apps_loaded {
+        evidence.push(format!("Matched none of the {}.", crate::leftovers::compared_with(cx.apps)));
+    } else {
+        evidence.push("Mopper is still reading your installed apps.".to_string());
+    }
+    Explanation {
+        verdict: Verdict::Review,
+        badge: "Not identified".into(),
+        consequence: "Mopper doesn't know which app created this. Removing it could break an app, a portable app or a command-line tool, or delete files someone needs. Open it and look for names or file types you recognise.".into(),
+        evidence,
+    }
 }
 
 #[cfg(test)]
@@ -202,16 +428,23 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    #[test]
-    fn explains_common_places() {
-        let dirs = KnownDirs {
+    fn sample_dirs() -> KnownDirs {
+        KnownDirs {
             windir: Some(r"C:\Windows".into()),
             userprofile: Some(r"C:\Users\a".into()),
             appdata: Some(r"C:\Users\a\AppData\Roaming".into()),
             local_appdata: Some(r"C:\Users\a\AppData\Local".into()),
+            locallow_appdata: Some(r"C:\Users\a\AppData\LocalLow".into()),
+            temp: Some(r"C:\Users\a\AppData\Local\Temp".into()),
+            programdata: Some(r"C:\ProgramData".into()),
             program_files: Some(r"C:\Program Files".into()),
-            ..Default::default()
-        };
+            program_files_x86: Some(r"C:\Program Files (x86)".into()),
+        }
+    }
+
+    #[test]
+    fn explains_common_places() {
+        let dirs = sample_dirs();
         let apps = vec![InstalledApp {
             name: "Blender".into(),
             publisher: "Blender Foundation".into(),
@@ -225,5 +458,131 @@ mod tests {
         assert_eq!(v(r"C:\Program Files\Blender Foundation\Blender 4.2"), Verdict::AppData);
         assert_eq!(v(r"C:\Users\a\AppData\Roaming\Blender Foundation\Blender"), Verdict::AppData);
         assert_eq!(v(r"C:\Users\a\AppData\Roaming\OldThing"), Verdict::Review);
+    }
+
+    #[test]
+    fn protected_folders_never_return_possibly_left_behind() {
+        let dirs = sample_dirs();
+        let cx = Context { dirs: &dirs, apps: &[], apps_loaded: true };
+        for folder in ["Temp", "Programs", "D3DSCache", "CrashDumps", "NVIDIA", "AMD", "pip", "cargo", "mopper", "Data"] {
+            let p = PathBuf::from(format!(r"C:\Users\a\AppData\Local\{folder}"));
+            let res = explain(&p, false, &cx);
+            assert_ne!(res.badge, "Possibly left behind", "{folder} was mislabeled: {res:?}");
+            assert_ne!(res.badge, "Not identified", "{folder} was not identified: {res:?}");
+        }
+        // Exhaustively verify every entry in leftovers::PROTECTED.
+        for &(name, _) in crate::leftovers::protected_entries() {
+            let p = PathBuf::from(format!(r"C:\Users\a\AppData\Local\{name}"));
+            let res = explain(&p, false, &cx);
+            assert_ne!(res.badge, "Possibly left behind", "protected entry '{name}' was mislabeled: {res:?}");
+        }
+    }
+
+    #[test]
+    fn programs_container_is_not_attributed_to_child_app() {
+        let dirs = sample_dirs();
+        let apps = vec![
+            InstalledApp {
+                name: "SomeApp".into(),
+                publisher: "SomePub".into(),
+                location: Some(r"C:\Users\a\AppData\Local\Programs\SomeApp".into()),
+                ..Default::default()
+            },
+            InstalledApp {
+                name: "NameOnlyApp".into(),
+                publisher: "OtherPub".into(),
+                location: None,
+                ..Default::default()
+            },
+        ];
+        let cx = Context { dirs: &dirs, apps: &apps, apps_loaded: true };
+
+        let container = explain(Path::new(r"C:\Users\a\AppData\Local\Programs"), false, &cx);
+        assert_eq!(container.verdict, Verdict::Keep);
+        assert_eq!(container.badge, "Installed apps (for you)");
+        assert!(!container.badge.contains("SomeApp"), "{container:?}");
+        assert!(!container.consequence.contains("SomeApp"), "{container:?}");
+
+        let child_loc = explain(Path::new(r"C:\Users\a\AppData\Local\Programs\SomeApp"), false, &cx);
+        assert_eq!(child_loc.verdict, Verdict::AppData);
+        assert_eq!(child_loc.badge, "Part of SomeApp");
+
+        let child_name = explain(Path::new(r"C:\Users\a\AppData\Local\Programs\NameOnlyApp"), false, &cx);
+        assert_eq!(child_name.verdict, Verdict::AppData);
+        assert_eq!(child_name.badge, "Part of NameOnlyApp");
+    }
+
+    #[test]
+    fn rule_matched_paths_return_rule_backed_text() {
+        let dirs = sample_dirs();
+        let cx = Context { dirs: &dirs, apps: &[], apps_loaded: true };
+
+        let temp = explain(Path::new(r"C:\Users\a\AppData\Local\Temp"), false, &cx);
+        assert_eq!(temp.badge, "Your temporary files");
+        assert!(temp.consequence.contains("Only files older than 7 days are counted"));
+        assert!(temp.consequence.contains("Caches & temporary files"));
+        assert!(temp.evidence.iter().any(|e| e.contains("user TEMP folder")));
+
+        let d3d = explain(Path::new(r"C:\Users\a\AppData\Local\D3DSCache"), false, &cx);
+        assert_eq!(d3d.badge, "DirectX shader cache");
+        assert!(d3d.consequence.contains("Games and apps rebuild shaders"));
+        assert!(d3d.consequence.contains("Caches & temporary files"));
+        assert!(d3d.evidence.iter().any(|e| e.contains("DirectX stores compiled shaders")));
+
+        let nv = explain(Path::new(r"C:\Users\a\AppData\Local\NVIDIA\DXCache"), false, &cx);
+        assert_eq!(nv.badge, "NVIDIA shader cache");
+        assert!(nv.consequence.contains("Games rebuild these shaders"));
+        assert!(nv.evidence.iter().any(|e| e.contains("NVIDIA driver keeps compiled shaders")));
+    }
+
+    #[test]
+    fn explains_locallow_program_files_subfolders_and_modern_profile_folders() {
+        let dirs = sample_dirs();
+        let apps = vec![InstalledApp {
+            name: "Blender".into(),
+            publisher: "Blender Foundation".into(),
+            location: None,
+            ..Default::default()
+        }];
+        let cx = Context { dirs: &dirs, apps: &apps, apps_loaded: true };
+
+        let locallow = explain(Path::new(r"C:\Users\a\AppData\LocalLow"), false, &cx);
+        assert_eq!(locallow.verdict, Verdict::AppData);
+        assert_ne!(locallow.badge, "Not identified");
+        assert!(locallow.consequence.contains("LocalLow AppData"));
+
+        let locallow_app = explain(Path::new(r"C:\Users\a\AppData\LocalLow\Blender Foundation"), false, &cx);
+        assert_eq!(locallow_app.verdict, Verdict::AppData);
+        assert_eq!(locallow_app.badge, "Blender data");
+
+        let common = explain(Path::new(r"C:\Program Files\Common Files"), false, &cx);
+        assert_eq!(common.verdict, Verdict::Keep);
+        assert_eq!(common.badge, "Shared app files");
+
+        let winapps = explain(Path::new(r"C:\Program Files\WindowsApps"), false, &cx);
+        assert_eq!(winapps.verdict, Verdict::Keep);
+        assert_eq!(winapps.badge, "Microsoft Store apps");
+
+        let dotnet = explain(Path::new(r"C:\Program Files\dotnet"), false, &cx);
+        assert_eq!(dotnet.verdict, Verdict::Keep);
+        assert_eq!(dotnet.badge, ".NET runtime");
+
+        let pf_owner = explain(Path::new(r"C:\Program Files\Blender"), false, &cx);
+        assert_eq!(pf_owner.verdict, Verdict::AppData);
+        assert_eq!(pf_owner.badge, "Part of Blender");
+
+        let saved_games = explain(Path::new(r"C:\Users\a\Saved Games"), false, &cx);
+        assert_eq!(saved_games.verdict, Verdict::Personal);
+        assert_eq!(saved_games.badge, "Saved games");
+
+        for (sub, expected_badge) in [
+            (".vscode", "VS Code extensions & settings"),
+            (".cargo", "Rust (Cargo) tools & cache"),
+            (".rustup", "Rust toolchains (rustup)"),
+        ] {
+            let res = explain(&PathBuf::from(format!(r"C:\Users\a\{sub}")), false, &cx);
+            assert_eq!(res.verdict, Verdict::AppData, "{sub}");
+            assert_eq!(res.badge, expected_badge, "{sub}");
+        }
     }
 }
