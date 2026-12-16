@@ -26,7 +26,7 @@ cannot recur.
 | Header | 48 | Mopper, *Scan again* (a link, once nothing is being scanned or cleaned), per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans only when you confirm* (*Cleans the thumbnail cache only* with decision 25 off) |
 | Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks, then *Not counted* (Caution) naming any known folder that is on no listed drive, e.g. AppData on a `\\server\share` path |
 | Checklist | 830 wide | *What grew* (with history), *Windows-managed storage* line, the two fixed groups, then *Installed apps* and *History* |
-| Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". It is enabled for what this build cleans (decisions 24 and 25): *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:" with *Scan again* beside the button. With recycling (decision 25): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest". Parts that don't fit are dropped whole; amounts are never cut. |
+| Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". It is enabled for what this build cleans (decisions 24 and 25): *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:" with *Scan again* beside the button. With recycling (decision 25): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest", with *Open Recycle Bin* (decision 18) beside *Scan again* when anything was recycled (omitted on narrow windows so amounts are never cut). Parts that don't fit are dropped whole; amounts are never cut. |
 
 Below about 1100 px wide the left column collapses into a strip above the
 list (small tank, free space, drive chips, *Drive details*, which opens the
@@ -43,8 +43,12 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   on the left edge. A change under 1 px is not drawn; the amount is printed.
   The level animates once (300 ms) when it changes; nothing animates at idle.
 - **Largest on C:** independent folder figures by file size (not
-  occupancy), expanding in place one level at a time (Users → profiles).
-  Lower bounds show "≥" with the number of unreadable folders. When Windows
+  occupancy), expanding in place one level at a time up to 3 levels deep
+  (Users → profiles → subfolders; depth-3 rows are plain non-clickable
+  rows without disclosure triangles). Root lists past 5 entries and
+  subfolder lists past 6 entries end with inline *Show N more · <size>*
+  / *Show fewer* links. Lower bounds show "≥" with the number of
+  unreadable folders. When Windows
   refused folders outright, the list ends with a *Retry as administrator*
   link (13 px) and a 12 px Mist note: "Measures only the folders Windows
   refused. Windows asks first; Mopper changes nothing." While it measures,
@@ -70,7 +74,8 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   Deleted (files) · Recycled (files) · Kept · Left, in use / refused /
   changed / the Bin can't take it · The scan measured · C: free space, with
   a plain note for each kind of left file and, after recycling, that the
-  space comes back when the Bin is emptied. A cleaned row keeps its
+  space comes back when the Bin is emptied plus an *Open Recycle Bin* link
+  (decision 18). A cleaned row keeps its
   place (decision 12) and its line reads "Cleaned: 440 MB deleted…".
 - **What grew** (decision 19; only with history on, and only when something
   on the selected drive grew by 100 MB or more since an earlier day). A
@@ -87,16 +92,21 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   app: name (15 px, cut with "…" at 230 px), publisher or "Microsoft Store
   app · uninstalled in Settings" (13 px Mist), the link *Uninstall* (or
   *Open Installed apps*) beside the size column, and the install folder's
-  size ("≥" with unreadable folders; "not measured" in Mist, explained
-  once below the list). Directly below the card header, a compact inline
-  toolbar holds a single-line search input ("Filter by name or
-  publisher", with an inline *Clear* link and a `N of M apps` match
-  summary when filtering) and right-aligned sort links (*Largest*,
-  *Name A-Z*, *Name Z-A*). When not filtering, the largest 12 show, then
-  *Show all 42* / *Show fewer*; filtering shows all matches (or `No apps
-  match "…"` with *Clear search*) while keeping any active uninstall
-  row and its panel visible. Rows are listed when the card opens and
-  never move on their own. While an uninstall
+  size ("≥" with unreadable folders; "measuring…" in Mist while its drive
+  is still queued or scanning; "not measured" in Mist otherwise, explained
+  once below the list). Hovering over a row whose name or publisher line is
+  elided shows a tooltip with the full unclipped text. Directly below the
+  card header, a compact inline toolbar holds a single-line search input
+  ("Filter by name or publisher", with an inline *Clear* link and a
+  `N of M apps` match summary when filtering) and right-aligned sort links
+  (*Largest*, *Name A-Z*, *Name Z-A*, plus *Sort by size* once in-place
+  size updates arrive while the card is open). When not filtering, the
+  largest 12 show, then *Show all 42* / *Show fewer*; filtering shows all
+  matches (or `No apps match "…"` with *Clear search*) while keeping any
+  active uninstall row and its panel visible. Rows are listed when the card
+  opens; as drives finish scanning or *Retry as administrator* completes,
+  sizes and the header total fill in place without moving rows until you
+  click *Sort by size* (decision 12). While an uninstall
   is under way the other links are Mist and say why on hover.
   Under the app's row, in place, on Abyss, 28 px in: the question (15 px
   Foam), what happens next (13 px Mist), and two 40 px buttons, filled
@@ -107,7 +117,8 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   · size · what is kept), any folder kept because another app uses it, an
   install folder elsewhere with *Show in Explorer*, and *Recycle 361 MB* /
   *Keep them*. After recycling: "Moved 361 MB to the Recycle Bin." and
-  each folder's result; *Close*. The app's row then reads "Uninstalled" in
+  each folder's result; *Open Recycle Bin* (when anything was recycled)
+  beside *Close*. The app's row then reads "Uninstalled" in
   Mist, and the folders are also rows under *App leftovers*: "Left by
   {app}, which you uninstalled."
 - **History**, at the foot of the list, 16 px in: a 13 px title ("History ·

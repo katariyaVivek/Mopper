@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Mopper — see what's using your disk, what removing it would do, and why.
 
+mod a11y;
 mod app;
 mod clean;
 mod elevated;
@@ -28,6 +29,7 @@ pub static UI_CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
 
 fn main() -> eframe::Result<()> {
     STARTED.get_or_init(Instant::now);
+    platform::harden_process_search_paths();
     #[cfg(feature = "heap-stats")]
     heapstats::start_logger();
     let args: Vec<String> = std::env::args().collect();
