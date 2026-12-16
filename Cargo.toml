@@ -34,9 +34,9 @@ windows-sys = { version = "0.59", features = [
     # time zone (src/history.rs).
     "Win32_System_Time",
 ] }
-# Only for the Recycle Bin: the shell's IFileOperation and the progress
-# callback that stops any item Windows can't recycle (src/platform.rs).
-windows = { version = "0.62", default-features = false, features = ["std", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+# Only for the Recycle Bin (IFileOperation + progress callback) and the
+# Save report dialog (IFileSaveDialog + COMDLG_FILTERSPEC) in src/platform.rs.
+windows = { version = "0.62", default-features = false, features = ["std", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 # The `implement` macro that builds that callback refers to this crate by name.
 windows-core = "0.62"
 
