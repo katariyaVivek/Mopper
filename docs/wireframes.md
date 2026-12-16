@@ -88,16 +88,21 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   app: name (15 px, cut with "…" at 230 px), publisher or "Microsoft Store
   app · uninstalled in Settings" (13 px Mist), the link *Uninstall* (or
   *Open Installed apps*) beside the size column, and the install folder's
-  size ("≥" with unreadable folders; "not measured" in Mist, explained
-  once below the list). Directly below the card header, a compact inline
-  toolbar holds a single-line search input ("Filter by name or
-  publisher", with an inline *Clear* link and a `N of M apps` match
-  summary when filtering) and right-aligned sort links (*Largest*,
-  *Name A-Z*, *Name Z-A*). When not filtering, the largest 12 show, then
-  *Show all 42* / *Show fewer*; filtering shows all matches (or `No apps
-  match "…"` with *Clear search*) while keeping any active uninstall
-  row and its panel visible. Rows are listed when the card opens and
-  never move on their own. While an uninstall
+  size ("≥" with unreadable folders; "measuring…" in Mist while its drive
+  is still queued or scanning; "not measured" in Mist otherwise, explained
+  once below the list). Hovering over a row whose name or publisher line is
+  elided shows a tooltip with the full unclipped text. Directly below the
+  card header, a compact inline toolbar holds a single-line search input
+  ("Filter by name or publisher", with an inline *Clear* link and a
+  `N of M apps` match summary when filtering) and right-aligned sort links
+  (*Largest*, *Name A-Z*, *Name Z-A*, plus *Sort by size* once in-place
+  size updates arrive while the card is open). When not filtering, the
+  largest 12 show, then *Show all 42* / *Show fewer*; filtering shows all
+  matches (or `No apps match "…"` with *Clear search*) while keeping any
+  active uninstall row and its panel visible. Rows are listed when the card
+  opens; as drives finish scanning or *Retry as administrator* completes,
+  sizes and the header total fill in place without moving rows until you
+  click *Sort by size* (decision 12). While an uninstall
   is under way the other links are Mist and say why on hover.
   Under the app's row, in place, on Abyss, 28 px in: the question (15 px
   Foam), what happens next (13 px Mist), and two 40 px buttons, filled
