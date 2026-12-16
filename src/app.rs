@@ -1211,7 +1211,9 @@ impl MopperApp {
             job.stage = if (self.os.listed)(&job.app) {
                 Stage::StillListed { checked_again: true }
             } else {
-                self.start_looking(&job.app)
+                // A stub can exit while its child is still installing or rolling back.
+                let now = Instant::now();
+                Stage::Waiting { checked: now, gone: Some(now), process: None, started: now, exited: None }
             };
         }
         self.uninstall = Some(job);
@@ -4956,6 +4958,20 @@ mod tests {
         // Stub's child uninstaller finishes and removes the registry entry.
         LISTED.store(false, Ordering::SeqCst);
         app.apply(Clicks { uninstall_check: true, ..Default::default() });
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { gone: Some(_), .. }));
+        // A rollback must reset the absence timer.
+        LISTED.store(true, Ordering::SeqCst);
+        if let Stage::Waiting { checked, .. } = &mut app.uninstall.as_mut().unwrap().stage {
+            *checked = due();
+        }
+        app.poll_uninstall();
+        assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Waiting { gone: None, .. }));
+        LISTED.store(false, Ordering::SeqCst);
+        if let Stage::Waiting { checked, gone, .. } = &mut app.uninstall.as_mut().unwrap().stage {
+            *checked = due();
+            *gone = Some(due() - SETTLE);
+        }
+        app.poll_uninstall();
         assert!(matches!(app.uninstall.as_ref().unwrap().stage, Stage::Looking(_)));
         poll_until(&mut app, |s| matches!(s, Stage::Found { .. }));
         let Some(Stage::Found { rows, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else { unreachable!() };
