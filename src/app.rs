@@ -1254,6 +1254,23 @@ impl MopperApp {
                     self.checklist(ui, &mut c, true);
                 }
             });
+        if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) && self.can_scan_again() {
+            c.scan_again = true;
+        }
+        if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if matches!(self.clean_state, CleanState::Confirm) {
+                c.clean = Some(CleanClick::Cancel);
+            } else if self.uninstall.is_some() && !self.uninstall_busy() {
+                c.uninstall_close = true;
+            } else if self.open_row.is_some() {
+                self.open_row = None;
+                self.open_kept = false;
+            } else if self.directions.is_some() {
+                self.directions = None;
+            } else if !self.open_folder.is_empty() {
+                self.open_folder.clear();
+            }
+        }
         self.apply(c);
     }
 }
@@ -1407,7 +1424,10 @@ impl MopperApp {
             // Only where it fits beside the name.
             if lr.min.x >= name.max.x + 24.0 {
                 p.galley(lr.min, lg, SHALLOWS);
-                if ui.interact(lr.expand(4.0), ui.scope_id().with("scan-again"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let hit = lr.expand(4.0);
+                let r = ui.interact(hit, ui.scope_id().with("scan-again"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                paint_focus_ring(ui, &r, hit, 4.0, false);
+                if r.clicked() {
                     c.scan_again = true;
                 }
             }
@@ -1504,8 +1524,13 @@ impl MopperApp {
         } else {
             r
         };
+        paint_focus_ring(ui, &r, b, 8.0, enabled);
         if r.clicked() {
             c.clean = Some(if confirm { CleanClick::Confirm } else { CleanClick::Ask });
+            if !confirm {
+                // Move focus to Cancel so a double-tap cannot confirm deletion by mistake.
+                ui.ctx().memory_mut(|m| m.request_focus(ui.scope_id().with("cancel")));
+            }
         }
         let mut right_edge = b.min.x;
         if confirm {
@@ -1513,7 +1538,9 @@ impl MopperApp {
             let cb = Rect::from_min_size(Pos2::new(b.min.x - 12.0 - cg.size().x - 32.0, y - 22.0), Vec2::new(cg.size().x + 32.0, 44.0));
             p.rect_stroke(cb, 8.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
             p.galley(cb.center() - cg.size() / 2.0, cg, FOAM);
-            if ui.interact(cb, ui.scope_id().with("cancel"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            let cr = ui.interact(cb, ui.scope_id().with("cancel"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            paint_focus_ring(ui, &cr, cb, 8.0, false);
+            if cr.clicked() {
                 c.clean = Some(CleanClick::Cancel);
             }
             right_edge = cb.min.x;
@@ -1530,7 +1557,9 @@ impl MopperApp {
             p.galley(sb.center() - sg.size() / 2.0, sg, MIST);
             let r = ui.interact(sb, ui.scope_id().with("scan-again"), if can { Sense::click() } else { Sense::hover() });
             if can {
-                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+                paint_focus_ring(ui, &r, sb, 8.0, false);
+                if r.clicked() {
                     c.scan_again = true;
                 }
             } else {
@@ -1812,10 +1841,12 @@ impl MopperApp {
             p.galley(Pos2::new(x, rect.min.y + 4.0), p.layout_job(job), FOAM);
             let sub = format!("{} free of {}", amount(d.info.free), amount(d.info.total));
             p.text(Pos2::new(x, rect.min.y + 32.0), Align2::LEFT_CENTER, sub, FontId::proportional(13.0), MIST);
+            paint_focus_ring(ui, &resp, rect, 6.0, false);
             if d.status == DriveStatus::NotScanned {
                 let r = Rect::from_min_size(Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0), Vec2::new(48.0, 24.0));
                 let b = ui.interact(r, ui.scope_id().with(("scan", i)), Sense::click());
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, "Scan", FontId::proportional(13.0), SHALLOWS);
+                paint_focus_ring(ui, &b, r, 4.0, false);
                 if b.clicked() {
                     c.scan_drive = Some(i);
                     continue;
@@ -1931,6 +1962,7 @@ impl MopperApp {
             let w = rect.width() - 16.0 - SIZE_COL - 40.0;
             p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &format!("{names} · from your history on this PC"), 13.0, MIST, w, false), MIST);
             disclosure(p, rect, open);
+            paint_focus_ring(ui, &resp, rect, 8.0, false);
             if resp.clicked() {
                 c.history_open = true;
             }
@@ -2000,6 +2032,7 @@ impl MopperApp {
                 }
             }
             disclosure(p, rect, open);
+            paint_focus_ring(ui, &resp, rect, 8.0, false);
             if resp.clicked() {
                 c.apps_open = true;
             }
@@ -2088,10 +2121,13 @@ impl MopperApp {
         if let Some(g) = lg {
             let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - g.size().x, rect.center().y - g.size().y / 2.0), g.size());
             let enabled = ready && !busy;
+            let hit = lr.expand(4.0);
             p.galley(lr.min, g, SHALLOWS);
-            let resp = ui.interact(lr.expand(4.0), ui.scope_id().with(("uninstall", k)), if enabled { Sense::click() } else { Sense::hover() });
+            let resp = ui.interact(hit, ui.scope_id().with(("uninstall", k)), if enabled { Sense::click() } else { Sense::hover() });
             if enabled {
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                paint_focus_ring(ui, &resp, hit, 4.0, false);
+                if resp.clicked() {
                     c.uninstall_ask = Some(k);
                 }
             } else if busy {
@@ -2358,6 +2394,7 @@ impl MopperApp {
             p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &preview, 13.0, MIST, w, false), MIST);
             size_text(p, rect, &amount(measured), FOAM);
             disclosure(p, rect, self.managed_open);
+            paint_focus_ring(ui, &resp, rect, 8.0, false);
             if resp.clicked() {
                 c.managed = true;
             }
@@ -2386,7 +2423,9 @@ impl MopperApp {
                 p.galley(lr.min, lg, SHALLOWS);
                 let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
                 size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
-                let r = ui.interact(lr.expand(4.0), ui.scope_id().with(("act", m.name)), Sense::click());
+                let hit = lr.expand(4.0);
+                let r = ui.interact(hit, ui.scope_id().with(("act", m.name)), Sense::click());
+                paint_focus_ring(ui, &r, hit, 4.0, false);
                 if r.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -2430,7 +2469,8 @@ impl MopperApp {
             let state = if on == 0 { 0 } else if on == rec.len() { 2 } else { 1 };
             let b = Rect::from_center_size(Pos2::new(rect.min.x + 29.0, rect.center().y), Vec2::splat(18.0));
             checkbox(p, b, state);
-            let r = ui.interact(b.expand(6.0), ui.scope_id().with(("gbox", g as usize)), Sense::click());
+            let r = ui.interact(b.expand(6.0), ui.scope_id().with(("gbox", g as usize)), if !rec.is_empty() { Sense::click() } else { Sense::hover() });
+            paint_focus_ring(ui, &r, b.expand(3.0), 6.0, false);
             if r.clicked() && !rec.is_empty() {
                 c.group_box = Some(g);
             }
@@ -2535,7 +2575,11 @@ impl MopperApp {
         disclosure(p, rect, open);
         let resp = if cut { resp.on_hover_text(&f.title) } else { resp };
         let cb = ui.interact(b.expand(8.0), ui.scope_id().with(("cb", i)), if can { Sense::click() } else { Sense::hover() });
+        paint_focus_ring(ui, &resp, rect, 0.0, false);
+        paint_focus_ring(ui, &cb, b.expand(3.0), 6.0, false);
         if can && cb.clicked() {
+            c.toggle_check = Some(i);
+        } else if can && resp.has_focus() && ui.ctx().input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
             c.toggle_check = Some(i);
         } else if resp.clicked() {
             c.toggle_open = Some(i);
@@ -3004,6 +3048,7 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
     p.galley(Pos2::new(name_x, rect.center().y - ng.size().y / 2.0), ng, font_color);
     p.galley(Pos2::new(rect.max.x - 6.0 - sg.size().x, rect.center().y - sg.size().y / 2.0), sg, MIST);
     let resp = if cut { resp.on_hover_text(name) } else { resp };
+    paint_focus_ring(ui, &resp, rect, 6.0, false);
     resp.clicked()
 }
 
@@ -3099,6 +3144,18 @@ fn small(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MIST)).wrap());
 }
 
+/// Draws a 2 px Water focus ring without changing widget size, and scrolls
+/// the widget into view when keyboard focus lands on it.
+fn paint_focus_ring(ui: &Ui, resp: &egui::Response, rect: Rect, rounding: f32, on_water: bool) {
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    if resp.has_focus() {
+        let color = if on_water { FOAM } else { SHALLOWS };
+        ui.painter().rect_stroke(rect, rounding, Stroke::new(2.0, color), egui::StrokeKind::Inside);
+    }
+}
+
 /// A button as the dock draws them: filled for what goes ahead, outlined
 /// for the way back.
 fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
@@ -3112,6 +3169,7 @@ fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
         p.rect_stroke(b, 8.0, Stroke::new(1.0, if enabled { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
     }
     p.galley(b.center() - g.size() / 2.0, g, MIST);
+    paint_focus_ring(ui, &r, b, 8.0, filled && enabled);
     enabled && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
@@ -3129,6 +3187,7 @@ fn link(ui: &mut Ui, text: &str, size: f32) -> bool {
 
 fn link_color(ui: &mut Ui, text: &str, size: f32, color: Color32) -> bool {
     let r = ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).sense(Sense::click()));
+    paint_focus_ring(ui, &r, r.rect.expand(2.0), 4.0, false);
     if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -3141,6 +3200,7 @@ fn chip(ui: &mut Ui, text: &str, on: bool) -> bool {
     let p = ui.painter();
     p.rect_stroke(r, r.height() / 2.0, Stroke::new(1.0, if on { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
     p.galley(r.center() - g.size() / 2.0, g, FOAM);
+    paint_focus_ring(ui, &resp, r, r.height() / 2.0, false);
     resp.clicked()
 }
 
@@ -4375,5 +4435,286 @@ mod tests {
         events_tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
         assert!(app.can_scan_again());
+    }
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn run_frame(ctx: &egui::Context, events: Vec<egui::Event>, draw: impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let mut out = ctx.run_ui(raw_input(events), draw);
+        out.textures_delta.clear();
+        out
+    }
+
+    fn focus_strokes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, Stroke)> {
+        fn walk(s: &egui::Shape, out: &mut Vec<(Rect, Stroke)>) {
+            match s {
+                egui::Shape::Rect(r) if (r.stroke.width - 2.0).abs() < f32::EPSILON && (r.stroke.color == SHALLOWS || r.stroke.color == FOAM) => {
+                    out.push((r.rect, r.stroke));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out
+    }
+
+    fn keyboard_test_app() -> (MopperApp, std::sync::mpsc::Receiver<Command>) {
+        let (events_tx, events) = std::sync::mpsc::channel();
+        drop(events_tx);
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        progress.drive.store(usize::MAX, Relaxed);
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress };
+        let mut app = MopperApp::with(scan, KnownDirs::default());
+        let root = PathBuf::from(r"C:\");
+        app.drives.push(DriveState { info: test_drive(&root), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.5), denied: vec![] });
+        let mut f = crate::clean::tests::finding_for(vec![root.join("Cache")], "thumbnails");
+        f.bytes = 200 * 1024 * 1024;
+        app.order[f.group as usize].push(0);
+        app.checked.push(true);
+        app.outcome.push(None);
+        app.findings.push(f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        (app, commands_rx)
+    }
+
+    #[test]
+    fn keyboard_focus_rings_paint_with_water_palette_and_skip_disabled() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let draw_controls = |ui: &mut Ui| {
+            button(ui, "Primary", true, true);
+            button(ui, "Disabled", true, false);
+            button(ui, "Secondary", false, true);
+            folder_row(ui, "Locked folder", 1024, false, false, false, 0);
+            link(ui, "Action link", 13.0);
+            chip(ui, "C: 10 GB", true);
+        };
+
+        // No focus initially: no focus ring strokes.
+        let out0 = run_frame(&ctx, vec![], draw_controls);
+        assert!(focus_strokes(&out0.shapes).is_empty(), "unfocused frame must paint no focus rings");
+
+        // Tab 1: Primary (WATER-filled) gets FOAM 2 px focus ring.
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
+        let out1 = run_frame(&ctx, vec![], draw_controls);
+        let s1 = focus_strokes(&out1.shapes);
+        assert_eq!(s1.len(), 1, "expected 1 focus ring on Primary: {s1:?}");
+        assert_eq!(s1[0].1, Stroke::new(2.0, FOAM));
+
+        // Tab 2: skips Disabled button, lands on Secondary (dark surface -> SHALLOWS).
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
+        let out2 = run_frame(&ctx, vec![], draw_controls);
+        let s2 = focus_strokes(&out2.shapes);
+        assert_eq!(s2.len(), 1, "expected 1 focus ring on Secondary: {s2:?}");
+        assert_eq!(s2[0].1, Stroke::new(2.0, SHALLOWS));
+
+        // Tab 3: skips non-openable folder_row, lands on Action link (SHALLOWS).
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
+        let out3 = run_frame(&ctx, vec![], draw_controls);
+        let s3 = focus_strokes(&out3.shapes);
+        assert_eq!(s3.len(), 1, "expected 1 focus ring on Action link: {s3:?}");
+        assert_eq!(s3[0].1, Stroke::new(2.0, SHALLOWS));
+
+        // Tab 4: lands on chip (SHALLOWS).
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
+        let out4 = run_frame(&ctx, vec![], draw_controls);
+        let s4 = focus_strokes(&out4.shapes);
+        assert_eq!(s4.len(), 1, "expected 1 focus ring on chip: {s4:?}");
+        assert_eq!(s4[0].1, Stroke::new(2.0, SHALLOWS));
+    }
+
+    #[test]
+    fn keyboard_space_and_enter_on_focused_row() {
+        let (mut app, _rx) = keyboard_test_app();
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Initial frame so widgets register with egui's focus memory.
+        let _ = run_frame(&ctx, vec![], |ui| app.draw(ui));
+
+        // Tab until the wide finding row has focus (SHALLOWS ring wider than 400 px).
+        let mut found_row = false;
+        for _ in 0..16 {
+            let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], |ui| app.draw(ui));
+            let out = run_frame(&ctx, vec![], |ui| app.draw(ui));
+            if focus_strokes(&out.shapes).iter().any(|(r, s)| s.color == SHALLOWS && r.width() > 400.0) {
+                found_row = true;
+                break;
+            }
+        }
+        assert!(found_row, "Tab must reach the finding row with a SHALLOWS focus ring");
+        assert!(app.checked[0] && app.open_row.is_none());
+
+        // Space toggles selection without opening the row.
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Space)], |ui| app.draw(ui));
+        assert!(!app.checked[0], "Space on a focused selectable row must untick it");
+        assert!(app.open_row.is_none(), "Space on a focused selectable row must not open it");
+
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Space)], |ui| app.draw(ui));
+        assert!(app.checked[0], "Space again must tick it back");
+        assert!(app.open_row.is_none());
+
+        // Enter toggles row expansion without changing selection.
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
+        assert_eq!(app.open_row, Some(0), "Enter on a focused row must open it");
+        assert!(app.checked[0], "Enter must not change selection");
+
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
+        assert_eq!(app.open_row, None, "Enter again must collapse the row");
+        assert!(app.checked[0]);
+    }
+
+    #[test]
+    fn keyboard_f5_rescans_only_when_allowed() {
+        let (mut app, commands_rx) = keyboard_test_app();
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Blocked during an active scan.
+        app.scans_running = 1;
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
+        assert!(!app.restarting && commands_rx.try_recv().is_err());
+
+        // Blocked during cleanup confirmation.
+        app.scans_running = 0;
+        app.clean_state = CleanState::Confirm;
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
+        assert!(!app.restarting && commands_rx.try_recv().is_err());
+
+        // Blocked during an active uninstall.
+        app.clean_state = CleanState::Idle;
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp { name: "Zzq".into(), removable: true, ..Default::default() },
+            stage: Stage::Waiting { checked: Instant::now(), gone: None },
+        });
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
+        assert!(!app.restarting && commands_rx.try_recv().is_err());
+
+        // Allowed when idle: triggers rescan.
+        app.uninstall = None;
+        assert!(app.can_scan_again());
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
+        assert!(app.restarting);
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::Rescan)));
+    }
+
+    #[test]
+    fn keyboard_clean_confirmation_focuses_cancel_and_escape_priority() {
+        let (mut app, _rx) = keyboard_test_app();
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_frame(&ctx, vec![], |ui| app.draw(ui));
+
+        // Tab to the WATER-filled Clean button (identified by its FOAM 2 px focus ring).
+        let mut found_clean = false;
+        for _ in 0..12 {
+            let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], |ui| app.draw(ui));
+            let out = run_frame(&ctx, vec![], |ui| app.draw(ui));
+            if focus_strokes(&out.shapes).iter().any(|(_, s)| *s == Stroke::new(2.0, FOAM)) {
+                found_clean = true;
+                break;
+            }
+        }
+        assert!(found_clean, "Tab must reach Clean with a FOAM focus ring");
+
+        // First Enter enters CleanState::Confirm and moves focus to Cancel.
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
+        assert!(matches!(app.clean_state, CleanState::Confirm));
+
+        // Confirmation frame paints SHALLOWS focus ring on Cancel (not FOAM on Clean).
+        let confirm_out = run_frame(&ctx, vec![], |ui| app.draw(ui));
+        let confirm_rings = focus_strokes(&confirm_out.shapes);
+        assert_eq!(confirm_rings.len(), 1, "Cancel must hold focus: {confirm_rings:?}");
+        assert_eq!(confirm_rings[0].1, Stroke::new(2.0, SHALLOWS));
+
+        // Immediate second Enter hits Cancel rather than confirming deletion.
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
+        assert!(matches!(app.clean_state, CleanState::Idle), "double-tap Enter must cancel, never start cleaning");
+
+        // Verify Escape priority order: Confirm -> non-busy uninstall -> open_row -> directions -> open_folder.
+        app.clean_state = CleanState::Confirm;
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp { name: "Zzq".into(), removable: true, ..Default::default() },
+            stage: Stage::Ask,
+        });
+        app.open_row = Some(0);
+        app.directions = Some("powercfg /h off");
+        app.open_folder = vec!["Users".into()];
+
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        assert!(matches!(app.clean_state, CleanState::Idle));
+        assert!(app.uninstall.is_some() && app.open_row == Some(0) && app.directions.is_some() && !app.open_folder.is_empty());
+
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        assert!(app.uninstall.is_none());
+        assert!(app.open_row == Some(0) && app.directions.is_some() && !app.open_folder.is_empty());
+
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        assert!(app.open_row.is_none());
+        assert!(app.directions.is_some() && !app.open_folder.is_empty());
+
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        assert!(app.directions.is_none());
+        assert!(!app.open_folder.is_empty());
+
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        assert!(app.open_folder.is_empty());
+
+        // Busy uninstall must not be dismissed by Escape.
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp { name: "Zzq".into(), removable: true, ..Default::default() },
+            stage: Stage::Waiting { checked: Instant::now(), gone: None },
+        });
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        assert!(app.uninstall.is_some(), "Escape must not dismiss a busy uninstall");
+    }
+
+    #[test]
+    fn idle_window_requests_zero_repaints() {
+        let (mut app, _rx) = keyboard_test_app();
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        // Settle initial egui ScrollArea layout.
+        for _ in 0..4 {
+            let _ = run_frame(&ctx, vec![], |ui| app.draw(ui));
+        }
+        let out = run_frame(&ctx, vec![], |ui| app.draw(ui));
+        assert!(
+            out.viewport_output.values().all(|v| v.repaint_delay == Duration::MAX),
+            "idle frame must not schedule repaints: {:?}",
+            out.viewport_output.values().map(|v| v.repaint_delay).collect::<Vec<_>>()
+        );
+
+        // Moving keyboard focus with Tab settles back to zero idle repaints.
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], |ui| app.draw(ui));
+        for _ in 0..3 {
+            let _ = run_frame(&ctx, vec![], |ui| app.draw(ui));
+        }
+        let out_focused = run_frame(&ctx, vec![], |ui| app.draw(ui));
+        assert!(
+            out_focused.viewport_output.values().all(|v| v.repaint_delay == Duration::MAX),
+            "focused idle frame must not schedule repaints: {:?}",
+            out_focused.viewport_output.values().map(|v| v.repaint_delay).collect::<Vec<_>>()
+        );
     }
 }
