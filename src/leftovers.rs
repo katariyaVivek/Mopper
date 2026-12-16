@@ -197,18 +197,20 @@ pub fn shortcuts(dirs: &KnownDirs) -> Vec<InstalledApp> {
         let _ = list_dir(dir, &mut |e| {
             if e.is_dir {
                 if !e.is_link {
-                    subdirs.push((dir.join(&e.name), e.name));
+                    subdirs.push((e.join_to(dir), e.name_to_string()));
                 }
                 return;
             }
-            let Some(stem) = e.name.strip_suffix(".lnk").or_else(|| e.name.strip_suffix(".LNK")) else { return };
-            let lower = stem.to_lowercase();
-            if NOT_APP_NAMES.iter().any(|w| lower.contains(w)) || squash(stem).len() < 3 {
-                return;
-            }
-            if !out.iter().any(|a| a.name == stem) {
-                out.push(InstalledApp { name: stem.into(), publisher: folder.into(), source: AppSource::Shortcut, ..Default::default() });
-            }
+            e.with_name(|name| {
+                let Some(stem) = name.strip_suffix(".lnk").or_else(|| name.strip_suffix(".LNK")) else { return };
+                let lower = stem.to_lowercase();
+                if NOT_APP_NAMES.iter().any(|w| lower.contains(w)) || squash(stem).len() < 3 {
+                    return;
+                }
+                if !out.iter().any(|a| a.name == stem) {
+                    out.push(InstalledApp { name: stem.into(), publisher: folder.into(), source: AppSource::Shortcut, ..Default::default() });
+                }
+            });
         });
     };
     for root in [menu(&dirs.appdata), menu(&dirs.programdata)].into_iter().flatten() {
@@ -252,18 +254,20 @@ pub fn candidates(dirs: &KnownDirs) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
     for (base, place) in places {
         let _ = list_dir(&base, &mut |e| {
-            let lower = e.name.to_lowercase();
-            if !e.is_dir
-                || e.is_link
-                || e.name.starts_with('.')
-                || e.name.starts_with('{')
-                || NEVER_LEFTOVER.contains(&lower.as_str())
-            {
+            if !e.is_dir || e.is_link {
                 return;
             }
-            let path = base.join(&e.name);
+            let keep = e.with_name(|name| {
+                !name.starts_with('.')
+                    && !name.starts_with('{')
+                    && !NEVER_LEFTOVER.contains(&name.to_lowercase().as_str())
+            });
+            if !keep {
+                return;
+            }
+            let path = e.join_to(&base);
             if !out.iter().any(|c| c.path == path) {
-                out.push(Candidate { path, name: e.name, place });
+                out.push(Candidate { path, name: e.name_to_string(), place });
             }
         });
     }
