@@ -45,6 +45,8 @@ const APPS_SHOWN: usize = 12;
 /// looks for what it left.
 const SETTLE: Duration = Duration::from_secs(3);
 const ROW_H: f32 = 40.0;
+/// Minimum interactive target size (logical px) per WCAG 2.2 SC 2.5.8 Target Size (Minimum).
+const MIN_TARGET: f32 = 24.0;
 /// Rows smaller than this sit behind "Show N more" (fixed per finding, so
 /// rows never move on their own).
 const SMALL_ROW: u64 = 100 * 1024 * 1024;
@@ -1555,8 +1557,18 @@ impl MopperApp {
             let lr = Rect::from_min_size(Pos2::new(status_x - 16.0 - lg.size().x, y - lg.size().y / 2.0), lg.size());
             // Only where it fits beside the name.
             if lr.min.x >= name.max.x + 24.0 {
+                let hit = min_target_rect(lr, 4.0, rect);
+                let r = ui.interact(hit, ui.scope_id().with("scan-again"), Sense::click());
+                if r.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    p.rect_filled(hit, 4.0, SHALLOWS.gamma_multiply(0.10));
+                }
                 p.galley(lr.min, lg, SHALLOWS);
-                if ui.interact(lr.expand(4.0), ui.scope_id().with("scan-again"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if r.hovered() {
+                    let uy = (lr.max.y).min(hit.max.y - 1.0);
+                    p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
+                }
+                if r.clicked() {
                     c.scan_again = true;
                 }
             }
@@ -2274,6 +2286,7 @@ impl MopperApp {
                 .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.set_min_height(MIN_TARGET);
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let clear_w = if has_text { 36.0 } else { 0.0 };
                         let edit_w = (input_w - clear_w).max(96.0);
@@ -2382,6 +2395,7 @@ impl MopperApp {
                 hline(ui);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
+                    ui.set_min_height(MIN_TARGET);
                     ui.add_space(28.0);
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let q = self.apps_query.trim();
@@ -2478,10 +2492,19 @@ impl MopperApp {
         if let Some(g) = lg {
             let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - g.size().x, rect.center().y - g.size().y / 2.0), g.size());
             let enabled = ready && !busy;
+            let hit = min_target_rect(lr, 4.0, rect);
+            let resp = ui.interact(hit, ui.scope_id().with(("uninstall", k)), if enabled { Sense::click() } else { Sense::hover() });
+            if enabled && resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                p.rect_filled(hit, 4.0, SHALLOWS.gamma_multiply(0.10));
+            }
             p.galley(lr.min, g, SHALLOWS);
-            let resp = ui.interact(lr.expand(4.0), ui.scope_id().with(("uninstall", k)), if enabled { Sense::click() } else { Sense::hover() });
+            if enabled && resp.hovered() {
+                let uy = lr.max.y.min(hit.max.y - 1.0);
+                p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
+            }
             if enabled {
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if resp.clicked() {
                     c.uninstall_ask = Some(k);
                 }
             } else if busy {
@@ -2783,14 +2806,20 @@ impl MopperApp {
                 let p = ui.painter();
                 p.text(Pos2::new(rect.min.x + 28.0, rect.center().y), Align2::LEFT_CENTER, m.name, FontId::proportional(15.0), FOAM);
                 let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - lg.size().x, rect.center().y - lg.size().y / 2.0), lg.size());
+                let hit = min_target_rect(lr, 4.0, rect);
+                let r = ui.interact(hit, ui.scope_id().with(("act", m.name)), Sense::click());
                 p.galley(Pos2::new(rect.min.x + 200.0, rect.center().y - cg.size().y / 2.0), cg, MIST);
-                p.galley(lr.min, lg, SHALLOWS);
-                let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
-                size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
-                let r = ui.interact(lr.expand(4.0), ui.scope_id().with(("act", m.name)), Sense::click());
                 if r.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    p.rect_filled(hit, 4.0, SHALLOWS.gamma_multiply(0.10));
                 }
+                p.galley(lr.min, lg, SHALLOWS);
+                if r.hovered() {
+                    let uy = lr.max.y.min(hit.max.y - 1.0);
+                    p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
+                }
+                let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
+                size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
                 if r.clicked() {
                     match act {
                         ManagedAction::Tool(t) => c.tool = Some(t),
@@ -3006,6 +3035,7 @@ impl MopperApp {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
+                        ui.set_min_height(MIN_TARGET);
                         if !f.personal.is_empty() {
                             let verb = if self.open_kept { "hide" } else { "show" };
                             let summary = match (kept, included) {
@@ -3033,6 +3063,7 @@ impl MopperApp {
                         for (k, pd) in f.personal.iter().enumerate() {
                             let inc = self.include_personal.contains(&(i, k));
                             ui.horizontal(|ui| {
+                                ui.set_min_height(MIN_TARGET);
                                 let state = if inc { "to the Recycle Bin" } else { "kept" };
                                 ui.label(RichText::new(format!("{} · {} · {state}", pd.label, amount(pd.bytes))).size(12.0).color(if inc { CAUTION } else { FOAM }));
                                 if f.cleanable() && self.outcome[i].is_none() && link(ui, if inc { "Keep it" } else { "Include it" }, 12.0) {
@@ -3547,16 +3578,70 @@ fn bullet(ui: &mut Ui, text: &str) {
     });
 }
 
+/// Returns the allocated hit-box size for a text link, enforcing at least
+/// `MIN_TARGET x MIN_TARGET` (24x24 logical px, WCAG 2.2 SC 2.5.8).
+fn link_hit_size(text_size: Vec2) -> Vec2 {
+    Vec2::new(text_size.x.max(MIN_TARGET), text_size.y.max(MIN_TARGET))
+}
+
+/// Expands `rect` by `pad` and clamps it to at least `MIN_TARGET x MIN_TARGET`,
+/// keeping the hit box centered on `rect.center()` and within `bounds`.
+fn min_target_rect(rect: Rect, pad: f32, bounds: Rect) -> Rect {
+    let expanded = rect.expand(pad);
+    let size = Vec2::new(expanded.width().max(MIN_TARGET), expanded.height().max(MIN_TARGET));
+    let mut r = Rect::from_center_size(rect.center(), size);
+    if r.width() <= bounds.width() {
+        if r.min.x < bounds.min.x {
+            r = r.translate(Vec2::new(bounds.min.x - r.min.x, 0.0));
+        } else if r.max.x > bounds.max.x {
+            r = r.translate(Vec2::new(bounds.max.x - r.max.x, 0.0));
+        }
+    } else {
+        r.min.x = bounds.min.x;
+        r.max.x = bounds.max.x;
+    }
+    if r.height() <= bounds.height() {
+        if r.min.y < bounds.min.y {
+            r = r.translate(Vec2::new(0.0, bounds.min.y - r.min.y));
+        } else if r.max.y > bounds.max.y {
+            r = r.translate(Vec2::new(0.0, bounds.max.y - r.max.y));
+        }
+    } else {
+        r.min.y = bounds.min.y;
+        r.max.y = bounds.max.y;
+    }
+    r
+}
+
 fn link(ui: &mut Ui, text: &str, size: f32) -> bool {
     link_color(ui, text, size, SHALLOWS)
 }
 
 fn link_color(ui: &mut Ui, text: &str, size: f32, color: Color32) -> bool {
-    let r = ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).sense(Sense::click()));
-    if r.hovered() {
+    link_color_response(ui, text, size, color).clicked()
+}
+
+fn link_color_response(ui: &mut Ui, text: &str, size: f32, color: Color32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.into(), FontId::proportional(size), color);
+    let text_size = galley.size();
+    let (rect, resp) = ui.allocate_exact_size(link_hit_size(text_size), Sense::click());
+    let text_x = if text_size.x < rect.width() {
+        rect.center().x - text_size.x / 2.0
+    } else {
+        rect.min.x
+    };
+    let text_pos = Pos2::new(text_x, rect.center().y - text_size.y / 2.0);
+    let p = ui.painter();
+    if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        p.rect_filled(rect, 4.0, color.gamma_multiply(0.10));
     }
-    r.clicked()
+    p.galley(text_pos, galley, color);
+    if resp.hovered() {
+        let uy = (text_pos.y + text_size.y).min(rect.max.y - 1.0);
+        p.line_segment([Pos2::new(text_pos.x, uy), Pos2::new(text_pos.x + text_size.x, uy)], Stroke::new(1.0, color));
+    }
+    resp
 }
 
 fn chip(ui: &mut Ui, text: &str, on: bool) -> bool {
@@ -5743,5 +5828,152 @@ mod tests {
             assert_eq!(color, FOAM.gamma_multiply(0.75));
             assert!(contrast_ratio(color, WATER) >= 3.0);
         }
+    }
+
+    #[test]
+    fn min_target_rect_clamps_to_24px_within_bounds() {
+        let bar = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 48.0));
+
+        // Typical 13px link: wide enough, too short even after +4px padding (14 + 8 = 22 < 24).
+        let wide_short = Rect::from_center_size(Pos2::new(200.0, 24.0), Vec2::new(60.0, 14.0));
+        let hit = min_target_rect(wide_short, 4.0, bar);
+        assert_eq!(hit.width(), 68.0);
+        assert_eq!(hit.height(), MIN_TARGET);
+        assert_eq!(hit.center(), wide_short.center());
+        assert!(bar.contains_rect(hit));
+
+        // Very small glyph rect: both dimensions clamp to 24.0.
+        let tiny = Rect::from_center_size(Pos2::new(100.0, 24.0), Vec2::new(8.0, 10.0));
+        let hit = min_target_rect(tiny, 4.0, bar);
+        assert_eq!(hit.width(), MIN_TARGET);
+        assert_eq!(hit.height(), MIN_TARGET);
+        assert_eq!(hit.center(), tiny.center());
+        assert!(bar.contains_rect(hit));
+
+        // Near top-right corner of parent bar: shifts inward to stay within bounds while keeping >= 24x24.
+        let corner = Rect::from_min_size(Pos2::new(392.0, 2.0), Vec2::new(6.0, 10.0));
+        let hit = min_target_rect(corner, 4.0, bar);
+        assert!(hit.width() >= MIN_TARGET);
+        assert!(hit.height() >= MIN_TARGET);
+        assert!(bar.contains_rect(hit));
+    }
+
+    #[test]
+    fn link_color_allocates_at_least_24x24_and_shows_hover_affordance() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let samples: &[(&str, f32, Color32)] = &[
+            ("X", 12.0, SHALLOWS),
+            ("Show", 12.0, SHALLOWS),
+            ("Keep it", 12.0, SHALLOWS),
+            ("Include it", 12.0, SHALLOWS),
+            ("Clear", 12.0, SHALLOWS),
+            ("Close", 13.0, SHALLOWS),
+            ("Retry as administrator", 13.0, SHALLOWS),
+            ("Personal data kept · 12 MB · show", 13.0, FOAM),
+        ];
+
+        let mut rects = Vec::new();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))), ..Default::default() };
+        let mut out1 = ctx.run_ui(input, |ui| {
+            for &(text, size, color) in samples {
+                let r = link_color_response(ui, text, size, color);
+                rects.push((text, r.rect));
+            }
+        });
+        out1.textures_delta.clear();
+        for &(text, rect) in &rects {
+            assert!(rect.width() >= MIN_TARGET, "{text:?} width {} < {MIN_TARGET}", rect.width());
+            assert!(rect.height() >= MIN_TARGET, "{text:?} height {} < {MIN_TARGET}", rect.height());
+        }
+
+        // Hover over the "Show" link's allocated hit box and verify cursor + visual affordance.
+        let show_rect = rects.iter().find(|(t, _)| *t == "Show").unwrap().1;
+        let hover_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events: vec![egui::Event::PointerMoved(show_rect.center())],
+            ..Default::default()
+        };
+        let mut hovered = false;
+        let mut out = ctx.run_ui(hover_input, |ui| {
+            for &(text, size, color) in samples {
+                let r = link_color_response(ui, text, size, color);
+                if text == "Show" {
+                    hovered = r.hovered();
+                }
+            }
+        });
+        out.textures_delta.clear();
+        assert!(hovered, "Show link should report hovered when pointer is inside its 24x24 hit box");
+        assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+
+        fn flatten(s: &egui::Shape, out: &mut Vec<egui::Shape>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|c| flatten(c, out)),
+                other => out.push(other.clone()),
+            }
+        }
+        let mut shapes = Vec::new();
+        out.shapes.iter().for_each(|c| flatten(&c.shape, &mut shapes));
+        assert!(
+            shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.rect == show_rect && r.fill == SHALLOWS.gamma_multiply(0.10))),
+            "hovered link should paint subtle highlight over full 24x24 hit box"
+        );
+        assert!(
+            shapes.iter().any(|s| matches!(s, egui::Shape::LineSegment { stroke, .. } if stroke.color == SHALLOWS)),
+            "hovered link should paint underline in link color"
+        );
+    }
+
+    #[test]
+    fn opened_personal_data_rows_do_not_overlap_and_align_vertically() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))), ..Default::default() };
+
+        let mut rows: Vec<(Rect, Rect, Rect)> = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for label in ["Saved games · 14 MB · kept", "Profiles · 8 MB · kept"] {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(MIN_TARGET);
+                        let lbl = ui.label(RichText::new(label).size(12.0).color(FOAM));
+                        let inc = link_color_response(ui, "Include it", 12.0, SHALLOWS);
+                        let show = link_color_response(ui, "Show", 12.0, SHALLOWS);
+                        rows.push((lbl.rect, inc.rect, show.rect));
+                    });
+                }
+            });
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(rows.len(), 2);
+        for (idx, &(lbl, inc, show)) in rows.iter().enumerate() {
+            assert!(inc.width() >= MIN_TARGET && inc.height() >= MIN_TARGET, "row {idx} Include it rect {inc:?} < 24x24");
+            assert!(show.width() >= MIN_TARGET && show.height() >= MIN_TARGET, "row {idx} Show rect {show:?} < 24x24");
+            assert!(!inc.intersects(show), "row {idx} Include it {inc:?} overlaps Show {show:?}");
+            assert!(
+                (lbl.center().y - inc.center().y).abs() < 0.5,
+                "row {idx} label center {} misaligned with link center {}",
+                lbl.center().y,
+                inc.center().y
+            );
+            assert!(
+                (inc.center().y - show.center().y).abs() < 0.5,
+                "row {idx} Include it center {} misaligned with Show center {}",
+                inc.center().y,
+                show.center().y
+            );
+        }
+
+        let (_, inc0, show0) = rows[0];
+        let (_, inc1, show1) = rows[1];
+        assert!(!inc0.intersects(inc1), "stacked Include it links overlap vertically");
+        assert!(!show0.intersects(show1), "stacked Show links overlap vertically");
+        let gap = inc1.min.y - inc0.max.y;
+        assert!(gap >= 3.9, "expected ~4.0px vertical gap between stacked rows, got {gap}");
+        let c2c = inc1.center().y - inc0.center().y;
+        assert!(c2c >= 27.9, "expected >= 28.0px center-to-center spacing, got {c2c}");
     }
 }
