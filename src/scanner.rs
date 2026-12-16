@@ -834,4 +834,99 @@ pub(crate) mod tests {
         assert!(after.iter().any(|e| matches!(e, ScanEvent::RecycleBin { drive: 1, .. })));
         assert!(!ext_after.is_empty());
     }
+
+    /// All nine developer caches over 1 MB emit one `Group::CachesTemp`
+    /// finding each, zero `Group::Leftovers` findings, exclude sensitive
+    /// sibling files, and stay read-only while `DECISION_28` is false.
+    #[test]
+    fn scans_all_nine_developer_caches_without_leftover_false_positives() {
+        let base = std::env::temp_dir().join(format!("mopper-dev-caches-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let roaming = base.join("Roaming");
+        let profile = base.join("Profile");
+
+        let write_file = |p: PathBuf, len: usize| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, vec![0u8; len]).unwrap();
+        };
+
+        let one_mb = MB as usize;
+        let half_mb = (MB / 2) as usize;
+        let extra = 100 * 1024;
+
+        write_file(local.join("npm-cache").join("a.tgz"), one_mb);
+        write_file(roaming.join("npm-cache").join("b.tgz"), one_mb);
+        write_file(local.join("pip").join("Cache").join("pkg.whl"), one_mb + extra);
+        write_file(profile.join(".cargo").join("registry").join("cache").join("c.crate"), half_mb);
+        write_file(profile.join(".cargo").join("registry").join("src").join("lib.rs"), half_mb);
+        write_file(profile.join(".cargo").join("git").join("checkouts").join("g.rs"), half_mb);
+        // Sibling non-cache files that must never be counted.
+        write_file(profile.join(".cargo").join("bin").join("tool.exe"), 2 * one_mb);
+        write_file(profile.join(".cargo").join("credentials.toml"), 1024);
+        write_file(profile.join(".nuget").join("packages").join("pkg.nupkg"), one_mb);
+        write_file(local.join("NuGet").join("v3-cache").join("idx.dat"), half_mb);
+        write_file(profile.join(".gradle").join("caches").join("build.bin"), one_mb + extra);
+        write_file(profile.join(".gradle").join("gradle.properties"), 1024);
+        write_file(local.join("Yarn").join("Cache").join("pkg.tgz"), one_mb + extra);
+        write_file(local.join("pnpm-cache").join("meta.json"), one_mb + extra);
+        write_file(local.join("uv").join("cache").join("wheel.whl"), one_mb + extra);
+        write_file(local.join("ms-playwright").join("browser.bin"), one_mb + extra);
+
+        let dirs = KnownDirs {
+            local_appdata: Some(local),
+            appdata: Some(roaming),
+            userprofile: Some(profile),
+            ..Default::default()
+        };
+        let (cx, rx) = ctx(dirs);
+        let claimed = caches(&cx);
+        app_leftovers(&cx, &claimed);
+        let findings: Vec<Finding> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                ScanEvent::Finding(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        fs::remove_dir_all(&base).unwrap();
+
+        let leftovers: Vec<&str> = findings.iter().filter(|f| f.group == Group::Leftovers).map(|f| f.title.as_str()).collect();
+        assert!(leftovers.is_empty(), "developer caches must not appear as leftovers: {leftovers:?}");
+
+        let mut rule_ids: Vec<&str> = findings.iter().filter(|f| f.group == Group::CachesTemp).filter_map(|f| f.rule).collect();
+        rule_ids.sort();
+        let mut expected = vec![
+            "npm-cache", "pip-cache", "cargo-cache", "nuget-cache", "gradle-cache",
+            "yarn-cache", "pnpm-cache", "uv-cache", "playwright-browsers",
+        ];
+        expected.sort();
+        assert_eq!(rule_ids, expected);
+
+        let by_rule = |id: &str| findings.iter().find(|f| f.rule == Some(id)).unwrap();
+        assert_eq!(by_rule("cargo-cache").bytes, 3 * half_mb as u64, "must not count .cargo\\bin or credentials");
+        assert_eq!(by_rule("gradle-cache").bytes, (one_mb + extra) as u64, "must not count gradle.properties");
+        assert_eq!(by_rule("npm-cache").bytes, 2 * one_mb as u64);
+        assert_eq!(by_rule("nuget-cache").bytes, (one_mb + half_mb) as u64);
+
+        // With DECISION_28 = false, every developer cache stays read-only.
+        for f in &findings {
+            assert!(!f.cleanable(), "{:?} must not be cleanable while DECISION_28 is false", f.rule);
+            assert!(!f.selectable(), "{:?} must have no checkbox while DECISION_28 is false", f.rule);
+            assert!(f.hold().is_some(), "{:?} must show a hold message while DECISION_28 is false", f.rule);
+            assert!(!f.preselect, "{:?} must never be preselected", f.rule);
+            assert_eq!(f.action, Action::DeleteNow);
+        }
+
+        // With DECISION_28 = true in tests, every developer cache becomes
+        // cleanable and opt-in (unchecked by default).
+        rules::with_dev_cache_cleanup(true, || {
+            for f in &findings {
+                assert!(f.cleanable(), "{:?} must be cleanable when DECISION_28 is true", f.rule);
+                assert!(f.selectable(), "{:?} must be selectable when DECISION_28 is true", f.rule);
+                assert!(f.hold().is_none(), "{:?} must clear hold when DECISION_28 is true", f.rule);
+                assert!(!f.default_selected(), "{:?} must remain opt-in (unchecked by default)", f.rule);
+            }
+        });
+    }
 }

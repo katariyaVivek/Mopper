@@ -30,14 +30,17 @@ pub struct Rule {
     /// name starts with one of these prefixes; nothing else is touched.
     pub only_files: &'static [&'static str],
     /// Built, reviewed and tested for cleanup. Whether this build cleans it
-    /// is [`Rule::may_clean`]: decision 24 cleans the thumbnail cache, and
-    /// the owner's decision 25 ([`DECISION_25`]) the rest.
+    /// is [`Rule::may_clean`]: decision 24 cleans the thumbnail cache,
+    /// decision 25 ([`DECISION_25`]) cleans the rest of the first checklist,
+    /// and decision 28 ([`DECISION_28`]) gates developer caches.
     pub cleanup: bool,
+    /// Developer or package-manager cache gated behind [`DECISION_28`].
+    pub dev_cache: bool,
     /// Programs (lowercase `.exe` names) that use this data. Cleanup is
     /// refused while one of them is running, so nothing is pulled from under
     /// an open app.
     pub close_first: &'static [&'static str],
-    /// Why Mopper doesn't clean this, shown when `cleanup` is off.
+    /// Why Mopper doesn't clean this, shown when cleanup is off.
     pub hold: &'static str,
 }
 
@@ -52,6 +55,34 @@ pub const ADMIN_ONLY: &str = "Only an administrator can delete these files, so M
 /// comes in a later build. Tests run with every `cleanup` rule on either way.
 pub const DECISION_25: bool = true;
 
+/// Decision 28 (`docs/decisions.md`, *Developer caches, as built*): clean
+/// verified developer and package-manager caches. Stays `false` (read-only)
+/// until the owner explicitly approves destructive cleanup (CLAUDE.md;
+/// decision 11).
+pub const DECISION_28: bool = false;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DECISION_28: std::cell::Cell<bool> = const { std::cell::Cell::new(DECISION_28) };
+}
+
+/// Tests only: run `f` with the developer-cache cleanup gate set to `enabled`,
+/// restoring the previous value even if `f` panics.
+#[cfg(test)]
+pub(crate) fn with_dev_cache_cleanup<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    TEST_DECISION_28.with(|c| {
+        let prev = c.replace(enabled);
+        struct Guard<'a>(&'a std::cell::Cell<bool>, bool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _guard = Guard(c, prev);
+        f()
+    })
+}
+
 impl Rule {
     /// What cleanup does with what this rule measures (decision 10).
     pub fn action(&self) -> Action {
@@ -59,14 +90,26 @@ impl Rule {
     }
 
     /// Whether this build cleans what the rule measures. Tests run with
-    /// decision 25's rules on, so the cleaner is tested for all of them.
+    /// decision 25's rules on, so the cleaner is tested for all of them;
+    /// developer caches stay off unless a test enables `DECISION_28` via
+    /// [`with_dev_cache_cleanup`].
     pub fn may_clean(&self) -> bool {
-        self.may_clean_when(DECISION_25 || cfg!(test))
+        #[cfg(test)]
+        let dev = TEST_DECISION_28.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let dev = DECISION_28;
+        self.may_clean_when(DECISION_25 || cfg!(test), dev)
     }
 
-    /// [`Rule::may_clean`], with decision 25 confirmed or not.
-    pub fn may_clean_when(&self, decision_25: bool) -> bool {
-        self.cleanup && (decision_25 || self.id == "thumbnails")
+    /// [`Rule::may_clean`], with decisions 25 and 28 confirmed or not.
+    pub fn may_clean_when(&self, decision_25: bool, decision_28: bool) -> bool {
+        if !self.cleanup {
+            return false;
+        }
+        if self.dev_cache {
+            return decision_28;
+        }
+        decision_25 || self.id == "thumbnails"
     }
 }
 
@@ -82,6 +125,7 @@ const BASE: Rule = Rule {
     min_age_days: 0,
     only_files: &[],
     cleanup: false,
+    dev_cache: false,
     close_first: &[],
     hold: "",
 };
@@ -287,6 +331,143 @@ pub const RULES: &[Rule] = &[
         consequence: "Store apps download web content again and recreate temporary files when needed.",
         evidence: "Each Store app has its own INetCache and TempState folder inside its package folder.",
         cleanup: true,
+        ..BASE
+    },
+    // Developer and package-manager caches (decision 28). Scoped strictly to
+    // rebuildable cache subdirectories so credentials, config files and
+    // installed binaries are never touched. Read-only while `DECISION_28` is
+    // false; opt-in (`preselect: false`) once enabled.
+    Rule {
+        id: "npm-cache",
+        title: "npm package cache",
+        app: "npm",
+        patterns: &[r"%LOCALAPPDATA%\npm-cache", r"%APPDATA%\npm-cache"],
+        consequence: "npm downloads packages again when you next install them. Your projects, node_modules folders and npm settings are stored elsewhere and are not affected.",
+        evidence: "npm stores downloaded package tarballs and HTTP cache files in npm-cache under AppData.",
+        preselect: false,
+        cleanup: true,
+        dev_cache: true,
+        close_first: &["node.exe"],
+        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: npm cache clean --force",
+        ..BASE
+    },
+    Rule {
+        id: "pip-cache",
+        title: "pip package cache",
+        app: "pip",
+        patterns: &[r"%LOCALAPPDATA%\pip\Cache"],
+        consequence: "pip downloads Python packages again when you next install them. Your installed Python environments and pip configuration are not affected.",
+        evidence: "pip stores downloaded wheels and HTTP responses in Local AppData\\pip\\Cache.",
+        preselect: false,
+        cleanup: true,
+        dev_cache: true,
+        close_first: &["python.exe"],
+        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: pip cache purge",
+        ..BASE
+    },
+    Rule {
+        id: "cargo-cache",
+        title: "Cargo crate cache",
+        app: "Cargo",
+        patterns: &[
+            r"%USERPROFILE%\.cargo\registry\cache",
+            r"%USERPROFILE%\.cargo\registry\src",
+            r"%USERPROFILE%\.cargo\git\checkouts",
+        ],
+        consequence: "Cargo downloads and unpacks Rust crates again on the next build. Installed binaries in .cargo\\bin, configuration and credentials are outside these folders and are not touched.",
+        evidence: "Cargo caches downloaded crates and git checkouts in .cargo\\registry\\cache, .cargo\\registry\\src and .cargo\\git\\checkouts.",
+        preselect: false,
+        cleanup: true,
+        dev_cache: true,
+        close_first: &["cargo.exe", "rustc.exe"],
+        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with cargo-cache (cargo cache -a) or by removing these cache subfolders.",
+        ..BASE
+    },
+    Rule {
+        id: "nuget-cache",
+        title: "NuGet package cache",
+        app: "NuGet",
+        patterns: &[
+            r"%USERPROFILE%\.nuget\packages",
+            r"%LOCALAPPDATA%\NuGet\v3-cache",
+        ],
+        consequence: "NuGet downloads .NET packages again the next time you restore a project. Your projects, SDKs and NuGet configuration files are not affected.",
+        evidence: "NuGet keeps its global package cache in .nuget\\packages and HTTP cache in Local AppData\\NuGet\\v3-cache.",
+        preselect: false,
+        cleanup: true,
+        dev_cache: true,
+        close_first: &["dotnet.exe", "msbuild.exe"],
+        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: dotnet nuget locals all --clear",
+        ..BASE
+    },
+    Rule {
+        id: "gradle-cache",
+        title: "Gradle build cache",
+        app: "Gradle",
+        patterns: &[r"%USERPROFILE%\.gradle\caches"],
+        consequence: "Gradle downloads dependencies and rebuilds cached build outputs on the next build. Your gradle.properties, init scripts and credentials in .gradle are outside this folder and are not touched.",
+        evidence: "Gradle stores downloaded dependencies and build caches in .gradle\\caches.",
+        preselect: false,
+        cleanup: true,
+        dev_cache: true,
+        close_first: &["java.exe"],
+        hold: "Mopper leaves developer caches alone until cleanup is enabled. Stop daemons with gradle --stop, then remove .gradle\\caches.",
+        ..BASE
+    },
+    Rule {
+        id: "yarn-cache",
+        title: "Yarn package cache",
+        app: "Yarn",
+        patterns: &[r"%LOCALAPPDATA%\Yarn\Cache"],
+        consequence: "Yarn downloads JavaScript packages again when you next install them. Your projects and Yarn settings are stored elsewhere and are not affected.",
+        evidence: "Yarn stores its global package cache in Local AppData\\Yarn\\Cache.",
+        preselect: false,
+        cleanup: true,
+        dev_cache: true,
+        close_first: &["node.exe"],
+        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: yarn cache clean",
+        ..BASE
+    },
+    Rule {
+        id: "pnpm-cache",
+        title: "pnpm package cache",
+        app: "pnpm",
+        patterns: &[r"%LOCALAPPDATA%\pnpm-cache"],
+        consequence: "pnpm downloads metadata and package cache files again when you next install packages. Your projects and pnpm store settings are stored elsewhere and are not affected.",
+        evidence: "pnpm stores its metadata and download cache in Local AppData\\pnpm-cache.",
+        preselect: false,
+        cleanup: true,
+        dev_cache: true,
+        close_first: &["node.exe"],
+        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: pnpm store prune",
+        ..BASE
+    },
+    Rule {
+        id: "uv-cache",
+        title: "uv package cache",
+        app: "uv",
+        patterns: &[r"%LOCALAPPDATA%\uv\cache"],
+        consequence: "uv downloads Python packages and wheels again when you next install or sync an environment. Your virtual environments and uv configuration are stored elsewhere and are not affected.",
+        evidence: "uv stores downloaded wheels and package archives in Local AppData\\uv\\cache.",
+        preselect: false,
+        cleanup: true,
+        dev_cache: true,
+        close_first: &["uv.exe", "python.exe"],
+        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: uv cache clean",
+        ..BASE
+    },
+    Rule {
+        id: "playwright-browsers",
+        title: "Playwright browser cache",
+        app: "Playwright",
+        patterns: &[r"%LOCALAPPDATA%\ms-playwright"],
+        consequence: "Playwright downloads its test browsers again the next time you run npx playwright install. Your test suites and regular web browsers are not affected.",
+        evidence: "Playwright downloads Chromium, Firefox and WebKit test binaries into Local AppData\\ms-playwright.",
+        preselect: false,
+        cleanup: true,
+        dev_cache: true,
+        close_first: &["node.exe", "python.exe"],
+        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: npx playwright uninstall --all",
         ..BASE
     },
     // The next three measure nothing themselves: they say what cleanup may do
@@ -561,29 +742,114 @@ mod tests {
         for n in no {
             assert!(!covers(r.only_files, 0, n, 0, 0), "{n}");
         }
-        // Without decision 25, only decision 24's rule.
-        let without: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(false)).map(|r| r.id).collect();
+        // Without decision 25 or 28, only decision 24's rule.
+        let without: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(false, false)).map(|r| r.id).collect();
         assert_eq!(without, vec!["thumbnails"]);
-        // What decision 25 cleans is exactly what it lists, and the shipped
-        // program cleans that.
-        let mut cleanable: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(true)).map(|r| r.id).collect();
-        cleanable.sort();
-        let mut shipped: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(DECISION_25)).map(|r| r.id).collect();
-        shipped.sort();
-        assert_eq!(shipped, if DECISION_25 { cleanable.clone() } else { vec!["thumbnails"] });
-        let mut agreed = vec![
+        // What decision 25 cleans is exactly what it lists, without developer
+        // caches until decision 28 is also enabled.
+        let mut cleanable_25: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(true, false)).map(|r| r.id).collect();
+        cleanable_25.sort();
+        let mut agreed_25 = vec![
             "user-temp", "inetcache", "thumbnails", "crash-dumps", "error-reports", "d3d-shaders", "nvidia-shaders", "amd-shaders",
             "intel-shaders", "steam-shaders", "steam-web", "firefox", "opera", "store-app-caches", "chromium", "chromium-layout", "leftover",
         ];
-        agreed.sort();
-        assert_eq!(cleanable, agreed);
+        agreed_25.sort();
+        assert_eq!(cleanable_25, agreed_25);
+        // Decision 28 gates all 9 developer cache rules; none are preselected,
+        // all are rebuilt (DeleteNow), and all have close_first executables.
+        let mut dev_ids: Vec<&str> = RULES.iter().filter(|r| r.dev_cache).map(|r| r.id).collect();
+        dev_ids.sort();
+        let mut expected_dev = vec![
+            "npm-cache", "pip-cache", "cargo-cache", "nuget-cache", "gradle-cache",
+            "yarn-cache", "pnpm-cache", "uv-cache", "playwright-browsers",
+        ];
+        expected_dev.sort();
+        assert_eq!(dev_ids, expected_dev);
+        for r in RULES.iter().filter(|r| r.dev_cache) {
+            assert!(!r.may_clean_when(true, false), "{} must stay off when DECISION_28 is false", r.id);
+            assert!(r.may_clean_when(true, true), "{} must be cleanable when DECISION_28 is true", r.id);
+            assert!(!r.preselect, "{} must be opt-in (preselect: false)", r.id);
+            assert!(r.rebuilt, "{} must be rebuilt (DeleteNow)", r.id);
+            assert!(!r.close_first.is_empty(), "{} must declare close_first executables", r.id);
+            assert!(!r.hold.is_empty(), "{} must explain why it is held", r.id);
+        }
+        let mut with_28: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(true, true)).map(|r| r.id).collect();
+        with_28.sort();
+        let mut expected_all = agreed_25.clone();
+        expected_all.extend(expected_dev);
+        expected_all.sort();
+        assert_eq!(with_28, expected_all);
+        let mut shipped: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(DECISION_25, DECISION_28)).map(|r| r.id).collect();
+        shipped.sort();
+        assert_eq!(
+            shipped,
+            match (DECISION_25, DECISION_28) {
+                (true, true) => expected_all,
+                (true, false) => agreed_25,
+                (false, false) => vec!["thumbnails"],
+                (false, true) => unreachable!(),
+            }
+        );
         // Every rule Mopper doesn't clean says why.
-        for r in RULES.iter().filter(|r| !r.cleanup) {
+        for r in RULES.iter().filter(|r| !r.may_clean_when(DECISION_25, DECISION_28)) {
             assert!(!r.hold.is_empty(), "{} has no reason for not cleaning", r.id);
         }
         let ids: std::collections::HashSet<_> = RULES.iter().map(|r| r.id).collect();
         assert_eq!(ids.len(), RULES.len(), "rule ids are unique");
         assert!(!ids.contains(""));
+    }
+
+    #[test]
+    fn expands_all_developer_cache_patterns_without_touching_siblings() {
+        let base = std::env::temp_dir().join(format!("mopper-dev-expand-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let roaming = base.join("Roaming");
+        let profile = base.join("Profile");
+        for p in [
+            local.join("npm-cache"),
+            roaming.join("npm-cache"),
+            local.join("pip/Cache"),
+            profile.join(".cargo/registry/cache"),
+            profile.join(".cargo/registry/src"),
+            profile.join(".cargo/git/checkouts"),
+            profile.join(".cargo/bin"),
+            profile.join(".nuget/packages"),
+            local.join("NuGet/v3-cache"),
+            profile.join(".gradle/caches"),
+            profile.join(".gradle/init.d"),
+            local.join("Yarn/Cache"),
+            local.join("pnpm-cache"),
+            local.join("uv/cache"),
+            local.join("ms-playwright"),
+        ] {
+            fs::create_dir_all(p).unwrap();
+        }
+        let dirs = KnownDirs {
+            local_appdata: Some(local.clone()),
+            appdata: Some(roaming.clone()),
+            userprofile: Some(profile.clone()),
+            ..Default::default()
+        };
+        let expected_counts = [
+            ("npm-cache", 2),
+            ("pip-cache", 1),
+            ("cargo-cache", 3),
+            ("nuget-cache", 2),
+            ("gradle-cache", 1),
+            ("yarn-cache", 1),
+            ("pnpm-cache", 1),
+            ("uv-cache", 1),
+            ("playwright-browsers", 1),
+        ];
+        for (id, count) in expected_counts {
+            let r = by_id(id).unwrap();
+            let expanded: Vec<PathBuf> = r.patterns.iter().flat_map(|p| expand(p, &dirs)).collect();
+            assert_eq!(expanded.len(), count, "{id} expanded to {expanded:?}");
+            assert!(!expanded.contains(&profile.join(".cargo/bin")));
+            assert!(!expanded.contains(&profile.join(".gradle/init.d")));
+        }
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
