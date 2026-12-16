@@ -9,8 +9,9 @@ icon cache files (decision 24) and, by the owner's decision 25 (switched on
 deleted, everything else sent to the Recycle Bin, decision 10), each only
 after the user ticks it and confirms in the dock. That code lives in
 `src/clean.rs` and nowhere else; it runs only for a rule whose `cleanup`
-switch is on, and for rules other than the thumbnail cache only while
-`rules::DECISION_25` is true.
+switch is on, for decision 25 rules only while `rules::DECISION_25` is true,
+and for developer cache rules (decision 28) only while `rules::DECISION_28`
+is true (currently `false`, read-only until the owner enables it).
 
 **What Mopper may write** (decision 19): once the user clicks *Turn on
 history*, one small file, `%LOCALAPPDATA%\Mopper\history.txt`, holding sizes
