@@ -120,10 +120,15 @@ impl Finding {
     pub fn cleanable(&self) -> bool {
         self.rule.and_then(crate::rules::by_id).is_some_and(|r| r.may_clean() && r.action() == self.action)
     }
-    /// Why Mopper never cleans this, when its rule says so (e.g. only an
-    /// administrator can). Such a row has no checkbox.
+    /// Why Mopper doesn't clean this, when its rule holds it back (e.g. only
+    /// an administrator can, or owner approval is still off). Such a row has
+    /// no checkbox.
     pub fn hold(&self) -> Option<&'static str> {
-        self.rule.and_then(crate::rules::by_id).map(|r| r.hold).filter(|h| !h.is_empty())
+        self.rule
+            .and_then(crate::rules::by_id)
+            .filter(|r| !r.may_clean())
+            .map(|r| r.hold)
+            .filter(|h| !h.is_empty())
     }
     /// Can be ticked: everything except what Mopper never cleans. A row a
     /// later build will clean can be ticked to preview it (decision 14).
@@ -207,6 +212,9 @@ pub enum ScanEvent {
     /// `denied`: folders Windows refused to list at all (access denied), for
     /// *Retry as administrator*.
     DriveDone { drive: usize, seconds: f32, files: u64, dirs: u64, bytes: u64, unreadable: u64, denied: Vec<std::path::PathBuf> },
+    /// The drive's root folder could not be read (e.g. unplugged or access
+    /// denied). Sent instead of `DriveDone`.
+    DriveFailed { drive: usize, reason: String },
     InstalledApps(Vec<crate::platform::InstalledApp>),
     /// A drive's Recycle Bin, measured once the user opted in to the drive.
     RecycleBin { drive: usize, bytes: u64 },

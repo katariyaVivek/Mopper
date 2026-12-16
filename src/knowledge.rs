@@ -125,7 +125,7 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
 
     // Known cleanup rules (static path match, no disk I/O).
     if let Some(rule) = rules::match_path(path, d) {
-        let consequence = if rule.cleanup {
+        let consequence = if rule.may_clean() {
             format!("{} If the scan finds enough eligible files, they appear under Caches & temporary files.", rule.consequence)
         } else if !rule.hold.is_empty() {
             format!("{} {}", rule.consequence, rule.hold)
