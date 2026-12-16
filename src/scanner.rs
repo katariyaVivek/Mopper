@@ -220,8 +220,12 @@ fn targeted(cx: &Ctx) {
 }
 
 /// Everything read on a drive after the user clicks Scan for it: its
-/// Recycle Bin, known folders that live there, then the whole drive.
+/// root and tree first, then its Recycle Bin and known folders. A failed
+/// root must not publish cache findings that a retry would append again.
 fn opted_in(cx: &mut Ctx, all: &KnownDirs, i: usize, d: &Drive) {
+    if cx.cancelled() || !walk_drive(cx, i, d) {
+        return;
+    }
     if d.kind != DriveKind::Internal {
         if d.kind != DriveKind::Network {
             cx.send(ScanEvent::RecycleBin { drive: i, bytes: platform::recycle_bin(&d.root) });
@@ -231,9 +235,6 @@ fn opted_in(cx: &mut Ctx, all: &KnownDirs, i: usize, d: &Drive) {
             cx.dirs = here;
             targeted(cx);
         }
-    }
-    if !cx.cancelled() {
-        walk_drive(cx, i, d);
     }
 }
 
@@ -638,7 +639,7 @@ fn find_personal(node: &DirNode, path: &Path, depth: u32, out: &mut Vec<Personal
     }
 }
 
-fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
+fn walk_drive(cx: &Ctx, i: usize, d: &Drive) -> bool {
     let started = Instant::now();
     let pr = &cx.progress;
     for c in [&pr.counters.files, &pr.counters.dirs, &pr.counters.bytes, &pr.counters.denied] {
@@ -650,7 +651,7 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     let mut root_bytes = 0;
-    let _ = list_dir(&d.root, &mut |e| {
+    let res = list_dir(&d.root, &mut |e| {
         if e.is_dir {
             if !e.is_link {
                 dirs.push(e.name_to_string());
@@ -660,6 +661,13 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
             files.push((e.name_to_string(), e.size));
         }
     });
+    if let Err(err) = res {
+        pr.drive.store(usize::MAX, Relaxed);
+        if !cx.cancelled() {
+            cx.send(ScanEvent::DriveFailed { drive: i, reason: drive_error_reason(&err) });
+        }
+        return false;
+    }
     files.sort_by_key(|a| std::cmp::Reverse(a.1));
     pr.counters.bytes.fetch_add(root_bytes, Relaxed);
     cx.send(ScanEvent::DriveRootFiles { drive: i, files, bytes: root_bytes });
@@ -684,6 +692,30 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
             unreadable: c.denied.load(Relaxed),
             denied: denied.into_inner().unwrap_or_else(|p| p.into_inner()),
         });
+    }
+    !cx.cancelled()
+}
+
+/// Plain-English reason why a drive root couldn't be read (decision 8).
+fn drive_error_reason(err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        // ERROR_NOT_READY (21), ERROR_BAD_NETPATH (53), ERROR_DEV_NOT_EXIST (55).
+        if matches!(code, 21 | 53 | 55) {
+            return "The drive isn't ready or was disconnected.".into();
+        }
+    }
+    match err.kind() {
+        ErrorKind::NotFound => "The drive isn't connected or its root folder couldn't be found.".into(),
+        ErrorKind::PermissionDenied => "Windows didn't let Mopper read this drive (access denied).".into(),
+        ErrorKind::NotConnected
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::HostUnreachable
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::TimedOut => "Couldn't reach this drive over the network.".into(),
+        _ => format!("Couldn't read this drive: {err}."),
     }
 }
 
@@ -808,6 +840,7 @@ pub(crate) mod tests {
                 ScanEvent::Finding(f) => format!("Finding({:?})", f.title),
                 ScanEvent::RecycleBin { drive, bytes } => format!("RecycleBin {{ drive: {drive}, bytes: {bytes} }}"),
                 ScanEvent::DriveDone { drive, .. } => format!("DriveDone {{ drive: {drive} }}"),
+                ScanEvent::DriveFailed { drive, reason } => format!("DriveFailed {{ drive: {drive}, reason: {reason:?} }}"),
                 ScanEvent::DriveChild { drive, node } => format!("DriveChild {{ drive: {drive}, {:?} }}", node.name),
                 ScanEvent::DriveRootFiles { drive, .. } => format!("DriveRootFiles {{ drive: {drive} }}"),
                 ScanEvent::Phase(p) => format!("Phase(\"{p}\")"),
@@ -879,6 +912,101 @@ pub(crate) mod tests {
         assert!(titles.iter().any(|t| t.contains("ZzqConsentApp")), "{titles:?}");
         assert!(after.iter().any(|e| matches!(e, ScanEvent::RecycleBin { drive: 1, .. })));
         assert!(!ext_after.is_empty());
+    }
+
+    /// All nine developer caches over 1 MB emit one `Group::CachesTemp`
+    /// finding each, zero `Group::Leftovers` findings, exclude sensitive
+    /// sibling files, and stay read-only while `DECISION_28` is false.
+    #[test]
+    fn scans_all_nine_developer_caches_without_leftover_false_positives() {
+        let base = std::env::temp_dir().join(format!("mopper-dev-caches-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let roaming = base.join("Roaming");
+        let profile = base.join("Profile");
+
+        let write_file = |p: PathBuf, len: usize| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, vec![0u8; len]).unwrap();
+        };
+
+        let one_mb = MB as usize;
+        let half_mb = (MB / 2) as usize;
+        let extra = 100 * 1024;
+
+        write_file(local.join("npm-cache").join("a.tgz"), one_mb);
+        write_file(roaming.join("npm-cache").join("b.tgz"), one_mb);
+        write_file(local.join("pip").join("Cache").join("pkg.whl"), one_mb + extra);
+        write_file(profile.join(".cargo").join("registry").join("cache").join("c.crate"), half_mb);
+        write_file(profile.join(".cargo").join("registry").join("src").join("lib.rs"), half_mb);
+        write_file(profile.join(".cargo").join("git").join("checkouts").join("g.rs"), half_mb);
+        // Sibling non-cache files that must never be counted.
+        write_file(profile.join(".cargo").join("bin").join("tool.exe"), 2 * one_mb);
+        write_file(profile.join(".cargo").join("credentials.toml"), 1024);
+        write_file(profile.join(".nuget").join("packages").join("pkg.nupkg"), one_mb);
+        write_file(local.join("NuGet").join("v3-cache").join("idx.dat"), half_mb);
+        write_file(profile.join(".gradle").join("caches").join("build.bin"), one_mb + extra);
+        write_file(profile.join(".gradle").join("gradle.properties"), 1024);
+        write_file(local.join("Yarn").join("Cache").join("pkg.tgz"), one_mb + extra);
+        write_file(local.join("pnpm-cache").join("meta.json"), one_mb + extra);
+        write_file(local.join("uv").join("cache").join("wheel.whl"), one_mb + extra);
+        write_file(local.join("ms-playwright").join("browser.bin"), one_mb + extra);
+
+        let dirs = KnownDirs {
+            local_appdata: Some(local),
+            appdata: Some(roaming),
+            userprofile: Some(profile),
+            ..Default::default()
+        };
+        let (cx, rx) = ctx(dirs);
+        let claimed = caches(&cx);
+        app_leftovers(&cx, &claimed);
+        let findings: Vec<Finding> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                ScanEvent::Finding(f) => Some(*f),
+                _ => None,
+            })
+            .collect();
+        fs::remove_dir_all(&base).unwrap();
+
+        let leftovers: Vec<&str> = findings.iter().filter(|f| f.group == Group::Leftovers).map(|f| f.title.as_str()).collect();
+        assert!(leftovers.is_empty(), "developer caches must not appear as leftovers: {leftovers:?}");
+
+        let mut rule_ids: Vec<&str> = findings.iter().filter(|f| f.group == Group::CachesTemp).filter_map(|f| f.rule).collect();
+        rule_ids.sort();
+        let mut expected = vec![
+            "npm-cache", "pip-cache", "cargo-cache", "nuget-cache", "gradle-cache",
+            "yarn-cache", "pnpm-cache", "uv-cache", "playwright-browsers",
+        ];
+        expected.sort();
+        assert_eq!(rule_ids, expected);
+
+        let by_rule = |id: &str| findings.iter().find(|f| f.rule == Some(id)).unwrap();
+        assert_eq!(by_rule("cargo-cache").bytes, 3 * half_mb as u64, "must not count .cargo\\bin or credentials");
+        assert_eq!(by_rule("gradle-cache").bytes, (one_mb + extra) as u64, "must not count gradle.properties");
+        assert_eq!(by_rule("npm-cache").bytes, 2 * one_mb as u64);
+        assert_eq!(by_rule("nuget-cache").bytes, (one_mb + half_mb) as u64);
+
+        // With DECISION_28 = false, every developer cache stays read-only.
+        for f in &findings {
+            assert!(!f.cleanable(), "{:?} must not be cleanable while DECISION_28 is false", f.rule);
+            assert!(!f.selectable(), "{:?} must have no checkbox while DECISION_28 is false", f.rule);
+            assert!(f.hold().is_some(), "{:?} must show a hold message while DECISION_28 is false", f.rule);
+            assert!(!f.preselect, "{:?} must never be preselected", f.rule);
+            assert_eq!(f.action, Action::DeleteNow);
+        }
+
+        // With DECISION_28 = true in tests, every developer cache becomes
+        // cleanable and opt-in (unchecked by default).
+        rules::with_dev_cache_cleanup(true, || {
+            for f in &findings {
+                assert!(f.cleanable(), "{:?} must be cleanable when DECISION_28 is true", f.rule);
+                assert!(f.selectable(), "{:?} must be selectable when DECISION_28 is true", f.rule);
+                assert!(f.hold().is_none(), "{:?} must clear hold when DECISION_28 is true", f.rule);
+                assert!(!f.default_selected(), "{:?} must remain opt-in (unchecked by default)", f.rule);
+            }
+        });
     }
 
     /// A fast `only_files` rule (`thumbnails`) emits before slow recursive
@@ -1007,5 +1135,52 @@ pub(crate) mod tests {
         assert_eq!(f.personal[0].bytes, 500);
         assert!(!f.inside.iter().any(|(name, _)| name == "EmptyDir"), "empty folders should be folded: {:?}", f.inside);
         assert!(f.inside.iter().any(|(name, bytes)| name == "Files" && *bytes == 100), "{:?}", f.inside);
+    }
+
+    #[test]
+    fn walk_drive_emits_drive_failed_on_missing_root() {
+        let missing = std::env::temp_dir().join(format!("mopper-missing-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing);
+        let d = Drive {
+            root: missing,
+            label: "USB".into(),
+            kind: DriveKind::Removable,
+            total: 256 * 1024 * 1024 * 1024,
+            free: 184 * 1024 * 1024 * 1024,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: Some(true),
+        };
+        let (cx, rx) = ctx(KnownDirs::default());
+        walk_drive(&cx, 2, &d);
+        let events: Vec<ScanEvent> = rx.try_iter().collect();
+
+        assert_eq!(cx.progress.drive.load(Relaxed), usize::MAX, "progress drive should reset on failure");
+        assert!(
+            !events.iter().any(|e| matches!(e, ScanEvent::DriveDone { .. } | ScanEvent::DriveRootFiles { .. })),
+            "must not emit DriveDone or DriveRootFiles on root failure: {:?}",
+            summary(&events)
+        );
+        let failed: Vec<(usize, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                ScanEvent::DriveFailed { drive, reason } => Some((*drive, reason.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "expected exactly one DriveFailed event: {:?}", summary(&events));
+        assert_eq!(failed[0].0, 2);
+        assert!(failed[0].1.contains("connected") || failed[0].1.contains("found"), "unexpected reason: {}", failed[0].1);
+    }
+
+    #[test]
+    fn drive_error_reason_maps_common_io_errors() {
+        use std::io::{Error, ErrorKind};
+        let not_found = drive_error_reason(&Error::new(ErrorKind::NotFound, "missing"));
+        assert!(not_found.contains("connected") || not_found.contains("found"), "{not_found}");
+        let denied = drive_error_reason(&Error::new(ErrorKind::PermissionDenied, "denied"));
+        assert!(denied.contains("access denied"), "{denied}");
+        let net = drive_error_reason(&Error::new(ErrorKind::NotConnected, "offline"));
+        assert!(net.contains("network"), "{net}");
     }
 }

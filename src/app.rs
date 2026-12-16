@@ -45,12 +45,16 @@ const SAFE: Color32 = Color32::from_rgb(0x3C, 0xCB, 0x9A);
 const CAUTION: Color32 = Color32::from_rgb(0xF2, 0xB4, 0x53);
 
 const SIZE_COL: f32 = 112.0;
+const ROW_RIGHT_RESERVE: f32 = 40.0 + SIZE_COL + 12.0;
+const ROW_MID_MIN_W: f32 = 60.0;
 /// *Installed apps* shows its largest this many until *Show all*.
 const APPS_SHOWN: usize = 12;
 /// How long Windows must go on not listing an uninstalled app before Mopper
 /// looks for what it left, or how long an app must stay listed after its
 /// uninstaller process exits before Mopper stops blocking.
 const SETTLE: Duration = Duration::from_secs(3);
+/// How long a clicked copy link shows "Copied" before returning to its label.
+const COPIED_FOR: Duration = Duration::from_secs(2);
 /// How long Mopper waits for an uninstaller before showing a reminder to
 /// click *Stop waiting* if it was cancelled or closed.
 const WAIT_REMINDER: Duration = Duration::from_secs(120);
@@ -71,12 +75,13 @@ fn display() -> FontFamily {
 
 // --------------------------------------------------------------- state --
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum DriveStatus {
     NotScanned,
     Queued,
     Scanning(Instant),
     Done(f32),
+    Failed(String),
 }
 
 struct DriveState {
@@ -130,7 +135,7 @@ struct Managed {
 #[derive(Clone, Copy, PartialEq)]
 enum ManagedAction {
     Tool(WinTool),
-    Directions(&'static str),
+    Directions { text: &'static str, command: &'static str },
 }
 
 /// Clicks collected while drawing, applied afterwards.
@@ -156,6 +161,8 @@ struct Clicks {
     clean: Option<CleanClick>,
     retry_clean: Option<usize>,
     scan_again: bool,
+    /// Clipboard copy request: (target key, text to copy).
+    copy: Option<(String, String)>,
     retry: bool,
     history_on: bool,
     history_forget: bool,
@@ -441,6 +448,8 @@ pub struct MopperApp {
     uninstall: Option<UninstallJob>,
     /// How Mopper reaches Windows to uninstall; tests swap it.
     os: uninstall::Os,
+    /// Brief "Copied" confirmation on the last clicked copy link: (key, when).
+    copied: Option<(String, Instant)>,
 }
 
 /// Wakes the window, for the scanner thread.
@@ -522,12 +531,17 @@ impl MopperApp {
             apps_sizes_updated: false,
             uninstall: None,
             os: uninstall::WINDOWS,
+            copied: None,
         }
     }
 
     /// Nothing is being scanned or cleaned, so a new scan can start.
     fn can_scan_again(&self) -> bool {
         self.scans_running == 0 && !self.restarting && matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() && !self.uninstall_busy()
+    }
+
+    fn is_copied(&self, key: &str) -> bool {
+        self.copied.as_ref().is_some_and(|(k, at)| k == key && at.elapsed() < COPIED_FOR)
     }
 
     /// The folders *Retry as administrator* measures (decision 20): every
@@ -683,6 +697,7 @@ impl MopperApp {
         self.last_clean = None;
         self.unlisted.clear();
         self.retry_note = None;
+        self.copied = None;
         self.history.changes.clear();
         self.history.kept_keys.clear();
         self.history.recorded_once = false;
@@ -776,6 +791,11 @@ impl MopperApp {
                         d.denied = denied;
                     }
                     self.backfill_app_sizes();
+                }
+                ScanEvent::DriveFailed { drive, reason } => {
+                    if let Some(d) = self.drives.get_mut(drive) {
+                        d.status = DriveStatus::Failed(reason);
+                    }
                 }
                 ScanEvent::Unlisted(u) => self.unlisted = u,
                 ScanEvent::Done => {
@@ -1506,7 +1526,10 @@ impl MopperApp {
                 name: "Hibernation file",
                 consequence: "Turning hibernation off removes it. Hibernate and Fast Startup stop working.",
                 bytes: Some(b),
-                action: ManagedAction::Directions("Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo."),
+                action: ManagedAction::Directions {
+                    text: "Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo.",
+                    command: "powercfg /h off",
+                },
             });
         }
         if let Some(b) = root_file("pagefile.sys") {
@@ -1559,6 +1582,14 @@ impl MopperApp {
         }
         if let Some(after) = self.poll_uninstall() {
             ui.ctx().request_repaint_after(after);
+        }
+        if let Some((_, at)) = &self.copied {
+            let elapsed = at.elapsed();
+            if elapsed >= COPIED_FOR {
+                self.copied = None;
+            } else {
+                ui.ctx().request_repaint_after(COPIED_FOR.saturating_sub(elapsed));
+            }
         }
         // Repaint only while a drive is being walked (for the file counter);
         // otherwise only scan events and input wake the window.
@@ -1622,12 +1653,17 @@ impl MopperApp {
                 self.open_folder.clear();
             }
         }
-        self.apply(c);
+        self.apply_with_ctx(c, Some(ui.ctx()));
     }
 }
 
 impl MopperApp {
+    #[cfg(test)]
     fn apply(&mut self, c: Clicks) {
+        self.apply_with_ctx(c, None);
+    }
+
+    fn apply_with_ctx(&mut self, c: Clicks, ctx: Option<&egui::Context>) {
         // The question names an amount; any change to what it covers withdraws it.
         let selection_changed =
             c.toggle_check.is_some() || c.group_box.is_some() || c.personal.is_some() || c.drive.is_some_and(|d| d != self.drive_sel);
@@ -1718,8 +1754,11 @@ impl MopperApp {
         }
         if let Some(d) = c.scan_drive {
             if let Some(s) = self.drives.get_mut(d) {
-                if self.scan.commands.send(Command::ScanDrive(d)).is_ok() {
+                if matches!(s.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) && self.scan.commands.send(Command::ScanDrive(d)).is_ok() {
                     s.status = DriveStatus::Queued;
+                    s.tree = DirNode { name: s.info.root.display().to_string(), ..Default::default() };
+                    s.root_files.clear();
+                    s.denied.clear();
                     self.scans_running += 1;
                 }
             }
@@ -1729,6 +1768,13 @@ impl MopperApp {
         }
         if c.scan_again {
             self.scan_again();
+        }
+        if let Some((key, text)) = c.copy {
+            if let Some(ctx) = ctx {
+                ctx.copy_text(text);
+                ctx.request_repaint_after(COPIED_FOR);
+            }
+            self.copied = Some((key, Instant::now()));
         }
         if c.retry {
             self.start_retry();
@@ -1865,9 +1911,10 @@ impl MopperApp {
         if self.drives.iter().any(|d| matches!(d.status, DriveStatus::Scanning(_))) {
             return 1;
         }
-        match self.drives.get(self.drive_sel).map(|d| d.status) {
+        match self.drives.get(self.drive_sel).map(|d| &d.status) {
             Some(DriveStatus::Done(_)) => 2,
             Some(DriveStatus::NotScanned) => 3,
+            Some(DriveStatus::Failed(_)) => 4,
             _ => 0,
         }
     }
@@ -1890,7 +1937,7 @@ impl MopperApp {
         let Some(sel) = self.drives.get(self.drive_sel) else {
             return if self.phase.is_empty() { vec![] } else { vec![self.phase.clone()] };
         };
-        match sel.status {
+        match &sel.status {
             DriveStatus::Done(s) => {
                 let mut parts = vec![format!("{} · {} files · {:.0} s", sel.letter(), fmt_count(sel.tree.files), s)];
                 let others: Vec<String> = self.drives.iter().enumerate().filter(|(i, d)| *i != self.drive_sel && d.scanned()).map(|(_, d)| d.letter()).collect();
@@ -1902,6 +1949,8 @@ impl MopperApp {
                 parts
             }
             DriveStatus::NotScanned => vec![format!("{} not scanned", sel.letter())],
+            DriveStatus::Queued => vec![format!("Scanning {}…", sel.letter())],
+            DriveStatus::Failed(_) => vec![format!("{} couldn't be read", sel.letter())],
             _ => if self.phase.is_empty() { vec![] } else { vec![self.phase.clone()] },
         }
     }
@@ -1946,12 +1995,7 @@ impl MopperApp {
             }
         };
         let enabled = !running && now + rec > 0 && self.retry.is_none();
-        let p = ui.painter().clone();
-        let g = p.layout_no_wrap(label.clone(), FontId::new(15.0, semi()), Color32::PLACEHOLDER);
-        let b = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 40.0, y - 22.0), Vec2::new(g.size().x + 40.0, 44.0));
-        let r = ui.interact(b, ui.scope_id().with("clean"), if enabled { Sense::click() } else { Sense::hover() });
-        let state = ControlState::of(ui, &r, enabled);
-        paint_button(ui, b, g, true, enabled, &r, state);
+        let (b, r) = dock_button(ui, rect.max.x, y, 40.0, "clean", &label, true, enabled);
         let clean_desc = (!enabled && sel.later() > 0 && !running).then_some(LATER_BUILD);
         let r = if let Some(desc) = clean_desc { r.on_hover_text(desc) } else { r };
         a11y::button(&r, &label, enabled, clean_desc);
@@ -1964,11 +2008,7 @@ impl MopperApp {
         }
         let mut right_edge = b.min.x;
         if confirm {
-            let cg = p.layout_no_wrap("Cancel".into(), FontId::proportional(15.0), Color32::PLACEHOLDER);
-            let cb = Rect::from_min_size(Pos2::new(b.min.x - 12.0 - cg.size().x - 32.0, y - 22.0), Vec2::new(cg.size().x + 32.0, 44.0));
-            let cr = ui.interact(cb, ui.scope_id().with("cancel"), Sense::click());
-            let cstate = ControlState::of(ui, &cr, true);
-            paint_button(ui, cb, cg, false, true, &cr, cstate);
+            let (cb, cr) = dock_button(ui, right_edge - 12.0, y, 32.0, "cancel", "Cancel", false, true);
             a11y::button(&cr, "Cancel", true, None);
             if cr.clicked() {
                 c.clean = Some(CleanClick::Cancel);
@@ -1981,23 +2021,16 @@ impl MopperApp {
         // scan; Scan again measures afresh.
         if done.is_some() && !confirm {
             let can = self.can_scan_again();
-            let sg = p.layout_no_wrap("Scan again".into(), FontId::proportional(15.0), Color32::PLACEHOLDER);
-            let sb = Rect::from_min_size(Pos2::new(right_edge - 12.0 - sg.size().x - 32.0, y - 22.0), Vec2::new(sg.size().x + 32.0, 44.0));
-            let r = ui.interact(sb, ui.scope_id().with("scan-again"), if can { Sense::click() } else { Sense::hover() });
-            let sstate = ControlState::of(ui, &r, can);
-            paint_button(ui, sb, sg, false, can, &r, sstate);
+            let (sb, sr) = dock_button(ui, right_edge - 12.0, y, 32.0, "scan-again", "Scan again", false, can);
             let scan_desc = (!can).then_some("Available once the scan that's running finishes.");
-            let r = if let Some(desc) = scan_desc {
-                r.on_hover_text(desc)
-            } else {
-                r
-            };
-            a11y::button(&r, "Scan again", can, scan_desc);
-            if can && r.clicked() {
+            let sr = if let Some(desc) = scan_desc { sr.on_hover_text(desc) } else { sr };
+            a11y::button(&sr, "Scan again", can, scan_desc);
+            if can && sr.clicked() {
                 c.scan_again = true;
             }
             right_edge = sb.min.x;
         }
+        let p = ui.painter();
         // Everything left of the buttons must fit beside them: lower-priority
         // parts are dropped whole, never cut, so no amount is ever hidden.
         let room = (right_edge - 16.0 - rect.min.x).max(0.0);
@@ -2239,15 +2272,43 @@ impl MopperApp {
 
     /// Largest folders (and big root files) by file size, opening in place.
     fn largest(&self, ui: &mut Ui, d: &DriveState, c: &mut Clicks) {
-        let done = d.scanned();
-        let title = format!("Largest on {} · {}", d.letter(), if done { "file sizes" } else { "so far" });
+        let letter = d.letter();
+        let title = match &d.status {
+            DriveStatus::Done(_) => format!("Largest on {letter} · file sizes"),
+            DriveStatus::Queued | DriveStatus::Scanning(_) => format!("Largest on {letter} · so far"),
+            DriveStatus::NotScanned | DriveStatus::Failed(_) => format!("Largest on {letter}"),
+        };
         ui.label(RichText::new(title).size(12.0).color(MIST));
         ui.add_space(4.0);
+        match &d.status {
+            DriveStatus::NotScanned => {
+                ui.label(RichText::new("Not scanned yet").size(13.0).color(MIST));
+                ui.add_space(4.0);
+                if link(ui, &format!("Scan {letter}"), 13.0) {
+                    c.scan_drive = Some(self.drive_sel);
+                }
+                return;
+            }
+            DriveStatus::Failed(reason) => {
+                ui.add(egui::Label::new(RichText::new(reason).size(13.0).color(MIST)).wrap());
+                ui.add_space(4.0);
+                if link(ui, "Try scanning again", 13.0) {
+                    c.scan_drive = Some(self.drive_sel);
+                }
+                return;
+            }
+            DriveStatus::Queued | DriveStatus::Scanning(_) | DriveStatus::Done(_) => {}
+        }
         let mut items: Vec<(String, u64, bool, u32)> = d.tree.children.iter().map(|n| (n.name.clone(), n.bytes, true, n.unreadable)).collect();
         items.extend(d.root_files.iter().filter(|f| f.1 >= 1 << 30).map(|f| (f.0.clone(), f.1, false, 0)));
         items.sort_by_key(|a| std::cmp::Reverse(a.1));
         if items.is_empty() {
-            ui.label(RichText::new(if d.info.kind == DriveKind::Internal { "Measuring…" } else { "Not scanned" }).size(13.0).color(MIST));
+            let empty = match &d.status {
+                DriveStatus::Queued | DriveStatus::Scanning(_) => "Scanning…",
+                DriveStatus::Done(_) => "No large folders.",
+                DriveStatus::NotScanned | DriveStatus::Failed(_) => unreachable!(),
+            };
+            ui.label(RichText::new(empty).size(13.0).color(MIST));
             return;
         }
         const ROOT_LIMIT: usize = 5;
@@ -2413,13 +2474,14 @@ impl MopperApp {
                 continue;
             }
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
-            let scan_btn = if d.status == DriveStatus::NotScanned {
+            let scan_btn = if matches!(d.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) {
                 let r = Rect::from_min_size(Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0), Vec2::new(48.0, 24.0));
                 let b = ui.interact(r, ui.scope_id().with(("scan", i)), Sense::click());
-                let sg = ui.painter().layout_no_wrap("Scan".into(), FontId::proportional(13.0), Color32::PLACEHOLDER);
+                let lbl = if matches!(d.status, DriveStatus::Failed(_)) { "Retry" } else { "Scan" };
+                let sg = ui.painter().layout_no_wrap(lbl.into(), FontId::proportional(13.0), Color32::PLACEHOLDER);
                 let lr = Rect::from_center_size(r.center(), sg.size());
                 let sstate = ControlState::of(ui, &b, true);
-                Some((b, r, lr, sg, sstate))
+                Some((b, r, lr, sg, sstate, lbl))
             } else {
                 None
             };
@@ -2435,9 +2497,9 @@ impl MopperApp {
             let sub = format!("{} free of {}", amount(d.info.free), amount(d.info.total));
             p.text(Pos2::new(x, rect.min.y + 32.0), Align2::LEFT_CENTER, sub.clone(), FontId::proportional(13.0), MIST);
             a11y::toggle_button(&resp, &format!("{} {}, {sub}", d.letter(), label), false);
-            if let Some((b, sr, lr, sg, sstate)) = scan_btn {
+            if let Some((b, sr, lr, sg, sstate, lbl)) = scan_btn {
                 paint_link(ui, sr, lr, sg, SHALLOWS, true, &b, sstate);
-                a11y::button(&b, &format!("Scan {}", d.letter()), true, None);
+                a11y::button(&b, &format!("{lbl} {}", d.letter()), true, None);
                 if b.clicked() {
                     c.scan_drive = Some(i);
                     continue;
@@ -2476,6 +2538,12 @@ impl MopperApp {
                             ui.label(RichText::new(format!("{} free", amount(d.info.free))).size(28.0).family(display()).color(FOAM));
                             let after = if now > 0 { format!("about {} after cleaning · {}", amount(d.info.free + now), d.letter()) } else { d.letter() };
                             ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
+                            if matches!(d.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) {
+                                ui.label(RichText::new("·").size(13.0).color(MIST));
+                                if link(ui, &format!("Scan {}", d.letter()), 13.0) {
+                                    c.scan_drive = Some(self.drive_sel);
+                                }
+                            }
                         });
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2534,6 +2602,12 @@ impl MopperApp {
         egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_width(ui.available_width() - 6.0);
+            if let Some(d) = self.drives.get(self.drive_sel) {
+                if matches!(d.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) {
+                    self.drive_prompt_card(ui, d, c);
+                    ui.add_space(10.0);
+                }
+            }
             if matches!(self.history.state, history::Loaded::Unreadable(_)) || self.history.save_error.is_some() {
                 self.history_warning_card(ui, c);
                 ui.add_space(10.0);
@@ -2561,6 +2635,61 @@ impl MopperApp {
             self.history_block(ui, c);
             ui.add_space(16.0);
         });
+    }
+
+    /// In-place prompt at the top of the checklist when the selected drive
+    /// hasn't been scanned yet (decision 7) or couldn't be read at the root.
+    fn drive_prompt_card(&self, ui: &mut Ui, d: &DriveState, c: &mut Clicks) {
+        let letter = d.letter();
+        let (heading, heading_color, body, cta) = match &d.status {
+            DriveStatus::NotScanned => (
+                format!("{letter} hasn't been scanned yet"),
+                FOAM,
+                "USB and network drives are scanned only when you ask. Mopper reads sizes and folders only after you click Scan.",
+                format!("Scan {letter}"),
+            ),
+            DriveStatus::Failed(reason) => (
+                format!("{letter} couldn't be read"),
+                CAUTION,
+                reason.as_str(),
+                "Try scanning again".to_string(),
+            ),
+            _ => return,
+        };
+        Frame::new()
+            .fill(DEEP)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let btn_w = ui.painter().layout_no_wrap(cta.clone(), FontId::new(15.0, semi()), FOAM).size().x + 40.0;
+                let avail = ui.available_width();
+                if avail >= btn_w + 220.0 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        ui.vertical(|ui| {
+                            ui.set_width((avail - btn_w - 16.0).max(160.0));
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(RichText::new(&heading).size(15.0).family(semi()).color(heading_color));
+                            ui.add(egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap());
+                        });
+                        if button(ui, &cta, true, true) {
+                            c.scan_drive = Some(self.drive_sel);
+                        }
+                    });
+                } else {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(RichText::new(&heading).size(15.0).family(semi()).color(heading_color));
+                        ui.add(egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap());
+                        ui.add_space(6.0);
+                        if button(ui, &cta, true, true) {
+                            c.scan_drive = Some(self.drive_sel);
+                        }
+                    });
+                }
+            });
     }
 
     /// Inline Caution-accented warning card at the top of the checklist when
@@ -2641,47 +2770,28 @@ impl MopperApp {
         let first = rows[0].since;
         let same_day = rows.iter().all(|r| r.cleaned_from.is_none() && (self.cal)(r.since) == (self.cal)(first));
         let since = if same_day { format!(" · since {}", history::date_text(first, now, self.cal)) } else { " · since earlier scans".into() };
-        let open = self.history.open;
-        Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
-            let state = ControlState::of(ui, &resp, true);
-            paint_card_header(ui, rect, open, &resp, state);
-            let p = ui.painter();
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone("What grew", &since, 15.0, 13.0)), FOAM);
-            let names: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
-            let names = match names.as_slice() {
-                [one] => one.to_string(),
-                [a, b] => format!("{a} and {b}"),
-                [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
-                [] => String::new(),
-            };
-            let w = rect.width() - 16.0 - SIZE_COL - 40.0;
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &format!("{names} · from your history on this PC"), 13.0, MIST, w, false), MIST);
-            disclosure(p, rect, open);
-            a11y::disclosure(&resp, &format!("What grew{since}, {names}"), open);
-            if resp.clicked() {
-                c.history_open = true;
-            }
-            if !open {
-                return;
-            }
+        let names: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        let names = match names.as_slice() {
+            [one] => one.to_string(),
+            [a, b] => format!("{a} and {b}"),
+            [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+            [] => String::new(),
+        };
+        let subtitle = format!("{names} · from your history on this PC");
+        let a11y_label = format!("What grew{since}, {names}");
+        if collapsible_card(ui, self.history.open, "What grew", &since, &subtitle, None, &a11y_label, |ui| {
             for r in rows {
                 hline(ui);
                 let width = ui.available_width();
                 let title_w = 230.0;
                 let cons_dx = 28.0 + title_w + 12.0;
-                let cons_w = width - 40.0 - SIZE_COL - 12.0 - cons_dx;
+                let cons_w = row_mid_width(width, cons_dx, 0.0);
                 let date = history::date_text(r.since, now, self.cal);
                 let text = match r.cleaned_from {
                     Some(_) => format!("Mopper cleaned it on {date}, leaving {}. {} now.", amount(r.then), amount(r.now)),
                     None => format!("{} on {date}, {} now.", amount(r.then), amount(r.now)),
                 };
-                let cons = (cons_w > 60.0).then(|| {
-                    let mut job = LayoutJob::single_section(text, TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
-                    job.wrap.max_width = cons_w;
-                    ui.fonts_mut(|fo| fo.layout_job(job))
-                });
+                let cons = (cons_w > ROW_MID_MIN_W).then(|| wrap_mist(ui, text, cons_w));
                 let h = cons.as_ref().map_or(ROW_H, |g| (g.size().y + 18.0).max(ROW_H));
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
                 let p = ui.painter();
@@ -2707,7 +2817,9 @@ impl MopperApp {
                 }
                 ui.add_space(8.0);
             }
-        });
+        }) {
+            c.history_open = true;
+        }
     }
 
     /// How many apps *Installed apps* lists: what Settings › Apps lists
@@ -2880,36 +2992,18 @@ impl MopperApp {
     /// uninstaller, then clean what it left, all in place under its row.
     fn apps_block(&self, ui: &mut Ui, c: &mut Clicks) {
         let open = self.apps_open;
-        let n = self.apps_count();
-        Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
-            let state = ControlState::of(ui, &resp, true);
-            paint_card_header(ui, rect, open, &resp, state);
-            let p = ui.painter();
-            let count = match n {
-                0 => " · none left to uninstall".to_string(),
-                1 => " · 1 app".to_string(),
-                n => format!(" · {} apps", fmt_count(n as u64)),
-            };
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone("Installed apps", &count, 15.0, 13.0)), FOAM);
-            let w = rect.width() - 16.0 - SIZE_COL - 40.0;
-            let line = "Uninstall one with its own uninstaller, then clean what it leaves behind";
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, line, 13.0, MIST, w, false), MIST);
-            if open {
-                let measured: u64 = self.apps_view.iter().filter(|r| !r.gone).filter_map(|r| r.size.map(|s| s.0)).sum();
-                if measured > 0 {
-                    size_text(p, rect, &amount(measured), FOAM);
-                }
-            }
-            disclosure(p, rect, open);
-            a11y::disclosure(&resp, &format!("Installed apps{count}"), open);
-            if resp.clicked() {
-                c.apps_open = true;
-            }
-            if !open {
-                return;
-            }
+        let count = match self.apps_count() {
+            0 => " · none left to uninstall".to_string(),
+            1 => " · 1 app".to_string(),
+            n => format!(" · {} apps", fmt_count(n as u64)),
+        };
+        let size = open.then(|| {
+            let measured: u64 = self.apps_view.iter().filter(|r| !r.gone).filter_map(|r| r.size.map(|s| s.0)).sum();
+            (measured > 0).then(|| amount(measured))
+        }).flatten();
+        let line = "Uninstall one with its own uninstaller, then clean what it leaves behind";
+        let a11y_label = format!("Installed apps{count}");
+        if collapsible_card(ui, open, "Installed apps", &count, line, size.as_deref(), &a11y_label, |ui| {
             let visible = self.visible_apps();
             hline(ui);
             self.apps_toolbar(ui, &visible, c);
@@ -2959,7 +3053,9 @@ impl MopperApp {
                 );
                 ui.add_space(6.0);
             }
-        });
+        }) {
+            c.apps_open = true;
+        }
     }
 
     fn app_row(&self, ui: &mut Ui, k: usize, r: &AppRow, ready: bool, c: &mut Clicks) {
@@ -2977,7 +3073,7 @@ impl MopperApp {
         };
         let lg = action.map(|a| p.layout_no_wrap(a.into(), FontId::proportional(13.0), Color32::PLACEHOLDER));
         let link_w = lg.as_ref().map_or(0.0, |g| g.size().x + 16.0);
-        let title_w = 230.0f32.min((width - 28.0 - 12.0 - SIZE_COL - 40.0 - link_w).max(80.0));
+        let title_w = 230.0f32.min(row_mid_width(width, 28.0, link_w).max(80.0));
         let tg = trunc(p, &r.app.name, 15.0, if r.gone { MIST } else { FOAM }, title_w, false);
         let name_elided = tg.elided;
         p.galley(Pos2::new(rect.min.x + 28.0, rect.center().y - tg.size().y / 2.0), tg, FOAM);
@@ -2989,9 +3085,9 @@ impl MopperApp {
             r.app.publisher.clone()
         };
         let about_x = 28.0 + title_w + 12.0;
-        let about_w = width - about_x - 40.0 - SIZE_COL - 12.0 - link_w;
+        let about_w = row_mid_width(width, about_x, link_w);
         let mut about_elided = false;
-        if about_w > 60.0 && !about.is_empty() {
+        if about_w > ROW_MID_MIN_W && !about.is_empty() {
             let g = trunc(p, &about, 13.0, MIST, about_w, false);
             about_elided = g.elided;
             p.galley(Pos2::new(rect.min.x + about_x, rect.center().y - g.size().y / 2.0), g, MIST);
@@ -3012,12 +3108,8 @@ impl MopperApp {
             resp.on_hover_text(tip);
         }
         if let (Some(action_label), Some(g)) = (action, lg) {
-            let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - g.size().x, rect.center().y - g.size().y / 2.0), g.size());
             let enabled = ready && !busy;
-            let hit = min_target_rect(lr, 4.0, rect);
-            let resp = ui.interact(hit, ui.scope_id().with(("uninstall", k)), if enabled { Sense::click() } else { Sense::hover() });
-            let state = ControlState::of(ui, &resp, enabled);
-            paint_link(ui, hit, lr, g, SHALLOWS, enabled, &resp, state);
+            let resp = row_action_link(ui, rect, g, ("uninstall", k), enabled);
             let desc = if enabled {
                 None
             } else if busy {
@@ -3340,76 +3432,64 @@ impl MopperApp {
 
     fn managed_block(&self, ui: &mut Ui, items: &[Managed], c: &mut Clicks) {
         let measured: u64 = items.iter().filter_map(|m| m.bytes).sum();
-        let fill = if self.managed_open { CURRENT } else { DEEP };
-        Frame::new().fill(fill).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
-            let state = ControlState::of(ui, &resp, true);
-            paint_card_header(ui, rect, self.managed_open, &resp, state);
-            let p = ui.painter();
-            let letter = self.drives.get(self.drive_sel).map(|d| d.letter()).unwrap_or_default();
-            let job = two_tone(&format!("Windows-managed storage on {letter}"), " · measured", 15.0, 13.0);
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(job), FOAM);
-            let names: Vec<&str> = items.iter().map(|m| m.name).collect();
-            let preview = if names.len() > 3 {
-                format!("{}, {}, {} and {} more · not part of this cleanup", names[0], names[1], names[2].to_lowercase(), names.len() - 3)
-            } else {
-                format!("{} · not part of this cleanup", names.join(", "))
-            };
-            let w = rect.width() - 16.0 - SIZE_COL - 40.0;
-            p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &preview, 13.0, MIST, w, false), MIST);
-            size_text(p, rect, &amount(measured), FOAM);
-            disclosure(p, rect, self.managed_open);
-            a11y::disclosure(&resp, &format!("Windows-managed storage on {letter}, {}", amount(measured)), self.managed_open);
-            if resp.clicked() {
-                c.managed = true;
-            }
-            if !self.managed_open {
-                return;
-            }
+        let letter = self.drives.get(self.drive_sel).map(|d| d.letter()).unwrap_or_default();
+        let title = format!("Windows-managed storage on {letter}");
+        let names: Vec<&str> = items.iter().map(|m| m.name).collect();
+        let preview = if names.len() > 3 {
+            format!("{}, {}, {} and {} more · not part of this cleanup", names[0], names[1], names[2].to_lowercase(), names.len() - 3)
+        } else {
+            format!("{} · not part of this cleanup", names.join(", "))
+        };
+        let total = amount(measured);
+        let a11y_label = format!("{title}, {total}");
+        if collapsible_card(ui, self.managed_open, &title, " · measured", &preview, Some(&total), &a11y_label, |ui| {
             for m in items {
                 hline(ui);
                 let (label, act) = match m.action {
                     ManagedAction::Tool(t) => (t.label(), m.action),
-                    ManagedAction::Directions(_) => ("How to turn off", m.action),
+                    ManagedAction::Directions { .. } => ("How to turn off", m.action),
                 };
                 let width = ui.available_width();
-                let (lg, cg) = ui.fonts_mut(|fo| {
-                    let lg = fo.layout_no_wrap(label.into(), FontId::proportional(13.0), Color32::PLACEHOLDER);
-                    let cons_w = (width - 40.0 - SIZE_COL - 12.0 - lg.size().x - 16.0 - 200.0).max(60.0);
-                    let mut job = LayoutJob::single_section(m.consequence.into(), TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
-                    job.wrap.max_width = cons_w;
-                    (lg, fo.layout_job(job))
-                });
+                let lg = ui.painter().layout_no_wrap(label.into(), FontId::proportional(13.0), Color32::PLACEHOLDER);
+                let cons_w = row_mid_width(width, 200.0, lg.size().x + 16.0).max(ROW_MID_MIN_W);
+                let cg = wrap_mist(ui, m.consequence.into(), cons_w);
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(width, (cg.size().y + 20.0).max(48.0)), Sense::hover());
-                let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - lg.size().x, rect.center().y - lg.size().y / 2.0), lg.size());
-                let hit = min_target_rect(lr, 4.0, rect);
-                let r = ui.interact(hit, ui.scope_id().with(("act", m.name)), Sense::click());
-                let lstate = ControlState::of(ui, &r, true);
-                a11y::button(&r, &format!("{label}, {}", m.name), true, None);
                 let p = ui.painter();
                 p.text(Pos2::new(rect.min.x + 28.0, rect.center().y), Align2::LEFT_CENTER, m.name, FontId::proportional(15.0), FOAM);
                 p.galley(Pos2::new(rect.min.x + 200.0, rect.center().y - cg.size().y / 2.0), cg, MIST);
-                paint_link(ui, hit, lr, lg, SHALLOWS, true, &r, lstate);
                 let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
-                size_text(ui.painter(), rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
-                if r.clicked() {
+                size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
+                let act_resp = row_action_link(ui, rect, lg, ("act", m.name), true);
+                a11y::button(&act_resp, &format!("{label}, {}", m.name), true, None);
+                if act_resp.clicked() {
                     match act {
                         ManagedAction::Tool(t) => c.tool = Some(t),
-                        ManagedAction::Directions(d) => c.directions = Some(d),
+                        ManagedAction::Directions { text, .. } => c.directions = Some(text),
                     }
                 }
-                if let ManagedAction::Directions(d) = m.action {
-                    if self.directions == Some(d) {
+                if let ManagedAction::Directions { text, command } = m.action {
+                    if self.directions == Some(text) {
+                        let key = format!("cmd:{command}");
+                        let copied = self.is_copied(&key);
+                        let copy_label = if copied { "Copied" } else { "Copy command" };
+                        let copy_color = if copied { SAFE } else { SHALLOWS };
                         ui.horizontal(|ui| {
                             ui.add_space(28.0);
-                            ui.add(egui::Label::new(RichText::new(d).size(13.0).color(FOAM)).wrap());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(FOAM)).selectable(true));
+                                if link_color(ui, copy_label, 13.0, copy_color) {
+                                    c.copy = Some((key, command.to_string()));
+                                }
+                            });
                         });
                         ui.add_space(8.0);
                     }
                 }
             }
-        });
+        }) {
+            c.managed = true;
+        }
     }
 
     fn group(&self, ui: &mut Ui, g: Group, c: &mut Clicks, narrow: bool) {
@@ -3466,12 +3546,17 @@ impl MopperApp {
 
         if !has_items {
             hline(ui);
-            let msg = match g {
-                Group::CachesTemp if !self.auto_done => "Looking…",
-                Group::Leftovers if !self.apps_loaded => "Checked after caches, once the installed-app list is read.",
-                _ => "Nothing found here.",
+            let msg: String = match self.drives.get(self.drive_sel).map(|d| (d.letter(), &d.status)) {
+                Some((letter, DriveStatus::NotScanned)) => format!("Scan {letter} to check this drive."),
+                Some((letter, DriveStatus::Queued | DriveStatus::Scanning(_))) => format!("Scanning {letter}…"),
+                Some((letter, DriveStatus::Failed(_))) => format!("Couldn't read {letter}."),
+                _ => match g {
+                    Group::CachesTemp if !self.auto_done => "Looking…".into(),
+                    Group::Leftovers if !self.apps_loaded => "Checked after caches, once the installed-app list is read.".into(),
+                    _ => "Nothing found here.".into(),
+                },
             };
-            note_row(ui, msg);
+            note_row(ui, &msg);
             return;
         }
         let more = self.show_more[g as usize];
@@ -3525,13 +3610,9 @@ impl MopperApp {
         let width = ui.available_width();
         let title_w = if narrow { 200.0 } else { 230.0 };
         let cons_dx = 50.0 + title_w + 12.0;
-        let cons_w = width - 40.0 - SIZE_COL - 12.0 - cons_dx;
+        let cons_w = row_mid_width(width, cons_dx, 0.0);
         let line = row_line(f, self.outcome[i].as_ref(), self.kept_label(i).as_deref());
-        let cons = (cons_w > 60.0).then(|| {
-            let mut job = LayoutJob::single_section(line.clone(), TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
-            job.wrap.max_width = cons_w;
-            ui.fonts_mut(|fo| fo.layout_job(job))
-        });
+        let cons = (cons_w > ROW_MID_MIN_W).then(|| wrap_mist(ui, line.clone(), cons_w));
         let h = cons.as_ref().map_or(ROW_H, |g| (g.size().y + 18.0).max(ROW_H));
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
         let b = Rect::from_center_size(Pos2::new(rect.min.x + 29.0, rect.center().y), Vec2::splat(18.0));
@@ -3613,8 +3694,12 @@ impl MopperApp {
                     if let Some(h) = self.history_line(i) {
                         bullet(ui, &h);
                     }
-                    for path in f.paths.iter().take(3) {
-                        bullet(ui, &path.display().to_string());
+                    for (idx, path) in f.paths.iter().take(3).enumerate() {
+                        let text = path.display().to_string();
+                        let key = format!("path:{i}:{idx}");
+                        if path_copy_row(ui, &text, self.is_copied(&key)) {
+                            c.copy = Some((key, text));
+                        }
                     }
                     if f.paths.len() > 3 {
                         bullet(ui, &format!("and {} more folders", f.paths.len() - 3));
@@ -4464,14 +4549,70 @@ fn paint_row_bg(ui: &Ui, rect: Rect, rounding: f32, open: bool, enabled: bool, r
     }
 }
 
+fn collapsible_card(ui: &mut Ui, open: bool, title: &str, muted: &str, sub: &str, size: Option<&str>, a11y_label: &str, body: impl FnOnce(&mut Ui)) -> bool {
+    let mut clicked = false;
+    Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
+        let state = ControlState::of(ui, &resp, true);
+        paint_card_header(ui, rect, open, &resp, state);
+        let p = ui.painter();
+        p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone(title, muted, 15.0, 13.0)), FOAM);
+        let w = rect.width() - 16.0 - SIZE_COL - 40.0;
+        p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, sub, 13.0, MIST, w, false), MIST);
+        if let Some(s) = size {
+            size_text(p, rect, s, FOAM);
+        }
+        disclosure(p, rect, open);
+        a11y::disclosure(&resp, a11y_label, open);
+        clicked = resp.clicked();
+        if open {
+            body(ui);
+        }
+    });
+    clicked
+}
+
+fn row_mid_width(row_w: f32, left_dx: f32, extra_right: f32) -> f32 {
+    row_w - ROW_RIGHT_RESERVE - left_dx - extra_right
+}
+
+fn wrap_mist(ui: &Ui, text: String, max_width: f32) -> Arc<egui::Galley> {
+    let mut job = LayoutJob::single_section(text, TextFormat { font_id: FontId::proportional(13.0), color: MIST, ..Default::default() });
+    job.wrap.max_width = max_width;
+    ui.painter().layout_job(job)
+}
+
+fn row_action_link(ui: &mut Ui, row: Rect, galley: Arc<egui::Galley>, id: impl std::hash::Hash + std::fmt::Debug, enabled: bool) -> egui::Response {
+    let lr = Rect::from_min_size(Pos2::new(row.max.x - ROW_RIGHT_RESERVE - galley.size().x, row.center().y - galley.size().y / 2.0), galley.size());
+    let hit = min_target_rect(lr, 4.0, row);
+    let resp = ui.interact(hit, ui.scope_id().with(id), if enabled { Sense::click() } else { Sense::hover() });
+    let state = ControlState::of(ui, &resp, enabled);
+    paint_link(ui, hit, lr, galley, SHALLOWS, enabled, &resp, state);
+    resp
+}
+
+fn draw_button(ui: &mut Ui, text: &str, filled: bool, enabled: bool, place: impl FnOnce(&mut Ui, Vec2, Sense) -> (Rect, egui::Response)) -> (Rect, egui::Response) {
+    let font = if filled { FontId::new(15.0, semi()) } else { FontId::proportional(15.0) };
+    let g = ui.painter().layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
+    let (b, r) = place(ui, g.size(), if enabled { Sense::click() } else { Sense::hover() });
+    let state = ControlState::of(ui, &r, enabled);
+    paint_button(ui, b, g, filled, enabled, &r, state);
+    (b, r)
+}
+
+fn dock_button(ui: &mut Ui, right_x: f32, y: f32, pad_x: f32, id: &str, text: &str, filled: bool, enabled: bool) -> (Rect, egui::Response) {
+    draw_button(ui, text, filled, enabled, |ui, sz, sense| {
+        let w = sz.x + pad_x;
+        let b = Rect::from_min_size(Pos2::new(right_x - w, y - 22.0), Vec2::new(w, 44.0));
+        (b, ui.interact(b, ui.scope_id().with(id), sense))
+    })
+}
+
 /// A button as the dock draws them: filled for what goes ahead, outlined
 /// for the way back.
 fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
-    let font = if filled { FontId::new(15.0, semi()) } else { FontId::proportional(15.0) };
-    let g = ui.painter().layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
-    let (b, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), if enabled { Sense::click() } else { Sense::hover() });
-    let state = ControlState::of(ui, &r, enabled);
-    paint_button(ui, b, g, filled, enabled, &r, state);
+    let (_, r) = draw_button(ui, text, filled, enabled, |ui, sz, sense| ui.allocate_exact_size(Vec2::new(sz.x + 40.0, 40.0), sense));
     a11y::button(&r, text, enabled, None);
     enabled && r.clicked()
 }
@@ -4482,6 +4623,30 @@ fn bullet(ui: &mut Ui, text: &str) {
         ui.label(RichText::new("·").size(13.0).color(MIST));
         ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MIST)).wrap());
     });
+}
+
+fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
+    let label = if copied { "Copied" } else { "Copy" };
+    let color = if copied { SAFE } else { SHALLOWS };
+    let mut clicked = false;
+    Frame::new().fill(ABYSS).stroke(Stroke::new(1.0, SHORE)).corner_radius(4.0).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let copy_w = ui.painter().layout_no_wrap("Copied".into(), FontId::proportional(12.0), color).size().x + 4.0;
+            let text_w = (ui.available_width() - copy_w - 8.0).max(40.0);
+            ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(text_w);
+                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(MIST)).wrap().selectable(true));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if link_color(ui, label, 12.0, color) {
+                    clicked = true;
+                }
+            });
+        });
+    });
+    clicked
 }
 
 /// Returns the allocated hit-box size for a text link, enforcing at least
@@ -7063,6 +7228,26 @@ mod tests {
         out
     }
 
+    fn click_at(ctx: &egui::Context, size: Vec2, pos: Pos2, draw: &mut impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let mut press = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(press.clone(), |ui| draw(ui));
+        out.textures_delta.clear();
+        press.events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ];
+        let mut out = ctx.run_ui(press, |ui| draw(ui));
+        out.textures_delta.clear();
+        out
+    }
+
     fn key_event(key: egui::Key) -> egui::Event {
         egui::Event::Key {
             key,
@@ -7469,6 +7654,62 @@ mod tests {
             }
             assert!(focused_ids.len() >= 5, "expected Tab to visit >=5 controls at {size:?}, got {}", focused_ids.len());
         }
+    }
+
+    #[test]
+    fn copying_finding_path_and_hibernation_command_emits_copy_text() {
+        let path1 = PathBuf::from(r"C:\Users\Alex\AppData\Local\Google\Chrome\User Data\Default\Cache");
+        let path2 = PathBuf::from(r"C:\Users\Alex\AppData\Local\Google\Chrome\User Data\Default\Code Cache");
+        let mut f = crate::clean::tests::finding_for(vec![path1.clone(), path2.clone()], "thumbnails");
+        f.bytes = 256 << 20;
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.drives[0].root_files.push(("hiberfil.sys".into(), 12 << 30));
+        app.open_row = Some(0);
+        app.managed_open = true;
+        app.directions = Some("Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo.");
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(1280.0, 1200.0);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+
+        // Initial layout frame to locate the Copy and Copy command links.
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let texts = placed(&out);
+        let copy_links: Vec<&Placed> = texts.iter().filter(|p| p.text == "Copy").collect();
+        assert_eq!(copy_links.len(), 2, "expected two Copy links for the two paths");
+        let cmd_link = texts.iter().find(|p| p.text == "Copy command").expect("expected Copy command link");
+        let first_copy_center = copy_links[0].rect.center();
+        let cmd_center = cmd_link.rect.center();
+
+        // Click the first path's Copy link and verify OutputCommand::CopyText.
+        let out = click_at(&ctx, size, first_copy_center, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(t) if t == &path1.display().to_string())),
+            "expected CopyText for first path, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_path = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_path.textures_delta.clear();
+        let after_texts: Vec<String> = placed(&after_path).into_iter().map(|p| p.text).collect();
+        assert!(after_texts.iter().any(|t| t == "Copied"), "{after_texts:?}");
+        assert!(after_texts.iter().any(|t| t == "Copy"), "second path should still show Copy: {after_texts:?}");
+
+        // Click Copy command and verify OutputCommand::CopyText("powercfg /h off").
+        let out = click_at(&ctx, size, cmd_center, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(t) if t == "powercfg /h off")),
+            "expected CopyText for powercfg /h off, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_cmd = ctx.run_ui(input, |ui| app.draw(ui));
+        after_cmd.textures_delta.clear();
+        let after_cmd_texts: Vec<String> = placed(&after_cmd).into_iter().map(|p| p.text).collect();
+        assert!(after_cmd_texts.iter().any(|t| t == "Copied"), "{after_cmd_texts:?}");
+        assert!(!after_cmd_texts.iter().any(|t| t == "Copy command"), "{after_cmd_texts:?}");
     }
 
     fn focus_strokes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, Stroke)> {
@@ -9479,6 +9720,132 @@ mod tests {
         });
         let f_row = find_a11y(&folder_tree, |n| n.role() == a11y::Role::DisclosureTriangle && n.label().is_some_and(|l| l.starts_with("Users,")));
         assert_eq!(f_row.is_expanded(), Some(true));
+    }
+
+    #[test]
+    fn unscanned_drive_shows_in_place_scan_prompt_and_transitions_through_scan() {
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let mut app = MopperApp::with(scan, KnownDirs::default());
+        let mut usb = test_drive(std::path::Path::new(r"E:\"));
+        usb.kind = DriveKind::Removable;
+        usb.label = "USB".into();
+        events_tx.send(ScanEvent::Drives(vec![test_drive(std::path::Path::new(r"C:\")), usb])).unwrap();
+        events_tx.send(ScanEvent::DriveDone { drive: 0, seconds: 1.0, files: 10, dirs: 2, bytes: 1024, unreadable: 0, denied: vec![] }).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Select the unscanned USB drive.
+        app.apply(Clicks { drive: Some(1), ..Default::default() });
+        assert_eq!(app.drive_sel, 1);
+        assert_eq!(app.drives[1].status, DriveStatus::NotScanned);
+        assert_eq!(app.status_parts(), vec!["E: not scanned"]);
+
+        let left = painted(|ui| app.left_column(ui, &mut Clicks::default()));
+        let narrow = painted(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+        let list_wide = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        let list_narrow = painted(|ui| app.checklist(ui, &mut Clicks::default(), true));
+
+        // Left column: no "so far", shows "Not scanned yet" and inline "Scan E:".
+        assert!(left.iter().any(|t| t == "Largest on E:"), "{left:?}");
+        assert!(!left.iter().any(|t| t.contains("so far")), "{left:?}");
+        assert!(left.iter().any(|t| t == "Not scanned yet"), "{left:?}");
+        assert!(left.iter().any(|t| t == "Scan E:"), "{left:?}");
+
+        // Narrow strip: inline "Scan E:" without opening Drive details.
+        assert!(narrow.iter().any(|t| t == "Scan E:"), "{narrow:?}");
+
+        // Checklist (desktop and narrow): in-place prompt card + accurate group empty states.
+        for list in [&list_wide, &list_narrow] {
+            assert!(list.iter().any(|t| t == "E: hasn't been scanned yet"), "{list:?}");
+            assert!(list.iter().any(|t| t == "Scan E:"), "{list:?}");
+            assert!(list.iter().any(|t| t == "Scan E: to check this drive."), "{list:?}");
+            assert!(!list.iter().any(|t| t == "Nothing found here."), "{list:?}");
+        }
+
+        // Click Scan E: -> transitions to Queued and dispatches Command::ScanDrive(1).
+        app.apply(Clicks { scan_drive: Some(1), ..Default::default() });
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.status_parts(), vec!["Scanning E:…"]);
+
+        let left_queued = painted(|ui| app.left_column(ui, &mut Clicks::default()));
+        let list_queued = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        assert!(left_queued.iter().any(|t| t == "Largest on E: · so far"), "{left_queued:?}");
+        assert!(left_queued.iter().any(|t| t == "Scanning…"), "{left_queued:?}");
+        assert!(list_queued.iter().any(|t| t == "Scanning E:…"), "{list_queued:?}");
+        assert!(!list_queued.iter().any(|t| t == "E: hasn't been scanned yet"), "{list_queued:?}");
+
+        // Drive starts emitting root files -> Scanning.
+        events_tx.send(ScanEvent::DriveRootFiles { drive: 1, files: vec![], bytes: 0 }).unwrap();
+        app.drain_events();
+        assert!(matches!(app.drives[1].status, DriveStatus::Scanning(_)));
+        let parts = app.status_parts();
+        assert!(parts.len() == 1 && parts[0].starts_with("Scanning E:"), "{parts:?}");
+        let list_scanning = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        assert!(list_scanning.iter().any(|t| t == "Scanning E:…"), "{list_scanning:?}");
+
+        // Drive finishes empty -> Done.
+        events_tx.send(ScanEvent::DriveDone { drive: 1, seconds: 2.0, files: 0, dirs: 1, bytes: 0, unreadable: 0, denied: vec![] }).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert!(matches!(app.drives[1].status, DriveStatus::Done(_)));
+
+        let left_done = painted(|ui| app.left_column(ui, &mut Clicks::default()));
+        let list_done = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        assert!(left_done.iter().any(|t| t == "Largest on E: · file sizes"), "{left_done:?}");
+        assert!(list_done.iter().any(|t| t == "Nothing found here."), "{list_done:?}");
+    }
+
+    #[test]
+    fn failed_drive_shows_error_state_and_retries_cleanly() {
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let mut app = MopperApp::with(scan, KnownDirs::default());
+        let mut usb = test_drive(std::path::Path::new(r"E:\"));
+        usb.kind = DriveKind::Removable;
+        events_tx.send(ScanEvent::Drives(vec![test_drive(std::path::Path::new(r"C:\")), usb])).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Select and start scanning E:, then fail at the root.
+        app.apply(Clicks { drive: Some(1), scan_drive: Some(1), ..Default::default() });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        let reason = "The drive isn't connected or its root folder couldn't be found.";
+        events_tx.send(ScanEvent::DriveFailed { drive: 1, reason: reason.into() }).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        assert_eq!(app.drives[1].status, DriveStatus::Failed(reason.into()));
+        assert_eq!(app.status_parts(), vec!["E: couldn't be read"]);
+
+        let left = painted(|ui| app.left_column(ui, &mut Clicks::default()));
+        let narrow = painted(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+        let list = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+
+        // Left column: no "so far", shows failure reason and "Try scanning again".
+        assert!(left.iter().any(|t| t == "Largest on E:"), "{left:?}");
+        assert!(!left.iter().any(|t| t.contains("so far")), "{left:?}");
+        assert!(left.iter().any(|t| t == reason), "{left:?}");
+        assert!(left.iter().any(|t| t == "Try scanning again"), "{left:?}");
+
+        // Narrow strip: shows inline "Scan E:".
+        assert!(narrow.iter().any(|t| t == "Scan E:"), "{narrow:?}");
+
+        // Checklist: error card with reason + retry button, and group copy "Couldn't read E:.".
+        assert!(list.iter().any(|t| t == "E: couldn't be read"), "{list:?}");
+        assert!(list.iter().any(|t| t == reason), "{list:?}");
+        assert!(list.iter().any(|t| t == "Try scanning again"), "{list:?}");
+        assert!(list.iter().any(|t| t == "Couldn't read E:."), "{list:?}");
+        assert!(!list.iter().any(|t| t == "Nothing found here."), "{list:?}");
+
+        // Clicking Try scanning again re-dispatches Command::ScanDrive(1) and resets failure state.
+        app.apply(Clicks { scan_drive: Some(1), ..Default::default() });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+        assert_eq!(app.status_parts(), vec!["Scanning E:…"]);
     }
 
     #[test]
