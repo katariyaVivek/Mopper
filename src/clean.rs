@@ -601,11 +601,11 @@ impl Run<'_> {
                 return; // links are never followed or deleted
             }
             if e.is_dir {
-                subdirs.push(e.name);
+                subdirs.push(e.name_to_string());
             } else if e.cloud {
                 cloud += e.size;
             } else {
-                files.push((e.name, e.size, e.mtime, e.ctime));
+                files.push((e.name_to_string(), e.size, e.mtime, e.ctime));
             }
         });
         if let Err(err) = listed {
@@ -820,7 +820,7 @@ fn measure(dir: &Path) -> Measured {
                 return;
             }
             if e.is_dir {
-                stack.push(d.join(&e.name));
+                stack.push(e.join_to(&d));
                 return;
             }
             m.cloud |= e.cloud;
