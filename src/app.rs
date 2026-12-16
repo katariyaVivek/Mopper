@@ -186,6 +186,7 @@ struct Clicks {
     personal: Option<(usize, usize)>,
     details: bool,
     clean: Option<CleanClick>,
+    retry_clean: Option<usize>,
     scan_again: bool,
     retry: bool,
     history_on: bool,
@@ -302,9 +303,29 @@ enum CleanState {
 /// What the cleaner has done so far for one finding, as it logs it.
 type CleanLog = Arc<Mutex<clean::Log>>;
 
+/// Why cleaning one finding didn't happen.
+#[derive(Debug, PartialEq, Eq)]
+enum CleanError {
+    Refused(clean::Refused),
+    SpawnFailed(String),
+}
+
+impl CleanError {
+    fn text(&self) -> String {
+        match self {
+            CleanError::Refused(r) => r.text(),
+            CleanError::SpawnFailed(e) => format!("Mopper couldn't start cleaning ({e}). Nothing was cleaned."),
+        }
+    }
+
+    fn can_retry_inline(&self) -> bool {
+        matches!(self, CleanError::Refused(clean::Refused::AppRunning { .. } | clean::Refused::RunningInside(_)))
+    }
+}
+
 /// What the cleaner thread hands back.
 struct CleanResult {
-    outcomes: Vec<(usize, Result<Receipt, String>)>,
+    outcomes: Vec<(usize, Result<Receipt, CleanError>)>,
     /// The drive's Recycle Bin, read again after something was recycled.
     bin: Option<u64>,
 }
@@ -411,8 +432,9 @@ pub struct MopperApp {
     show_more: [bool; 2],
     details_open: bool,
     /// What cleaning did, per finding (same index as `findings`).
-    outcome: Vec<Option<Result<Receipt, String>>>,
+    outcome: Vec<Option<Result<Receipt, CleanError>>>,
     clean_state: CleanState,
+    retry_only: Option<usize>,
     last_clean: Option<Cleaned>,
     /// Known folders on no listed drive, which Mopper never reads.
     unlisted: Vec<(&'static str, PathBuf)>,
@@ -438,6 +460,8 @@ pub struct MopperApp {
     /// The time now and a time's calendar date on this PC; tests fix both.
     clock: fn() -> u64,
     cal: history::Cal,
+    /// Why the scan is paced; tests can swap this to exercise pacing status lines.
+    pace_reason: fn() -> u8,
     /// *Installed apps* is open; all its rows, not just the largest.
     apps_open: bool,
     apps_all: bool,
@@ -502,6 +526,7 @@ impl MopperApp {
             details_open: false,
             outcome: vec![],
             clean_state: CleanState::Idle,
+            retry_only: None,
             last_clean: None,
             unlisted: vec![],
             scans_running: 1,
@@ -525,6 +550,7 @@ impl MopperApp {
             },
             clock: now_unix,
             cal: history::local_date,
+            pace_reason: crate::pace::reason,
             apps_open: false,
             apps_all: false,
             apps_view: vec![],
@@ -827,7 +853,7 @@ impl MopperApp {
     fn selection(&self) -> Sel {
         let mut s = Sel::default();
         for (i, f) in self.findings.iter().enumerate() {
-            if !self.checked[i] || !f.selectable() || self.finding_drive_of(i) != self.drive_sel {
+            if !self.in_clean_selection(i) || !f.selectable() || self.finding_drive_of(i) != self.drive_sel {
                 continue;
             }
             let (all, can) = match f.action {
@@ -866,9 +892,16 @@ impl MopperApp {
     }
 
     /// Ticked findings on the selected drive that this build can clean.
+    fn in_clean_selection(&self, i: usize) -> bool {
+        if let (CleanState::Confirm, Some(row)) = (&self.clean_state, self.retry_only) {
+            return row == i;
+        }
+        self.checked[i]
+    }
+
     fn cleanable_selection(&self) -> Vec<usize> {
         (0..self.findings.len())
-            .filter(|&i| self.checked[i] && self.findings[i].cleanable() && self.finding_drive_of(i) == self.drive_sel)
+            .filter(|&i| self.in_clean_selection(i) && self.findings[i].cleanable() && self.finding_drive_of(i) == self.drive_sel)
             .collect()
     }
 
@@ -900,8 +933,8 @@ impl MopperApp {
         let logs: Vec<(usize, CleanLog)> = jobs.iter().map(|j| (j.0, CleanLog::default())).collect();
         let theirs: Vec<CleanLog> = logs.iter().map(|l| l.1.clone()).collect();
         let spawned = std::thread::Builder::new().name("mopper-clean".into()).spawn(move || {
-            let outcomes: Vec<(usize, Result<Receipt, String>)> =
-                jobs.into_iter().zip(theirs).map(|((i, f), log)| (i, clean::clean_logged(&f, &dirs, &root, &log).map_err(|e| e.text()))).collect();
+            let outcomes: Vec<(usize, Result<Receipt, CleanError>)> =
+                jobs.into_iter().zip(theirs).map(|((i, f), log)| (i, clean::clean_logged(&f, &dirs, &root, &log).map_err(CleanError::Refused))).collect();
             let recycled = outcomes.iter().any(|(_, r)| r.as_ref().is_ok_and(|r| !r.recycled.is_empty()));
             let bin = recycled.then(|| platform::recycle_bin(&root));
             if let Some(c) = ctx {
@@ -916,7 +949,7 @@ impl MopperApp {
                 let first_issue = logs.first().map(|&(i, _)| i);
                 self.last_clean = Some(Cleaned { drive: self.drive_sel, refused: 1, first_issue, ..Default::default() });
                 if let Some(&(i, _)) = logs.first() {
-                    self.outcome[i] = Some(Err(format!("Mopper couldn't start cleaning ({e}). Nothing was cleaned.")));
+                    self.outcome[i] = Some(Err(CleanError::SpawnFailed(e.to_string())));
                 }
             }
         }
@@ -1653,11 +1686,24 @@ impl MopperApp {
         if selection_changed {
             self.last_clean = None;
         }
+        if !matches!(self.clean_state, CleanState::Confirm) {
+            self.retry_only = None;
+        }
         match c.clean {
             Some(CleanClick::Ask) if matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() => self.clean_state = CleanState::Confirm,
             Some(CleanClick::Cancel) if matches!(self.clean_state, CleanState::Confirm) => self.clean_state = CleanState::Idle,
             Some(CleanClick::Confirm) if matches!(self.clean_state, CleanState::Confirm) && !selection_changed => self.start_cleaning(),
             _ => {}
+        }
+        if let Some(i) = c.retry_clean {
+            if matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() && self.findings.get(i).is_some_and(Finding::cleanable) {
+                if !selection_changed && self.finding_drive_of(i) == self.drive_sel
+                    && matches!(self.outcome.get(i), Some(Some(Err(why))) if why.can_retry_inline())
+                {
+                    self.retry_only = Some(i);
+                    self.clean_state = CleanState::Confirm;
+                }
+            }
         }
         if let Some(i) = c.toggle_check {
             // What Mopper never cleans can't be selected.
@@ -1834,52 +1880,59 @@ impl MopperApp {
         let rect = ui.max_rect();
         let p = ui.painter();
         let y = rect.center().y;
-        // Small tank mark.
+        // Small tank mark and title anchored on the left.
         let mark = Rect::from_min_size(Pos2::new(rect.min.x, y - 9.0), Vec2::new(14.0, 18.0));
         p.rect_filled(Rect::from_min_max(Pos2::new(mark.min.x, mark.center().y), mark.max), 3.0, WATER);
         p.rect_stroke(mark, 3.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
         let name = p.text(Pos2::new(rect.min.x + 24.0, y), Align2::LEFT_CENTER, "Mopper", FontId::new(15.0, semi()), FOAM);
 
+        // Reserve a fixed slot for Scan again immediately to the right of Mopper whenever idle.
+        let mut left_end = name.max.x;
+        if self.can_scan_again() {
+            let lg = p.layout_no_wrap("Scan again".into(), FontId::proportional(13.0), SHALLOWS);
+            let lr = Rect::from_min_size(Pos2::new(name.max.x + 16.0, y - lg.size().y / 2.0), lg.size());
+            let hit = min_target_rect(lr, 4.0, rect);
+            let r = ui.interact(hit, ui.scope_id().with("scan-again"), Sense::click());
+            a11y::button(&r, "Scan again", true, None);
+            if r.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                p.rect_filled(hit, 4.0, SHALLOWS.gamma_multiply(0.10));
+            }
+            p.galley(lr.min, lg, SHALLOWS);
+            if r.hovered() {
+                let uy = (lr.max.y).min(hit.max.y - 1.0);
+                p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
+            }
+            paint_focus_ring(ui, hit, 4.0, &r);
+            if r.clicked() {
+                c.scan_again = true;
+            }
+            left_end = hit.max.x;
+        }
+
+        // Confirmation pill anchored on the right.
         let pill_text = if crate::rules::DECISION_25 { "Cleans only when you confirm" } else { "Cleans the thumbnail cache only" };
         let g = p.layout_no_wrap(pill_text.into(), FontId::proportional(12.0), MIST);
         let pill = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 20.0, y - 11.0), Vec2::new(g.size().x + 20.0, 22.0));
         p.rect_stroke(pill, 11.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
         p.galley(Pos2::new(pill.min.x + 10.0, y - g.size().y / 2.0), g, MIST);
-        let status_text = self.status_line();
+        // Status clauses fit whole inside the measured gap between left controls and the pill.
+        let status_room = (pill.min.x - 12.0 - (left_end + 16.0)).max(0.0);
+        let parts = self.status_parts();
+        let full_status = parts.join(" · ");
         let status_phase = self.status_phase();
-        let status_rect = paint_tabular(
-            p,
-            Pos2::new(pill.min.x - 12.0, y),
-            Align2::RIGHT_CENTER,
-            &status_text,
-            FontId::proportional(13.0),
-            MIST,
-        );
-        let status_x = status_rect.min.x;
-        let status_resp = ui.interact(status_rect, ui.scope_id().with("status-live"), Sense::hover());
-        a11y::live_status_throttled(&status_resp, status_phase, &status_text, if status_phase == 1 { 3.0 } else { 0.0 });
-        if self.can_scan_again() {
-            let lg = p.layout_no_wrap("Scan again".into(), FontId::proportional(13.0), SHALLOWS);
-            let lr = Rect::from_min_size(Pos2::new(status_x - 16.0 - lg.size().x, y - lg.size().y / 2.0), lg.size());
-            // Only where it fits beside the name.
-            if lr.min.x >= name.max.x + 24.0 {
-                let hit = min_target_rect(lr, 4.0, rect);
-                let r = ui.interact(hit, ui.scope_id().with("scan-again"), Sense::click());
-                a11y::button(&r, "Scan again", true, None);
-                if r.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    p.rect_filled(hit, 4.0, SHALLOWS.gamma_multiply(0.10));
-                }
-                p.galley(lr.min, lg, SHALLOWS);
-                if r.hovered() {
-                    let uy = (lr.max.y).min(hit.max.y - 1.0);
-                    p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
-                }
-                paint_focus_ring(ui, hit, 4.0, &r);
-                if r.clicked() {
-                    c.scan_again = true;
-                }
+        if let Some(sg) = fit_parts_tabular(p, &parts, 13.0, MIST, status_room) {
+            let sr = Align2::RIGHT_CENTER.anchor_size(Pos2::new(pill.min.x - 12.0, y), sg.size());
+            let clipped = sg.text() != full_status;
+            p.galley(sr.min, sg, MIST);
+            let status_resp = ui.interact(if clipped { sr.expand(2.0) } else { sr }, ui.scope_id().with("status-live"), Sense::hover());
+            a11y::live_status_throttled(&status_resp, status_phase, &full_status, if status_phase == 1 { 3.0 } else { 0.0 });
+            if clipped {
+                status_resp.on_hover_text(full_status);
             }
+        } else if !full_status.is_empty() {
+            let status_resp = ui.interact(Rect::from_min_size(Pos2::new(pill.min.x - 12.0, y), Vec2::ZERO), ui.scope_id().with("status-live"), Sense::hover());
+            a11y::live_status_throttled(&status_resp, status_phase, &full_status, if status_phase == 1 { 3.0 } else { 0.0 });
         }
         ui.interact(pill, ui.scope_id().with("ro"), Sense::hover())
             .on_hover_text(if crate::rules::DECISION_25 {
@@ -1900,33 +1953,37 @@ impl MopperApp {
         }
     }
 
-    fn status_line(&self) -> String {
+    fn status_parts(&self) -> Vec<String> {
         let c = &self.scan.progress.counters;
         if let Some(d) = self.drives.iter().find(|d| matches!(d.status, DriveStatus::Scanning(_))) {
             let secs = match d.status {
                 DriveStatus::Scanning(t) => t.elapsed().as_secs(),
                 _ => 0,
             };
-            let why = match crate::pace::reason() {
-                crate::pace::INPUT => " · going slower while you use the PC",
-                crate::pace::DISK => " · going slower while another app writes to disk",
-                _ => "",
-            };
-            return format!("Scanning {} · {} files · {} s{why}", d.letter(), fmt_count(c.files.load(Relaxed)), secs);
+            let mut parts = vec![format!("Scanning {} · {} files · {} s", d.letter(), fmt_count(c.files.load(Relaxed)), secs)];
+            match (self.pace_reason)() {
+                crate::pace::INPUT => parts.push("going slower while you use the PC".into()),
+                crate::pace::DISK => parts.push("going slower while another app writes to disk".into()),
+                _ => {}
+            }
+            return parts;
         }
-        let Some(sel) = self.drives.get(self.drive_sel) else { return self.phase.clone() };
+        let Some(sel) = self.drives.get(self.drive_sel) else {
+            return if self.phase.is_empty() { vec![] } else { vec![self.phase.clone()] };
+        };
         match sel.status {
             DriveStatus::Done(s) => {
+                let mut parts = vec![format!("{} · {} files · {:.0} s", sel.letter(), fmt_count(sel.tree.files), s)];
                 let others: Vec<String> = self.drives.iter().enumerate().filter(|(i, d)| *i != self.drive_sel && d.scanned()).map(|(_, d)| d.letter()).collect();
-                let tail = match others.len() {
-                    0 => String::new(),
-                    1 => format!(" · {} done", others[0]),
-                    _ => format!(" · {} and {} done", others[..others.len() - 1].join(", "), others[others.len() - 1]),
-                };
-                format!("{} · {} files · {:.0} s{tail}", sel.letter(), fmt_count(sel.tree.files), s)
+                match others.len() {
+                    0 => {}
+                    1 => parts.push(format!("{} done", others[0])),
+                    _ => parts.push(format!("{} and {} done", others[..others.len() - 1].join(", "), others[others.len() - 1])),
+                }
+                parts
             }
-            DriveStatus::NotScanned => format!("{} not scanned", sel.letter()),
-            _ => self.phase.clone(),
+            DriveStatus::NotScanned => vec![format!("{} not scanned", sel.letter())],
+            _ => if self.phase.is_empty() { vec![] } else { vec![self.phase.clone()] },
         }
     }
 
@@ -2034,7 +2091,10 @@ impl MopperApp {
             }
             right_edge = sb.min.x;
         }
-        let (primary, secondary, caution) = if confirm {
+        // Everything left of the buttons must fit beside them: lower-priority
+        // parts are dropped whole, never cut, so no amount is ever hidden.
+        let room = (right_edge - 16.0 - rect.min.x).max(0.0);
+        let (primary_opts, secondary, caution) = if confirm {
             // The question names what can't be undone, in Caution, where it
             // can't be crowded out (decision 24).
             let warn = match (now, rec) {
@@ -2042,37 +2102,52 @@ impl MopperApp {
                 (0, _) => vec!["You can restore it from the Recycle Bin".to_string(), "a full Bin deletes its oldest items".into()],
                 (n, r) => vec![format!("{} can't be undone", amount(n)), format!("{} can be restored from the Bin", amount(r))],
             };
-            (format!("{} selected on {letter}", amount(now + rec)), warn, true)
+            (vec![format!("{} selected on {letter}", amount(now + rec)), format!("{} selected", amount(now + rec)), amount(now + rec)], warn, true)
         } else if running {
             let (d, r) = self.progress();
             let so_far = match (d, r) {
-                (0, 0) => "Starting…".to_string(),
-                (d, 0) => format!("Deleted {} so far", amount(d)),
-                (0, r) => format!("Recycled {} so far", amount(r)),
-                (d, r) => format!("Deleted {} · recycled {} so far", amount(d), amount(r)),
+                (0, 0) => vec!["Starting…".to_string()],
+                (d, 0) => vec![format!("Deleted {} so far", amount(d))],
+                (0, r) => vec![format!("Recycled {} so far", amount(r))],
+                (d, r) => vec![format!("Deleted {} · recycled {} so far", amount(d), amount(r)), format!("Deleted {} so far", amount(d))],
             };
             let (total, d) = self.cleaning().unwrap_or((now + rec, self.drive_sel));
             let on = self.drives.get(d).map(|d| d.letter()).unwrap_or_default();
-            (format!("Cleaning {} on {on}", amount(total)), vec![so_far], false)
+            (vec![format!("Cleaning {} on {on}", amount(total)), format!("Cleaning {}", amount(total))], so_far, false)
         } else if let Some(l) = done {
             let (a, b) = result_lines(l, &letter, free);
-            (a, b, false)
+            let mut opts = vec![a];
+            if l.stopped {
+                opts.push("Stopped partway".into());
+            } else if l.deleted > 0 && l.recycled > 0 {
+                opts.push(format!("Freed {} · recycled {}", amount(l.deleted), amount(l.recycled)));
+                opts.push(format!("{} · {}", amount(l.deleted), amount(l.recycled)));
+            } else if l.deleted > 0 {
+                opts.push(format!("Freed {}", amount(l.deleted)));
+            } else if l.recycled > 0 {
+                opts.push(format!("Recycled {} on {letter}", amount(l.recycled)));
+                opts.push(format!("Recycled {}", amount(l.recycled)));
+            } else {
+                opts.push("Nothing cleaned".into());
+            }
+            (opts, b, false)
         } else if sel.all() == 0 {
-            (format!("Nothing selected on {letter}"), vec!["Tick what you want cleaned".to_string()], false)
+            (vec![format!("Nothing selected on {letter}"), "Nothing selected".into()], vec!["Tick what you want cleaned".to_string()], false)
         } else {
             // What clicking would do, not what is merely ticked.
             let mut parts = vec![format!("{letter} would have about {} free", amount(free + now))];
             if rec > 0 {
                 parts.push(format!("{} more after you empty the Bin", amount(rec)));
             }
-            (format!("{} selected on {letter}", amount(sel.all())), parts, false)
+            (vec![format!("{} selected on {letter}", amount(sel.all())), format!("{} selected", amount(sel.all()))], parts, false)
         };
+        let primary_full = primary_opts.first().map(String::as_str).unwrap_or("");
         let live_text = if secondary.is_empty() {
-            primary.clone()
+            primary_full.to_string()
         } else {
-            format!("{primary}. {}", secondary.join(". "))
+            format!("{primary_full}. {}", secondary.join(". "))
         };
-        let primary = p.layout_no_wrap(primary, FontId::new(15.0, semi()), FOAM);
+        let primary = fit_candidate(&p, &primary_opts, FontId::new(15.0, semi()), FOAM, room);
         let sec_color = if caution { CAUTION } else { MIST };
         // Everything left of the buttons must fit beside them: lower-priority
         // parts are dropped whole, never cut, so no amount is ever hidden.
@@ -2103,12 +2178,14 @@ impl MopperApp {
             }
         }
         let sec_room = (room - actions_w).max(0.0);
-        let secondary = fit_parts(&p, &secondary, 13.0, sec_color, sec_room);
+        let secondary = dock_detail(&p, &secondary, sec_color, sec_room, confirm);
         let sec_w = secondary.as_ref().map_or(0.0, |g| g.size().x);
         let left_w = primary.size().x.max(sec_w + actions_w);
-        p.galley(Pos2::new(rect.min.x, y - 9.0 - primary.size().y / 2.0), primary, FOAM);
         if let Some(g) = secondary {
+            p.galley(Pos2::new(rect.min.x, y - 9.0 - primary.size().y / 2.0), primary, FOAM);
             p.galley(Pos2::new(rect.min.x, y + 11.0 - g.size().y / 2.0), g, sec_color);
+        } else {
+            p.galley(Pos2::new(rect.min.x, y - primary.size().y / 2.0), primary, FOAM);
         }
         let status_rect = Rect::from_min_size(rect.min, Vec2::new(room.max(1.0), rect.height()));
         let status_resp = ui.interact(status_rect, ui.scope_id().with("dock-status"), Sense::hover());
@@ -2490,40 +2567,64 @@ impl MopperApp {
 
     fn narrow_strip_with(&self, ui: &mut Ui, c: &mut Clicks, sel: Sel) {
         let Some(d) = self.drives.get(self.drive_sel) else { return };
+        let central_h = ui.available_height();
         let now = sel.can_now;
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::new(44.0, 68.0), Sense::hover());
             mini_tank(ui.painter(), r, d);
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(format!("{} free", amount(d.info.free))).size(28.0).family(display()).color(FOAM));
-                let after = if now > 0 { format!("about {} after cleaning · {}", amount(d.info.free + now), d.letter()) } else { d.letter() };
-                ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
-                if link(ui, if self.details_open { "Hide drive details" } else { "Drive details" }, 13.0) {
-                    c.details = true;
-                }
-                for (i, dr) in self.drives.iter().enumerate().rev() {
-                    let txt = if i == self.drive_sel { format!("{} {} free", dr.letter(), amount(dr.info.free)) } else { format!("{} {}", dr.letter(), amount(dr.info.free)) };
-                    if chip(ui, &txt, i == self.drive_sel) {
-                        c.drive = Some(i);
+                let row_w = ui.available_width();
+                let link_text = if self.details_open { "Hide drive details" } else { "Drive details" };
+                let link_w = ui.painter().layout_no_wrap(link_text.into(), FontId::proportional(13.0), SHALLOWS).size().x;
+                let left_w = (row_w - link_w - 22.0).max(120.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(Vec2::new(left_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(left_w);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
+                            ui.label(RichText::new(format!("{} free", amount(d.info.free))).size(28.0).family(display()).color(FOAM));
+                            let after = if now > 0 { format!("about {} after cleaning · {}", amount(d.info.free + now), d.letter()) } else { d.letter() };
+                            ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
+                        });
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        if link(ui, link_text, 13.0) {
+                            c.details = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for (i, dr) in self.drives.iter().enumerate() {
+                        let txt = if i == self.drive_sel { format!("{} {} free", dr.letter(), amount(dr.info.free)) } else { format!("{} {}", dr.letter(), amount(dr.info.free)) };
+                        if chip(ui, &txt, i == self.drive_sel) {
+                            c.drive = Some(i);
+                        }
                     }
-                }
+                });
             });
         });
         if self.details_open {
             ui.add_space(8.0);
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(260.0);
-                    self.largest(ui, d, c);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(300.0);
-                    self.other_drives(ui, c);
+            let reserve = if self.unlisted.is_empty() { 216.0 } else { 268.0 };
+            let details_max_h = (central_h * 0.45).min((ui.available_height() - reserve).max(80.0));
+            egui::ScrollArea::vertical().id_salt("narrow-details").max_height(details_max_h).auto_shrink([false, true]).show(ui, |ui| {
+                let total_w = (ui.available_width() - 12.0).max(200.0);
+                let gap = 20.0;
+                let col_w = ((total_w - gap) / 2.0).max(160.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        self.largest(ui, d, c);
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        self.other_drives(ui, c);
+                    });
                 });
             });
         }
@@ -3726,7 +3827,10 @@ impl MopperApp {
                 ui.vertical(|ui| {
                     ui.set_width(200.0);
                     match &self.outcome[i] {
-                        Some(o) => what_happened(ui, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default(), self.can_scan_again(), c),
+                        Some(o) => {
+                            let can_retry = matches!(self.clean_state, CleanState::Idle) && self.retry.is_none();
+                            what_happened(ui, i, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default(), can_retry, self.can_scan_again(), c);
+                        }
                         None => receipt(ui, f, self.reclaimable(i), kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
                     }
                 });
@@ -3746,9 +3850,15 @@ const LATER_BUILD: &str = if crate::rules::DECISION_25 {
 const LATER_SHORT: &str = if crate::rules::DECISION_25 { "Some of this isn't cleaned yet" } else { "This build cleans only the thumbnail cache" };
 
 /// The one-line consequence on a closed row. Must stay short (decision 8).
-fn row_line(f: &Finding, outcome: Option<&Result<Receipt, String>>, kept_label: Option<&str>) -> String {
+fn row_line(f: &Finding, outcome: Option<&Result<Receipt, CleanError>>, kept_label: Option<&str>) -> String {
     match outcome {
         Some(Ok(r)) => return cleaned_line(r),
+        Some(Err(CleanError::Refused(clean::Refused::AppRunning { app, .. }))) => {
+            return format!("Not cleaned: {app} is running. Open to try again.");
+        }
+        Some(Err(CleanError::Refused(clean::Refused::RunningInside(exe)))) => {
+            return format!("Not cleaned: {exe} is running from this folder. Open to try again.");
+        }
         Some(Err(_)) => return "Not cleaned. Open for why.".into(),
         None => {}
     }
@@ -3850,8 +3960,17 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c
             Action::DeleteNow => "Tick it and use the button below. Only what's shown here is deleted.".into(),
             Action::Recycle => "Tick it and use the button below. You can restore it from the Recycle Bin.".into(),
         });
-        if let Some(r) = rule.filter(|r| !r.close_first.is_empty()) {
-            notes.push(format!("Close {} first: Mopper won't clean this while it's running.", r.app));
+        if let Some(r) = rule {
+            let close_app = if !r.close_first.is_empty() {
+                Some(r.app)
+            } else if r.id == "chromium" && !crate::rules::chromium_exes(&f.app).is_empty() {
+                Some(f.app.as_str())
+            } else {
+                None
+            };
+            if let Some(app) = close_app {
+                notes.push(format!("Close {app} first: Mopper won't clean this while it's running."));
+            }
         }
     } else if let Some(h) = f.hold() {
         notes.push(h.into());
@@ -3869,13 +3988,19 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c
 
 /// The receipt after cleaning: what actually happened, next to what the
 /// scan measured.
-fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str, can_scan_again: bool, c: &mut Clicks) {
+fn what_happened(ui: &mut Ui, i: usize, o: &Result<Receipt, CleanError>, letter: &str, can_retry: bool, can_scan_again: bool, c: &mut Clicks) {
     let r = match o {
         Ok(r) => r,
         Err(why) => {
             ui.label(RichText::new("Nothing was cleaned").size(12.0).color(CAUTION));
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(why).size(12.0).color(FOAM)).wrap());
+            ui.add(egui::Label::new(RichText::new(why.text()).size(12.0).color(FOAM)).wrap());
+            if why.can_retry_inline() {
+                ui.add_space(8.0);
+                if button(ui, "Try again", true, can_retry) {
+                    c.retry_clean = Some(i);
+                }
+            }
             return;
         }
     };
@@ -3975,7 +4100,8 @@ fn result_lines(l: &Cleaned, letter: &str, free: u64) -> (String, Vec<String>) {
             done.push(format!("recycled {}", amount(l.recycled)));
         }
         let done = if done.is_empty() { "nothing logged".to_string() } else { done.join(", ") };
-        parts.push(format!("Before it stopped: {done}. Scan again to see what's left"));
+        parts.push(format!("Before it stopped: {done}"));
+        parts.push("Scan again to see what's left".into());
         return (head, parts);
     }
     if l.refused > 0 {
@@ -3994,18 +4120,67 @@ fn result_lines(l: &Cleaned, letter: &str, free: u64) -> (String, Vec<String>) {
     (head, parts)
 }
 
-/// Joins `parts` with " · " while they fit in `max_w`; the first is always
-/// shown. Parts are dropped whole, never cut.
+/// Joins `parts` with " · " while they fit in `max_w`. Even the first part
+/// must fit within `max_w`; parts are dropped whole, never cut.
 fn fit_parts(p: &egui::Painter, parts: &[String], size: f32, color: Color32, max_w: f32) -> Option<Arc<egui::Galley>> {
     let mut text = parts.first()?.clone();
+    let mut best = p.layout_no_wrap(text.clone(), FontId::proportional(size), color);
+    if best.size().x > max_w {
+        return None;
+    }
     for part in &parts[1..] {
         let longer = format!("{text} · {part}");
-        if p.layout_no_wrap(longer.clone(), FontId::proportional(size), color).size().x > max_w {
+        let g = p.layout_no_wrap(longer.clone(), FontId::proportional(size), color);
+        if g.size().x > max_w {
             break;
         }
         text = longer;
+        best = g;
     }
-    Some(p.layout_no_wrap(text, FontId::proportional(size), color))
+    Some(best)
+}
+
+// A confirmation must always say what cannot be undone, even when
+// lower-priority status text would normally be omitted for lack of room.
+fn dock_detail(p: &egui::Painter, parts: &[String], color: Color32, room: f32, confirm: bool) -> Option<Arc<egui::Galley>> {
+    fit_parts(p, parts, 13.0, color, room).or_else(|| {
+        let warning = parts.first().filter(|_| confirm)?;
+        Some(p.layout_no_wrap(warning.clone(), FontId::proportional(13.0), color))
+    })
+}
+
+fn fit_parts_tabular(p: &egui::Painter, parts: &[String], size: f32, color: Color32, max_w: f32) -> Option<Arc<egui::Galley>> {
+    let font = FontId::proportional(size);
+    let mut text = parts.first()?.clone();
+    let mut best = layout_tabular(p, &text, font.clone(), color);
+    if best.size().x > max_w {
+        return None;
+    }
+    for part in &parts[1..] {
+        let longer = format!("{text} · {part}");
+        let g = layout_tabular(p, &longer, font.clone(), color);
+        if g.size().x > max_w {
+            break;
+        }
+        text = longer;
+        best = g;
+    }
+    Some(best)
+}
+
+/// Picks the first candidate in `options` whose single-line width fits in
+/// `max_w`, falling back to the last (most compact) candidate so amounts are
+/// never elided.
+fn fit_candidate(p: &egui::Painter, options: &[String], font: FontId, color: Color32, max_w: f32) -> Arc<egui::Galley> {
+    let mut last = None;
+    for opt in options {
+        let g = p.layout_no_wrap(opt.clone(), font.clone(), color);
+        if g.size().x <= max_w {
+            return g;
+        }
+        last = Some(g);
+    }
+    last.unwrap_or_else(|| p.layout_no_wrap(String::new(), font, color))
 }
 
 /// Tests only: the dock's lines after the cleaner stopped partway, having
@@ -4032,16 +4207,14 @@ fn receipt_line(ui: &mut Ui, k: &str, v: &str, strong: bool) {
 /// Paints `text` with each ASCII digit (`0`–`9`) centered in a fixed advance
 /// cell equal to the widest digit in `font`, keeping punctuation, spaces, and
 /// units at their native widths.
-fn paint_tabular(
+fn layout_tabular(
     p: &egui::Painter,
-    pos: Pos2,
-    anchor: Align2,
     text: &str,
     font: FontId,
     color: Color32,
-) -> Rect {
+) -> Arc<egui::Galley> {
     if !text.bytes().any(|b| b.is_ascii_digit()) {
-        return p.text(pos, anchor, text, font, color);
+        return p.layout_no_wrap(text.to_string(), font, color);
     }
     let fmt = TextFormat { font_id: font, color, ..Default::default() };
     let widths: [f32; 10] = std::array::from_fn(|i| {
@@ -4088,7 +4261,21 @@ fn paint_tabular(
         push_section(&mut job, "", pending_pad);
     }
 
-    let galley = p.layout_job(job);
+    p.layout_job(job)
+}
+
+fn paint_tabular(
+    p: &egui::Painter,
+    pos: Pos2,
+    anchor: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        return p.text(pos, anchor, text, font, color);
+    }
+    let galley = layout_tabular(p, text, font, color);
     let rect = anchor.anchor_size(pos, galley.size());
     p.galley(rect.min, galley, color);
     rect
@@ -4465,6 +4652,7 @@ fn link_color_response(ui: &mut Ui, text: &str, size: f32, color: Color32) -> eg
 fn chip(ui: &mut Ui, text: &str, on: bool) -> bool {
     let g = ui.painter().layout_no_wrap(text.into(), FontId::proportional(13.0), if on { FOAM } else { MIST });
     let (r, resp) = ui.allocate_exact_size(g.size() + Vec2::new(24.0, 12.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
     if on {
         p.rect_filled(r, r.height() / 2.0, CURRENT);
@@ -4705,7 +4893,7 @@ mod tests {
         let on_disk = listing(&ex);
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
         let row = row_line(&app.findings[0], app.outcome[0].as_ref(), None);
-        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:", true, &mut Clicks::default()));
+        let receipt = painted(|ui| what_happened(ui, 0, app.outcome[0].as_ref().unwrap(), "C:", true, true, &mut Clicks::default()));
         let f = &app.findings[0];
         eprintln!("UI STOP: build: {}; folder {}", if cfg!(debug_assertions) { "debug" } else { "release" }, rel(&ex));
         eprintln!("UI STOP: dock before: {before:?}");
@@ -4716,7 +4904,7 @@ mod tests {
         assert!(before.iter().any(|t| t == "Clean 300 B now"), "{before:?}");
         assert_eq!(on_disk.len(), 2);
         assert!(dock.iter().any(|t| t == "Cleaning stopped partway"), "{dock:?}");
-        assert!(dock.iter().any(|t| t == "Before it stopped: deleted 100 B. Scan again to see what's left"), "{dock:?}");
+        assert!(dock.iter().any(|t| t == "Before it stopped: deleted 100 B · Scan again to see what's left"), "{dock:?}");
         assert!(dock.iter().any(|t| t == "Nothing selected"), "the stale row must not stay ticked: {dock:?}");
         assert!(!dock.iter().any(|t| t == "Open Recycle Bin"), "permanent-only clean must not show Open Recycle Bin: {dock:?}");
         assert!(!app.checked[0]);
@@ -4768,7 +4956,7 @@ mod tests {
         clean_now(&mut app);
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
         let row = row_line(&app.findings[0], app.outcome[0].as_ref(), app.kept_label(0).as_deref());
-        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:", true, &mut Clicks::default()));
+        let receipt = painted(|ui| what_happened(ui, 0, app.outcome[0].as_ref().unwrap(), "C:", true, true, &mut Clicks::default()));
         eprintln!("UI LEFTOVER: dock with saves kept {kept:?}; row {row_kept:?}");
         eprintln!("UI LEFTOVER: dock with saves included {included:?}; asking {asking:?}");
         eprintln!("UI LEFTOVER: after: dock {dock:?}; row {row:?}; receipt {receipt:?}; folder now {:?}", tree(&lo));
@@ -5659,19 +5847,37 @@ mod tests {
     }
 
     /// The states the dock and rows can be in, each drawn at every size.
-    fn layout_states() -> Vec<(&'static str, MopperApp)> {
+    fn layout_states(keep_alive: &mut Vec<std::sync::mpsc::Sender<()>>) -> Vec<(&'static str, MopperApp)> {
         let mut v = vec![("idle", showcase())];
         let mut a = showcase();
         a.checked.iter_mut().zip(&a.findings).for_each(|(c, f)| *c = f.selectable());
         a.clean_state = CleanState::Confirm;
         v.push(("confirm", a));
         let mut a = showcase();
+        a.checked.iter_mut().zip(&a.findings).for_each(|(c, f)| *c = f.selectable());
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        keep_alive.push(tx);
+        let h = std::thread::spawn(move || {
+            let _ = rx.recv();
+            CleanResult { outcomes: vec![], bin: None }
+        });
+        let mut log = clean::Log::default();
+        log.deleted.add_many("Cache".into(), 99 * GB + 900 * MB_, 12_345);
+        log.recycled.add_many("OldApp".into(), 999 * GB, 54_321);
+        a.clean_state = CleanState::Running(h, vec![(1, Arc::new(Mutex::new(log)))]);
+        v.push(("cleaning running", a));
+        let mut a = showcase();
         a.last_clean = Some(Cleaned { drive: 0, deleted: 99 * GB + 900 * MB_, recycled: 999 * GB, left: 12_345, problems: 12, refused: 3, first_issue: Some(2), stopped: false });
         a.outcome[1] = Some(Ok(busy_receipt()));
-        a.outcome[2] = Some(Err(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() }.text()));
+        a.outcome[2] = Some(Err(CleanError::Refused(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() })));
         a.outcome[5] = Some(Ok(busy_receipt()));
         a.open_row = Some(1);
         v.push(("after cleaning", a));
+        let mut a = showcase();
+        a.last_clean = Some(Cleaned { drive: 0, deleted: 440 * MB_, refused: 1, ..Default::default() });
+        a.outcome[2] = Some(Err(CleanError::Refused(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() })));
+        a.open_row = Some(2);
+        v.push(("refused row opened", a));
         let mut a = showcase();
         a.open_row = Some(5);
         a.open_kept = true;
@@ -5681,6 +5887,34 @@ mod tests {
         a.last_clean = Some(Cleaned { drive: 0, deleted: 999 * GB, stopped: true, ..Default::default() });
         a.open_row = Some(3);
         v.push(("stopped, Windows temp opened", a));
+        let mut a = showcase();
+        a.checked.iter_mut().zip(&a.findings).for_each(|(c, f)| *c = f.selectable());
+        a.last_clean = Some(Cleaned { drive: 0, deleted: 99 * GB + 900 * MB_, recycled: 999 * GB, stopped: true, ..Default::default() });
+        v.push(("stopped with both amounts and wide selection", a));
+        let mut a = showcase();
+        a.drives[0].status = DriveStatus::Scanning(Instant::now());
+        a.scans_running = 1;
+        a.scan.progress.counters.files.store(9_876_543, Relaxed);
+        a.pace_reason = || crate::pace::DISK;
+        v.push(("scanning with disk pacing", a));
+        let mut a = showcase();
+        let mut f = test_drive(std::path::Path::new(r"F:\"));
+        (f.label, f.total, f.free) = ("Media archive".into(), 2_000_000_000_000, 64 * GB);
+        a.drives.push(DriveState { info: f, tree: node(r"F:\", 1_800 * GB), root_files: vec![], status: DriveStatus::Done(45.0), denied: vec![] });
+        a.drives[2].status = DriveStatus::Done(12.0);
+        a.drives[0].tree.children[0].children[0].children = vec![
+            node("Downloads", 320 * GB),
+            node("Videos", 240 * GB),
+            node("Documents", 180 * GB),
+            node("Pictures", 120 * GB),
+            node("AppData", 95 * GB),
+            node("Projects", 43 * GB),
+        ];
+        a.can_elevate = true;
+        a.drives[0].denied = vec![PathBuf::from(r"C:\System Volume Information")];
+        a.details_open = true;
+        a.open_folder = vec!["Users".into(), "zzq".into()];
+        v.push(("5 drives, details + nested folders open", a));
         let mut a = showcase();
         a.can_elevate = true;
         a.drives[0].denied = vec![PathBuf::from(r"C:\System Volume Information")];
@@ -5732,7 +5966,7 @@ mod tests {
         v.push(("uninstall found", uninstall_showcase(found())));
         let mut a = uninstall_showcase(found());
         a.outcome[5] = Some(Ok(busy_receipt()));
-        a.outcome[6] = Some(Err("Zzq is running".into()));
+        a.outcome[6] = Some(Err(CleanError::Refused(crate::clean::Refused::RunningInside("zzq.exe".into()))));
         v.push(("uninstall recycled", a));
         v
     }
@@ -5815,7 +6049,8 @@ mod tests {
         let mut problems: Vec<String> = Vec::new();
         let (mut frames, mut sizes) = (0, 0);
         let mut tightest = (f32::MAX, String::new());
-        for (state, mut app) in layout_states() {
+        let mut keep_alive = Vec::new();
+        for (state, mut app) in layout_states(&mut keep_alive) {
             let ctx = egui::Context::default();
             setup_style(&ctx);
             for ppp in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
@@ -5859,6 +6094,9 @@ mod tests {
                                 problems.push(format!("{at}: bar text doesn't fit: {:?} at {:?} in {:?}", t.text, t.rect, t.clip));
                             }
                         }
+                        if app.can_scan_again() && !texts.iter().any(|t| header(t) && t.text == "Scan again") {
+                            problems.push(format!("{at}: Scan again missing from header while idle"));
+                        }
                         for bar in [&header as &dyn Fn(&Placed) -> bool, &dock] {
                             let in_bar: Vec<&Placed> = texts.iter().filter(|t| bar(t)).collect();
                             for (i, a) in in_bar.iter().enumerate() {
@@ -5867,6 +6105,31 @@ mod tests {
                                         problems.push(format!("{at}: {:?} overlaps {:?}", a.text, b.text));
                                     }
                                 }
+                            }
+                        }
+                        // Narrow mode: check strip non-overlap and minimum visible checklist height.
+                        if w < 1100.0 {
+                            if let Some(list_clip) = texts.iter().find(|t| t.text == "Caches & temporary files").map(|t| t.clip) {
+                                if list_clip.height() < 200.0 {
+                                    problems.push(format!("{at}: checklist height {:.1} pt < 200 pt", list_clip.height()));
+                                }
+                                let strip_texts: Vec<&Placed> = texts
+                                    .iter()
+                                    .filter(|t| !header(t) && !dock(t) && t.rect.min.y >= 48.0 - 0.5 && t.rect.max.y <= list_clip.min.y + 0.5 && t.clip.max.y <= list_clip.min.y + 16.0)
+                                    .collect();
+                                for (i, a) in strip_texts.iter().enumerate() {
+                                    // Must not overlap the 44x68 mini tank at x=[16..60], y=[60..128].
+                                    if a.rect.min.y < 128.0 && a.rect.min.x < 60.0 - 0.5 && a.clip.min.y < 70.0 {
+                                        problems.push(format!("{at}: strip text overlaps mini tank: {:?} at {:?}", a.text, a.rect));
+                                    }
+                                    for b in &strip_texts[i + 1..] {
+                                        if a.rect.shrink(0.5).intersects(b.rect.shrink(0.5)) {
+                                            problems.push(format!("{at}: narrow_strip {:?} overlaps {:?}", a.text, b.text));
+                                        }
+                                    }
+                                }
+                            } else {
+                                problems.push(format!("{at}: checklist not visible in narrow mode"));
                             }
                         }
                     }
@@ -5878,6 +6141,74 @@ mod tests {
             eprintln!("LAYOUT PROBLEM: {p}");
         }
         assert!(problems.is_empty(), "{} layout problems", problems.len());
+    }
+
+    #[test]
+    fn narrow_strip_header_and_dock_priority_dropping() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // 1. fit_parts returns None when even the first part exceeds max_w,
+        //    and fit_candidate falls back to compact amount-preserving phrasing.
+        let mut checked_helpers = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 560.0))), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            let parts = vec!["A very long first clause that cannot fit".to_string(), "second".into()];
+            assert!(fit_parts(p, &parts, 13.0, MIST, 40.0).is_none(), "first part exceeding max_w must drop");
+            let warning = vec!["Can't be undone".to_string()];
+            assert_eq!(dock_detail(p, &warning, CAUTION, 40.0, true).unwrap().text(), warning[0]);
+            assert!(dock_detail(p, &warning, CAUTION, 40.0, false).is_none());
+            let first_only = fit_parts(p, &["Short".into(), "a much longer second clause".into()], 13.0, MIST, 80.0).expect("first part fits");
+            assert_eq!(first_only.text(), "Short");
+            let opts = vec!["Freed 99.9 GB · recycled 999 GB on C:".into(), "Freed 99.9 GB · recycled 999 GB".into(), "99.9 GB · 999 GB".into()];
+            let compact = fit_candidate(p, &opts, FontId::new(15.0, semi()), FOAM, 140.0);
+            assert_eq!(compact.text(), "99.9 GB · 999 GB");
+            checked_helpers = true;
+        });
+        out.textures_delta.clear();
+        assert!(checked_helpers);
+
+        // 2. Header drops lower-priority pacing clause when room is tight and exposes full status on hover.
+        let mut app = showcase();
+        app.drives[0].status = DriveStatus::Scanning(Instant::now());
+        app.scans_running = 1;
+        app.scan.progress.counters.files.store(9_876_543, Relaxed);
+        app.pace_reason = || crate::pace::DISK;
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 560.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let texts = placed(&out);
+        let status = texts.iter().find(|t| t.clip.max.y <= 48.5 && t.text.starts_with("Scanning C:")).expect("scanning status in header");
+        assert!(!status.text.contains("going slower"), "pacing clause should drop whole when tight: {:?}", status.text);
+        ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let mut hover_input = input;
+        hover_input.time = Some(1.0);
+        hover_input.events.push(egui::Event::PointerMoved(status.rect.center()));
+        let mut out1 = ctx.run_ui(hover_input.clone(), |ui| app.draw(ui));
+        out1.textures_delta.clear();
+        hover_input.events.clear();
+        hover_input.time = Some(2.0);
+        let mut hover_out = ctx.run_ui(hover_input, |ui| app.draw(ui));
+        hover_out.textures_delta.clear();
+        let hover_texts = placed(&hover_out);
+        assert!(
+            hover_texts.iter().any(|t| t.text.contains("going slower while another app writes to disk")),
+            "full status tooltip should appear on hover: {:?}",
+            hover_texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+
+        // 3. Dock drops lower-priority stopped-cleaning guidance whole at 860 px while preserving amounts.
+        let mut stopped = showcase();
+        stopped.checked.iter_mut().zip(&stopped.findings).for_each(|(c, f)| *c = f.selectable());
+        stopped.last_clean = Some(Cleaned { drive: 0, deleted: 99 * GB + 900 * MB_, recycled: 999 * GB, stopped: true, ..Default::default() });
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 560.0))), ..Default::default() }, |ui| stopped.draw(ui));
+        out.textures_delta.clear();
+        let dock_texts: Vec<String> = placed(&out).into_iter().filter(|t| t.clip.min.y >= 560.0 - 68.5).map(|t| t.text).collect();
+        assert!(dock_texts.iter().any(|t| t == "Cleaning stopped partway"), "{dock_texts:?}");
+        assert!(
+            dock_texts.iter().any(|t| t.starts_with("Before it stopped: deleted") && !t.contains("Scan again to see what's left")),
+            "lower-priority stopped-cleaning guidance should drop whole at 860 px: {dock_texts:?}"
+        );
     }
 
     trait MinByRoom {
@@ -6525,6 +6856,166 @@ mod tests {
     }
 
     #[test]
+    fn pre_clean_receipt_warns_to_close_known_chromium_apps() {
+        let mut chrome = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\zzq\AppData\Local\Google\Chrome\User Data\Default\Cache")], "chromium");
+        chrome.app = "Google Chrome".into();
+        chrome.bytes = 1_000;
+        let chrome_receipt = painted(|ui| receipt(ui, &chrome, 1_000, 0, false, &mut Clicks::default()));
+        assert!(
+            chrome_receipt.iter().any(|t| t == "Close Google Chrome first: Mopper won't clean this while it's running."),
+            "{chrome_receipt:?}"
+        );
+
+        let mut discord = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\zzq\AppData\Local\Discord\Cache")], "chromium");
+        discord.app = "Discord".into();
+        discord.bytes = 1_000;
+        let discord_receipt = painted(|ui| receipt(ui, &discord, 1_000, 0, false, &mut Clicks::default()));
+        assert!(
+            discord_receipt.iter().any(|t| t == "Close Discord first: Mopper won't clean this while it's running."),
+            "{discord_receipt:?}"
+        );
+
+        let mut unknown = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\zzq\AppData\Local\CustomApp\Cache")], "chromium-layout");
+        unknown.app = "CustomApp".into();
+        unknown.bytes = 1_000;
+        let unknown_receipt = painted(|ui| receipt(ui, &unknown, 1_000, 0, false, &mut Clicks::default()));
+        assert!(
+            !unknown_receipt.iter().any(|t| t.starts_with("Close ") && t.contains("first:")),
+            "{unknown_receipt:?}"
+        );
+
+        let mut firefox = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\zzq\AppData\Local\Mozilla\Firefox\Profiles\p\cache2")], "firefox");
+        firefox.bytes = 1_000;
+        let firefox_receipt = painted(|ui| receipt(ui, &firefox, 1_000, 0, false, &mut Clicks::default()));
+        assert!(
+            firefox_receipt.iter().any(|t| t == "Close Mozilla Firefox first: Mopper won't clean this while it's running."),
+            "{firefox_receipt:?}"
+        );
+    }
+
+    #[test]
+    fn collapsed_row_line_names_running_app_on_refusal() {
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\zzq\AppData\Local\Google\Chrome\User Data\Default\Cache")], "chromium");
+        let app_running = Err(CleanError::Refused(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() }));
+        assert_eq!(row_line(&f, Some(&app_running), None), "Not cleaned: Google Chrome is running. Open to try again.");
+
+        let running_inside = Err(CleanError::Refused(crate::clean::Refused::RunningInside("qzxtool.exe".into())));
+        assert_eq!(row_line(&f, Some(&running_inside), None), "Not cleaned: qzxtool.exe is running from this folder. Open to try again.");
+
+        let other_refusal = Err(CleanError::Refused(crate::clean::Refused::FolderChanged(PathBuf::from(r"C:\missing"))));
+        assert_eq!(row_line(&f, Some(&other_refusal), None), "Not cleaned. Open for why.");
+
+        let spawn_err = Err(CleanError::SpawnFailed("os error 12".into()));
+        assert_eq!(row_line(&f, Some(&spawn_err), None), "Not cleaned. Open for why.");
+    }
+
+    #[test]
+    fn inline_try_again_retries_single_refused_row_in_place() {
+        let (base, dirs, ex) = setup("ui-inline-retry");
+        let chrome_profile = dirs.local_appdata.as_ref().unwrap().join("Google").join("Chrome").join("User Data").join("Default");
+        let chrome_cache = chrome_profile.join("Cache");
+        std::fs::create_dir_all(chrome_profile.join("GPUCache")).unwrap();
+        write(&chrome_cache.join("data_0"), 200);
+        fs_write(&ex.join("thumbcache_32.db"), 300);
+        settle();
+
+        let mut chrome = crate::clean::tests::finding_for(vec![chrome_cache.clone()], "chromium");
+        chrome.app = "Google Chrome".into();
+        chrome.title = "Google Chrome cache".into();
+        chrome.bytes = 200;
+        chrome.files = 1;
+        chrome.measured_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let thumbs = scanned(vec![ex.clone()]);
+
+        let mut app = app_with(dirs, base.clone(), chrome);
+        app.checked.push(true);
+        app.outcome.push(None);
+        app.order[thumbs.group as usize].push(app.findings.len());
+        app.findings.push(thumbs);
+        // Only clean row 0 initially; row 1 stays checked to prove inline retry touches only row 0.
+        app.checked = vec![true, false];
+
+        let child = crate::clean::tests::run_as(&base.join("bin"), "chrome.exe");
+        clean_now(&mut app);
+        assert!(matches!(
+            &app.outcome[0],
+            Some(Err(CleanError::Refused(crate::clean::Refused::AppRunning { app, exe })))
+                if app == "Google Chrome" && exe.eq_ignore_ascii_case("chrome.exe")
+        ), "{:?}", app.outcome[0]);
+        assert!(app.checked[0], "refused row stays checked");
+        assert!(chrome_cache.join("data_0").exists());
+        assert_eq!(row_line(&app.findings[0], app.outcome[0].as_ref(), None), "Not cleaned: Google Chrome is running. Open to try again.");
+
+        app.open_row = Some(0);
+        app.checked[1] = true;
+        let refused_receipt = painted(|ui| what_happened(ui, 0, app.outcome[0].as_ref().unwrap(), "C:", true, true, &mut Clicks::default()));
+        assert!(refused_receipt.iter().any(|t| t == "Nothing was cleaned"), "{refused_receipt:?}");
+        assert!(refused_receipt.iter().any(|t| t == "Try again"), "{refused_receipt:?}");
+
+        // Non-running refusals omit Try again; RunningInside includes it.
+        let other = Err(CleanError::Refused(crate::clean::Refused::FolderChanged(chrome_cache.clone())));
+        let other_receipt = painted(|ui| what_happened(ui, 0, &other, "C:", true, true, &mut Clicks::default()));
+        assert!(!other_receipt.iter().any(|t| t == "Try again"), "{other_receipt:?}");
+        let inside = Err(CleanError::Refused(crate::clean::Refused::RunningInside("qzxtool.exe".into())));
+        let inside_receipt = painted(|ui| what_happened(ui, 0, &inside, "C:", true, true, &mut Clicks::default()));
+        assert!(inside_receipt.iter().any(|t| t == "Try again"), "{inside_receipt:?}");
+
+        // Ignored while another clean confirmation is active.
+        app.clean_state = CleanState::Confirm;
+        app.apply(Clicks { retry_clean: Some(0), ..Default::default() });
+        assert!(matches!(app.clean_state, CleanState::Confirm));
+        app.clean_state = CleanState::Idle;
+
+        // Clicking Try again while Chrome is still running refuses again and keeps the row open.
+        app.apply(Clicks { retry_clean: Some(0), ..Default::default() });
+        assert!(matches!(app.clean_state, CleanState::Confirm));
+        assert_eq!(app.cleanable_selection(), vec![0]);
+        assert!(chrome_cache.join("data_0").exists());
+        app.apply(Clicks { clean: Some(CleanClick::Confirm), ..Default::default() });
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running(..)), "inline retry didn't start");
+            assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.finish_cleaning();
+        assert!(matches!(&app.outcome[0], Some(Err(CleanError::Refused(crate::clean::Refused::AppRunning { .. })))));
+        assert_eq!(app.open_row, Some(0));
+        assert!(app.checked[0]);
+        assert!(app.outcome[1].is_none() && ex.join("thumbcache_32.db").exists(), "other checked row must not be cleaned");
+
+        // Close Chrome, then click Try again: single row cleans in place.
+        crate::clean::tests::stop(child);
+        let start = Instant::now();
+        while platform::running_processes().unwrap().iter().any(|p| p.name.eq_ignore_ascii_case("chrome.exe")) {
+            assert!(start.elapsed() < Duration::from_secs(20), "chrome.exe did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.apply(Clicks { retry_clean: Some(0), ..Default::default() });
+        assert!(matches!(app.clean_state, CleanState::Confirm));
+        assert_eq!(app.cleanable_selection(), vec![0]);
+        assert!(chrome_cache.join("data_0").exists());
+        app.apply(Clicks { clean: Some(CleanClick::Confirm), ..Default::default() });
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running(..)), "inline retry didn't start after closing app");
+            assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.finish_cleaning();
+
+        let receipt_after = painted(|ui| what_happened(ui, 0, app.outcome[0].as_ref().unwrap(), "C:", true, true, &mut Clicks::default()));
+        assert!(matches!(&app.outcome[0], Some(Ok(r)) if r.deleted.files == 1 && r.deleted.bytes == 200), "{:?}", app.outcome[0]);
+        assert!(!chrome_cache.join("data_0").exists());
+        assert!(!app.checked[0]);
+        assert!(app.outcome[1].is_none() && ex.join("thumbcache_32.db").exists(), "other checked row stays untouched");
+        assert!(receipt_after.iter().any(|t| t == "What happened"), "{receipt_after:?}");
+        assert!(!receipt_after.iter().any(|t| t == "Try again"), "{receipt_after:?}");
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn fonts_prefer_segoe_ui_variable_with_optical_axes() {
         let dir = std::env::temp_dir().join(format!("mopper-fonts-var-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6796,17 +7287,17 @@ mod tests {
         let mut rec_receipt = Receipt { measured: 1_200_000_000, ..Default::default() };
         rec_receipt.recycled.add_many("OldApp".into(), 1_200_000_000, 184);
         let ok_rec = Ok(rec_receipt);
-        let clicks = click_text(1280.0, "Open Recycle Bin", |ui, c| what_happened(ui, &ok_rec, "C:", true, c));
+        let clicks = click_text(1280.0, "Open Recycle Bin", |ui, c| what_happened(ui, 0, &ok_rec, "C:", true, true, c));
         assert_eq!(clicks.tool, Some(WinTool::RecycleBin));
 
         // what_happened: omitted for permanent-only receipt and Err receipt.
         let mut del_receipt = Receipt { measured: 500, ..Default::default() };
         del_receipt.deleted.add("thumbcache_32.db".into(), 500);
         let ok_del = Ok(del_receipt);
-        let perm_receipt = painted_at(1280.0, |ui| what_happened(ui, &ok_del, "C:", true, &mut Clicks::default()));
+        let perm_receipt = painted_at(1280.0, |ui| what_happened(ui, 0, &ok_del, "C:", true, true, &mut Clicks::default()));
         assert!(!perm_receipt.iter().any(|t| t == "Open Recycle Bin"), "{perm_receipt:?}");
-        let err_outcome: Result<Receipt, String> = Err("Close the app first.".into());
-        let err_receipt = painted_at(1280.0, |ui| what_happened(ui, &err_outcome, "C:", true, &mut Clicks::default()));
+        let err_outcome: Result<Receipt, CleanError> = Err(CleanError::Refused(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() }));
+        let err_receipt = painted_at(1280.0, |ui| what_happened(ui, 0, &err_outcome, "C:", true, true, &mut Clicks::default()));
         assert!(!err_receipt.iter().any(|t| t == "Open Recycle Bin"), "{err_receipt:?}");
 
         // 3. found_panel: shown beside Close and clickable when any row recycled.
@@ -6857,10 +7348,14 @@ mod tests {
             let texts = painted_at(w as f32, |ui| app.dock(ui, &mut Clicks::default()));
             let has_btn = texts.iter().any(|t| t == "Open Recycle Bin");
             let has_scan = texts.iter().any(|t| t == "Scan again");
-            let has_primary = texts.iter().any(|t| t == "Moved 1.20 GB to the Recycle Bin");
+            let has_primary_full = texts.iter().any(|t| t == "Moved 1.20 GB to the Recycle Bin");
+            let has_primary = has_primary_full || texts.iter().any(|t| t == "Recycled 1.20 GB on C:" || t == "Recycled 1.20 GB");
             let has_free = texts.iter().any(|t| t.starts_with("C: now has 142 GB free"));
             let has_hint = texts.iter().any(|t| t.contains("empty the Bin to free the rest"));
             assert!(has_scan && has_primary && has_free, "width {w}: {texts:?}");
+            if has_btn {
+                assert!(has_primary_full, "Open Recycle Bin must not crowd full primary at width {w}: {texts:?}");
+            }
             if has_btn && !has_hint {
                 assert!(texts.iter().any(|t| t == "C: now has 142 GB free"), "trailing part must drop whole at width {w}: {texts:?}");
                 saw_dropped_hint_with_btn = true;
@@ -7364,32 +7859,32 @@ mod tests {
         r.recycled.bytes = 400;
         r.in_use.count = 1;
         r.in_use.bytes = 100;
-        let outcome: Result<Receipt, String> = Ok(r);
+        let outcome: Result<Receipt, CleanError> = Ok(r);
         let vp = Vec2::new(400.0, 600.0);
 
         let texts = painted(|ui| {
             ui.set_width(200.0);
-            what_happened(ui, &outcome, "C:", true, &mut Clicks::default());
+            what_happened(ui, 0, &outcome, "C:", true, true, &mut Clicks::default());
         });
         assert!(texts.iter().any(|t| t == "Open Recycle Bin"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Scan again"), "{texts:?}");
 
         let c_bin = click_text_in(vp, "Open Recycle Bin", |ui, c| {
             ui.set_width(200.0);
-            what_happened(ui, &outcome, "C:", true, c);
+            what_happened(ui, 0, &outcome, "C:", true, true, c);
         });
         assert_eq!(c_bin.tool, Some(WinTool::RecycleBin));
 
         let c_scan = click_text_in(vp, "Scan again", |ui, c| {
             ui.set_width(200.0);
-            what_happened(ui, &outcome, "C:", true, c);
+            what_happened(ui, 0, &outcome, "C:", true, true, c);
         });
         assert!(c_scan.scan_again);
 
         // Busy-state guard: Scan again is omitted when can_scan_again is false.
         let busy_texts = painted(|ui| {
             ui.set_width(200.0);
-            what_happened(ui, &outcome, "C:", false, &mut Clicks::default());
+            what_happened(ui, 0, &outcome, "C:", false, false, &mut Clicks::default());
         });
         assert!(busy_texts.iter().any(|t| t == "Open Recycle Bin"), "{busy_texts:?}");
         assert!(!busy_texts.iter().any(|t| t == "Scan again"), "must omit Scan again when busy: {busy_texts:?}");
@@ -7398,10 +7893,10 @@ mod tests {
         let mut changed_r = Receipt { measured: 200, ..Default::default() };
         changed_r.changed.count = 1;
         changed_r.changed.bytes = 200;
-        let changed_outcome: Result<Receipt, String> = Ok(changed_r);
+        let changed_outcome: Result<Receipt, CleanError> = Ok(changed_r);
         let c_changed = click_text_in(vp, "Scan again", |ui, c| {
             ui.set_width(200.0);
-            what_happened(ui, &changed_outcome, "C:", true, c);
+            what_happened(ui, 0, &changed_outcome, "C:", true, true, c);
         });
         assert!(c_changed.scan_again);
     }
@@ -7444,7 +7939,7 @@ mod tests {
         let f = crate::clean::tests::finding_for(vec![root.join("Temp")], "thumbnails");
         app.order[f.group as usize].push(0);
         app.checked.push(false);
-        app.outcome.push(Some(Err("In use".into())));
+        app.outcome.push(Some(Err(CleanError::Refused(clean::Refused::AppRunning { app: "Example".into(), exe: "example.exe".into() }))));
         app.findings.push(f);
         app.last_clean = Some(Cleaned {
             drive: 0,
@@ -7475,8 +7970,13 @@ mod tests {
         // At narrow width, secondary actions drop whole when they don't fit beside the buttons.
         let narrow = Vec2::new(500.0, 68.0);
         let narrow_items = painted_text_rects(narrow, |ui| app.dock(ui, &mut Clicks::default()));
-        assert!(narrow_items.iter().any(|(t, _)| t.contains("Moved") && t.contains("Recycle Bin")), "primary amount stays visible: {narrow_items:?}");
         let narrow_scan = narrow_items.iter().find(|(t, _)| t == "Scan again").expect("Scan again button").1;
+        // The compact dock uses "Recycled" when the full sentence won't fit.
+        let bytes = amount(1_240_000_000);
+        let primary = narrow_items.iter().find(|(t, _)| {
+            t == &format!("Moved {bytes} to the Recycle Bin") || t == &format!("Recycled {bytes} on C:") || t == &format!("Recycled {bytes}")
+        }).unwrap_or_else(|| panic!("missing recycled amount: {narrow_items:?}"));
+        assert!(primary.1.min.x >= 0.0 && primary.1.max.x <= narrow_scan.min.x - 16.0, "{narrow_items:?}");
         for (t, r) in &narrow_items {
             if t == "Open details" || t == "Open Recycle Bin" {
                 assert!(r.max.x < narrow_scan.min.x - 16.0, "narrow link {t:?} overlapped button: {r:?} vs {narrow_scan:?}");
@@ -8217,7 +8717,7 @@ mod tests {
 
         app.findings = vec![f0, f1];
         app.checked = vec![false, false];
-        app.outcome = vec![Some(Ok(r0)), Some(Err("Locked by another program".into()))];
+        app.outcome = vec![Some(Ok(r0)), Some(Err(CleanError::Refused(clean::Refused::AppRunning { app: "Example".into(), exe: "example.exe".into() })))];
         app.order[Group::Leftovers as usize] = vec![0, 1];
         app.uninstall = Some(UninstallJob {
             app: InstalledApp { name: "OldApp".into(), removable: true, ..Default::default() },

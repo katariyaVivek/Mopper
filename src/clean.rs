@@ -1826,7 +1826,10 @@ pub(crate) mod tests {
         assert!(!ex.join(&log.deleted.names[0].0).exists(), "the logged file is really gone");
         assert_eq!(after.len(), 2);
         assert_eq!(head, "Cleaning stopped partway");
-        assert_eq!(line.iter().map(|l| l.replace('\u{a0}', " ")).collect::<Vec<_>>(), vec!["Before it stopped: deleted 100 B. Scan again to see what's left".to_string()]);
+        assert_eq!(
+            line.iter().map(|l| l.replace('\u{a0}', " ")).collect::<Vec<_>>(),
+            vec!["Before it stopped: deleted 100 B".to_string(), "Scan again to see what's left".to_string()]
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -2006,7 +2009,7 @@ pub(crate) mod tests {
     /// as a running program with that name started from that folder. Off
     /// Windows it's a copy of `sleep`; on Windows a copy of this test program
     /// running its waiting helper.
-    fn run_as(dir: &Path, name: &str) -> std::process::Child {
+    pub(crate) fn run_as(dir: &Path, name: &str) -> std::process::Child {
         run_as_with(dir, name, |_| {})
     }
 
@@ -2035,7 +2038,7 @@ pub(crate) mod tests {
         child
     }
 
-    fn stop(mut c: std::process::Child) {
+    pub(crate) fn stop(mut c: std::process::Child) {
         let _ = c.kill();
         let _ = c.wait();
     }
