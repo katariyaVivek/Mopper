@@ -63,6 +63,7 @@ use crate::platform::{final_path, long_path};
 use crate::platform::{self, check_chain, is_reparse, is_within, norm, pin, ChainError, Held, KnownDirs, PinError};
 use crate::rules::{self, Rule};
 use crate::walk::list_dir;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -295,104 +296,186 @@ fn running_processes() -> std::io::Result<Vec<platform::Proc>> {
     platform::running_processes()
 }
 
-/// Clean one finding, logging each deleted file and recycled item the moment
-/// it is gone, so a caller can still report it if cleaning stops partway.
-/// Checks `cancel` cooperatively between items without interrupting an
-/// in-flight file deletion handle or shell recycle call.
-pub fn clean_logged(
-    f: &Finding,
-    dirs: &KnownDirs,
-    drive_root: &Path,
-    log: &Mutex<Log>,
-    cancel: &AtomicBool,
-) -> Result<Receipt, Refused> {
-    if cancel.load(Relaxed) {
-        let free = platform::free_space(drive_root);
-        let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let mut r = Receipt::stopped_partway(f.bytes, done);
-        r.free_before = free;
-        r.free_after = free;
-        r.problems = vec![USER_STOPPED.into()];
-        return Ok(r);
-    }
-    // (1) and (2): the rule, and the finding as that rule measured it.
-    let rule = authorise(f, dirs)?;
-    for p in &f.paths {
-        chain(p)?;
-    }
-    // (3) Nothing that uses it is running.
-    let busy = not_running(f, rule)?;
-    // (4) Held open until we're done. A folder recycled whole can't be held
-    // itself (that would stop it moving), so its parent is held instead.
-    let whole = recycles_whole(f);
-    let mut pins = Vec::new();
-    for p in &f.paths {
-        let held = if whole { p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone()) } else { p.clone() };
-        hook("before pin", p, "");
-        match pin(&held) {
-            Ok(h) => pins.push(h),
-            Err(PinError::Open(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(Refused::CantOpen(held, e.to_string())),
-            Err(_) => return Err(Refused::FolderChanged(p.clone())),
-        }
-        // Checked again now that it is held: nothing can change it from here.
-        chain(p)?;
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LookupCounts {
+    chromium_caches: usize,
+    leftover_candidates: usize,
+    installed_apps: usize,
+    shortcuts: usize,
+    running_processes: usize,
+}
+
+/// Reuse lookups within a finding only. Another process can start or
+/// an application can be installed between two findings in one batch.
+#[derive(Default)]
+pub struct CleanBatch {
+    chromium_caches: Option<Vec<rules::ChromiumCache>>,
+    leftover_candidates: Option<Vec<leftovers::Candidate>>,
+    installed_apps: Option<Vec<platform::InstalledApp>>,
+    running_procs: Option<Result<Vec<platform::Proc>, String>>,
+    #[cfg(test)]
+    counts: LookupCounts,
+}
+
+impl CleanBatch {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    let mut run = Run {
-        f,
-        r: Receipt { measured: f.bytes, free_before: platform::free_space(drive_root), ..Default::default() },
-        budget: f.reclaimable(),
-        cutoff: f.scope.cutoff(),
-        log,
-        cancel,
-        #[cfg(test)]
-        at: PathBuf::new(),
-        busy,
-        recycler: None,
-    };
-    match f.action {
-        Action::DeleteNow if !f.scope.only_files.is_empty() => {
-            for dir in &f.paths {
-                if run.cancelled() {
-                    break;
-                }
-                run.set_at(dir);
-                run.delete_named(dir);
+    fn chromium_caches(&mut self, dirs: &KnownDirs) -> &[rules::ChromiumCache] {
+        self.chromium_caches.get_or_insert_with(|| {
+            #[cfg(test)]
+            {
+                self.counts.chromium_caches += 1;
             }
-        }
-        Action::DeleteNow => {
-            for dir in &f.paths {
-                if run.cancelled() {
-                    break;
-                }
-                run.set_at(dir);
-                run.delete_tree(dir, "", 0);
-            }
-        }
-        Action::Recycle => run.recycle(),
+            rules::find_chromium_caches(dirs)
+        })
     }
-    drop(pins);
-    if cancel.load(Relaxed) {
-        let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let mut r = Receipt::stopped_partway(f.bytes, done);
-        r.free_before = run.r.free_before;
+
+    fn leftover_candidates(&mut self, dirs: &KnownDirs) -> &[leftovers::Candidate] {
+        self.leftover_candidates.get_or_insert_with(|| {
+            #[cfg(test)]
+            {
+                self.counts.leftover_candidates += 1;
+            }
+            leftovers::candidates(dirs)
+        })
+    }
+
+    fn installed_apps(&mut self, dirs: &KnownDirs) -> &[platform::InstalledApp] {
+        self.installed_apps.get_or_insert_with(|| {
+            #[cfg(test)]
+            {
+                self.counts.installed_apps += 1;
+                self.counts.shortcuts += 1;
+            }
+            leftovers::known_apps(dirs)
+        })
+    }
+
+    fn running_procs(&mut self) -> Result<&[platform::Proc], &str> {
+        let res = self.running_procs.get_or_insert_with(|| {
+            #[cfg(test)]
+            {
+                self.counts.running_processes += 1;
+            }
+            running_processes().map_err(|e| e.to_string())
+        });
+        res.as_deref().map_err(String::as_str)
+    }
+
+    /// Clean one finding within this batch, logging each deleted file and
+    /// recycled item the moment it is gone, so a caller can still report it
+    /// if cleaning stops partway. Checks `cancel` cooperatively between items
+    /// without interrupting an in-flight file deletion handle or shell recycle call.
+    pub fn clean_logged(
+        &mut self,
+        f: &Finding,
+        dirs: &KnownDirs,
+        drive_root: &Path,
+        log: &Mutex<Log>,
+        cancel: &AtomicBool,
+    ) -> Result<Receipt, Refused> {
+        if cancel.load(Relaxed) {
+            let free = platform::free_space(drive_root);
+            let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let mut r = Receipt::stopped_partway(f.bytes, done);
+            r.free_before = free;
+            r.free_after = free;
+            r.problems = vec![USER_STOPPED.into()];
+            return Ok(r);
+        }
+        self.chromium_caches = None;
+        self.leftover_candidates = None;
+        self.installed_apps = None;
+        self.running_procs = None;
+        // (1) and (2): the rule, and the finding as that rule measured it.
+        let rule = authorise(f, dirs, self)?;
+        for p in &f.paths {
+            chain(p)?;
+        }
+        // (3) Nothing that uses it is running.
+        let busy = not_running(f, rule, self)?;
+        // (4) Held open until we're done. A folder recycled whole can't be held
+        // itself (that would stop it moving), so its parent is held instead.
+        let whole = recycles_whole(f);
+        let mut pins = Vec::new();
+        for p in &f.paths {
+            let held = if whole { p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone()) } else { p.clone() };
+            hook("before pin", p, "");
+            match pin(&held) {
+                Ok(h) => pins.push(h),
+                Err(PinError::Open(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(Refused::CantOpen(held, e.to_string())),
+                Err(_) => return Err(Refused::FolderChanged(p.clone())),
+            }
+            // Checked again now that it is held: nothing can change it from here.
+            chain(p)?;
+        }
+
+        let mut run = Run {
+            f,
+            r: Receipt { measured: f.bytes, free_before: platform::free_space(drive_root), ..Default::default() },
+            budget: f.reclaimable(),
+            cutoff: f.scope.cutoff(),
+            log,
+            cancel,
+            #[cfg(test)]
+            at: PathBuf::new(),
+            busy,
+            recycler: None,
+        };
+        match f.action {
+            Action::DeleteNow if !f.scope.only_files.is_empty() => {
+                for dir in &f.paths {
+                    if run.cancelled() {
+                        break;
+                    }
+                    run.set_at(dir);
+                    run.delete_named(dir);
+                }
+            }
+            Action::DeleteNow => {
+                for dir in &f.paths {
+                    if run.cancelled() {
+                        break;
+                    }
+                    run.set_at(dir);
+                    run.delete_tree(dir, "", 0);
+                }
+            }
+            Action::Recycle => run.recycle(),
+        }
+        drop(pins);
+        if cancel.load(Relaxed) {
+            let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let mut r = Receipt::stopped_partway(f.bytes, done);
+            r.free_before = run.r.free_before;
+            r.free_after = platform::free_space(drive_root);
+            r.problems = vec![USER_STOPPED.into()];
+            return Ok(r);
+        }
+        let mut r = run.r;
+        for t in [&mut r.in_use, &mut r.denied, &mut r.changed, &mut r.no_bin] {
+            t.names.sort_by_key(|a| std::cmp::Reverse(a.1));
+        }
         r.free_after = platform::free_space(drive_root);
-        r.problems = vec![USER_STOPPED.into()];
-        return Ok(r);
+        Ok(r)
     }
-    let mut r = run.r;
-    for t in [&mut r.in_use, &mut r.denied, &mut r.changed, &mut r.no_bin] {
-        t.names.sort_by_key(|a| std::cmp::Reverse(a.1));
-    }
-    r.free_after = platform::free_space(drive_root);
-    Ok(r)
+}
+
+/// Clean one finding, logging each deleted file and recycled item the moment
+/// it is gone, so a caller can still report it if cleaning stops partway.
+#[allow(dead_code)]
+pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mutex<Log>, cancel: &AtomicBool) -> Result<Receipt, Refused> {
+    CleanBatch::new().clean_logged(f, dirs, drive_root, log, cancel)
 }
 
 const USER_STOPPED: &str = "Stopped at your request. Above is what Mopper logged before it stopped; untouched items were left in place. Scan again to see what's left.";
 
 /// The rule that lets Mopper clean this finding, after checking that the
 /// finding is still what that rule measured on this PC.
-fn authorise(f: &Finding, dirs: &KnownDirs) -> Result<&'static Rule, Refused> {
+fn authorise(f: &Finding, dirs: &KnownDirs, batch: &mut CleanBatch) -> Result<&'static Rule, Refused> {
     let rule = f.rule.and_then(rules::by_id).filter(|r| r.may_clean()).ok_or(Refused::NotCleanable)?;
     if f.action != rule.action() || f.scope.only_files != rule.only_files || f.scope.min_age_days != rule.min_age_days || f.paths.is_empty() {
         return Err(Refused::NotCleanable);
@@ -400,19 +483,30 @@ fn authorise(f: &Finding, dirs: &KnownDirs) -> Result<&'static Rule, Refused> {
     let allowed: Vec<String> = match rule.id {
         "chromium" | "chromium-layout" => {
             let known = rule.id == "chromium";
-            rules::find_chromium_caches(dirs).into_iter().filter(|c| c.app == f.app && c.known == known).flat_map(|c| c.dirs).map(|p| norm(&p)).collect()
+            batch
+                .chromium_caches(dirs)
+                .iter()
+                .filter(|c| c.app == f.app && c.known == known)
+                .flat_map(|c| &c.dirs)
+                .map(|p| norm(p))
+                .collect()
         }
         "leftover" => {
             if f.group != Group::Leftovers || f.paths.len() != 1 {
                 return Err(Refused::NotCleanable);
             }
             let here = norm(&f.paths[0]);
-            let Some(c) = leftovers::candidates(dirs).into_iter().find(|c| norm(&c.path) == here && leftovers::squash(&c.name).len() >= 3) else {
+            let Some((cand_path, cand_name)) = batch
+                .leftover_candidates(dirs)
+                .iter()
+                .find(|c| norm(&c.path) == here && leftovers::squash(&c.name).len() >= 3)
+                .map(|c| (c.path.clone(), c.name.clone()))
+            else {
                 return Err(Refused::FolderChanged(f.paths[0].clone()));
             };
             // Installed since the scan? Then it isn't a leftover.
-            let apps = leftovers::known_apps(dirs);
-            if let Some(a) = leftovers::owner(&c.path, &c.name, &apps) {
+            let apps = batch.installed_apps(dirs);
+            if let Some(a) = leftovers::owner(&cand_path, &cand_name, apps) {
                 return Err(Refused::NowInstalled(a.name.clone()));
             }
             vec![here]
@@ -431,7 +525,7 @@ fn authorise(f: &Finding, dirs: &KnownDirs) -> Result<&'static Rule, Refused> {
 /// folders inside the finding that some other running program was started
 /// from (an installer running from the temporary folder, say): cleaning
 /// leaves those alone.
-fn not_running(f: &Finding, rule: &Rule) -> Result<Vec<PathBuf>, Refused> {
+fn not_running(f: &Finding, rule: &Rule, batch: &mut CleanBatch) -> Result<Vec<PathBuf>, Refused> {
     let mut exes: Vec<&str> = rule.close_first.to_vec();
     if rule.id == "chromium" {
         exes.extend(rules::chromium_exes(&f.app));
@@ -443,17 +537,17 @@ fn not_running(f: &Finding, rule: &Rule) -> Result<Vec<PathBuf>, Refused> {
     if exes.is_empty() && f.action != Action::Recycle {
         return Ok(Vec::new());
     }
-    let procs = running_processes().map_err(|e| Refused::CantCheckRunning(e.to_string()))?;
+    let procs = batch.running_procs().map_err(|e| Refused::CantCheckRunning(e.to_string()))?;
     let mut busy = Vec::new();
     for p in procs {
         if exes.iter().any(|e| p.name.eq_ignore_ascii_case(e)) {
             let app = if rule.id == "chromium" { f.app.clone() } else { rule.app.to_string() };
-            return Err(Refused::AppRunning { app, exe: p.name });
+            return Err(Refused::AppRunning { app, exe: p.name.clone() });
         }
         let Some(dir) = p.path.as_deref().and_then(Path::parent) else { continue };
         if f.paths.iter().any(|root| is_within(dir, root)) {
             if leftover {
-                return Err(Refused::RunningInside(p.name));
+                return Err(Refused::RunningInside(p.name.clone()));
             }
             busy.push(dir.to_path_buf());
         }
@@ -729,7 +823,7 @@ impl Run<'_> {
             self.set_at(&root);
             if recycles_whole(f) {
                 let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.recycle_unit(&root, name, true, 0);
+                self.recycle_unit(&root, name, true, 0, None);
             } else {
                 let keep: Vec<PathBuf> = f.personal.iter().map(|p| p.path.clone()).chain(f.exclude.iter().cloned()).collect();
                 self.recycle_around(&root, "", &keep, 0);
@@ -741,7 +835,8 @@ impl Run<'_> {
                     return;
                 }
                 self.set_at(dir);
-                self.recycle_tree(dir, "", 0);
+                let summaries = measure_tree(dir, &self.busy);
+                self.recycle_tree(dir, "", 0, &summaries);
             }
         } else {
             // Everything inside each folder; the folder itself stays.
@@ -770,7 +865,7 @@ impl Run<'_> {
             if keep.iter().any(|k| is_within(&p, k)) {
                 continue;
             }
-            self.recycle_unit(&p, join(rel, &name), false, depth + 1);
+            self.recycle_unit(&p, join(rel, &name), false, depth + 1, None);
         }
         for s in subdirs {
             if self.cancelled() {
@@ -787,14 +882,14 @@ impl Run<'_> {
             } else if keep.iter().any(|k| is_within(k, &p)) || self.busy.iter().any(|b| is_within(b, &p)) {
                 self.recycle_around(&p, &shown, keep, depth + 1);
             } else {
-                self.recycle_unit(&p, shown, true, depth + 1);
+                self.recycle_unit(&p, shown, true, depth + 1, None);
             }
         }
     }
 
     /// Old enough files in `dir` and below. A folder whose files are all old
     /// enough goes as one item; otherwise Mopper looks inside it.
-    fn recycle_tree(&mut self, dir: &Path, rel: &str, depth: u32) {
+    fn recycle_tree(&mut self, dir: &Path, rel: &str, depth: u32, summaries: &HashMap<PathBuf, Measured>) {
         if self.cancelled() || self.is_busy(dir, rel) {
             return;
         }
@@ -803,7 +898,7 @@ impl Run<'_> {
             if self.cancelled() {
                 return;
             }
-            self.recycle_unit(&dir.join(&name), join(rel, &name), false, depth + 1);
+            self.recycle_unit(&dir.join(&name), join(rel, &name), false, depth + 1, None);
         }
         for s in subdirs {
             if self.cancelled() {
@@ -811,17 +906,20 @@ impl Run<'_> {
             }
             let p = dir.join(&s);
             let shown = join(rel, &s);
-            let whole = !self.busy.iter().any(|b| is_within(b, &p)) && {
-                let m = measure(&p);
-                m.files > 0 && m.unreadable == 0 && !m.cloud && m.links == 0 && m.hard_links == 0 && m.newest_m != 0 && rules::covers(&[], self.cutoff, "", m.newest_m, m.newest_c)
+            let whole = if self.busy.iter().any(|b| is_within(b, &p)) {
+                None
+            } else {
+                summaries.get(&p).copied().filter(|m| {
+                    m.files > 0 && m.unreadable == 0 && !m.cloud && m.links == 0 && m.hard_links == 0 && m.newest_m != 0 && rules::covers(&[], self.cutoff, "", m.newest_m, m.newest_c)
+                })
             };
             if self.cancelled() {
                 return;
             }
-            if whole {
-                self.recycle_unit(&p, shown, true, depth + 1);
+            if let Some(m) = whole {
+                self.recycle_unit(&p, shown, true, depth + 1, Some(m));
             } else {
-                self.recycle_tree(&p, &shown, depth + 1);
+                self.recycle_tree(&p, &shown, depth + 1, summaries);
             }
         }
     }
@@ -840,12 +938,12 @@ impl Run<'_> {
     /// Checks one file or folder against what the scan measured, then asks
     /// Windows to move it to the Recycle Bin. `depth` is the item's own
     /// depth below the finding's folder.
-    fn recycle_unit(&mut self, path: &Path, shown: String, is_dir: bool, depth: u32) {
+    fn recycle_unit(&mut self, path: &Path, shown: String, is_dir: bool, depth: u32, measured: Option<Measured>) {
         if self.cancelled() {
             return;
         }
         let (bytes, files) = if is_dir {
-            let m = measure(path);
+            let m = measured.unwrap_or_else(|| measure(path));
             // An empty folder has no times to check; it holds nothing new.
             let changed = (m.files > 0 && !self.unchanged(m.newest_m, m.newest_c)) || m.bytes > self.budget;
             if m.links > 0 || m.hard_links > 0 || m.unreadable > 0 || m.cloud || changed {
@@ -854,7 +952,8 @@ impl Run<'_> {
                 // cloud-only files, and anything changed or over budget.
                 let rel = if depth == 0 { "" } else { shown.as_str() };
                 if self.cutoff > 0 {
-                    self.recycle_tree(path, rel, depth.max(1));
+                    let summaries = measure_tree(path, &self.busy);
+                    self.recycle_tree(path, rel, depth.max(1), &summaries);
                 } else {
                     self.recycle_around(path, rel, &[], depth.max(1));
                 }
@@ -944,7 +1043,7 @@ fn join(rel: &str, name: &str) -> String {
 }
 
 /// A folder about to be recycled whole, read in full.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Measured {
     bytes: u64,
     files: u64,
@@ -991,6 +1090,58 @@ fn measure(dir: &Path) -> Measured {
         }
     }
     m
+}
+
+/// Measures every non-busy folder under `root` in one iterative bottom-up pass
+/// without following links, folding child totals into each parent directory.
+fn measure_tree(root: &Path, busy: &[PathBuf]) -> HashMap<PathBuf, Measured> {
+    let busy_norm: Vec<String> = busy.iter().map(|b| norm(b)).collect();
+    let is_busy = |p: &Path| !busy_norm.is_empty() && busy_norm.iter().any(|b| *b == norm(p));
+    if is_busy(root) {
+        return HashMap::new();
+    }
+    let mut nodes: Vec<(PathBuf, Option<usize>, Measured)> = Vec::new();
+    let mut stack: Vec<(PathBuf, Option<usize>)> = vec![(root.to_path_buf(), None)];
+    while let Some((d, parent)) = stack.pop() {
+        let idx = nodes.len();
+        let mut m = Measured::default();
+        let listed = list_dir(&d, &mut |e| {
+            if e.is_link {
+                m.links += 1;
+                return;
+            }
+            if e.is_dir {
+                let child = e.join_to(&d);
+                if !is_busy(&child) {
+                    stack.push((child, Some(idx)));
+                }
+                return;
+            }
+            m.cloud |= e.cloud;
+            m.files += 1;
+            m.bytes += e.size;
+            m.newest_m = m.newest_m.max(e.mtime);
+            m.newest_c = m.newest_c.max(e.ctime);
+        });
+        if listed.is_err() {
+            m.unreadable += 1;
+        }
+        nodes.push((d, parent, m));
+    }
+    for i in (0..nodes.len()).rev() {
+        if let Some(p) = nodes[i].1 {
+            let child = nodes[i].2;
+            let par = &mut nodes[p].2;
+            par.bytes += child.bytes;
+            par.files += child.files;
+            par.newest_m = par.newest_m.max(child.newest_m);
+            par.newest_c = par.newest_c.max(child.newest_c);
+            par.cloud |= child.cloud;
+            par.unreadable += child.unreadable;
+            par.links += child.links;
+        }
+    }
+    nodes.into_iter().map(|(path, _, m)| (path, m)).collect()
 }
 
 /// Metadata read without following links, with the handle closed immediately.
@@ -2542,6 +2693,231 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn recycles_deep_temp_tree_without_re_walking_subtrees() {
+        let (base, mut dirs, _) = leftover_setup("temp-deep");
+        let base = long_path_or_self(&base);
+        let temp = base.join("Temp");
+        dirs.temp = Some(temp.clone());
+        let depth = 20usize;
+        let mut chain = temp.join("chain");
+        let mut sibs = Vec::new();
+        let mut ancestors = vec![temp.clone(), chain.clone()];
+        for i in 0..depth {
+            chain = chain.join(format!("d{i}"));
+            ancestors.push(chain.clone());
+            let old_file = chain.join(format!("old_{i}.tmp"));
+            write(&old_file, 10);
+            make_old(&old_file);
+            let sib = chain.join(format!("sib_{i}"));
+            let nested = sib.join("nested");
+            let leaf = nested.join("leaf.tmp");
+            write(&leaf, 20);
+            make_old(&leaf);
+            sibs.push((sib, nested));
+        }
+        let fresh = chain.join("fresh.tmp");
+        write(&fresh, 15);
+
+        let with_link = temp.join("with_link");
+        ancestors.push(with_link.clone());
+        let link_old = with_link.join("old.tmp");
+        write(&link_old, 25);
+        make_old(&link_old);
+        let outside = base.join("outside_target");
+        write(&outside.join("outside.tmp"), 30);
+        make_old(&outside.join("outside.tmp"));
+        let link_path = with_link.join("link_out");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link_path).arg(&outside).output().unwrap();
+            assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        let busy_dir = temp.join("busy_dir");
+        write(&busy_dir.join("payload.dat"), 40);
+        make_old(&busy_dir.join("payload.dat"));
+        let child = run_as_with(&busy_dir, "zzqdeep.exe", make_old);
+
+        let ages_settable = cfg!(windows) || !birth_known(&link_old);
+        settle();
+        let mut f = finding(vec![temp.clone()], "user-temp");
+        scan(&mut f);
+
+        let listed_start = crate::walk::LISTED.lock().unwrap().len();
+        let t0 = std::time::Instant::now();
+        let r = clean(&f, &dirs, &base).unwrap();
+        let elapsed = t0.elapsed();
+        stop(child);
+
+        let listed_paths: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()[listed_start..].to_vec();
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut total_listed = 0usize;
+        for p in &listed_paths {
+            if is_within(p, &temp) {
+                total_listed += 1;
+                *counts.entry(norm(p)).or_default() += 1;
+            }
+            assert!(!is_within(p, &outside), "link target must never be listed");
+        }
+        let max_listed = counts.values().copied().max().unwrap_or(0);
+        eprintln!(
+            "DEEP TEMP: ages_settable={ages_settable}; total_listed={total_listed}; max_per_dir={max_listed}; elapsed={elapsed:?}; recycled={:?}; problems={:?}",
+            r.recycled, r.problems
+        );
+
+        assert!(r.deleted.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(r.problems, vec!["busy_dir was left: a program running now was started from there.".to_string()]);
+        assert!(fresh.exists());
+        assert!(busy_dir.join("payload.dat").exists());
+        assert!(outside.join("outside.tmp").exists());
+        assert!(fs::symlink_metadata(&link_path).is_ok());
+        assert_eq!(counts.get(&norm(&busy_dir)).copied().unwrap_or(0), 0, "busy folder must not be listed");
+
+        if ages_settable {
+            let expected_items = (depth as u64) * 2 + 1;
+            let expected_bytes = (depth as u64) * 30 + 25;
+            assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (expected_items, expected_items, expected_bytes));
+            for (sib, nested) in &sibs {
+                assert!(!sib.exists(), "old sibling should be recycled whole");
+                assert_eq!(counts.get(&norm(sib)).copied().unwrap_or(0), 2, "whole-recycled folder listed for summary and final validation");
+                assert_eq!(counts.get(&norm(nested)).copied().unwrap_or(0), 2, "nested dir in whole-recycled folder listed for summary and final validation");
+            }
+            assert!(!link_old.exists());
+        } else {
+            assert!(r.recycled.is_empty());
+        }
+        for anc in &ancestors {
+            let n = counts.get(&norm(anc)).copied().unwrap_or(0);
+            assert!(n <= 2, "non-whole ancestor listed {n} times (expected <= 2)");
+        }
+        unlink(&link_path);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn recycle_tree_reuses_cached_subtree_summaries_for_whole_folders() {
+        let (base, _dirs, _) = leftover_setup("temp-deep-whole");
+        let base = long_path_or_self(&base);
+        let temp = base.join("Temp");
+        let depth = 20usize;
+        let now = now_unix();
+        let future = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now + 3600);
+        let set_future = |p: &Path| {
+            let times = fs::FileTimes::new().set_modified(future);
+            fs::File::options().write(true).open(p).unwrap().set_times(times).unwrap();
+        };
+
+        let mut chain = temp.join("chain");
+        let mut sibs = Vec::new();
+        let mut ancestors = vec![temp.clone(), chain.clone()];
+        for i in 0..depth {
+            chain = chain.join(format!("d{i}"));
+            ancestors.push(chain.clone());
+            let old_file = chain.join(format!("old_{i}.tmp"));
+            write(&old_file, 10);
+            make_old(&old_file);
+            let sib = chain.join(format!("sib_{i}"));
+            let nested = sib.join("nested");
+            let leaf = nested.join("leaf.tmp");
+            write(&leaf, 20);
+            make_old(&leaf);
+            sibs.push((sib, nested));
+        }
+        let fresh = chain.join("fresh.tmp");
+        write(&fresh, 15);
+        set_future(&fresh);
+
+        let with_link = temp.join("with_link");
+        ancestors.push(with_link.clone());
+        let link_old = with_link.join("old.tmp");
+        write(&link_old, 25);
+        make_old(&link_old);
+        let outside = base.join("outside_target");
+        write(&outside.join("outside.tmp"), 30);
+        make_old(&outside.join("outside.tmp"));
+        let link_path = with_link.join("link_out");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link_path).arg(&outside).output().unwrap();
+            assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        let busy_dir = temp.join("busy_dir");
+        write(&busy_dir.join("payload.dat"), 40);
+        make_old(&busy_dir.join("payload.dat"));
+
+        let expected_items = (depth as u64) * 2 + 1;
+        let expected_bytes = (depth as u64) * 30 + 25;
+        let mut f = finding(vec![temp.clone()], "user-temp");
+        f.bytes = expected_bytes;
+        f.files = expected_items;
+        // Cutoff after current creation time so "old" files qualify on Linux
+        // filesystems with immutable birth times too; `fresh.tmp` has a future
+        // mtime above cutoff so it stays recent.
+        f.measured_at = now + 120;
+
+        let log = Mutex::new(Log::default());
+        let cancel = AtomicBool::new(false);
+        let mut run = Run {
+            f: &f,
+            r: Receipt { measured: f.bytes, ..Default::default() },
+            budget: f.bytes,
+            cutoff: now + 60,
+            log: &log,
+            cancel: &cancel,
+            at: temp.clone(),
+            busy: vec![busy_dir.clone()],
+            recycler: None,
+        };
+
+        let listed_start = crate::walk::LISTED.lock().unwrap().len();
+        let t0 = std::time::Instant::now();
+        let summaries = measure_tree(&temp, &run.busy);
+        run.recycle_tree(&temp, "", 0, &summaries);
+        let elapsed = t0.elapsed();
+
+        let listed_paths: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()[listed_start..].to_vec();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut total_listed = 0usize;
+        for p in &listed_paths {
+            if is_within(p, &temp) {
+                total_listed += 1;
+                *counts.entry(norm(p)).or_default() += 1;
+            }
+            assert!(!is_within(p, &outside), "link target must never be listed");
+        }
+        eprintln!(
+            "DEEP TEMP WHOLE: total_listed={total_listed}; elapsed={elapsed:?}; recycled={:?}; problems={:?}",
+            run.r.recycled, run.r.problems
+        );
+
+        assert!(run.r.deleted.is_empty(), "{}", rel_text(&format!("{:?}", run.r)));
+        assert_eq!(run.r.problems, vec!["busy_dir was left: a program running now was started from there.".to_string()]);
+        assert_eq!((run.r.recycled.count, run.r.recycled.files, run.r.recycled.bytes), (expected_items, expected_items, expected_bytes));
+        assert!(fresh.exists());
+        assert!(!link_old.exists());
+        assert!(busy_dir.join("payload.dat").exists());
+        assert!(outside.join("outside.tmp").exists());
+        assert!(fs::symlink_metadata(&link_path).is_ok());
+        assert_eq!(counts.get(&norm(&busy_dir)).copied().unwrap_or(0), 0, "busy folder must not be listed");
+        for (sib, nested) in &sibs {
+            assert!(!sib.exists(), "old sibling should be recycled whole");
+            assert_eq!(counts.get(&norm(sib)).copied().unwrap_or(0), 2, "whole-recycled folder listed for summary and final validation");
+            assert_eq!(counts.get(&norm(nested)).copied().unwrap_or(0), 2, "nested dir in whole-recycled folder listed for summary and final validation");
+        }
+        for anc in &ancestors {
+            let n = counts.get(&norm(anc)).copied().unwrap_or(0);
+            assert!(n <= 2, "non-whole ancestor listed {n} times (expected <= 2)");
+        }
+        unlink(&link_path);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn a_temp_folder_a_running_program_started_from_is_left() {
         let (base, mut dirs, _) = leftover_setup("temp-busy");
         let temp = base.join("Temp");
@@ -2622,6 +2998,79 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn batch_refreshes_authorization_for_each_finding() {
+        let (base, dirs, roaming) = leftover_setup("batch-reuse");
+        let local = dirs.local_appdata.as_ref().unwrap().clone();
+
+        // Two Chromium-layout caches (one known app, one layout-only app) + a second known app.
+        let brave_profile = local.join("BraveSoftware").join("Brave-Browser").join("User Data").join("Default");
+        write(&brave_profile.join("GPUCache").join("g.bin"), 40);
+        write(&brave_profile.join("Cache").join("c.bin"), 60);
+
+        let vivaldi_profile = local.join("Vivaldi").join("User Data").join("Default");
+        write(&vivaldi_profile.join("GPUCache").join("g.bin"), 30);
+        write(&vivaldi_profile.join("Code Cache").join("c.bin"), 50);
+
+        let custom_profile = roaming.join("QzxElectronApp");
+        write(&custom_profile.join("GPUCache").join("g.bin"), 25);
+        write(&custom_profile.join("Cache").join("c.bin"), 35);
+
+        // Two leftover folders.
+        let lo1 = roaming.join("Qzxbatchone");
+        write(&lo1.join("a.dat"), 80);
+        let lo2 = roaming.join("Qzxbatchtwo");
+        write(&lo2.join("b.dat"), 90);
+
+        settle();
+
+        let chromium_findings: Vec<Finding> = rules::find_chromium_caches(&dirs)
+            .into_iter()
+            .map(|c| {
+                let mut f = finding(c.dirs, if c.known { "chromium" } else { "chromium-layout" });
+                f.app = c.app;
+                if !c.known {
+                    f.confidence = Confidence::Possible;
+                }
+                scan(&mut f);
+                f
+            })
+            .collect();
+        assert_eq!(chromium_findings.len(), 3, "expected 3 Chromium findings");
+
+        let lo1_finding = leftover(&lo1, vec![]);
+        let lo2_finding = leftover(&lo2, vec![]);
+
+        let cancel = AtomicBool::new(false);
+        let mut batch = CleanBatch::new();
+        for f in &chromium_findings {
+            let r = batch.clean_logged(f, &dirs, &base, &Mutex::new(Log::default()), &cancel).unwrap();
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            if f.action == Action::DeleteNow {
+                assert_eq!(r.deleted.bytes, f.bytes);
+            } else {
+                assert_eq!(r.recycled.bytes, f.bytes);
+            }
+        }
+        let r1 = batch.clean_logged(&lo1_finding, &dirs, &base, &Mutex::new(Log::default()), &cancel).unwrap();
+        let r2 = batch.clean_logged(&lo2_finding, &dirs, &base, &Mutex::new(Log::default()), &cancel).unwrap();
+        assert_eq!(r1.recycled.bytes, 80);
+        assert_eq!(r2.recycled.bytes, 90);
+        assert!(!lo1.exists() && !lo2.exists());
+
+        assert_eq!(
+            batch.counts,
+            LookupCounts {
+                chromium_caches: 3,
+                leftover_candidates: 2,
+                installed_apps: 2,
+                shortcuts: 2,
+                running_processes: 5,
+            }
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn a_leftover_holding_only_a_hard_link_is_not_recycled() {
         let (base, dirs, roaming) = leftover_setup("lo-hardlink-only");
         let lo = roaming.join("Qzxvwkjh");
@@ -2639,6 +3088,51 @@ pub(crate) mod tests {
         assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
         assert!(lo.join("linked.bin").exists());
         assert_eq!(fs::read(&outside).unwrap(), vec![9u8; 64]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn batch_with_only_thumbnails_triggers_zero_discovery_or_process_lookups() {
+        let (base, dirs, ex) = setup("batch-thumbs");
+        fs::write(ex.join("thumbcache_32.db"), vec![0u8; 200]).unwrap();
+        let f = scanned(vec![ex.clone()]);
+
+        let mut batch = CleanBatch::new();
+        let r = batch.clean_logged(&f, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false)).unwrap();
+        assert_eq!((r.deleted.files, r.deleted.bytes), (1, 200));
+        assert_eq!(batch.counts, LookupCounts::default());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn batch_refreshes_running_processes_error_for_process_checked_findings() {
+        let (base, dirs, roaming) = leftover_setup("batch-proc-err");
+        let ex = dirs.local_appdata.as_ref().unwrap().join("Microsoft").join("Windows").join("Explorer");
+        fs::write(ex.join("thumbcache_32.db"), vec![0u8; 120]).unwrap();
+        let ff_cache = dirs.local_appdata.as_ref().unwrap().join("Mozilla").join("Firefox").join("Profiles").join("zzq.default").join("cache2");
+        write(&ff_cache.join("entries").join("a"), 50);
+        let lo = roaming.join("Qzxprocerr");
+        write(&lo.join("data.bin"), 40);
+        settle();
+
+        let thumbs = scanned(vec![ex.clone()]);
+        let mut ff = finding(vec![ff_cache.clone()], "firefox");
+        scan(&mut ff);
+        let lo_finding = leftover(&lo, vec![]);
+
+        let cancel = AtomicBool::new(false);
+        let mut batch = CleanBatch::new();
+        FAIL_PROCESS_LIST.with(|c| c.set(true));
+        let r_ff = batch.clean_logged(&ff, &dirs, &base, &Mutex::new(Log::default()), &cancel);
+        let r_lo = batch.clean_logged(&lo_finding, &dirs, &base, &Mutex::new(Log::default()), &cancel);
+        let r_thumbs = batch.clean_logged(&thumbs, &dirs, &base, &Mutex::new(Log::default()), &cancel);
+        clear_faults();
+
+        assert!(matches!(&r_ff, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"), "{r_ff:?}");
+        assert!(matches!(&r_lo, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"), "{r_lo:?}");
+        assert_eq!(r_thumbs.unwrap().deleted.bytes, 120);
+        assert!(ff_cache.join("entries").join("a").exists() && lo.join("data.bin").exists());
+        assert_eq!(batch.counts.running_processes, 2);
         fs::remove_dir_all(&base).unwrap();
     }
 

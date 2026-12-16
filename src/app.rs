@@ -1084,12 +1084,13 @@ impl MopperApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = cancel.clone();
         let spawned = std::thread::Builder::new().name("mopper-clean".into()).spawn(move || {
+            let mut batch = clean::CleanBatch::new();
             let mut outcomes: Vec<(usize, Result<Receipt, CleanError>)> = Vec::with_capacity(jobs.len());
             for ((i, f), log) in jobs.into_iter().zip(theirs) {
                 if cancel_worker.load(Relaxed) {
                     break;
                 }
-                outcomes.push((i, clean::clean_logged(&f, &dirs, &root, &log, &cancel_worker).map_err(CleanError::Refused)));
+                outcomes.push((i, batch.clean_logged(&f, &dirs, &root, &log, &cancel_worker).map_err(CleanError::Refused)));
             }
             let recycled = outcomes.iter().any(|(_, r)| r.as_ref().is_ok_and(|r| !r.recycled.is_empty()));
             let bin = recycled.then(|| platform::recycle_bin(&root));
