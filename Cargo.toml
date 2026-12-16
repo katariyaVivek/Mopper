@@ -34,6 +34,9 @@ windows-sys = { version = "0.59", features = [
     # The date history entries are shown with ("since Nov 27"), in this PC's
     # time zone (src/history.rs).
     "Win32_System_Time",
+    # Startup search-path hardening (SetDllDirectoryW and BASE_SEARCH_PATH_* in src/platform.rs).
+    "Win32_System_LibraryLoader",
+    "Win32_System_WindowsProgramming",
 ] }
 # Only for the Recycle Bin: the shell's IFileOperation and the progress
 # callback that stops any item Windows can't recycle (src/platform.rs).

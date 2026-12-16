@@ -11,12 +11,14 @@
 //! anything is sent: the helper that Windows started for us, and the Mopper
 //! that started it. Only sizes and counts come back, never file names.
 //! Declining the prompt changes nothing.
-// Elsewhere than Windows only the tests use the request format.
-#![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(any(windows, test))]
 use crate::walk::{Counters, Walker};
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(any(windows, test))]
+use std::io::{Read, Write};
 use std::path::PathBuf;
+#[cfg(any(windows, test))]
 use std::sync::atomic::AtomicBool;
 
 /// One folder to measure, with the rule's age limit (Unix time; 0 = count
@@ -47,20 +49,27 @@ pub struct Measured {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     /// The consent prompt was declined.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Declined,
     /// Anything else, in words.
     Failed(String),
 }
 
 /// Prefix of every pipe name; the helper connects to nothing else.
-pub const PIPE_PREFIX: &str = r"\\.\pipe\mopper-retry-";
+#[cfg(any(windows, test))]
+const PIPE_PREFIX: &str = r"\\.\pipe\mopper-retry-";
+#[cfg(any(windows, test))]
 const MAGIC: &[u8; 8] = b"MOPRTRY1";
 /// Far more than a real PC has; a bigger list is refused as malformed.
+#[cfg(any(windows, test))]
 const MAX_JOBS: usize = 100_000;
 /// Windows' longest path, in UTF-16 units.
+#[cfg(any(windows, test))]
 const MAX_PATH_UNITS: usize = 32_767;
+#[cfg(any(windows, test))]
 const RESULT_LEN: usize = 8 * 4 + 4 + 1;
 
+#[cfg(any(windows, test))]
 fn path_units(p: &std::path::Path) -> Vec<u16> {
     #[cfg(windows)]
     {
@@ -74,6 +83,7 @@ fn path_units(p: &std::path::Path) -> Vec<u16> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn path_from_units(u: &[u16]) -> io::Result<PathBuf> {
     #[cfg(windows)]
     {
@@ -88,16 +98,19 @@ fn path_from_units(u: &[u16]) -> io::Result<PathBuf> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("malformed request: {what}"))
 }
 
+#[cfg(any(windows, test))]
 fn read_u32(r: &mut impl Read) -> io::Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(u32::from_le_bytes(b))
 }
 
+#[cfg(any(windows, test))]
 fn read_u64(r: &mut impl Read) -> io::Result<u64> {
     let mut b = [0u8; 8];
     r.read_exact(&mut b)?;
@@ -105,7 +118,8 @@ fn read_u64(r: &mut impl Read) -> io::Result<u64> {
 }
 
 /// The folders to measure, as Mopper sends them to the helper.
-pub fn write_jobs(w: &mut impl Write, jobs: &[Job]) -> io::Result<()> {
+#[cfg(any(windows, test))]
+fn write_jobs(w: &mut impl Write, jobs: &[Job]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(16 + jobs.len() * 64);
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&(jobs.len() as u32).to_le_bytes());
@@ -123,6 +137,7 @@ pub fn write_jobs(w: &mut impl Write, jobs: &[Job]) -> io::Result<()> {
 /// On Windows this requires a `Disk` (`C:\...`) or `VerbatimDisk` (`\\?\C:\...`)
 /// prefix followed by a root directory, rejecting UNC shares, device namespaces,
 /// volume GUID paths, drive-relative paths, and `..` components.
+#[cfg(any(windows, test))]
 fn is_local_job_path(path: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
@@ -148,7 +163,8 @@ fn is_local_job_path(path: &std::path::Path) -> bool {
 
 /// The helper's side: reads the request and refuses anything malformed:
 /// a wrong header, too many folders, an over-long or non-local path.
-pub fn read_jobs(r: &mut impl Read) -> io::Result<Vec<Job>> {
+#[cfg(any(windows, test))]
+fn read_jobs(r: &mut impl Read) -> io::Result<Vec<Job>> {
     let mut m = [0u8; 8];
     r.read_exact(&mut m)?;
     if &m != MAGIC {
@@ -178,7 +194,8 @@ pub fn read_jobs(r: &mut impl Read) -> io::Result<Vec<Job>> {
 }
 
 /// The helper's answer: one result per folder, in the order asked.
-pub fn write_results(w: &mut impl Write, results: &[Measured]) -> io::Result<()> {
+#[cfg(any(windows, test))]
+fn write_results(w: &mut impl Write, results: &[Measured]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(12 + results.len() * RESULT_LEN);
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&(results.len() as u32).to_le_bytes());
@@ -194,7 +211,8 @@ pub fn write_results(w: &mut impl Write, results: &[Measured]) -> io::Result<()>
 }
 
 /// Mopper's side: exactly `n` results, or an error.
-pub fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
+#[cfg(any(windows, test))]
+fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
     let mut m = [0u8; 8];
     r.read_exact(&mut m)?;
     if &m != MAGIC {
@@ -220,12 +238,13 @@ pub fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
 
 /// Lists each folder the way the scan does, without keeping a tree: links
 /// are not followed, nothing is opened except to list it.
-pub fn measure(jobs: &[Job]) -> Vec<Measured> {
+#[cfg(any(windows, test))]
+fn measure(jobs: &[Job]) -> Vec<Measured> {
     let cancel = AtomicBool::new(false);
     jobs.iter()
         .map(|j| {
             let counters = Counters::default();
-            let w = Walker { cancel: &cancel, counters: &counters, keep_min: u64::MAX, older_than: j.older_than, denied: None };
+            let w = Walker { cancel: &cancel, counters: &counters, keep_min: u64::MAX, keep_big_files: true, max_depth: usize::MAX, older_than: j.older_than, denied: None };
             let n = w.walk(&j.path, String::new());
             // The walk marks the folder itself `denied` only when it couldn't
             // list it at all.
@@ -252,7 +271,8 @@ pub fn helper_main(args: &[String]) -> i32 {
 }
 
 /// A pipe name Mopper made: the prefix, then only letters, digits and '-'.
-pub fn valid_pipe_name(name: &str) -> bool {
+#[cfg(any(windows, test))]
+fn valid_pipe_name(name: &str) -> bool {
     name.strip_prefix(PIPE_PREFIX).is_some_and(|rest| !rest.is_empty() && rest.len() <= 64 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
@@ -280,12 +300,12 @@ pub fn retry(jobs: &[Job]) -> Result<Vec<Measured>, Failure> {
 /// normal child (tests), and `args` gives its command line (tests run the
 /// test binary's helper instead of `--measure-as-admin`).
 #[cfg(windows)]
-pub(crate) fn retry_with(jobs: &[Job], elevate: bool, args: impl Fn(&str, u32) -> Vec<String>) -> Result<Vec<Measured>, Failure> {
+fn retry_with(jobs: &[Job], elevate: bool, args: impl Fn(&str, u32) -> Vec<String>) -> Result<Vec<Measured>, Failure> {
     win::retry(jobs, elevate, &args)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn retry_with(_jobs: &[Job], _elevate: bool, _args: impl Fn(&str, u32) -> Vec<String>) -> Result<Vec<Measured>, Failure> {
+fn retry_with(_jobs: &[Job], _elevate: bool, _args: impl Fn(&str, u32) -> Vec<String>) -> Result<Vec<Measured>, Failure> {
     Err(Failure::Failed("measuring as administrator only works on Windows".into()))
 }
 
