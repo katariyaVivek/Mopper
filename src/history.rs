@@ -178,9 +178,10 @@ pub fn save(dir: &Path, h: &History) -> io::Result<()> {
     verify_plain_file_if_there(dir, FILE)?;
     remove_plain_file_if_there(dir, TEMP)?;
     let tmp = dir.join(TEMP);
-    let write_res = (|| -> io::Result<()> {
-        // create_new: fails rather than write into anything already there.
-        let mut f = create_new_plain_file(&tmp)?;
+    // A failed create grants no ownership of the path. Never clean up a
+    // file another writer created between the check and this call.
+    let mut f = create_new_plain_file(&tmp)?;
+    let write_res = (move || -> io::Result<()> {
         f.write_all(text(h).as_bytes())?;
         f.sync_all()?;
         Ok(())
