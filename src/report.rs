@@ -6,7 +6,6 @@ use crate::model::*;
 use crate::platform;
 use crate::scanner;
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -110,32 +109,8 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
         fmt_bytes(ps.writes_peak.load(Relaxed)),
         if ps.writes_known.load(Relaxed) { "" } else { " (not measurable here)" },
     );
-    append_drives(&mut s, &drives, &unlisted);
-    let _ = writeln!(s, "\nDrive walks:");
-    for l in drive_lines {
-        let _ = writeln!(s, "  {l}");
-    }
-    let _ = writeln!(s, "\nTimeline (files counted during each drive walk):");
-    for l in timeline {
-        let _ = writeln!(s, "  {l}");
-    }
-    append_findings(&mut s, &findings);
-    write_new(Path::new(out_path), &s)
-}
-
-/// Formats an in-memory scan snapshot (drives, unlisted folders, and findings)
-/// as a plain-text report for UI export.
-pub fn format_snapshot(drives: &[Drive], unlisted: &[(&str, PathBuf)], findings: &[Finding]) -> String {
-    let mut s = String::new();
-    let _ = writeln!(s, "Mopper {} scan report", env!("CARGO_PKG_VERSION"));
-    append_drives(&mut s, drives, unlisted);
-    append_findings(&mut s, findings);
-    s
-}
-
-fn append_drives(s: &mut String, drives: &[Drive], unlisted: &[(&str, PathBuf)]) {
     let _ = writeln!(s, "\nDrives:");
-    for d in drives {
+    for d in &drives {
         // Only internal drives are read without asking (decision 7); the
         // report never opts in, so other drives show volume details only.
         let bin = if d.kind == DriveKind::Internal { fmt_bytes(d.recycle_bin) } else { "not read (not scanned)".into() };
@@ -154,13 +129,18 @@ fn append_drives(s: &mut String, drives: &[Drive], unlisted: &[(&str, PathBuf)])
     }
     if !unlisted.is_empty() {
         let _ = writeln!(s, "\nNot read (on no drive listed above, e.g. a network share without a drive letter):");
-        for (name, p) in unlisted {
+        for (name, p) in &unlisted {
             let _ = writeln!(s, "  {name}: {}", p.display());
         }
     }
-}
-
-fn append_findings(s: &mut String, findings: &[Finding]) {
+    let _ = writeln!(s, "\nDrive walks:");
+    for l in drive_lines {
+        let _ = writeln!(s, "  {l}");
+    }
+    let _ = writeln!(s, "\nTimeline (files counted during each drive walk):");
+    for l in timeline {
+        let _ = writeln!(s, "  {l}");
+    }
     for g in [Group::CachesTemp, Group::Leftovers] {
         let list: Vec<&Finding> = findings.iter().filter(|f| f.group == g).collect();
         let total: u64 = list.iter().map(|f| f.reclaimable()).sum();
@@ -175,11 +155,12 @@ fn append_findings(s: &mut String, findings: &[Finding]) {
             }
         }
     }
+    write_new(out_path, &s)
 }
 
-/// Writes the report to a file that must not exist yet: Mopper never replaces
-/// an existing file (decision 22).
-pub fn write_new(out_path: &Path, text: &str) -> std::io::Result<()> {
+/// Writes the report to a file that must not exist yet: the report is the one
+/// file Mopper writes, and it never replaces anything (decision 22).
+fn write_new(out_path: &str, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(out_path)?;
     f.write_all(text.as_bytes())
@@ -187,109 +168,15 @@ pub fn write_new(out_path: &Path, text: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn never_overwrites() {
         let p = std::env::temp_dir().join(format!("mopper-report-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&p);
-        write_new(&p, "first").unwrap();
-        let err = write_new(&p, "second").unwrap_err();
+        let path = p.to_str().unwrap();
+        super::write_new(path, "first").unwrap();
+        let err = super::write_new(path, "second").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "first");
         std::fs::remove_file(&p).unwrap();
-    }
-
-    #[test]
-    fn formats_snapshot_with_drives_unlisted_and_findings() {
-        let drives = vec![
-            Drive {
-                root: PathBuf::from(r"C:\"),
-                label: "Windows".into(),
-                kind: DriveKind::Internal,
-                total: 256 << 30,
-                free: 84 << 30,
-                recycle_bin: 12 << 20,
-                bus: Some(crate::platform::bus::NVME),
-                hotplug: Some(false),
-            },
-            Drive {
-                root: PathBuf::from(r"E:\"),
-                label: "USB".into(),
-                kind: DriveKind::Removable,
-                total: 64 << 30,
-                free: 32 << 30,
-                recycle_bin: 0,
-                bus: Some(crate::platform::bus::USB),
-                hotplug: Some(true),
-            },
-        ];
-        let unlisted = vec![("AppData\\Roaming", PathBuf::from(r"\\server\share\Roaming"))];
-        let findings = vec![
-            Finding {
-                group: Group::CachesTemp,
-                confidence: Confidence::Verified,
-                action: Action::DeleteNow,
-                title: "Google Chrome cache".into(),
-                app: "Google Chrome".into(),
-                bytes: 500 << 20,
-                files: 1200,
-                newest: 0,
-                paths: vec![PathBuf::from(r"C:\Users\Alex\AppData\Local\Google\Chrome\Cache")],
-                consequence: "Safe to remove.".into(),
-                evidence: vec![],
-                preselect: true,
-                rebuilt: true,
-                personal: vec![],
-                inside: vec![],
-                unreadable: 0,
-                denied: vec![],
-                exclude: vec![],
-                rule: None,
-                scope: Scope::default(),
-                seen: vec![],
-                measured_at: 0,
-                left_by: None,
-            },
-            Finding {
-                group: Group::Leftovers,
-                confidence: Confidence::Possible,
-                action: Action::Recycle,
-                title: "OldGame".into(),
-                app: "OldGame".into(),
-                bytes: 120 << 20,
-                files: 40,
-                newest: 0,
-                paths: vec![PathBuf::from(r"C:\Users\Alex\AppData\Roaming\OldGame")],
-                consequence: "No installed app matched.".into(),
-                evidence: vec![],
-                preselect: false,
-                rebuilt: false,
-                personal: vec![PersonalData {
-                    label: "Saved games".into(),
-                    path: PathBuf::from(r"C:\Users\Alex\AppData\Roaming\OldGame\Saves"),
-                    bytes: 20 << 20,
-                }],
-                inside: vec![],
-                unreadable: 0,
-                denied: vec![],
-                exclude: vec![],
-                rule: None,
-                scope: Scope::default(),
-                seen: vec![],
-                measured_at: 0,
-                left_by: None,
-            },
-        ];
-
-        let text = format_snapshot(&drives, &unlisted, &findings);
-        assert!(text.starts_with(&format!("Mopper {} scan report\n", env!("CARGO_PKG_VERSION"))));
-        assert!(text.contains(r"C:\ Internal (NVMe, can't be unplugged while running)"), "{text}");
-        assert!(text.contains(r"E:\ Removable (USB, can be unplugged while running), waits until you click Scan"), "{text}");
-        assert!(text.contains(r"AppData\Roaming: \\server\share\Roaming"), "{text}");
-        assert!(text.contains("CachesTemp: 500 MB in 1 findings"), "{text}");
-        assert!(text.contains(r"C:\Users\Alex\AppData\Local\Google\Chrome\Cache"), "{text}");
-        assert!(text.contains("Leftovers: 100 MB in 1 findings"), "{text}");
-        assert!(text.contains(r"keeps 20.0 MB (Saved games) at C:\Users\Alex\AppData\Roaming\OldGame\Saves"), "{text}");
     }
 }
