@@ -356,62 +356,33 @@ struct Kind {
 /// Paths under 1 MB in total get no row of their own.
 type Claimed = Vec<(PathBuf, u64, bool)>;
 
+struct CacheTask {
+    paths: Vec<PathBuf>,
+    kind: Kind,
+}
+
 fn caches(cx: &Ctx) -> Claimed {
-    let mut claimed: Claimed = Vec::new();
-    let emit = |cx: &Ctx, claimed: &mut Claimed, paths: Vec<PathBuf>, k: Kind| {
+    let mut reserved: Vec<PathBuf> = Vec::new();
+    let mut tasks: Vec<CacheTask> = Vec::new();
+    let mut reserve = |paths: Vec<PathBuf>, kind: Kind| {
         let paths: Vec<PathBuf> = paths
             .into_iter()
-            .filter(|p| !claimed.iter().any(|(c, _, _)| is_within(p, c) || is_within(c, p)))
+            .filter(|p| !reserved.iter().any(|c| is_within(p, c) || is_within(c, p)))
             .collect();
-        if paths.is_empty() || cx.cancelled() {
+        if paths.is_empty() {
             return;
         }
-        let measured_at = now_unix();
-        let s = size_paths(cx, &paths, k.m);
-        // Record each path with exactly the bytes counted for it, so a
-        // leftover folder around it can subtract them (no double counting).
-        let listed = s.bytes >= MB;
-        claimed.extend(paths.iter().cloned().zip(s.per_path.iter().copied()).map(|(p, b)| (p, b, listed)));
-        if !listed {
-            return;
-        }
-        let mut evidence = k.evidence;
-        if k.m.scope.min_age_days > 0 && s.too_new > 0 {
-            evidence.push(format!(
-                "Files changed in the last {} days are left alone: {} of them right now.",
-                k.m.scope.min_age_days,
-                amount(s.too_new)
-            ));
-        }
-        cx.send(ScanEvent::Finding(Box::new(Finding {
-            group: Group::CachesTemp,
-            title: k.title,
-            app: k.app,
-            paths,
-            bytes: s.bytes,
-            files: s.files,
-            newest: s.newest,
-            confidence: k.confidence,
-            action: k.action,
-            consequence: k.consequence,
-            evidence,
-            personal: vec![],
-            inside: s.inside,
-            preselect: k.m.preselect,
-            rebuilt: k.m.rebuilt,
-            rule: k.rule,
-            scope: k.m.scope,
-            seen: s.seen,
-            measured_at,
-            unreadable: s.unreadable,
-            exclude: vec![],
-            denied: s.denied,
-            left_by: None,
-        })));
+        reserved.extend(paths.iter().cloned());
+        tasks.push(CacheTask { paths, kind });
     };
 
     // Rules without patterns only authorise cleanup of findings made below.
+    // Expand and reserve paths in canonical RULES order before measuring so
+    // earlier rules keep strict ownership over overlapping subdirectories.
     for r in RULES.iter().filter(|r| !r.patterns.is_empty()) {
+        if cx.cancelled() {
+            return Vec::new();
+        }
         let paths: Vec<PathBuf> = r.patterns.iter().flat_map(|p| rules::expand(p, &cx.dirs)).collect();
         let m = Measure { preselect: r.preselect, rebuilt: r.rebuilt, scope: Scope { min_age_days: r.min_age_days, only_files: r.only_files } };
         let k = Kind {
@@ -425,9 +396,15 @@ fn caches(cx: &Ctx) -> Claimed {
             action: r.action(),
             m,
         };
-        emit(cx, &mut claimed, paths, k);
+        reserve(paths, k);
+    }
+    if cx.cancelled() {
+        return Vec::new();
     }
     for c in rules::find_chromium_caches(&cx.dirs) {
+        if cx.cancelled() {
+            return Vec::new();
+        }
         let names: Vec<String> = {
             let mut v: Vec<String> = c.dirs.iter().filter_map(|d| platform::comps(d).last().cloned()).collect();
             v.sort();
@@ -455,8 +432,70 @@ fn caches(cx: &Ctx) -> Claimed {
         };
         let action = rules::by_id(rule).map_or(Action::Recycle, |r| r.action());
         let k = Kind { title: format!("{} cache", c.app), app: c.app, consequence, evidence, rule: Some(rule), confidence, action, m };
-        emit(cx, &mut claimed, c.dirs, k);
+        reserve(c.dirs, k);
     }
+
+    // A sorted parallel iterator can still finish out of order. Complete
+    // the cheap named-file checks before starting recursive walks.
+    let (fast, recursive): (Vec<_>, Vec<_>) =
+        tasks.into_iter().partition(|t| !t.kind.m.scope.only_files.is_empty());
+    let run = |tasks: Vec<CacheTask>| -> Claimed { tasks
+        .into_par_iter()
+        .flat_map_iter(|task| {
+            if cx.cancelled() {
+                return Vec::new();
+            }
+            let measured_at = now_unix();
+            let s = size_paths(cx, &task.paths, task.kind.m);
+            if cx.cancelled() {
+                return Vec::new();
+            }
+            // Record each path with exactly the bytes counted for it, so a
+            // leftover folder around it can subtract them (no double counting).
+            let listed = s.bytes >= MB;
+            let claimed: Claimed = task.paths.iter().cloned().zip(s.per_path.iter().copied()).map(|(p, b)| (p, b, listed)).collect();
+            if listed {
+                let k = task.kind;
+                let mut evidence = k.evidence;
+                if k.m.scope.min_age_days > 0 && s.too_new > 0 {
+                    evidence.push(format!(
+                        "Files changed in the last {} days are left alone: {} of them right now.",
+                        k.m.scope.min_age_days,
+                        amount(s.too_new)
+                    ));
+                }
+                cx.send(ScanEvent::Finding(Box::new(Finding {
+                    group: Group::CachesTemp,
+                    title: k.title,
+                    app: k.app,
+                    paths: task.paths,
+                    bytes: s.bytes,
+                    files: s.files,
+                    newest: s.newest,
+                    confidence: k.confidence,
+                    action: k.action,
+                    consequence: k.consequence,
+                    evidence,
+                    personal: vec![],
+                    inside: s.inside,
+                    preselect: k.m.preselect,
+                    rebuilt: k.m.rebuilt,
+                    rule: k.rule,
+                    scope: k.m.scope,
+                    seen: s.seen,
+                    measured_at,
+                    unreadable: s.unreadable,
+                    exclude: vec![],
+                    denied: s.denied,
+                    left_by: None,
+                })));
+            }
+            claimed
+        })
+        .collect()
+    };
+    let mut claimed = run(fast);
+    claimed.extend(run(recursive));
     claimed
 }
 
@@ -840,6 +879,93 @@ pub(crate) mod tests {
         assert!(titles.iter().any(|t| t.contains("ZzqConsentApp")), "{titles:?}");
         assert!(after.iter().any(|e| matches!(e, ScanEvent::RecycleBin { drive: 1, .. })));
         assert!(!ext_after.is_empty());
+    }
+
+    /// A fast `only_files` rule (`thumbnails`) emits before slow recursive
+    /// walks (`user-temp` and `inetcache`, both earlier in `RULES`) finish.
+    #[test]
+    fn fast_cache_rule_emits_before_slow_recursive_walk() {
+        let base = std::env::temp_dir().join(format!("mopper-parallel-caches-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let temp = base.join("Temp");
+        let local = base.join("Local");
+        let inet = local.join("Microsoft").join("Windows").join("INetCache");
+        let explorer = local.join("Microsoft").join("Windows").join("Explorer");
+
+        for i in 0..40 {
+            for j in 0..10 {
+                let d = temp.join(format!("t{i:02}")).join(format!("s{j:02}"));
+                fs::create_dir_all(&d).unwrap();
+                fs::write(d.join("a.tmp"), b"temp").unwrap();
+            }
+        }
+        for i in 0..30 {
+            for j in 0..10 {
+                let d = inet.join(format!("c{i:02}")).join(format!("s{j:02}"));
+                fs::create_dir_all(&d).unwrap();
+                fs::write(d.join("f.dat"), vec![0u8; 4 * 1024]).unwrap();
+            }
+        }
+        fs::create_dir_all(&explorer).unwrap();
+        fs::write(explorer.join("thumbcache_32.db"), vec![0u8; 2 * MB as usize]).unwrap();
+
+        let (cx, rx) = ctx(KnownDirs { temp: Some(temp.clone()), local_appdata: Some(local.clone()), ..Default::default() });
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let claimed = pool.install(|| caches(&cx));
+
+        let findings: Vec<(Option<&'static str>, u64)> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                ScanEvent::Finding(f) => Some((f.rule, f.bytes)),
+                _ => None,
+            })
+            .collect();
+        eprintln!("PARALLEL CACHES: emitted order {findings:?}; claimed paths: {}", claimed.len());
+        fs::remove_dir_all(&base).unwrap();
+
+        assert_eq!(findings.first().map(|f| f.0), Some(Some("thumbnails")), "thumbnails must emit before slow recursive rules: {findings:?}");
+        assert!(findings.iter().any(|&(r, b)| r == Some("thumbnails") && b == 2 * MB), "{findings:?}");
+        assert!(findings.iter().any(|&(r, b)| r == Some("inetcache") && b == 300 * 4 * 1024), "{findings:?}");
+        assert!(claimed.iter().any(|(p, _, _)| p == &temp), "user-temp path must be recorded in Claimed");
+        assert!(claimed.iter().any(|(p, b, listed)| p == &explorer && *b == 2 * MB && *listed), "thumbnails path must be recorded in Claimed");
+        assert!(claimed.iter().any(|(p, b, listed)| p == &inet && *b == 300 * 4 * 1024 && *listed), "inetcache path must be recorded in Claimed");
+    }
+
+    /// Upfront reservation keeps strict `RULES` priority: when a later rule or
+    /// Chromium cache overlaps an earlier rule's directory, the earlier rule
+    /// owns it and nothing is double-counted.
+    #[test]
+    fn pre_claimed_deduplication_preserves_rule_priority() {
+        let base = std::env::temp_dir().join(format!("mopper-preclaim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        // Point %TEMP% at %LOCALAPPDATA% so `user-temp` (rule 0) covers
+        // everything under Local, including `thumbnails` and a Chromium app.
+        let explorer = local.join("Microsoft").join("Windows").join("Explorer");
+        fs::create_dir_all(&explorer).unwrap();
+        fs::write(explorer.join("thumbcache_32.db"), vec![0u8; 2 * MB as usize]).unwrap();
+        let app = local.join("ZzqOverlapApp");
+        for dir in ["GPUCache", "Cache"] {
+            fs::create_dir_all(app.join(dir)).unwrap();
+            fs::write(app.join(dir).join("f.bin"), vec![0u8; 2 * MB as usize]).unwrap();
+        }
+
+        let (cx, rx) = ctx(KnownDirs { temp: Some(local.clone()), local_appdata: Some(local.clone()), ..Default::default() });
+        let claimed = caches(&cx);
+        let rules_emitted: Vec<Option<&'static str>> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                ScanEvent::Finding(f) => Some(f.rule),
+                _ => None,
+            })
+            .collect();
+        eprintln!("PRECLAIM: claimed count {}, rules emitted {rules_emitted:?}", claimed.len());
+        fs::remove_dir_all(&base).unwrap();
+
+        assert_eq!(claimed.len(), 1, "only the first covering rule should claim overlapping paths");
+        assert_eq!(claimed[0].0, local);
+        assert!(!rules_emitted.contains(&Some("thumbnails")), "thumbnails is inside TEMP so user-temp owns it");
+        assert!(!rules_emitted.contains(&Some("chromium-layout")), "chromium cache is inside TEMP so user-temp owns it");
     }
 
     #[test]
