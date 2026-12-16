@@ -1460,12 +1460,18 @@ impl MopperApp {
                 }
             }
         }
-        ui.interact(pill, ui.scope_id().with("ro"), Sense::hover())
-            .on_hover_text(if crate::rules::DECISION_25 {
+        let pill_resp = ui.interact(pill, ui.scope_id().with("ro"), Sense::focusable_noninteractive());
+        if pill_resp.has_focus() {
+            paint_focus_ring(ui.painter(), pill, 11.0);
+        }
+        accessible_tooltip(
+            &pill_resp,
+            if crate::rules::DECISION_25 {
                 "Mopper deletes for good only caches the app or Windows rebuilds. Everything else it cleans goes to the Recycle Bin, and your own files inside a leftover stay unless you include them. Nothing is cleaned until you confirm in the bar at the bottom."
             } else {
                 "This build deletes only File Explorer's thumbnail and icon cache, and only after you confirm. Everything else is read-only."
-            });
+            },
+        );
     }
 
     fn status_line(&self) -> String {
@@ -1544,16 +1550,16 @@ impl MopperApp {
             p.rect_stroke(b, 8.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
         }
         p.galley(b.center() - g.size() / 2.0, g, MIST);
-        let r = ui.interact(b, ui.scope_id().with("clean"), if enabled { Sense::click() } else { Sense::hover() });
-        let r = if enabled {
-            r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        let r = ui.interact(b, ui.scope_id().with("clean"), if enabled { Sense::click() } else { Sense::focusable_noninteractive() });
+        if r.has_focus() {
+            paint_focus_ring(&p, b, 8.0);
+        }
+        if enabled {
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                c.clean = Some(if confirm { CleanClick::Confirm } else { CleanClick::Ask });
+            }
         } else if sel.later() > 0 && !running {
-            r.on_hover_text(LATER_BUILD)
-        } else {
-            r
-        };
-        if r.clicked() {
-            c.clean = Some(if confirm { CleanClick::Confirm } else { CleanClick::Ask });
+            accessible_tooltip(&r, LATER_BUILD);
         }
         let mut right_edge = b.min.x;
         if confirm {
@@ -1576,13 +1582,16 @@ impl MopperApp {
             let sb = Rect::from_min_size(Pos2::new(right_edge - 12.0 - sg.size().x - 32.0, y - 22.0), Vec2::new(sg.size().x + 32.0, 44.0));
             p.rect_stroke(sb, 8.0, Stroke::new(1.0, if can { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
             p.galley(sb.center() - sg.size() / 2.0, sg, MIST);
-            let r = ui.interact(sb, ui.scope_id().with("scan-again"), if can { Sense::click() } else { Sense::hover() });
+            let r = ui.interact(sb, ui.scope_id().with("scan-again"), if can { Sense::click() } else { Sense::focusable_noninteractive() });
+            if r.has_focus() {
+                paint_focus_ring(&p, sb, 8.0);
+            }
             if can {
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     c.scan_again = true;
                 }
             } else {
-                r.on_hover_text("Available once the scan that's running finishes.");
+                accessible_tooltip(&r, "Available once the scan that's running finishes.");
             }
             right_edge = sb.min.x;
         }
@@ -1810,11 +1819,9 @@ impl MopperApp {
         let ex = knowledge::explain(&full, false, &cx);
         let first = ex.consequence.split(". ").next().unwrap_or("").trim_end_matches('.');
         if !first.is_empty() {
-            let r = small_wrapped(ui, &format!("{first}."), indent);
             let why = ex.evidence.join("\n");
-            if !why.is_empty() {
-                r.on_hover_text(format!("{}\n\n{why}", ex.badge));
-            }
+            let tip = (!why.is_empty()).then(|| format!("{}\n\n{why}", ex.badge));
+            small_wrapped_tooltip(ui, &format!("{first}."), indent, tip.as_deref());
         }
         if ex.verdict == knowledge::Verdict::Personal {
             small_note(ui, "Your own files. Mopper never selects these.", indent);
@@ -2297,15 +2304,19 @@ impl MopperApp {
             let lr = Rect::from_min_size(Pos2::new(rect.max.x - 40.0 - SIZE_COL - 12.0 - g.size().x, rect.center().y - g.size().y / 2.0), g.size());
             let enabled = ready && !busy;
             p.galley(lr.min, g, SHALLOWS);
-            let resp = ui.interact(lr.expand(4.0), ui.scope_id().with(("uninstall", k)), if enabled { Sense::click() } else { Sense::hover() });
+            let hit = lr.expand(4.0);
+            let resp = ui.interact(hit, ui.scope_id().with(("uninstall", k)), if enabled { Sense::click() } else { Sense::focusable_noninteractive() });
+            if resp.has_focus() {
+                paint_focus_ring(ui.painter(), hit, 4.0);
+            }
             if enabled {
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     c.uninstall_ask = Some(k);
                 }
             } else if busy {
-                resp.on_hover_text("Available once the app being uninstalled is done.");
+                accessible_tooltip(&resp, "Available once the app being uninstalled is done.");
             } else {
-                resp.on_hover_text("Available once the scan finishes.");
+                accessible_tooltip(&resp, "Available once the scan finishes.");
             }
         }
     }
@@ -2741,8 +2752,16 @@ impl MopperApp {
         let size = if f.unreadable > 0 { format!("≥\u{a0}{}", amount(self.reclaimable(i))) } else { amount(self.reclaimable(i)) };
         size_text(p, rect, &size, FOAM);
         disclosure(p, rect, open);
-        let resp = if cut { resp.on_hover_text(&f.title) } else { resp };
+        if resp.has_focus() {
+            paint_focus_ring(p, rect, 0.0);
+        }
+        if cut {
+            accessible_tooltip(&resp, &f.title);
+        }
         let cb = ui.interact(b.expand(8.0), ui.scope_id().with(("cb", i)), if can { Sense::click() } else { Sense::hover() });
+        if can && cb.has_focus() {
+            paint_focus_ring(ui.painter(), b.expand(2.0), 4.0);
+        }
         if can && cb.clicked() {
             c.toggle_check = Some(i);
         } else if resp.clicked() {
@@ -3184,14 +3203,35 @@ fn mini_tank(p: &egui::Painter, r: Rect, d: &DriveState) {
 /// One line of the largest-folders list. Returns true when clicked.
 fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool, open: bool, depth: usize) -> bool {
     let h = if depth == 0 { 30.0 } else { 24.0 };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), if can_open { Sense::click() } else { Sense::hover() });
+    let width = ui.available_width();
+    let size = format!("{}{}", if partial { "≥\u{a0}" } else { "" }, amount(bytes));
+    let fs = if depth == 0 { 13.0 } else { 12.0 };
+    let font_color = if depth == 0 { FOAM } else { FOAM.gamma_multiply(0.92) };
+    let x_off = 6.0 + 10.0 * depth as f32;
+    let name_x_off = x_off + 16.0;
+    let (sg, ng) = {
+        let p = ui.painter();
+        let sg = p.layout_no_wrap(size, FontId::proportional(fs), MIST);
+        let name_w = width - 6.0 - sg.size().x - 8.0 - name_x_off;
+        let ng = trunc(p, name, fs, font_color, name_w.max(20.0), open && depth == 0);
+        (sg, ng)
+    };
+    let cut = ng.elided;
+    let sense = if can_open {
+        Sense::click()
+    } else if cut {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), sense);
     let p = ui.painter();
     if open && depth == 0 {
         p.rect_filled(rect, 6.0, CURRENT);
     } else if resp.hovered() && can_open {
         p.rect_filled(rect, 6.0, DEEP);
     }
-    let x = rect.min.x + 6.0 + 10.0 * depth as f32;
+    let x = rect.min.x + x_off;
     if can_open {
         let c = Pos2::new(x + 4.0, rect.center().y);
         let pts = if open {
@@ -3201,18 +3241,15 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
         };
         p.add(Shape::convex_polygon(pts, MIST, Stroke::NONE));
     }
-    let size = format!("{}{}", if partial { "≥\u{a0}" } else { "" }, amount(bytes));
-    let fs = if depth == 0 { 13.0 } else { 12.0 };
-    let sg = p.layout_no_wrap(size, FontId::proportional(fs), MIST);
-    let name_x = x + 16.0;
-    let name_w = rect.max.x - 6.0 - sg.size().x - 8.0 - name_x;
-    let font_color = if depth == 0 { FOAM } else { FOAM.gamma_multiply(0.92) };
-    let ng = trunc(p, name, fs, font_color, name_w.max(20.0), open && depth == 0);
-    let cut = ng.elided;
-    p.galley(Pos2::new(name_x, rect.center().y - ng.size().y / 2.0), ng, font_color);
+    p.galley(Pos2::new(rect.min.x + name_x_off, rect.center().y - ng.size().y / 2.0), ng, font_color);
     p.galley(Pos2::new(rect.max.x - 6.0 - sg.size().x, rect.center().y - sg.size().y / 2.0), sg, MIST);
-    let resp = if cut { resp.on_hover_text(name) } else { resp };
-    resp.clicked()
+    if resp.has_focus() {
+        paint_focus_ring(p, rect, 6.0);
+    }
+    if cut {
+        accessible_tooltip(&resp, name);
+    }
+    can_open && resp.clicked()
 }
 
 fn legend(ui: &mut Ui) {
@@ -3292,13 +3329,100 @@ fn small_note(ui: &mut Ui, text: &str, indent: f32) {
     });
 }
 
+/// Paint a visible keyboard focus ring using the Water palette's SHALLOWS token.
+fn paint_focus_ring(p: &egui::Painter, rect: Rect, corner_radius: f32) {
+    p.rect_stroke(rect, corner_radius, Stroke::new(2.0, SHALLOWS), egui::StrokeKind::Inside);
+}
+
+/// Show a WCAG 2.2 SC 2.1.1 / 1.4.13 accessible tooltip for `resp`.
+///
+/// Opens on pointer hover or keyboard focus, stays open while the pointer
+/// moves onto the tooltip popup (hoverable, SCR39 / F95), persists with no
+/// auto-hide timeout, and dismisses on Escape without moving keyboard focus
+/// off the trigger widget or leaking Escape to unrelated handlers.
+fn accessible_tooltip(resp: &egui::Response, text: &str) {
+    let ctx = &resp.ctx;
+    let id = resp.id;
+    let dismiss_key = id.with("accessible_tooltip_dismissed");
+    let rect_key = id.with("accessible_tooltip_rect");
+
+    let prev_rect = ctx.data(|d| d.get_temp::<Rect>(rect_key));
+    let was_open = prev_rect.is_some();
+
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+    let over_trigger = resp.hovered() || (was_open && pointer_pos.is_some_and(|p| resp.rect.contains(p)));
+    let over_tooltip = prev_rect.is_some_and(|tr| {
+        pointer_pos.is_some_and(|p| {
+            tr.contains(p) || (tr.expand(5.0).contains(p) && resp.rect.expand(5.0).contains(p))
+        })
+    });
+    let hovered = over_trigger || over_tooltip;
+
+    let mut focused = resp.has_focus();
+    let mut dismissed = ctx.data(|d| d.get_temp::<egui::Id>(dismiss_key) == Some(id));
+
+    if was_open && (hovered || focused || resp.lost_focus())
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        dismissed = true;
+        ctx.data_mut(|d| d.insert_temp(dismiss_key, id));
+        if resp.lost_focus() {
+            resp.request_focus();
+            focused = true;
+        }
+    }
+
+    if !hovered && !focused && dismissed {
+        ctx.data_mut(|d| d.remove::<egui::Id>(dismiss_key));
+        dismissed = false;
+    }
+
+    let should_open = (hovered || focused) && !dismissed;
+
+    if focused {
+        ctx.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    escape: should_open,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+
+    if should_open {
+        let shown = egui::Tooltip::for_widget(resp)
+            .accessible_name(text)
+            .show(|ui| {
+                ui.label(text);
+            });
+        if let Some(inner) = shown {
+            ctx.data_mut(|d| d.insert_temp(rect_key, inner.response.rect));
+        }
+    } else if was_open {
+        ctx.data_mut(|d| d.remove::<Rect>(rect_key));
+    }
+}
+
 fn small_wrapped(ui: &mut Ui, text: &str, indent: f32) -> egui::Response {
+    small_wrapped_tooltip(ui, text, indent, None)
+}
+
+fn small_wrapped_tooltip(ui: &mut Ui, text: &str, indent: f32, tooltip: Option<&str>) -> egui::Response {
+    let sense = if tooltip.is_some() { Sense::focusable_noninteractive() } else { Sense::hover() };
     let r = ui
         .horizontal_top(|ui| {
             ui.add_space(indent);
-            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(MIST)).wrap().sense(Sense::hover()))
+            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(MIST)).wrap().sense(sense))
         })
         .inner;
+    if let Some(tip) = tooltip {
+        if r.has_focus() {
+            paint_focus_ring(ui.painter(), r.rect.expand(2.0), 3.0);
+        }
+        accessible_tooltip(&r, tip);
+    }
     ui.add_space(2.0);
     r
 }
@@ -4874,6 +4998,403 @@ mod tests {
         for color in tick_colors {
             assert_eq!(color, FOAM.gamma_multiply(0.75));
             assert!(contrast_ratio(color, WATER) >= 3.0);
+        }
+    }
+
+    fn flatten_shapes(out: &egui::FullOutput) -> Vec<egui::Shape> {
+        fn go(s: &egui::Shape, acc: &mut Vec<egui::Shape>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|c| go(c, acc)),
+                other => acc.push(other.clone()),
+            }
+        }
+        let mut shapes = Vec::new();
+        out.shapes.iter().for_each(|c| go(&c.shape, &mut shapes));
+        shapes
+    }
+
+    fn shape_texts(shapes: &[egui::Shape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn shapes_contain_text(shapes: &[egui::Shape], needle: &str) -> bool {
+        shapes.iter().any(|s| match s {
+            egui::Shape::Text(t) => t.galley.text().contains(needle),
+            _ => false,
+        })
+    }
+
+    fn shapes_have_focus_ring(shapes: &[egui::Shape]) -> bool {
+        shapes.iter().any(|s| match s {
+            egui::Shape::Rect(r) => r.stroke.color == SHALLOWS && (r.stroke.width - 2.0).abs() < 0.01,
+            _ => false,
+        })
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn run_ui_settled(ctx: &egui::Context, events: Vec<egui::Event>, mut f: impl FnMut(&mut Ui)) -> Vec<egui::Shape> {
+        let mut out = ctx.run_ui(raw_input(events), &mut f);
+        out.textures_delta.clear();
+        for _ in 0..3 {
+            if !out.viewport_output.values().any(|v| v.repaint_delay.is_zero()) {
+                break;
+            }
+            out = ctx.run_ui(raw_input(vec![]), &mut f);
+            out.textures_delta.clear();
+        }
+        flatten_shapes(&out)
+    }
+
+    /// Keyboard focus opens accessible tooltips, Escape dismisses while keeping
+    /// focus on the trigger and consuming Escape, and focus cycling re-arms it.
+    #[test]
+    fn accessible_tooltip_focus_open_and_escape_dismiss() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let tip_text = "Detailed safety explanation for keyboard users";
+
+        let run = |events: Vec<egui::Event>| -> (Vec<egui::Shape>, egui::Id, bool) {
+            let mut first_id = egui::Id::NULL;
+            let mut escape_leaked = false;
+            let shapes = run_ui_settled(&ctx, events, |ui| {
+                let (r1, resp1) = ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::focusable_noninteractive());
+                first_id = resp1.id;
+                if resp1.has_focus() {
+                    paint_focus_ring(ui.painter(), r1, 6.0);
+                }
+                accessible_tooltip(&resp1, tip_text);
+
+                let (_r2, resp2) = ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::focusable_noninteractive());
+                accessible_tooltip(&resp2, "Second tooltip");
+
+                // Simulate an unrelated confirmation handler checking Escape after widgets.
+                escape_leaked |= ui.input(|i| i.key_pressed(egui::Key::Escape));
+            });
+            (shapes, first_id, escape_leaked)
+        };
+
+        // Frame 1: unfocused, tooltip closed.
+        let (shapes, first_id, _) = run(vec![]);
+        assert!(!shapes_contain_text(&shapes, tip_text));
+        assert!(!shapes_have_focus_ring(&shapes));
+
+        // Frame 2: Tab focuses first trigger -> focus ring + tooltip open.
+        let (shapes, _, _) = run(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+        assert!(ctx.memory(|m| m.has_focus(first_id)));
+        assert!(shapes_have_focus_ring(&shapes));
+        assert!(
+            shapes_contain_text(&shapes, tip_text),
+            "expected tooltip text, got texts={:?}",
+            shape_texts(&shapes),
+        );
+
+        // Frame 3: Escape dismisses tooltip, keeps focus on trigger, and consumes Escape.
+        let (shapes, _, escape_leaked) = run(vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(!shapes_contain_text(&shapes, tip_text), "Escape should dismiss tooltip");
+        assert!(ctx.memory(|m| m.has_focus(first_id)), "Escape must keep focus on trigger");
+        assert!(!escape_leaked, "Escape must be consumed by tooltip dismissal");
+
+        // Frame 4: Still focused -> stays dismissed.
+        let (shapes, _, _) = run(vec![]);
+        assert!(ctx.memory(|m| m.has_focus(first_id)));
+        assert!(!shapes_contain_text(&shapes, tip_text));
+
+        // Frame 5: Tab moves focus to second widget -> clears dismissal on first.
+        let (shapes, _, _) = run(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+        assert!(!ctx.memory(|m| m.has_focus(first_id)));
+        assert!(shapes_contain_text(&shapes, "Second tooltip"));
+
+        // Frame 6: Shift+Tab returns focus to first widget -> tooltip opens again.
+        let (shapes, _, _) = run(vec![key_event(egui::Key::Tab, egui::Modifiers::SHIFT)]);
+        assert!(ctx.memory(|m| m.has_focus(first_id)));
+        assert!(shapes_contain_text(&shapes, tip_text));
+    }
+
+    /// Hovering a trigger opens the tooltip; moving the pointer across the gap
+    /// onto the tooltip popup rectangle keeps it open (WCAG 1.4.13 / F95);
+    /// leaving both rectangles closes it.
+    #[test]
+    fn accessible_tooltip_hover_bridge_persists_on_popup() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let tip_text = "Hoverable persistent tooltip body";
+
+        let run = |pos: Pos2, extra: Vec<egui::Event>| -> (Vec<egui::Shape>, Rect, egui::Id) {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            events.extend(extra);
+            let mut trigger_rect = Rect::NOTHING;
+            let mut trigger_id = egui::Id::NULL;
+            let shapes = run_ui_settled(&ctx, events, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::focusable_noninteractive());
+                trigger_rect = rect;
+                trigger_id = resp.id;
+                accessible_tooltip(&resp, tip_text);
+            });
+            (shapes, trigger_rect, trigger_id)
+        };
+
+        // Prime layout.
+        let (_, trigger_rect, trigger_id) = run(Pos2::new(800.0, 600.0), vec![]);
+
+        // Hover trigger -> tooltip opens and records its popup rect.
+        let (shapes, _, _) = run(trigger_rect.center(), vec![]);
+        assert!(shapes_contain_text(&shapes, tip_text), "got texts={:?}", shape_texts(&shapes));
+        let tooltip_rect = ctx
+            .data(|d| d.get_temp::<Rect>(trigger_id.with("accessible_tooltip_rect")))
+            .expect("open tooltip should store its popup rect");
+
+        // Move pointer into the gap between trigger and tooltip -> stays open.
+        let gap_point = Pos2::new(
+            trigger_rect.center().x.clamp(tooltip_rect.min.x, tooltip_rect.max.x),
+            (trigger_rect.max.y + tooltip_rect.min.y) * 0.5,
+        );
+        let (shapes, _, _) = run(gap_point, vec![]);
+        assert!(shapes_contain_text(&shapes, tip_text), "tooltip must stay open across the gap");
+
+        // Move pointer onto the tooltip surface itself -> stays open.
+        let (shapes, _, _) = run(tooltip_rect.center(), vec![]);
+        assert!(shapes_contain_text(&shapes, tip_text), "tooltip must stay open while hovering popup");
+
+        // Move pointer away from both -> closes.
+        let (shapes, _, _) = run(Pos2::new(900.0, 700.0), vec![]);
+        assert!(!shapes_contain_text(&shapes, tip_text), "tooltip should close after leaving both rects");
+    }
+
+    fn test_finding(root: &std::path::Path, title: &str, rule: Option<&'static str>) -> Finding {
+        Finding {
+            group: Group::CachesTemp,
+            title: title.into(),
+            app: title.into(),
+            paths: vec![root.join("cache")],
+            bytes: 500_000_000,
+            files: 10,
+            newest: 0,
+            confidence: Confidence::Verified,
+            action: Action::DeleteNow,
+            consequence: "Rebuilt.".into(),
+            evidence: vec![],
+            personal: vec![],
+            inside: vec![],
+            preselect: true,
+            rebuilt: true,
+            rule,
+            scope: Scope::default(),
+            seen: vec![],
+            measured_at: 0,
+            unreadable: 0,
+            exclude: vec![],
+            denied: vec![],
+            left_by: None,
+        }
+    }
+
+    /// All tooltip-bearing controls in header, dock, app_row, folder_detail,
+    /// row, and folder_row accept keyboard focus, paint SHALLOWS focus rings,
+    /// open tooltips, and disabled controls never activate on Enter/Space.
+    #[test]
+    fn all_tooltip_sites_focus_and_disabled_controls_never_activate() {
+        // 1. Header safety pill
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let (app, _tx) = bare_app(KnownDirs::default());
+            let run = |events: Vec<egui::Event>| {
+                let mut clicks = Clicks::default();
+                let shapes = run_ui_settled(&ctx, events, |ui| {
+                    ui.allocate_ui(Vec2::new(1180.0, 48.0), |ui| app.header(ui, &mut clicks));
+                });
+                (shapes, clicks)
+            };
+            run(vec![]);
+            let (shapes, _) = run(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+            assert!(shapes_have_focus_ring(&shapes), "header pill should show SHALLOWS focus ring");
+            assert!(
+                shapes_contain_text(&shapes, "Recycle Bin") || shapes_contain_text(&shapes, "thumbnail and icon cache"),
+                "header pill should open safety tooltip on focus, got {:?}",
+                shape_texts(&shapes),
+            );
+        }
+
+        // 2. Disabled dock Clean button (later-build finding) & disabled Scan again button
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let root = PathBuf::from(r"C:\");
+            // `rule: None` means selectable, not cleanable by this build -> `sel.later() > 0`
+            let f = test_finding(&root, "Later build cache", None);
+            let mut app = app_with(KnownDirs::default(), root, f);
+            app.last_clean = Some(Cleaned {
+                drive: 0,
+                deleted: 100,
+                recycled: 0,
+                left: 0,
+                problems: 0,
+                refused: 0,
+                stopped: false,
+            });
+            app.scans_running = 1; // disables Scan again
+
+            let run = |events: Vec<egui::Event>| {
+                let mut clicks = Clicks::default();
+                let shapes = run_ui_settled(&ctx, events, |ui| {
+                    ui.allocate_ui(Vec2::new(1180.0, 64.0), |ui| app.dock(ui, &mut clicks));
+                });
+                (shapes, clicks)
+            };
+            run(vec![]);
+
+            // Tab 1 -> disabled Clean button
+            let (shapes, _) = run(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+            assert!(shapes_have_focus_ring(&shapes), "disabled Clean button should show focus ring");
+            assert!(shapes_contain_text(&shapes, LATER_BUILD), "disabled Clean button should open LATER_BUILD tooltip");
+            let (_, clicks_enter) = run(vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+            let (_, clicks_space) = run(vec![key_event(egui::Key::Space, egui::Modifiers::NONE)]);
+            assert!(clicks_enter.clean.is_none() && clicks_space.clean.is_none(), "disabled Clean button must never activate");
+
+            // Tab 2 -> disabled Scan again button
+            let (shapes, _) = run(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+            assert!(shapes_have_focus_ring(&shapes), "disabled Scan again button should show focus ring");
+            assert!(
+                shapes_contain_text(&shapes, "Available once the scan that's running finishes."),
+                "disabled Scan again button should open tooltip on focus"
+            );
+            let (_, clicks_enter) = run(vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+            let (_, clicks_space) = run(vec![key_event(egui::Key::Space, egui::Modifiers::NONE)]);
+            assert!(!clicks_enter.scan_again && !clicks_space.scan_again, "disabled Scan again must never activate");
+        }
+
+        // 3. Disabled Uninstall link in app_row (both scanning and busy states)
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            let row_item = AppRow {
+                app: crate::platform::InstalledApp {
+                    name: "Example App".into(),
+                    publisher: "Example Co".into(),
+                    location: None,
+                    source: AppSource::Programs,
+                    entry: None,
+                    removable: true,
+                },
+                size: Some((10_000_000, false)),
+                gone: false,
+            };
+
+            let run = |app: &MopperApp, ready: bool, events: Vec<egui::Event>| {
+                let mut clicks = Clicks::default();
+                let shapes = run_ui_settled(&ctx, events, |ui| {
+                    ui.allocate_ui(Vec2::new(720.0, 60.0), |ui| app.app_row(ui, 0, &row_item, ready, &mut clicks));
+                });
+                (shapes, clicks)
+            };
+            run(&app, false, vec![]);
+            let (shapes, _) = run(&app, false, vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+            assert!(shapes_have_focus_ring(&shapes), "disabled Uninstall link should show focus ring");
+            assert!(shapes_contain_text(&shapes, "Available once the scan finishes."));
+            let (_, clicks) = run(&app, false, vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+            assert!(clicks.uninstall_ask.is_none(), "disabled Uninstall link must never activate");
+
+            // Busy state while another app is uninstalling
+            let mut other = row_item.app.clone();
+            other.name = "Other App".into();
+            app.uninstall = Some(UninstallJob {
+                app: other,
+                stage: Stage::Waiting { checked: Instant::now(), gone: None },
+            });
+            let (shapes, _) = run(&app, true, vec![]);
+            assert!(shapes_contain_text(&shapes, "Available once the app being uninstalled is done."));
+        }
+
+        // 4. small_wrapped without tooltip is not focusable; with tooltip is focusable
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let run = |events: Vec<egui::Event>| {
+                let mut plain_id = egui::Id::NULL;
+                let mut tip_id = egui::Id::NULL;
+                let shapes = run_ui_settled(&ctx, events, |ui| {
+                    ui.allocate_ui(Vec2::new(300.0, 120.0), |ui| {
+                        plain_id = small_wrapped(ui, "Plain note without tooltip", 0.0).id;
+                        tip_id = small_wrapped_tooltip(ui, "Folder explanation.", 22.0, Some("Badge\n\nEvidence line")).id;
+                    });
+                });
+                (shapes, plain_id, tip_id)
+            };
+            let (_, plain_id, tip_id) = run(vec![]);
+            let (shapes, _, _) = run(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+            assert!(!ctx.memory(|m| m.has_focus(plain_id)), "plain small_wrapped must not create a Tab stop");
+            assert!(ctx.memory(|m| m.has_focus(tip_id)), "small_wrapped with tooltip must accept focus");
+            assert!(shapes_have_focus_ring(&shapes));
+            assert!(shapes_contain_text(&shapes, "Evidence line"));
+        }
+
+        // 5. folder_row: non-openable non-truncated skips Tab; non-openable truncated focuses & shows tooltip without activating
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let long_name = "VeryLongFolderNameThatWillDefinitelyBeTruncatedInTheNarrowTreeColumn";
+            let run = |events: Vec<egui::Event>| {
+                let mut activated = false;
+                let shapes = run_ui_settled(&ctx, events, |ui| {
+                    ui.allocate_ui(Vec2::new(220.0, 100.0), |ui| {
+                        activated |= folder_row(ui, "Short", 1024, false, false, false, 0);
+                        activated |= folder_row(ui, long_name, 2048, false, false, false, 0);
+                    });
+                });
+                (shapes, activated)
+            };
+            run(vec![]);
+            let (shapes, _) = run(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+            assert!(shapes_have_focus_ring(&shapes), "truncated non-openable folder_row should show focus ring");
+            assert!(shapes_contain_text(&shapes, long_name), "truncated folder_row should open full-name tooltip on focus");
+            let (_, activated) = run(vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+            assert!(!activated, "non-openable folder_row must never activate");
+        }
+
+        // 6. Truncated finding row opens full title tooltip on focus and paints focus ring
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let root = PathBuf::from(r"C:\");
+            let long_title = "Very Long Finding Title That Will Definitely Be Elided In The Title Column";
+            let f = test_finding(&root, long_title, None);
+            let app = app_with(KnownDirs::default(), root, f);
+            let run = |events: Vec<egui::Event>| {
+                let mut clicks = Clicks::default();
+                run_ui_settled(&ctx, events, |ui| {
+                    ui.allocate_ui(Vec2::new(720.0, 80.0), |ui| app.row(ui, 0, &mut clicks, false));
+                })
+            };
+            run(vec![]);
+            let shapes = run(vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+            assert!(shapes_have_focus_ring(&shapes), "finding row should show focus ring");
+            assert!(shapes_contain_text(&shapes, long_title), "truncated finding row should open full title tooltip on focus");
         }
     }
 }
