@@ -3350,7 +3350,7 @@ fn chip(ui: &mut Ui, text: &str, on: bool) -> bool {
     if on {
         p.rect_filled(r, r.height() / 2.0, CURRENT);
     }
-    p.rect_stroke(r, r.height() / 2.0, Stroke::new(1.0, if on { SHALLOWS } else { OUTLINE }), egui::StrokeKind::Inside);
+    p.rect_stroke(r, r.height() / 2.0, Stroke::new(if on { 1.5 } else { 1.0 }, if on { SHALLOWS } else { OUTLINE }), egui::StrokeKind::Inside);
     p.galley(r.center() - g.size() / 2.0, g, FOAM);
     resp.clicked()
 }
@@ -4836,9 +4836,18 @@ mod tests {
             selected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == CURRENT)),
             "selected chip should fill with CURRENT"
         );
+        let selected_stroke = selected_chip
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.stroke),
+                _ => None,
+            })
+            .expect("selected chip should paint a border stroke");
+        assert_eq!(selected_stroke.color, SHALLOWS, "selected chip should stroke with SHALLOWS");
+        assert_eq!(selected_stroke.width, 1.5, "selected chip should use a 1.5 px border stroke");
         assert!(
-            selected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.color == SHALLOWS)),
-            "selected chip should stroke with SHALLOWS"
+            contrast_ratio(selected_stroke.color, ABYSS) >= 3.0,
+            "selected chip border must meet 3.0:1 contrast on ABYSS"
         );
 
         let unselected_chip = painted_shapes(|ui| {
@@ -4848,9 +4857,26 @@ mod tests {
             !unselected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == CURRENT)),
             "unselected chip should not fill with CURRENT"
         );
+        let unselected_stroke = unselected_chip
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.stroke),
+                _ => None,
+            })
+            .expect("unselected chip should paint a border stroke");
+        assert_eq!(unselected_stroke.color, OUTLINE, "unselected chip should stroke with OUTLINE");
+        assert_eq!(unselected_stroke.width, 1.0, "unselected chip should use a 1.0 px border stroke");
         assert!(
-            unselected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.color == OUTLINE)),
-            "unselected chip should stroke with OUTLINE"
+            contrast_ratio(unselected_stroke.color, ABYSS) >= 3.0,
+            "unselected chip border must meet 3.0:1 contrast on ABYSS"
+        );
+        assert_ne!(
+            selected_stroke.color, unselected_stroke.color,
+            "selected and unselected chip border colors must be distinct"
+        );
+        assert!(
+            selected_stroke.width > unselected_stroke.width,
+            "selected chip border must be thicker than unselected chip border"
         );
 
         let d = DriveState {
