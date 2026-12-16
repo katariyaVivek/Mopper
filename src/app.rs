@@ -117,11 +117,45 @@ enum ManagedAction {
     Directions(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryAction {
+    Tool(WinTool),
+    RetryAdmin,
+    ScanAgain,
+    OpenFinding(usize),
+}
+
+impl RecoveryAction {
+    fn label(self) -> &'static str {
+        match self {
+            RecoveryAction::Tool(t) => t.label(),
+            RecoveryAction::RetryAdmin => "Retry as administrator",
+            RecoveryAction::ScanAgain => "Scan again",
+            RecoveryAction::OpenFinding(_) => "Open details",
+        }
+    }
+
+    fn trigger(self, c: &mut Clicks) {
+        match self {
+            RecoveryAction::Tool(t) => c.tool = Some(t),
+            RecoveryAction::RetryAdmin => c.retry = true,
+            RecoveryAction::ScanAgain => c.scan_again = true,
+            RecoveryAction::OpenFinding(i) => {
+                c.toggle_open = Some(i);
+                c.scroll_to_open = true;
+            }
+        }
+    }
+}
+
 /// Clicks collected while drawing, applied afterwards.
 #[derive(Default)]
 struct Clicks {
     toggle_check: Option<usize>,
     toggle_open: Option<usize>,
+    /// When set alongside `toggle_open`, expand the row (never collapse it) and
+    /// scroll it into view on the next frame.
+    scroll_to_open: bool,
     group_box: Option<Group>,
     show_more: Option<Group>,
     managed: bool,
@@ -213,8 +247,8 @@ enum Stage {
     /// kept because another app uses them, and an install folder Mopper only
     /// shows. Asks whether to recycle the rows.
     Found { rows: Vec<usize>, shared: Vec<(PathBuf, String)>, elsewhere: Option<PathBuf> },
-    /// It ended without anything to ask, in words.
-    Note(String),
+    /// It ended without anything to ask, in words, with an optional recovery action.
+    Note { text: String, action: Option<RecoveryAction> },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -299,6 +333,8 @@ struct Cleaned {
     problems: usize,
     /// Findings Mopper refused to clean (nothing was cleaned there).
     refused: usize,
+    /// First refused or problem finding index, for inline *Open details* in the dock.
+    first_issue: Option<usize>,
     /// The cleaner stopped partway; the totals are what it logged before that.
     stopped: bool,
 }
@@ -317,6 +353,8 @@ pub struct MopperApp {
     auto_done: bool,
     drive_sel: usize,
     open_row: Option<usize>,
+    /// One-shot scroll target set when clicking an inline *Open details* link.
+    scroll_to_row: Option<usize>,
     open_kept: bool,
     /// Personal data you chose to include in cleaning: (finding, which).
     /// Everything else in `personal` is kept (decision 13).
@@ -400,6 +438,7 @@ impl MopperApp {
             auto_done: false,
             drive_sel: 0,
             open_row: None,
+            scroll_to_row: None,
             open_kept: false,
             include_personal: Default::default(),
             open_folder: vec![],
@@ -579,6 +618,7 @@ impl MopperApp {
         self.phase = "Starting".into();
         self.auto_done = false;
         self.open_row = None;
+        self.scroll_to_row = None;
         self.open_kept = false;
         self.include_personal.clear();
         self.open_folder.clear();
@@ -783,7 +823,8 @@ impl MopperApp {
             Ok(handle) => self.clean_state = CleanState::Running(handle, logs),
             Err(e) => {
                 self.clean_state = CleanState::Idle;
-                self.last_clean = Some(Cleaned { drive: self.drive_sel, refused: 1, ..Default::default() });
+                let first_issue = logs.first().map(|&(i, _)| i);
+                self.last_clean = Some(Cleaned { drive: self.drive_sel, refused: 1, first_issue, ..Default::default() });
                 if let Some(&(i, _)) = logs.first() {
                     self.outcome[i] = Some(Err(format!("Mopper couldn't start cleaning ({e}). Nothing was cleaned.")));
                 }
@@ -798,6 +839,8 @@ impl MopperApp {
             return;
         };
         let mut sum = Cleaned { drive: self.drive_sel, ..Default::default() };
+        let mut first_refused: Option<usize> = None;
+        let mut first_problem: Option<usize> = None;
         let mut cleaned = Vec::new();
         for (i, res) in result.outcomes {
             match &res {
@@ -816,11 +859,20 @@ impl MopperApp {
                     sum.recycled += r.recycled.bytes;
                     sum.left += r.left().0;
                     sum.problems += r.problems.len();
+                    if (r.left().0 > 0 || !r.problems.is_empty()) && first_problem.is_none() {
+                        first_problem = Some(i);
+                    }
                 }
-                Err(_) => sum.refused += 1,
+                Err(_) => {
+                    sum.refused += 1;
+                    if first_refused.is_none() {
+                        first_refused = Some(i);
+                    }
+                }
             }
             self.outcome[i] = Some(res);
         }
+        sum.first_issue = first_refused.or(first_problem);
         if let (Some(b), Some(dr)) = (result.bin, self.drives.get_mut(sum.drive)) {
             dr.info.recycle_bin = b;
         }
@@ -1030,7 +1082,10 @@ impl MopperApp {
             r
         }) {
             Ok(h) => Stage::Starting(h),
-            Err(e) => Stage::Note(format!("Mopper couldn't start the uninstaller for {} ({e}). Nothing changed.", job.app.name)),
+            Err(e) => Stage::Note {
+                text: format!("Mopper couldn't start the uninstaller for {} ({e}). Nothing changed.", job.app.name),
+                action: Some(RecoveryAction::Tool(WinTool::InstalledApps)),
+            },
         };
     }
 
@@ -1045,9 +1100,18 @@ impl MopperApp {
                     again = Some(Duration::from_millis(1000));
                     Stage::Waiting { checked: Instant::now(), gone: None }
                 }
-                Ok(Err(platform::NotStarted::Declined)) => Stage::Note(format!("You said no to Windows' prompt, so {name} wasn't uninstalled. Nothing changed.")),
-                Ok(Err(platform::NotStarted::Failed(why))) => Stage::Note(format!("Windows didn't start the uninstaller for {name}: {why}. Nothing changed.")),
-                Err(_) => Stage::Note(format!("Mopper couldn't tell whether the uninstaller for {name} started. If it did, Scan again finds what it left once it's done.")),
+                Ok(Err(platform::NotStarted::Declined)) => Stage::Note {
+                    text: format!("You said no to Windows' prompt, so {name} wasn't uninstalled. Nothing changed."),
+                    action: None,
+                },
+                Ok(Err(platform::NotStarted::Failed(why))) => Stage::Note {
+                    text: format!("Windows didn't start the uninstaller for {name}: {why}. Nothing changed."),
+                    action: Some(RecoveryAction::Tool(WinTool::InstalledApps)),
+                },
+                Err(_) => Stage::Note {
+                    text: format!("Mopper couldn't tell whether the uninstaller for {name} started. If it did, Scan again finds what it left once it's done."),
+                    action: Some(RecoveryAction::ScanAgain),
+                },
             },
             Stage::Waiting { checked, gone } if checked.elapsed() >= Duration::from_secs(1) => {
                 // Gone for good, not for a moment: an installer that rolls
@@ -1070,7 +1134,10 @@ impl MopperApp {
             }
             Stage::Looking(h) if h.is_finished() => match h.join() {
                 Ok(left) => self.found(&job.app, left),
-                Err(_) => Stage::Note(format!("Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again.")),
+                Err(_) => Stage::Note {
+                    text: format!("Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again."),
+                    action: Some(RecoveryAction::ScanAgain),
+                },
             },
             stage => {
                 again = match stage {
@@ -1105,7 +1172,10 @@ impl MopperApp {
             left
         }) {
             Ok(h) => Stage::Looking(h),
-            Err(e) => Stage::Note(format!("Windows no longer lists {name}. Mopper couldn't look for what it left ({e}); Scan again looks again.")),
+            Err(e) => Stage::Note {
+                text: format!("Windows no longer lists {name}. Mopper couldn't look for what it left ({e}); Scan again looks again."),
+                action: Some(RecoveryAction::ScanAgain),
+            },
         }
     }
 
@@ -1294,6 +1364,8 @@ impl MopperApp {
                     self.checklist(ui, &mut c, true);
                 }
             });
+        // Consume any one-shot scroll target drawn this frame before applying new clicks.
+        self.scroll_to_row = None;
         self.apply(c);
     }
 }
@@ -1320,8 +1392,28 @@ impl MopperApp {
             self.checked[i] = !self.checked[i] && self.findings[i].selectable();
         }
         if let Some(i) = c.toggle_open {
-            self.open_row = if self.open_row == Some(i) { None } else { Some(i) };
-            self.open_kept = false;
+            if c.scroll_to_open {
+                if let Some(f) = self.findings.get(i) {
+                    let d = self.drive_of(f);
+                    if d != self.drive_sel {
+                        self.drive_sel = d;
+                        self.open_folder.clear();
+                    }
+                    let first_size = match &self.outcome[i] {
+                        Some(Ok(r)) => r.measured,
+                        _ => f.reclaimable(),
+                    };
+                    if first_size < SMALL_ROW {
+                        self.show_more[f.group as usize] = true;
+                    }
+                }
+                self.open_row = Some(i);
+                self.open_kept = false;
+                self.scroll_to_row = Some(i);
+            } else {
+                self.open_row = if self.open_row == Some(i) { None } else { Some(i) };
+                self.open_kept = false;
+            }
         }
         if c.kept {
             self.open_kept = !self.open_kept;
@@ -1363,6 +1455,7 @@ impl MopperApp {
                 self.drive_sel = d;
                 self.open_folder.clear();
                 self.open_row = None;
+                self.scroll_to_row = None;
             }
         }
         if let Some(d) = c.scan_drive {
@@ -1418,7 +1511,10 @@ impl MopperApp {
         }
         if c.uninstall_stop {
             if let Some(job) = self.uninstall.as_mut().filter(|j| matches!(j.stage, Stage::Waiting { .. })) {
-                job.stage = Stage::Note(format!("Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.", job.app.name));
+                job.stage = Stage::Note {
+                    text: format!("Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.", job.app.name),
+                    action: Some(RecoveryAction::ScanAgain),
+                };
             }
         }
         if c.uninstall_close && !self.uninstall_busy() {
@@ -1624,11 +1720,58 @@ impl MopperApp {
         };
         let primary = p.layout_no_wrap(primary, FontId::new(15.0, semi()), FOAM);
         let sec_color = if caution { CAUTION } else { MIST };
-        let secondary = fit_parts(&p, &secondary, 13.0, sec_color, room);
-        let left_w = primary.size().x.max(secondary.as_ref().map_or(0.0, |g| g.size().x));
+        let mut kept_actions: Vec<(RecoveryAction, Arc<egui::Galley>)> = Vec::new();
+        let mut actions_w = 0.0f32;
+        if let Some(l) = done.filter(|_| !confirm) {
+            let mut candidates: Vec<RecoveryAction> = Vec::new();
+            if let Some(idx) = l.first_issue {
+                if l.refused > 0 || l.left > 0 || l.problems > 0 {
+                    candidates.push(RecoveryAction::OpenFinding(idx));
+                }
+            }
+            if l.recycled > 0 {
+                candidates.push(RecoveryAction::Tool(WinTool::RecycleBin));
+            }
+            if !candidates.is_empty() {
+                let base_w = secondary.first().map_or(0.0, |s| p.layout_no_wrap(s.clone(), FontId::proportional(13.0), sec_color).size().x);
+                let sep_w = p.layout_no_wrap(" · ".into(), FontId::proportional(13.0), MIST).size().x;
+                for action in candidates {
+                    let ag = p.layout_no_wrap(action.label().into(), FontId::proportional(13.0), SHALLOWS);
+                    let need = if kept_actions.is_empty() { 12.0 } else { sep_w } + ag.size().x;
+                    if base_w + actions_w + need <= room {
+                        actions_w += need;
+                        kept_actions.push((action, ag));
+                    }
+                }
+            }
+        }
+        let sec_room = (room - actions_w).max(0.0);
+        let secondary = fit_parts(&p, &secondary, 13.0, sec_color, sec_room);
+        let sec_w = secondary.as_ref().map_or(0.0, |g| g.size().x);
+        let left_w = primary.size().x.max(sec_w + actions_w);
         p.galley(Pos2::new(rect.min.x, y - 9.0 - primary.size().y / 2.0), primary, FOAM);
         if let Some(g) = secondary {
             p.galley(Pos2::new(rect.min.x, y + 11.0 - g.size().y / 2.0), g, sec_color);
+        }
+        if !kept_actions.is_empty() {
+            let mut ax = rect.min.x + sec_w;
+            for (idx, (action, ag)) in kept_actions.into_iter().enumerate() {
+                if idx == 0 {
+                    ax += 12.0;
+                } else {
+                    let sg = p.layout_no_wrap(" · ".into(), FontId::proportional(13.0), MIST);
+                    let sw = sg.size().x;
+                    p.galley(Pos2::new(ax, y + 11.0 - sg.size().y / 2.0), sg, MIST);
+                    ax += sw;
+                }
+                let lr = Rect::from_min_size(Pos2::new(ax, y + 11.0 - ag.size().y / 2.0), ag.size());
+                p.galley(lr.min, ag, SHALLOWS);
+                let r = ui.interact(lr.expand(4.0), ui.scope_id().with(("dock-recovery", idx)), Sense::click());
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    action.trigger(c);
+                }
+                ax = lr.max.x;
+            }
         }
 
         // A note beside the button, only when there's room for all of it.
@@ -2259,7 +2402,7 @@ impl MopperApp {
         let p = ui.painter();
         let busy = self.uninstall_busy();
         let this = self.uninstall.as_ref().is_some_and(|j| j.app == r.app);
-        let action = if r.gone || (this && !matches!(self.uninstall.as_ref().map(|j| &j.stage), Some(Stage::Note(_)))) {
+        let action = if r.gone || (this && !matches!(self.uninstall.as_ref().map(|j| &j.stage), Some(Stage::Note { .. }))) {
             None
         } else if r.app.source == AppSource::Store {
             Some(WinTool::InstalledApps.label())
@@ -2352,11 +2495,24 @@ impl MopperApp {
                     say(ui, &format!("Windows no longer lists {name}. Looking for what it left…"));
                 }
                 Stage::Found { rows, shared, elsewhere } => self.found_panel(ui, name, rows, shared, elsewhere.as_deref(), c),
-                Stage::Note(t) => {
-                    say(ui, t);
-                    if link(ui, "Close", 13.0) {
-                        c.uninstall_close = true;
-                    }
+                Stage::Note { text, action } => {
+                    say(ui, text);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        if let Some(act) = *action {
+                            let show = match act {
+                                RecoveryAction::ScanAgain => self.can_scan_again(),
+                                RecoveryAction::RetryAdmin => self.can_retry(),
+                                _ => true,
+                            };
+                            if show {
+                                recovery_link(ui, act, 13.0, c);
+                            }
+                        }
+                        if link(ui, "Close", 13.0) {
+                            c.uninstall_close = true;
+                        }
+                    });
                 }
             }
         });
@@ -2385,21 +2541,43 @@ impl MopperApp {
         for &i in rows {
             let f = &self.findings[i];
             let mut line = format!("{} · ", f.paths[0].display());
-            match &self.outcome[i] {
-                None => line.push_str(&amount(self.reclaimable(i))),
-                Some(Ok(r)) if r.recycled.bytes + r.deleted.bytes == 0 => line.push_str("nothing was removed: open it under App leftovers for why"),
+            let needs_details = match &self.outcome[i] {
+                None => {
+                    line.push_str(&amount(self.reclaimable(i)));
+                    false
+                }
+                Some(Ok(r)) if r.recycled.bytes + r.deleted.bytes == 0 => {
+                    line.push_str("nothing was removed: open it under App leftovers for why");
+                    true
+                }
                 Some(Ok(r)) => {
                     line.push_str(&format!("recycled {}", amount(r.recycled.bytes + r.deleted.bytes)));
                     if r.left().1 > 0 {
                         line.push_str(&format!(", {} stayed", amount(r.left().1)));
                     }
+                    r.left().1 > 0 || !r.problems.is_empty()
                 }
-                Some(Err(_)) => line.push_str("not cleaned: open it under App leftovers for why"),
-            }
+                Some(Err(_)) => {
+                    line.push_str("not cleaned: open it under App leftovers for why");
+                    true
+                }
+            };
             if let Some(label) = self.kept_label(i) {
                 line.push_str(&format!(" · {label} kept, {}", amount(self.kept(i))));
             }
-            bullet(ui, &line);
+            if needs_details {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("·").size(13.0).color(MIST));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new(&line).size(13.0).color(MIST));
+                        recovery_link(ui, RecoveryAction::OpenFinding(i), 13.0, c);
+                    });
+                });
+            } else {
+                bullet(ui, &line);
+            }
         }
         for (path, why) in shared {
             bullet(ui, &format!("Kept {}: {why}.", path.display()));
@@ -2443,8 +2621,17 @@ impl MopperApp {
             if link(ui, "Close", 13.0) {
                 c.uninstall_close = true;
             }
-        } else if !mine_running && link(ui, "Close", 13.0) {
-            c.uninstall_close = true;
+        } else if !mine_running {
+            let any_recycled = rows.iter().any(|&i| matches!(&self.outcome[i], Some(Ok(r)) if !r.recycled.is_empty()));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if any_recycled {
+                    recovery_link(ui, RecoveryAction::Tool(WinTool::RecycleBin), 13.0, c);
+                }
+                if link(ui, "Close", 13.0) {
+                    c.uninstall_close = true;
+                }
+            });
         }
     }
 
@@ -2720,6 +2907,9 @@ impl MopperApp {
         });
         let h = cons.as_ref().map_or(ROW_H, |g| (g.size().y + 18.0).max(ROW_H));
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
+        if self.scroll_to_row == Some(i) {
+            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+        }
         let p = ui.painter();
         if open {
             p.rect_filled(rect, 0.0, CURRENT);
@@ -2846,7 +3036,7 @@ impl MopperApp {
                 ui.vertical(|ui| {
                     ui.set_width(200.0);
                     match &self.outcome[i] {
-                        Some(o) => what_happened(ui, o, &self.drives.get(self.drive_of(f)).map(|d| d.letter()).unwrap_or_default()),
+                        Some(o) => what_happened(ui, o, &self.drives.get(self.drive_of(f)).map(|d| d.letter()).unwrap_or_default(), self.can_scan_again(), c),
                         None => receipt(ui, f, self.reclaimable(i), kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
                     }
                 });
@@ -2950,17 +3140,20 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c
     let total = if f.unreadable > 0 { format!("≥\u{a0}{}", amount(f.bytes)) } else { amount(f.bytes) };
     receipt_line(ui, "Total", &total, true);
     ui.add_space(6.0);
-    let mut notes: Vec<String> = Vec::new();
     if f.unreadable > 0 {
-        notes.push(format!(
+        let lower_bound = format!(
             "At least this much: Windows didn't let Mopper read {} inside, so they aren't counted{}.",
             plural(f.unreadable as u64, "folder", "folders"),
             if f.cleanable() { " and won't be cleaned" } else { "" }
-        ));
+        );
+        ui.add(egui::Label::new(RichText::new(lower_bound).size(12.0).color(MIST)).wrap());
+        ui.add_space(4.0);
         if retry {
-            notes.push("Retry as administrator, under the largest folders, can measure them.".into());
+            recovery_link(ui, RecoveryAction::RetryAdmin, 12.0, c);
+            ui.add_space(4.0);
         }
     }
+    let mut notes: Vec<String> = Vec::new();
     let rule = f.rule.and_then(crate::rules::by_id);
     if f.cleanable() {
         notes.push(match f.action {
@@ -2979,14 +3172,14 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c
         ui.add(egui::Label::new(RichText::new(n).size(12.0).color(MIST)).wrap());
         ui.add_space(4.0);
     }
-    if rule.is_some_and(|r| r.hold == crate::rules::ADMIN_ONLY) && link(ui, WinTool::StorageSettings.label(), 12.0) {
-        c.tool = Some(WinTool::StorageSettings);
+    if rule.is_some_and(|r| r.hold == crate::rules::ADMIN_ONLY) {
+        recovery_link(ui, RecoveryAction::Tool(WinTool::StorageSettings), 12.0, c);
     }
 }
 
 /// The receipt after cleaning: what actually happened, next to what the
 /// scan measured.
-fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
+fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str, can_scan_again: bool, c: &mut Clicks) {
     let r = match o {
         Ok(r) => r,
         Err(why) => {
@@ -3054,6 +3247,14 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
         ui.add(egui::Label::new(RichText::new(n).size(12.0).color(MIST)).wrap());
         ui.add_space(4.0);
     }
+    let mut actions = Vec::new();
+    if !r.recycled.is_empty() {
+        actions.push(RecoveryAction::Tool(WinTool::RecycleBin));
+    }
+    if can_scan_again && (!r.in_use.is_empty() || !r.changed.is_empty() || r.stopped) {
+        actions.push(RecoveryAction::ScanAgain);
+    }
+    recovery_links(ui, &actions, 12.0, c);
 }
 
 fn files_text(n: u64) -> String {
@@ -3335,8 +3536,29 @@ fn link(ui: &mut Ui, text: &str, size: f32) -> bool {
     link_color(ui, text, size, SHALLOWS)
 }
 
+fn recovery_link(ui: &mut Ui, action: RecoveryAction, size: f32, c: &mut Clicks) -> bool {
+    if link(ui, action.label(), size) {
+        action.trigger(c);
+        true
+    } else {
+        false
+    }
+}
+
+fn recovery_links(ui: &mut Ui, actions: &[RecoveryAction], size: f32, c: &mut Clicks) {
+    if actions.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        for &action in actions {
+            recovery_link(ui, action, size, c);
+        }
+    });
+}
+
 fn link_color(ui: &mut Ui, text: &str, size: f32, color: Color32) -> bool {
-    let r = ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).sense(Sense::click()));
+    let r = ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).wrap_mode(egui::TextWrapMode::Extend).sense(Sense::click()));
     if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -3550,7 +3772,7 @@ mod tests {
         let on_disk = listing(&ex);
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
         let row = row_line(&app.findings[0], app.outcome[0].as_ref(), None);
-        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:"));
+        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:", true, &mut Clicks::default()));
         let f = &app.findings[0];
         eprintln!("UI STOP: build: {}; folder {}", if cfg!(debug_assertions) { "debug" } else { "release" }, rel(&ex));
         eprintln!("UI STOP: dock before: {before:?}");
@@ -3611,7 +3833,7 @@ mod tests {
         clean_now(&mut app);
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
         let row = row_line(&app.findings[0], app.outcome[0].as_ref(), app.kept_label(0).as_deref());
-        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:"));
+        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:", true, &mut Clicks::default()));
         eprintln!("UI LEFTOVER: dock with saves kept {kept:?}; row {row_kept:?}");
         eprintln!("UI LEFTOVER: dock with saves included {included:?}; asking {asking:?}");
         eprintln!("UI LEFTOVER: after: dock {dock:?}; row {row:?}; receipt {receipt:?}; folder now {:?}", tree(&lo));
@@ -3695,7 +3917,7 @@ mod tests {
 
         // Declined at Windows' prompt: nothing changed, and it can be asked again.
         app.apply(Clicks { uninstall_go: true, ..Default::default() });
-        poll_until(&mut app, |s| matches!(s, Stage::Note(_)));
+        poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
         let declined = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
         app.apply(Clicks { uninstall_close: true, ..Default::default() });
         assert!(app.uninstall.is_none());
@@ -3919,7 +4141,7 @@ mod tests {
         app.apply(Clicks { uninstall_close: true, ..Default::default() });
         assert!(app.uninstall.is_some(), "Close isn't offered while waiting");
         app.apply(Clicks { uninstall_stop: true, ..Default::default() });
-        let Some(Stage::Note(t)) = app.uninstall.as_ref().map(|j| &j.stage) else { panic!("no note") };
+        let Some(Stage::Note { text: t, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else { panic!("no note") };
         assert_eq!(t, "Stopped waiting while Windows still lists Zzq. If you uninstall it later, Scan again finds what it left.");
         assert!(!app.uninstall_busy());
     }
@@ -4112,7 +4334,7 @@ mod tests {
         a.clean_state = CleanState::Confirm;
         v.push(("confirm", a));
         let mut a = showcase();
-        a.last_clean = Some(Cleaned { drive: 0, deleted: 99 * GB + 900 * MB_, recycled: 999 * GB, left: 12_345, problems: 12, refused: 3, stopped: false });
+        a.last_clean = Some(Cleaned { drive: 0, deleted: 99 * GB + 900 * MB_, recycled: 999 * GB, left: 12_345, problems: 12, refused: 3, first_issue: Some(2), stopped: false });
         a.outcome[1] = Some(Ok(busy_receipt()));
         a.outcome[2] = Some(Err(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() }.text()));
         a.outcome[5] = Some(Ok(busy_receipt()));
@@ -4875,5 +5097,321 @@ mod tests {
             assert_eq!(color, FOAM.gamma_multiply(0.75));
             assert!(contrast_ratio(color, WATER) >= 3.0);
         }
+    }
+
+    /// Collect all painted text strings with their screen rects at `viewport`.
+    fn painted_text_rects(viewport: Vec2, mut draw: impl FnMut(&mut Ui)) -> Vec<(String, Rect)> {
+        fn collect(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| collect(c, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, viewport)), ..Default::default() };
+        let mut out = ctx.run_ui(input, &mut draw);
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|c| collect(&c.shape, &mut texts));
+        texts
+    }
+
+    /// Clicks the rendered text equal to `target` inside `draw` and returns the
+    /// resulting `Clicks`.
+    fn click_text(viewport: Vec2, target: &str, mut draw: impl FnMut(&mut Ui, &mut Clicks)) -> Clicks {
+        fn find_rect(s: &egui::Shape, target: &str) -> Option<Rect> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == target => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                egui::Shape::Vec(v) => v.iter().find_map(|c| find_rect(c, target)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, viewport));
+        let mut rect = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| {
+                draw(ui, &mut Clicks::default());
+            });
+            out.textures_delta.clear();
+            rect = out.shapes.iter().find_map(|c| find_rect(&c.shape, target));
+        }
+        let rect = rect.unwrap_or_else(|| panic!("target text {target:?} not painted"));
+        let pos = rect.center();
+        let mut clicks = Clicks::default();
+        let input = egui::RawInput {
+            screen_rect: screen,
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            draw(ui, &mut clicks);
+        });
+        out.textures_delta.clear();
+        clicks
+    }
+
+    #[test]
+    fn recovery_action_maps_to_clicks_fields() {
+        assert_eq!(RecoveryAction::Tool(WinTool::RecycleBin).label(), "Open Recycle Bin");
+        assert_eq!(RecoveryAction::Tool(WinTool::InstalledApps).label(), "Open Installed apps");
+        assert_eq!(RecoveryAction::RetryAdmin.label(), "Retry as administrator");
+        assert_eq!(RecoveryAction::ScanAgain.label(), "Scan again");
+        assert_eq!(RecoveryAction::OpenFinding(3).label(), "Open details");
+
+        let mut c = Clicks::default();
+        RecoveryAction::Tool(WinTool::RecycleBin).trigger(&mut c);
+        assert_eq!(c.tool, Some(WinTool::RecycleBin));
+
+        let mut c = Clicks::default();
+        RecoveryAction::RetryAdmin.trigger(&mut c);
+        assert!(c.retry);
+
+        let mut c = Clicks::default();
+        RecoveryAction::ScanAgain.trigger(&mut c);
+        assert!(c.scan_again);
+
+        let mut c = Clicks::default();
+        RecoveryAction::OpenFinding(3).trigger(&mut c);
+        assert_eq!(c.toggle_open, Some(3));
+        assert!(c.scroll_to_open);
+    }
+
+    #[test]
+    fn what_happened_renders_and_triggers_recovery_links_with_busy_guard() {
+        let mut r = Receipt { measured: 500, ..Default::default() };
+        r.recycled.count = 3;
+        r.recycled.files = 3;
+        r.recycled.bytes = 400;
+        r.in_use.count = 1;
+        r.in_use.bytes = 100;
+        let outcome: Result<Receipt, String> = Ok(r);
+        let vp = Vec2::new(400.0, 600.0);
+
+        let texts = painted(|ui| {
+            ui.set_width(200.0);
+            what_happened(ui, &outcome, "C:", true, &mut Clicks::default());
+        });
+        assert!(texts.iter().any(|t| t == "Open Recycle Bin"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Scan again"), "{texts:?}");
+
+        let c_bin = click_text(vp, "Open Recycle Bin", |ui, c| {
+            ui.set_width(200.0);
+            what_happened(ui, &outcome, "C:", true, c);
+        });
+        assert_eq!(c_bin.tool, Some(WinTool::RecycleBin));
+
+        let c_scan = click_text(vp, "Scan again", |ui, c| {
+            ui.set_width(200.0);
+            what_happened(ui, &outcome, "C:", true, c);
+        });
+        assert!(c_scan.scan_again);
+
+        // Busy-state guard: Scan again is omitted when can_scan_again is false.
+        let busy_texts = painted(|ui| {
+            ui.set_width(200.0);
+            what_happened(ui, &outcome, "C:", false, &mut Clicks::default());
+        });
+        assert!(busy_texts.iter().any(|t| t == "Open Recycle Bin"), "{busy_texts:?}");
+        assert!(!busy_texts.iter().any(|t| t == "Scan again"), "must omit Scan again when busy: {busy_texts:?}");
+
+        // Changed files also offer Scan again when idle.
+        let mut changed_r = Receipt { measured: 200, ..Default::default() };
+        changed_r.changed.count = 1;
+        changed_r.changed.bytes = 200;
+        let changed_outcome: Result<Receipt, String> = Ok(changed_r);
+        let c_changed = click_text(vp, "Scan again", |ui, c| {
+            ui.set_width(200.0);
+            what_happened(ui, &changed_outcome, "C:", true, c);
+        });
+        assert!(c_changed.scan_again);
+    }
+
+    #[test]
+    fn receipt_renders_inline_retry_as_administrator_link_with_busy_guard() {
+        let mut f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Windows\Temp")], "windows-temp");
+        f.bytes = 1024;
+        f.unreadable = 2;
+        let vp = Vec2::new(400.0, 400.0);
+
+        let texts = painted(|ui| {
+            ui.set_width(200.0);
+            receipt(ui, &f, 1024, 0, true, &mut Clicks::default());
+        });
+        assert!(texts.iter().any(|t| t == "Retry as administrator"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("under the largest folders")), "old prose redirect should be replaced: {texts:?}");
+
+        let c = click_text(vp, "Retry as administrator", |ui, c| {
+            ui.set_width(200.0);
+            receipt(ui, &f, 1024, 0, true, c);
+        });
+        assert!(c.retry);
+
+        // Busy-state guard: omitted when retry is false.
+        let busy = painted(|ui| {
+            ui.set_width(200.0);
+            receipt(ui, &f, 1024, 0, false, &mut Clicks::default());
+        });
+        assert!(!busy.iter().any(|t| t == "Retry as administrator"), "{busy:?}");
+    }
+
+    #[test]
+    fn dock_renders_inline_recovery_links_and_respects_layout_budget() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let root = PathBuf::from(r"C:\");
+        app.drives.push(DriveState { info: test_drive(&root), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0), denied: vec![] });
+        app.auto_done = true;
+        app.scans_running = 0;
+        let f = crate::clean::tests::finding_for(vec![root.join("Temp")], "thumbnails");
+        app.order[f.group as usize].push(0);
+        app.checked.push(false);
+        app.outcome.push(Some(Err("In use".into())));
+        app.findings.push(f);
+        app.last_clean = Some(Cleaned {
+            drive: 0,
+            deleted: 0,
+            recycled: 1_240_000_000,
+            left: 0,
+            problems: 0,
+            refused: 1,
+            first_issue: Some(0),
+            stopped: false,
+        });
+
+        // At 1180x760 both Open details and Open Recycle Bin render without overlapping Scan again.
+        let wide = Vec2::new(1180.0, 68.0);
+        let wide_items = painted_text_rects(wide, |ui| app.dock(ui, &mut Clicks::default()));
+        let scan_rect = wide_items.iter().find(|(t, _)| t == "Scan again").expect("Scan again button").1;
+        let details_rect = wide_items.iter().find(|(t, _)| t == "Open details").expect("Open details link").1;
+        let bin_rect = wide_items.iter().find(|(t, _)| t == "Open Recycle Bin").expect("Open Recycle Bin link").1;
+        assert!(details_rect.max.x < bin_rect.min.x, "Open details should sit left of Open Recycle Bin");
+        assert!(bin_rect.max.x < scan_rect.min.x - 16.0, "links must not overlap Scan again button");
+
+        let c_bin = click_text(wide, "Open Recycle Bin", |ui, c| app.dock(ui, c));
+        assert_eq!(c_bin.tool, Some(WinTool::RecycleBin));
+        let c_details = click_text(wide, "Open details", |ui, c| app.dock(ui, c));
+        assert_eq!(c_details.toggle_open, Some(0));
+        assert!(c_details.scroll_to_open);
+
+        // At narrow width, secondary actions drop whole when they don't fit beside the buttons.
+        let narrow = Vec2::new(500.0, 68.0);
+        let narrow_items = painted_text_rects(narrow, |ui| app.dock(ui, &mut Clicks::default()));
+        assert!(narrow_items.iter().any(|(t, _)| t.contains("Moved") && t.contains("Recycle Bin")), "primary amount stays visible: {narrow_items:?}");
+        let narrow_scan = narrow_items.iter().find(|(t, _)| t == "Scan again").expect("Scan again button").1;
+        for (t, r) in &narrow_items {
+            if t == "Open details" || t == "Open Recycle Bin" {
+                assert!(r.max.x < narrow_scan.min.x - 16.0, "narrow link {t:?} overlapped button: {r:?} vs {narrow_scan:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn uninstall_stage_note_renders_recovery_action_with_busy_guard() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let app_info = InstalledApp { name: "ZzqBroken".into(), removable: true, ..Default::default() };
+
+        // Uninstaller start failure -> Open Installed apps.
+        app.os = uninstall::Os {
+            start: |_| Err(platform::NotStarted::Failed("file not found".into())),
+            listed: |_| true,
+            apps: |_| vec![],
+        };
+        app.uninstall = Some(UninstallJob { app: app_info.clone(), stage: Stage::Ask });
+        app.apply(Clicks { uninstall_go: true, ..Default::default() });
+        poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
+        let Some(Stage::Note { action, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else { unreachable!() };
+        assert_eq!(*action, Some(RecoveryAction::Tool(WinTool::InstalledApps)));
+        let c_apps = click_text(Vec2::new(600.0, 200.0), "Open Installed apps", |ui, c| app.uninstall_panel(ui, c));
+        assert_eq!(c_apps.tool, Some(WinTool::InstalledApps));
+
+        // Stopped wait -> Scan again (gated on can_scan_again()).
+        app.uninstall = Some(UninstallJob { app: app_info.clone(), stage: Stage::Waiting { checked: Instant::now(), gone: None } });
+        app.apply(Clicks { uninstall_stop: true, ..Default::default() });
+        let Some(Stage::Note { action, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else { unreachable!() };
+        assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+        let c_scan = click_text(Vec2::new(600.0, 200.0), "Scan again", |ui, c| app.uninstall_panel(ui, c));
+        assert!(c_scan.scan_again);
+
+        // Busy-state guard: Scan again omitted while a scan is running.
+        app.scans_running = 1;
+        let busy = painted(|ui| app.uninstall_panel(ui, &mut Clicks::default()));
+        assert!(!busy.iter().any(|t| t == "Scan again"), "must omit Scan again when busy: {busy:?}");
+        assert!(busy.iter().any(|t| t == "Close"), "{busy:?}");
+
+        // Failed leftover lookup -> Scan again.
+        app.scans_running = 0;
+        let panicked = std::thread::spawn(|| -> uninstall::Left { panic!("lookup boom") });
+        std::thread::sleep(Duration::from_millis(20));
+        app.uninstall = Some(UninstallJob { app: app_info, stage: Stage::Looking(panicked) });
+        poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
+        let Some(Stage::Note { action, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else { unreachable!() };
+        assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+    }
+
+    #[test]
+    fn found_panel_renders_recycle_bin_and_open_details_and_scrolls_row_into_view() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let root = PathBuf::from(r"C:\");
+        app.drives.push(DriveState { info: test_drive(&root), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0), denied: vec![] });
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        let mut f0 = crate::clean::tests::finding_for(vec![root.join("App0")], "thumbnails");
+        f0.group = Group::Leftovers;
+        f0.bytes = 5_000_000;
+        let mut f1 = crate::clean::tests::finding_for(vec![root.join("App1")], "thumbnails");
+        f1.group = Group::Leftovers;
+        f1.bytes = 100; // smaller than SMALL_ROW so show_more must expand too
+
+        let mut r0 = Receipt { measured: 5_000_000, ..Default::default() };
+        r0.recycled.count = 4;
+        r0.recycled.files = 4;
+        r0.recycled.bytes = 5_000_000;
+
+        app.findings = vec![f0, f1];
+        app.checked = vec![false, false];
+        app.outcome = vec![Some(Ok(r0)), Some(Err("Locked by another program".into()))];
+        app.order[Group::Leftovers as usize] = vec![0, 1];
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp { name: "OldApp".into(), removable: true, ..Default::default() },
+            stage: Stage::Found { rows: vec![0, 1], shared: vec![], elsewhere: None },
+        });
+
+        let vp = Vec2::new(800.0, 400.0);
+        let c_bin = click_text(vp, "Open Recycle Bin", |ui, c| app.uninstall_panel(ui, c));
+        assert_eq!(c_bin.tool, Some(WinTool::RecycleBin));
+
+        let c_details = click_text(vp, "Open details", |ui, c| app.uninstall_panel(ui, c));
+        assert_eq!(c_details.toggle_open, Some(1));
+        assert!(c_details.scroll_to_open);
+
+        app.apply(c_details);
+        assert_eq!(app.open_row, Some(1));
+        assert_eq!(app.scroll_to_row, Some(1));
+        assert!(app.show_more[Group::Leftovers as usize], "small row must be revealed so it can scroll into view");
+
+        // Clicking Open details when row 1 is already open keeps it open and re-arms scroll.
+        app.apply(Clicks { toggle_open: Some(1), scroll_to_open: true, ..Default::default() });
+        assert_eq!(app.open_row, Some(1));
+        assert_eq!(app.scroll_to_row, Some(1));
+
+        // Drawing one full frame consumes the one-shot scroll target.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0))), ..Default::default() }, |ui| {
+            app.draw(ui);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.open_row, Some(1));
+        assert_eq!(app.scroll_to_row, None, "one-shot scroll target must clear after drawing");
     }
 }
