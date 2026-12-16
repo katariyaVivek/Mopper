@@ -34,7 +34,6 @@ pub struct Job {
 pub struct Measured {
     pub bytes: u64,
     pub files: u64,
-    pub cloud_bytes: u64,
     pub newest: u64,
     /// Folders that even an administrator couldn't list: the folder
     /// itself, when `listed` is false, and any inside it.
@@ -102,7 +101,7 @@ impl RetryCancel {
 #[cfg(any(windows, test))]
 const PIPE_PREFIX: &str = r"\\.\pipe\mopper-retry-";
 #[cfg(any(windows, test))]
-const MAGIC: &[u8; 8] = b"MOPRTRY1";
+const MAGIC: &[u8; 8] = b"MOPRTRY2";
 /// Single-byte cancel signal sent from parent to helper over the duplex pipe.
 #[cfg(any(windows, test))]
 pub const CANCEL_BYTE: u8 = 0x18;
@@ -113,7 +112,7 @@ const MAX_JOBS: usize = 100_000;
 #[cfg(any(windows, test))]
 const MAX_PATH_UNITS: usize = 32_767;
 #[cfg(any(windows, test))]
-const RESULT_LEN: usize = 8 * 4 + 4 + 1;
+const RESULT_LEN: usize = 8 * 3 + 4 + 1;
 /// Bounded idle timeout for each pipe I/O wait (milliseconds).
 #[cfg(windows)]
 const IO_TIMEOUT_MS: u32 = 60_000;
@@ -231,10 +230,9 @@ pub fn write_one_result(w: &mut impl Write, m: &Measured) -> io::Result<()> {
     let mut buf = [0u8; RESULT_LEN];
     buf[0..8].copy_from_slice(&m.bytes.to_le_bytes());
     buf[8..16].copy_from_slice(&m.files.to_le_bytes());
-    buf[16..24].copy_from_slice(&m.cloud_bytes.to_le_bytes());
-    buf[24..32].copy_from_slice(&m.newest.to_le_bytes());
-    buf[32..36].copy_from_slice(&m.unreadable.to_le_bytes());
-    buf[36] = m.listed as u8;
+    buf[16..24].copy_from_slice(&m.newest.to_le_bytes());
+    buf[24..28].copy_from_slice(&m.unreadable.to_le_bytes());
+    buf[28] = m.listed as u8;
     w.write_all(&buf)?;
     w.flush()
 }
@@ -256,7 +254,7 @@ pub fn read_result_header(r: &mut impl Read, expected: usize) -> io::Result<()> 
 /// Reads and validates a single streamed `Measured` record.
 #[cfg(any(windows, test))]
 pub fn read_one_result(r: &mut impl Read) -> io::Result<Measured> {
-    let (bytes, files, cloud_bytes, newest, unreadable) = (read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u32(r)?);
+    let (bytes, files, newest, unreadable) = (read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u32(r)?);
     let mut flag = [0u8; 1];
     r.read_exact(&mut flag)?;
     let listed = match flag[0] {
@@ -264,7 +262,7 @@ pub fn read_one_result(r: &mut impl Read) -> io::Result<Measured> {
         1 => true,
         _ => return Err(bad("answer flag")),
     };
-    Ok(Measured { bytes, files, cloud_bytes, newest, unreadable, listed })
+    Ok(Measured { bytes, files, newest, unreadable, listed })
 }
 
 /// Writes the cooperative cancel signal byte to the pipe.
@@ -306,14 +304,14 @@ pub fn measure_streaming(
             break;
         }
         let counters = Counters::default();
-        let w = Walker { cancel, counters: &counters, keep_min: u64::MAX, keep_big_files: true, max_depth: usize::MAX, older_than: j.older_than, denied: None };
+        let w = Walker { cancel, counters: &counters, keep_min: u64::MAX, max_depth: usize::MAX, older_than: j.older_than, denied: None };
         let n = w.walk(&j.path, String::new());
         if cancel.load(Relaxed) {
             break;
         }
         // The walk marks the folder itself `denied` only when it couldn't
         // list it at all.
-        let m = Measured { bytes: n.bytes, files: n.files, cloud_bytes: n.cloud_bytes, newest: n.newest, unreadable: n.unreadable, listed: !n.denied };
+        let m = Measured { bytes: n.bytes, files: n.files, newest: n.newest, unreadable: n.unreadable, listed: !n.denied };
         on_measured(idx, m)?;
         completed += 1;
     }
@@ -861,14 +859,22 @@ pub(crate) mod tests {
         let mut buf = Vec::new();
         write_jobs(&mut buf, &jobs).unwrap();
         assert_eq!(read_jobs(&mut buf.as_slice()).unwrap(), jobs);
-        let results = vec![Measured { bytes: u64::MAX, files: 3, cloud_bytes: 4, newest: 5, unreadable: 6, listed: true }, Measured::default()];
+        let results = vec![Measured { bytes: u64::MAX, files: 3, newest: 5, unreadable: 6, listed: true }, Measured::default()];
         let mut out = Vec::new();
         write_results(&mut out, &results).unwrap();
+        assert_eq!(RESULT_LEN, 29);
+        assert_eq!(out.len(), 12 + results.len() * RESULT_LEN);
         assert_eq!(read_results(&mut out.as_slice(), 2).unwrap(), results);
         // Malformed: wrong count, cut short, wrong header, relative path,
         // absurd sizes.
         assert!(read_results(&mut out.as_slice(), 3).is_err());
         assert!(read_results(&mut &out[..out.len() - 1], 2).is_err());
+        let mut old_hdr = out.clone();
+        old_hdr[..8].copy_from_slice(b"MOPRTRY1");
+        assert!(read_results(&mut old_hdr.as_slice(), 2).is_err());
+        let mut old_jobs = buf.clone();
+        old_jobs[..8].copy_from_slice(b"MOPRTRY1");
+        assert!(read_jobs(&mut old_jobs.as_slice()).is_err());
         let mut odd = out.clone();
         *odd.last_mut().unwrap() = 2;
         assert!(read_results(&mut odd.as_slice(), 2).is_err(), "a flag is 0 or 1");
@@ -976,8 +982,8 @@ pub(crate) mod tests {
     fn streaming_framing_and_cooperative_cancel_stop_between_folders() {
         // 1. Streaming framing round-trip.
         let sample = vec![
-            Measured { bytes: 1234, files: 5, cloud_bytes: 67, newest: 890, unreadable: 0, listed: true },
-            Measured { bytes: 0, files: 0, cloud_bytes: 0, newest: 0, unreadable: 1, listed: false },
+            Measured { bytes: 1234, files: 5, newest: 890, unreadable: 0, listed: true },
+            Measured { bytes: 0, files: 0, newest: 0, unreadable: 1, listed: false },
         ];
         let mut buf = Vec::new();
         write_result_header(&mut buf, sample.len()).unwrap();
