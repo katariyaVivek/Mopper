@@ -152,6 +152,7 @@ struct Clicks {
     personal: Option<(usize, usize)>,
     details: bool,
     clean: Option<CleanClick>,
+    retry_clean: Option<usize>,
     scan_again: bool,
     retry: bool,
     history_on: bool,
@@ -268,9 +269,29 @@ enum CleanState {
 /// What the cleaner has done so far for one finding, as it logs it.
 type CleanLog = Arc<Mutex<clean::Log>>;
 
+/// Why cleaning one finding didn't happen.
+#[derive(Debug, PartialEq, Eq)]
+enum CleanError {
+    Refused(clean::Refused),
+    SpawnFailed(String),
+}
+
+impl CleanError {
+    fn text(&self) -> String {
+        match self {
+            CleanError::Refused(r) => r.text(),
+            CleanError::SpawnFailed(e) => format!("Mopper couldn't start cleaning ({e}). Nothing was cleaned."),
+        }
+    }
+
+    fn can_retry_inline(&self) -> bool {
+        matches!(self, CleanError::Refused(clean::Refused::AppRunning { .. } | clean::Refused::RunningInside(_)))
+    }
+}
+
 /// What the cleaner thread hands back.
 struct CleanResult {
-    outcomes: Vec<(usize, Result<Receipt, String>)>,
+    outcomes: Vec<(usize, Result<Receipt, CleanError>)>,
     /// The drive's Recycle Bin, read again after something was recycled.
     bin: Option<u64>,
 }
@@ -373,8 +394,9 @@ pub struct MopperApp {
     show_more: [bool; 2],
     details_open: bool,
     /// What cleaning did, per finding (same index as `findings`).
-    outcome: Vec<Option<Result<Receipt, String>>>,
+    outcome: Vec<Option<Result<Receipt, CleanError>>>,
     clean_state: CleanState,
+    retry_only: Option<usize>,
     last_clean: Option<Cleaned>,
     /// Known folders on no listed drive, which Mopper never reads.
     unlisted: Vec<(&'static str, PathBuf)>,
@@ -465,6 +487,7 @@ impl MopperApp {
             details_open: false,
             outcome: vec![],
             clean_state: CleanState::Idle,
+            retry_only: None,
             last_clean: None,
             unlisted: vec![],
             scans_running: 1,
@@ -790,7 +813,7 @@ impl MopperApp {
     fn selection(&self) -> Sel {
         let mut s = Sel::default();
         for (i, f) in self.findings.iter().enumerate() {
-            if !self.checked[i] || !f.selectable() || self.finding_drive_of(i) != self.drive_sel {
+            if !self.in_clean_selection(i) || !f.selectable() || self.finding_drive_of(i) != self.drive_sel {
                 continue;
             }
             let (all, can) = match f.action {
@@ -829,9 +852,16 @@ impl MopperApp {
     }
 
     /// Ticked findings on the selected drive that this build can clean.
+    fn in_clean_selection(&self, i: usize) -> bool {
+        if let (CleanState::Confirm, Some(row)) = (&self.clean_state, self.retry_only) {
+            return row == i;
+        }
+        self.checked[i]
+    }
+
     fn cleanable_selection(&self) -> Vec<usize> {
         (0..self.findings.len())
-            .filter(|&i| self.checked[i] && self.findings[i].cleanable() && self.finding_drive_of(i) == self.drive_sel)
+            .filter(|&i| self.in_clean_selection(i) && self.findings[i].cleanable() && self.finding_drive_of(i) == self.drive_sel)
             .collect()
     }
 
@@ -863,8 +893,8 @@ impl MopperApp {
         let logs: Vec<(usize, CleanLog)> = jobs.iter().map(|j| (j.0, CleanLog::default())).collect();
         let theirs: Vec<CleanLog> = logs.iter().map(|l| l.1.clone()).collect();
         let spawned = std::thread::Builder::new().name("mopper-clean".into()).spawn(move || {
-            let outcomes: Vec<(usize, Result<Receipt, String>)> =
-                jobs.into_iter().zip(theirs).map(|((i, f), log)| (i, clean::clean_logged(&f, &dirs, &root, &log).map_err(|e| e.text()))).collect();
+            let outcomes: Vec<(usize, Result<Receipt, CleanError>)> =
+                jobs.into_iter().zip(theirs).map(|((i, f), log)| (i, clean::clean_logged(&f, &dirs, &root, &log).map_err(CleanError::Refused))).collect();
             let recycled = outcomes.iter().any(|(_, r)| r.as_ref().is_ok_and(|r| !r.recycled.is_empty()));
             let bin = recycled.then(|| platform::recycle_bin(&root));
             if let Some(c) = ctx {
@@ -878,7 +908,7 @@ impl MopperApp {
                 self.clean_state = CleanState::Idle;
                 self.last_clean = Some(Cleaned { drive: self.drive_sel, refused: 1, ..Default::default() });
                 if let Some(&(i, _)) = logs.first() {
-                    self.outcome[i] = Some(Err(format!("Mopper couldn't start cleaning ({e}). Nothing was cleaned.")));
+                    self.outcome[i] = Some(Err(CleanError::SpawnFailed(e.to_string())));
                 }
             }
         }
@@ -1584,11 +1614,24 @@ impl MopperApp {
         if selection_changed {
             self.last_clean = None;
         }
+        if !matches!(self.clean_state, CleanState::Confirm) {
+            self.retry_only = None;
+        }
         match c.clean {
             Some(CleanClick::Ask) if matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() => self.clean_state = CleanState::Confirm,
             Some(CleanClick::Cancel) if matches!(self.clean_state, CleanState::Confirm) => self.clean_state = CleanState::Idle,
             Some(CleanClick::Confirm) if matches!(self.clean_state, CleanState::Confirm) && !selection_changed => self.start_cleaning(),
             _ => {}
+        }
+        if let Some(i) = c.retry_clean {
+            if matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() && self.findings.get(i).is_some_and(Finding::cleanable) {
+                if !selection_changed && self.finding_drive_of(i) == self.drive_sel
+                    && matches!(self.outcome.get(i), Some(Some(Err(why))) if why.can_retry_inline())
+                {
+                    self.retry_only = Some(i);
+                    self.clean_state = CleanState::Confirm;
+                }
+            }
         }
         if let Some(i) = c.toggle_check {
             // What Mopper never cleans can't be selected.
@@ -3621,7 +3664,10 @@ impl MopperApp {
                 ui.vertical(|ui| {
                     ui.set_width(200.0);
                     match &self.outcome[i] {
-                        Some(o) => what_happened(ui, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default(), c),
+                        Some(o) => {
+                            let can_retry = matches!(self.clean_state, CleanState::Idle) && self.retry.is_none();
+                            what_happened(ui, i, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default(), can_retry, c);
+                        }
                         None => receipt(ui, f, self.reclaimable(i), kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
                     }
                 });
@@ -3641,9 +3687,15 @@ const LATER_BUILD: &str = if crate::rules::DECISION_25 {
 const LATER_SHORT: &str = if crate::rules::DECISION_25 { "Some of this isn't cleaned yet" } else { "This build cleans only the thumbnail cache" };
 
 /// The one-line consequence on a closed row. Must stay short (decision 8).
-fn row_line(f: &Finding, outcome: Option<&Result<Receipt, String>>, kept_label: Option<&str>) -> String {
+fn row_line(f: &Finding, outcome: Option<&Result<Receipt, CleanError>>, kept_label: Option<&str>) -> String {
     match outcome {
         Some(Ok(r)) => return cleaned_line(r),
+        Some(Err(CleanError::Refused(clean::Refused::AppRunning { app, .. }))) => {
+            return format!("Not cleaned: {app} is running. Open to try again.");
+        }
+        Some(Err(CleanError::Refused(clean::Refused::RunningInside(exe)))) => {
+            return format!("Not cleaned: {exe} is running from this folder. Open to try again.");
+        }
         Some(Err(_)) => return "Not cleaned. Open for why.".into(),
         None => {}
     }
@@ -3742,8 +3794,17 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c
             Action::DeleteNow => "Tick it and use the button below. Only what's shown here is deleted.".into(),
             Action::Recycle => "Tick it and use the button below. You can restore it from the Recycle Bin.".into(),
         });
-        if let Some(r) = rule.filter(|r| !r.close_first.is_empty()) {
-            notes.push(format!("Close {} first: Mopper won't clean this while it's running.", r.app));
+        if let Some(r) = rule {
+            let close_app = if !r.close_first.is_empty() {
+                Some(r.app)
+            } else if r.id == "chromium" && !crate::rules::chromium_exes(&f.app).is_empty() {
+                Some(f.app.as_str())
+            } else {
+                None
+            };
+            if let Some(app) = close_app {
+                notes.push(format!("Close {app} first: Mopper won't clean this while it's running."));
+            }
         }
     } else if let Some(h) = f.hold() {
         notes.push(h.into());
@@ -3761,13 +3822,19 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c
 
 /// The receipt after cleaning: what actually happened, next to what the
 /// scan measured.
-fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str, c: &mut Clicks) {
+fn what_happened(ui: &mut Ui, i: usize, o: &Result<Receipt, CleanError>, letter: &str, can_retry: bool, c: &mut Clicks) {
     let r = match o {
         Ok(r) => r,
         Err(why) => {
             ui.label(RichText::new("Nothing was cleaned").size(12.0).color(CAUTION));
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(why).size(12.0).color(FOAM)).wrap());
+            ui.add(egui::Label::new(RichText::new(why.text()).size(12.0).color(FOAM)).wrap());
+            if why.can_retry_inline() {
+                ui.add_space(8.0);
+                if button(ui, "Try again", true, can_retry) {
+                    c.retry_clean = Some(i);
+                }
+            }
             return;
         }
     };
@@ -4634,7 +4701,7 @@ mod tests {
         let on_disk = listing(&ex);
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
         let row = row_line(&app.findings[0], app.outcome[0].as_ref(), None);
-        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:", &mut Clicks::default()));
+        let receipt = painted(|ui| what_happened(ui, 0, app.outcome[0].as_ref().unwrap(), "C:", true, &mut Clicks::default()));
         let f = &app.findings[0];
         eprintln!("UI STOP: build: {}; folder {}", if cfg!(debug_assertions) { "debug" } else { "release" }, rel(&ex));
         eprintln!("UI STOP: dock before: {before:?}");
@@ -4697,7 +4764,7 @@ mod tests {
         clean_now(&mut app);
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
         let row = row_line(&app.findings[0], app.outcome[0].as_ref(), app.kept_label(0).as_deref());
-        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:", &mut Clicks::default()));
+        let receipt = painted(|ui| what_happened(ui, 0, app.outcome[0].as_ref().unwrap(), "C:", true, &mut Clicks::default()));
         eprintln!("UI LEFTOVER: dock with saves kept {kept:?}; row {row_kept:?}");
         eprintln!("UI LEFTOVER: dock with saves included {included:?}; asking {asking:?}");
         eprintln!("UI LEFTOVER: after: dock {dock:?}; row {row:?}; receipt {receipt:?}; folder now {:?}", tree(&lo));
@@ -5610,10 +5677,15 @@ mod tests {
         let mut a = showcase();
         a.last_clean = Some(Cleaned { drive: 0, deleted: 99 * GB + 900 * MB_, recycled: 999 * GB, left: 12_345, problems: 12, refused: 3, stopped: false });
         a.outcome[1] = Some(Ok(busy_receipt()));
-        a.outcome[2] = Some(Err(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() }.text()));
+        a.outcome[2] = Some(Err(CleanError::Refused(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() })));
         a.outcome[5] = Some(Ok(busy_receipt()));
         a.open_row = Some(1);
         v.push(("after cleaning", a));
+        let mut a = showcase();
+        a.last_clean = Some(Cleaned { drive: 0, deleted: 440 * MB_, refused: 1, ..Default::default() });
+        a.outcome[2] = Some(Err(CleanError::Refused(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() })));
+        a.open_row = Some(2);
+        v.push(("refused row opened", a));
         let mut a = showcase();
         a.open_row = Some(5);
         a.open_kept = true;
@@ -5702,7 +5774,7 @@ mod tests {
         v.push(("uninstall found", uninstall_showcase(found())));
         let mut a = uninstall_showcase(found());
         a.outcome[5] = Some(Ok(busy_receipt()));
-        a.outcome[6] = Some(Err("Zzq is running".into()));
+        a.outcome[6] = Some(Err(CleanError::Refused(crate::clean::Refused::RunningInside("zzq.exe".into()))));
         v.push(("uninstall recycled", a));
         v
     }
@@ -6592,6 +6664,166 @@ mod tests {
     }
 
     #[test]
+    fn pre_clean_receipt_warns_to_close_known_chromium_apps() {
+        let mut chrome = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\zzq\AppData\Local\Google\Chrome\User Data\Default\Cache")], "chromium");
+        chrome.app = "Google Chrome".into();
+        chrome.bytes = 1_000;
+        let chrome_receipt = painted(|ui| receipt(ui, &chrome, 1_000, 0, false, &mut Clicks::default()));
+        assert!(
+            chrome_receipt.iter().any(|t| t == "Close Google Chrome first: Mopper won't clean this while it's running."),
+            "{chrome_receipt:?}"
+        );
+
+        let mut discord = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\zzq\AppData\Local\Discord\Cache")], "chromium");
+        discord.app = "Discord".into();
+        discord.bytes = 1_000;
+        let discord_receipt = painted(|ui| receipt(ui, &discord, 1_000, 0, false, &mut Clicks::default()));
+        assert!(
+            discord_receipt.iter().any(|t| t == "Close Discord first: Mopper won't clean this while it's running."),
+            "{discord_receipt:?}"
+        );
+
+        let mut unknown = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\zzq\AppData\Local\CustomApp\Cache")], "chromium-layout");
+        unknown.app = "CustomApp".into();
+        unknown.bytes = 1_000;
+        let unknown_receipt = painted(|ui| receipt(ui, &unknown, 1_000, 0, false, &mut Clicks::default()));
+        assert!(
+            !unknown_receipt.iter().any(|t| t.starts_with("Close ") && t.contains("first:")),
+            "{unknown_receipt:?}"
+        );
+
+        let mut firefox = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\zzq\AppData\Local\Mozilla\Firefox\Profiles\p\cache2")], "firefox");
+        firefox.bytes = 1_000;
+        let firefox_receipt = painted(|ui| receipt(ui, &firefox, 1_000, 0, false, &mut Clicks::default()));
+        assert!(
+            firefox_receipt.iter().any(|t| t == "Close Mozilla Firefox first: Mopper won't clean this while it's running."),
+            "{firefox_receipt:?}"
+        );
+    }
+
+    #[test]
+    fn collapsed_row_line_names_running_app_on_refusal() {
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\zzq\AppData\Local\Google\Chrome\User Data\Default\Cache")], "chromium");
+        let app_running = Err(CleanError::Refused(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() }));
+        assert_eq!(row_line(&f, Some(&app_running), None), "Not cleaned: Google Chrome is running. Open to try again.");
+
+        let running_inside = Err(CleanError::Refused(crate::clean::Refused::RunningInside("qzxtool.exe".into())));
+        assert_eq!(row_line(&f, Some(&running_inside), None), "Not cleaned: qzxtool.exe is running from this folder. Open to try again.");
+
+        let other_refusal = Err(CleanError::Refused(crate::clean::Refused::FolderChanged(PathBuf::from(r"C:\missing"))));
+        assert_eq!(row_line(&f, Some(&other_refusal), None), "Not cleaned. Open for why.");
+
+        let spawn_err = Err(CleanError::SpawnFailed("os error 12".into()));
+        assert_eq!(row_line(&f, Some(&spawn_err), None), "Not cleaned. Open for why.");
+    }
+
+    #[test]
+    fn inline_try_again_retries_single_refused_row_in_place() {
+        let (base, dirs, ex) = setup("ui-inline-retry");
+        let chrome_profile = dirs.local_appdata.as_ref().unwrap().join("Google").join("Chrome").join("User Data").join("Default");
+        let chrome_cache = chrome_profile.join("Cache");
+        std::fs::create_dir_all(chrome_profile.join("GPUCache")).unwrap();
+        write(&chrome_cache.join("data_0"), 200);
+        fs_write(&ex.join("thumbcache_32.db"), 300);
+        settle();
+
+        let mut chrome = crate::clean::tests::finding_for(vec![chrome_cache.clone()], "chromium");
+        chrome.app = "Google Chrome".into();
+        chrome.title = "Google Chrome cache".into();
+        chrome.bytes = 200;
+        chrome.files = 1;
+        chrome.measured_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let thumbs = scanned(vec![ex.clone()]);
+
+        let mut app = app_with(dirs, base.clone(), chrome);
+        app.checked.push(true);
+        app.outcome.push(None);
+        app.order[thumbs.group as usize].push(app.findings.len());
+        app.findings.push(thumbs);
+        // Only clean row 0 initially; row 1 stays checked to prove inline retry touches only row 0.
+        app.checked = vec![true, false];
+
+        let child = crate::clean::tests::run_as(&base.join("bin"), "chrome.exe");
+        clean_now(&mut app);
+        assert!(matches!(
+            &app.outcome[0],
+            Some(Err(CleanError::Refused(crate::clean::Refused::AppRunning { app, exe })))
+                if app == "Google Chrome" && exe.eq_ignore_ascii_case("chrome.exe")
+        ), "{:?}", app.outcome[0]);
+        assert!(app.checked[0], "refused row stays checked");
+        assert!(chrome_cache.join("data_0").exists());
+        assert_eq!(row_line(&app.findings[0], app.outcome[0].as_ref(), None), "Not cleaned: Google Chrome is running. Open to try again.");
+
+        app.open_row = Some(0);
+        app.checked[1] = true;
+        let refused_receipt = painted(|ui| what_happened(ui, 0, app.outcome[0].as_ref().unwrap(), "C:", true, &mut Clicks::default()));
+        assert!(refused_receipt.iter().any(|t| t == "Nothing was cleaned"), "{refused_receipt:?}");
+        assert!(refused_receipt.iter().any(|t| t == "Try again"), "{refused_receipt:?}");
+
+        // Non-running refusals omit Try again; RunningInside includes it.
+        let other = Err(CleanError::Refused(crate::clean::Refused::FolderChanged(chrome_cache.clone())));
+        let other_receipt = painted(|ui| what_happened(ui, 0, &other, "C:", true, &mut Clicks::default()));
+        assert!(!other_receipt.iter().any(|t| t == "Try again"), "{other_receipt:?}");
+        let inside = Err(CleanError::Refused(crate::clean::Refused::RunningInside("qzxtool.exe".into())));
+        let inside_receipt = painted(|ui| what_happened(ui, 0, &inside, "C:", true, &mut Clicks::default()));
+        assert!(inside_receipt.iter().any(|t| t == "Try again"), "{inside_receipt:?}");
+
+        // Ignored while another clean confirmation is active.
+        app.clean_state = CleanState::Confirm;
+        app.apply(Clicks { retry_clean: Some(0), ..Default::default() });
+        assert!(matches!(app.clean_state, CleanState::Confirm));
+        app.clean_state = CleanState::Idle;
+
+        // Clicking Try again while Chrome is still running refuses again and keeps the row open.
+        app.apply(Clicks { retry_clean: Some(0), ..Default::default() });
+        assert!(matches!(app.clean_state, CleanState::Confirm));
+        assert_eq!(app.cleanable_selection(), vec![0]);
+        assert!(chrome_cache.join("data_0").exists());
+        app.apply(Clicks { clean: Some(CleanClick::Confirm), ..Default::default() });
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running(..)), "inline retry didn't start");
+            assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.finish_cleaning();
+        assert!(matches!(&app.outcome[0], Some(Err(CleanError::Refused(crate::clean::Refused::AppRunning { .. })))));
+        assert_eq!(app.open_row, Some(0));
+        assert!(app.checked[0]);
+        assert!(app.outcome[1].is_none() && ex.join("thumbcache_32.db").exists(), "other checked row must not be cleaned");
+
+        // Close Chrome, then click Try again: single row cleans in place.
+        crate::clean::tests::stop(child);
+        let start = Instant::now();
+        while platform::running_processes().unwrap().iter().any(|p| p.name.eq_ignore_ascii_case("chrome.exe")) {
+            assert!(start.elapsed() < Duration::from_secs(20), "chrome.exe did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.apply(Clicks { retry_clean: Some(0), ..Default::default() });
+        assert!(matches!(app.clean_state, CleanState::Confirm));
+        assert_eq!(app.cleanable_selection(), vec![0]);
+        assert!(chrome_cache.join("data_0").exists());
+        app.apply(Clicks { clean: Some(CleanClick::Confirm), ..Default::default() });
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running(..)), "inline retry didn't start after closing app");
+            assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.finish_cleaning();
+
+        let receipt_after = painted(|ui| what_happened(ui, 0, app.outcome[0].as_ref().unwrap(), "C:", true, &mut Clicks::default()));
+        assert!(matches!(&app.outcome[0], Some(Ok(r)) if r.deleted.files == 1 && r.deleted.bytes == 200), "{:?}", app.outcome[0]);
+        assert!(!chrome_cache.join("data_0").exists());
+        assert!(!app.checked[0]);
+        assert!(app.outcome[1].is_none() && ex.join("thumbcache_32.db").exists(), "other checked row stays untouched");
+        assert!(receipt_after.iter().any(|t| t == "What happened"), "{receipt_after:?}");
+        assert!(!receipt_after.iter().any(|t| t == "Try again"), "{receipt_after:?}");
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn fonts_prefer_segoe_ui_variable_with_optical_axes() {
         let dir = std::env::temp_dir().join(format!("mopper-fonts-var-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6863,17 +7095,17 @@ mod tests {
         let mut rec_receipt = Receipt { measured: 1_200_000_000, ..Default::default() };
         rec_receipt.recycled.add_many("OldApp".into(), 1_200_000_000, 184);
         let ok_rec = Ok(rec_receipt);
-        let clicks = click_text(1280.0, "Open Recycle Bin", |ui, c| what_happened(ui, &ok_rec, "C:", c));
+        let clicks = click_text(1280.0, "Open Recycle Bin", |ui, c| what_happened(ui, 0, &ok_rec, "C:", true, c));
         assert_eq!(clicks.tool, Some(WinTool::RecycleBin));
 
         // what_happened: omitted for permanent-only receipt and Err receipt.
         let mut del_receipt = Receipt { measured: 500, ..Default::default() };
         del_receipt.deleted.add("thumbcache_32.db".into(), 500);
         let ok_del = Ok(del_receipt);
-        let perm_receipt = painted_at(1280.0, |ui| what_happened(ui, &ok_del, "C:", &mut Clicks::default()));
+        let perm_receipt = painted_at(1280.0, |ui| what_happened(ui, 0, &ok_del, "C:", true, &mut Clicks::default()));
         assert!(!perm_receipt.iter().any(|t| t == "Open Recycle Bin"), "{perm_receipt:?}");
-        let err_outcome: Result<Receipt, String> = Err("Close the app first.".into());
-        let err_receipt = painted_at(1280.0, |ui| what_happened(ui, &err_outcome, "C:", &mut Clicks::default()));
+        let err_outcome: Result<Receipt, CleanError> = Err(CleanError::Refused(crate::clean::Refused::AppRunning { app: "Google Chrome".into(), exe: "chrome.exe".into() }));
+        let err_receipt = painted_at(1280.0, |ui| what_happened(ui, 0, &err_outcome, "C:", true, &mut Clicks::default()));
         assert!(!err_receipt.iter().any(|t| t == "Open Recycle Bin"), "{err_receipt:?}");
 
         // 3. found_panel: shown beside Close and clickable when any row recycled.
