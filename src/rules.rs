@@ -348,7 +348,7 @@ pub const RULES: &[Rule] = &[
         cleanup: true,
         dev_cache: true,
         close_first: &["node.exe"],
-        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: npm cache clean --force",
+        hold: "Mopper only measures this location. Check the tool’s configured cache paths before clearing anything. Other projects may depend on these files for offline builds.",
         ..BASE
     },
     Rule {
@@ -362,7 +362,7 @@ pub const RULES: &[Rule] = &[
         cleanup: true,
         dev_cache: true,
         close_first: &["python.exe"],
-        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: pip cache purge",
+        hold: "Mopper only measures this location. Check the tool’s configured cache paths before clearing anything. Other projects may depend on these files for offline builds.",
         ..BASE
     },
     Rule {
@@ -380,7 +380,7 @@ pub const RULES: &[Rule] = &[
         cleanup: true,
         dev_cache: true,
         close_first: &["cargo.exe", "rustc.exe"],
-        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with cargo-cache (cargo cache -a) or by removing these cache subfolders.",
+        hold: "Mopper only measures this location. Check the tool’s configured cache paths before clearing anything. Other projects may depend on these files for offline builds.",
         ..BASE
     },
     Rule {
@@ -397,7 +397,7 @@ pub const RULES: &[Rule] = &[
         cleanup: true,
         dev_cache: true,
         close_first: &["dotnet.exe", "msbuild.exe"],
-        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: dotnet nuget locals all --clear",
+        hold: "Mopper only measures this location. Check the tool’s configured cache paths before clearing anything. Other projects may depend on these files for offline builds.",
         ..BASE
     },
     Rule {
@@ -411,7 +411,7 @@ pub const RULES: &[Rule] = &[
         cleanup: true,
         dev_cache: true,
         close_first: &["java.exe"],
-        hold: "Mopper leaves developer caches alone until cleanup is enabled. Stop daemons with gradle --stop, then remove .gradle\\caches.",
+        hold: "Mopper only measures this location. Check the tool’s configured cache paths before clearing anything. Other projects may depend on these files for offline builds.",
         ..BASE
     },
     Rule {
@@ -425,7 +425,7 @@ pub const RULES: &[Rule] = &[
         cleanup: true,
         dev_cache: true,
         close_first: &["node.exe"],
-        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: yarn cache clean",
+        hold: "Mopper only measures this location. Check the tool’s configured cache paths before clearing anything. Other projects may depend on these files for offline builds.",
         ..BASE
     },
     Rule {
@@ -439,7 +439,7 @@ pub const RULES: &[Rule] = &[
         cleanup: true,
         dev_cache: true,
         close_first: &["node.exe"],
-        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: pnpm store prune",
+        hold: "Mopper only measures this location. Check the tool’s configured cache paths before clearing anything. Other projects may depend on these files for offline builds.",
         ..BASE
     },
     Rule {
@@ -453,7 +453,7 @@ pub const RULES: &[Rule] = &[
         cleanup: true,
         dev_cache: true,
         close_first: &["uv.exe", "python.exe"],
-        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: uv cache clean",
+        hold: "Mopper only measures this location. Check the tool’s configured cache paths before clearing anything. Other projects may depend on these files for offline builds.",
         ..BASE
     },
     Rule {
@@ -467,7 +467,7 @@ pub const RULES: &[Rule] = &[
         cleanup: true,
         dev_cache: true,
         close_first: &["node.exe", "python.exe"],
-        hold: "Mopper leaves developer caches alone until cleanup is enabled. Clear it yourself with: npx playwright uninstall --all",
+        hold: "Mopper only measures this location. Check the tool’s configured cache paths before clearing anything. Other projects may depend on these files for offline builds.",
         ..BASE
     },
     // The next three measure nothing themselves: they say what cleanup may do
@@ -771,7 +771,7 @@ mod tests {
             assert!(!r.preselect, "{} must be opt-in (preselect: false)", r.id);
             assert!(r.rebuilt, "{} must be rebuilt (DeleteNow)", r.id);
             assert!(!r.close_first.is_empty(), "{} must declare close_first executables", r.id);
-            assert!(!r.hold.is_empty(), "{} must explain why it is held", r.id);
+            assert!(r.hold.contains("only measures"), "{} must explain why it is held", r.id);
         }
         let mut with_28: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(true, true)).map(|r| r.id).collect();
         with_28.sort();
