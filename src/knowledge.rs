@@ -126,7 +126,7 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
     // Known cleanup rules (static path match, no disk I/O).
     if let Some(rule) = rules::match_path(path, d) {
         let consequence = if rule.cleanup {
-            format!("{} Mopper lists this under Caches & temporary files.", rule.consequence)
+            format!("{} If the scan finds enough eligible files, they appear under Caches & temporary files.", rule.consequence)
         } else if !rule.hold.is_empty() {
             format!("{} {}", rule.consequence, rule.hold)
         } else {
@@ -525,6 +525,7 @@ mod tests {
 
         let d3d = explain(Path::new(r"C:\Users\a\AppData\Local\D3DSCache"), false, &cx);
         assert_eq!(d3d.badge, "DirectX shader cache");
+        assert!(!d3d.consequence.contains("Mopper lists this"));
         assert!(d3d.consequence.contains("Games and apps rebuild shaders"));
         assert!(d3d.consequence.contains("Caches & temporary files"));
         assert!(d3d.evidence.iter().any(|e| e.contains("DirectX stores compiled shaders")));
