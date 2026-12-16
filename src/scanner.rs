@@ -220,8 +220,12 @@ fn targeted(cx: &Ctx) {
 }
 
 /// Everything read on a drive after the user clicks Scan for it: its
-/// Recycle Bin, known folders that live there, then the whole drive.
+/// root and tree first, then its Recycle Bin and known folders. A failed
+/// root must not publish cache findings that a retry would append again.
 fn opted_in(cx: &mut Ctx, all: &KnownDirs, i: usize, d: &Drive) {
+    if cx.cancelled() || !walk_drive(cx, i, d) {
+        return;
+    }
     if d.kind != DriveKind::Internal {
         if d.kind != DriveKind::Network {
             cx.send(ScanEvent::RecycleBin { drive: i, bytes: platform::recycle_bin(&d.root) });
@@ -231,9 +235,6 @@ fn opted_in(cx: &mut Ctx, all: &KnownDirs, i: usize, d: &Drive) {
             cx.dirs = here;
             targeted(cx);
         }
-    }
-    if !cx.cancelled() {
-        walk_drive(cx, i, d);
     }
 }
 
@@ -599,7 +600,7 @@ fn find_personal(node: &DirNode, path: &Path, depth: u32, out: &mut Vec<Personal
     }
 }
 
-fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
+fn walk_drive(cx: &Ctx, i: usize, d: &Drive) -> bool {
     let started = Instant::now();
     let pr = &cx.progress;
     for c in [&pr.counters.files, &pr.counters.dirs, &pr.counters.bytes, &pr.counters.denied] {
@@ -626,7 +627,7 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
         if !cx.cancelled() {
             cx.send(ScanEvent::DriveFailed { drive: i, reason: drive_error_reason(&err) });
         }
-        return;
+        return false;
     }
     files.sort_by(|a, b| b.1.cmp(&a.1));
     pr.counters.bytes.fetch_add(root_bytes, Relaxed);
@@ -653,6 +654,7 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
             denied: denied.into_inner().unwrap_or_else(|p| p.into_inner()),
         });
     }
+    !cx.cancelled()
 }
 
 /// Plain-English reason why a drive root couldn't be read (decision 8).
