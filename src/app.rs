@@ -44,6 +44,8 @@ const APPS_SHOWN: usize = 12;
 /// How long Windows must go on not listing an uninstalled app before Mopper
 /// looks for what it left.
 const SETTLE: Duration = Duration::from_secs(3);
+/// How long a clicked copy link shows "Copied" before returning to its label.
+const COPIED_FOR: Duration = Duration::from_secs(2);
 const ROW_H: f32 = 40.0;
 /// Rows smaller than this sit behind "Show N more" (fixed per finding, so
 /// rows never move on their own).
@@ -114,7 +116,7 @@ struct Managed {
 #[derive(Clone, Copy, PartialEq)]
 enum ManagedAction {
     Tool(WinTool),
-    Directions(&'static str),
+    Directions { text: &'static str, command: &'static str },
 }
 
 /// Clicks collected while drawing, applied afterwards.
@@ -137,6 +139,10 @@ struct Clicks {
     details: bool,
     clean: Option<CleanClick>,
     scan_again: bool,
+    save_report: bool,
+    dismiss_report: bool,
+    /// Clipboard copy request: (target key, text to copy).
+    copy: Option<(String, String)>,
     retry: bool,
     history_on: bool,
     history_forget: bool,
@@ -331,6 +337,12 @@ pub struct MopperApp {
     uninstall: Option<UninstallJob>,
     /// How Mopper reaches Windows to uninstall; tests swap it.
     os: uninstall::Os,
+    /// Brief "Copied" confirmation on the last clicked copy link: (key, when).
+    copied: Option<(String, Instant)>,
+    /// Inline status note from the last *Save report* action: (text, is_error).
+    report_note: Option<(String, bool)>,
+    /// How *Save report* chooses a file path: `platform::pick_report_path`; tests swap it.
+    pick_report_fn: fn(&str) -> Option<PathBuf>,
 }
 
 /// Wakes the window, for the scanner thread.
@@ -399,12 +411,48 @@ impl MopperApp {
             apps_view: vec![],
             uninstall: None,
             os: uninstall::WINDOWS,
+            copied: None,
+            report_note: None,
+            pick_report_fn: platform::pick_report_path,
         }
     }
 
     /// Nothing is being scanned or cleaned, so a new scan can start.
     fn can_scan_again(&self) -> bool {
         self.scans_running == 0 && !self.restarting && matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() && !self.uninstall_busy()
+    }
+
+    /// A scan is idle and at least one drive finished scanning, so a snapshot
+    /// report can be exported.
+    fn can_save_report(&self) -> bool {
+        self.can_scan_again() && self.drives.iter().any(|d| d.scanned())
+    }
+
+    fn is_copied(&self, key: &str) -> bool {
+        self.copied.as_ref().is_some_and(|(k, at)| k == key && at.elapsed() < COPIED_FOR)
+    }
+
+    fn save_report(&mut self) {
+        if !self.can_save_report() {
+            return;
+        }
+        let Some(path) = (self.pick_report_fn)("mopper-report.txt") else {
+            return;
+        };
+        let drives: Vec<Drive> = self.drives.iter().map(|d| d.info.clone()).collect();
+        let text = crate::report::format_snapshot(&drives, &self.unlisted, &self.findings);
+        match crate::report::write_new(&path, &text) {
+            Ok(()) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+                self.report_note = Some((format!("Saved report to {name}."), false));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.report_note = Some(("That file already exists. Mopper never replaces a file; choose a new name.".into(), true));
+            }
+            Err(e) => {
+                self.report_note = Some((format!("Could not save report: {e}."), true));
+            }
+        }
     }
 
     /// The folders *Retry as administrator* measures (decision 20): every
@@ -550,6 +598,8 @@ impl MopperApp {
         self.last_clean = None;
         self.unlisted.clear();
         self.retry_note = None;
+        self.copied = None;
+        self.report_note = None;
         self.history.changes.clear();
         self.history.findings_kept = false;
         self.history.drives_kept.clear();
@@ -1158,7 +1208,10 @@ impl MopperApp {
                 name: "Hibernation file",
                 consequence: "Turning hibernation off removes it. Hibernate and Fast Startup stop working.",
                 bytes: Some(b),
-                action: ManagedAction::Directions("Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo."),
+                action: ManagedAction::Directions {
+                    text: "Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo.",
+                    command: "powercfg /h off",
+                },
             });
         }
         if let Some(b) = root_file("pagefile.sys") {
@@ -1211,6 +1264,14 @@ impl MopperApp {
         if let Some(after) = self.poll_uninstall() {
             ui.ctx().request_repaint_after(after);
         }
+        if let Some((_, at)) = &self.copied {
+            let elapsed = at.elapsed();
+            if elapsed >= COPIED_FOR {
+                self.copied = None;
+            } else {
+                ui.ctx().request_repaint_after(COPIED_FOR.saturating_sub(elapsed));
+            }
+        }
         // Repaint only while a drive is being walked (for the file counter);
         // otherwise only scan events and input wake the window.
         if self.scan.progress.drive.load(Relaxed) != usize::MAX {
@@ -1254,12 +1315,17 @@ impl MopperApp {
                     self.checklist(ui, &mut c, true);
                 }
             });
-        self.apply(c);
+        self.apply_with_ctx(c, Some(ui.ctx()));
     }
 }
 
 impl MopperApp {
+    #[cfg(test)]
     fn apply(&mut self, c: Clicks) {
+        self.apply_with_ctx(c, None);
+    }
+
+    fn apply_with_ctx(&mut self, c: Clicks, ctx: Option<&egui::Context>) {
         // The question names an amount; any change to what it covers withdraws it.
         let selection_changed =
             c.toggle_check.is_some() || c.group_box.is_some() || c.personal.is_some() || c.drive.is_some_and(|d| d != self.drive_sel);
@@ -1339,6 +1405,19 @@ impl MopperApp {
         if c.scan_again {
             self.scan_again();
         }
+        if c.save_report {
+            self.save_report();
+        }
+        if c.dismiss_report {
+            self.report_note = None;
+        }
+        if let Some((key, text)) = c.copy {
+            if let Some(ctx) = ctx {
+                ctx.copy_text(text);
+                ctx.request_repaint_after(COPIED_FOR);
+            }
+            self.copied = Some((key, Instant::now()));
+        }
         if c.retry {
             self.start_retry();
         }
@@ -1401,14 +1480,27 @@ impl MopperApp {
         let sg = p.layout_no_wrap(self.status_line(), FontId::proportional(13.0), MIST);
         let status_x = pill.min.x - 12.0 - sg.size().x;
         p.galley(Pos2::new(status_x, y - sg.size().y / 2.0), sg, MIST);
+        let mut left_edge = status_x;
         if self.can_scan_again() {
             let lg = p.layout_no_wrap("Scan again".into(), FontId::proportional(13.0), SHALLOWS);
-            let lr = Rect::from_min_size(Pos2::new(status_x - 16.0 - lg.size().x, y - lg.size().y / 2.0), lg.size());
+            let lr = Rect::from_min_size(Pos2::new(left_edge - 16.0 - lg.size().x, y - lg.size().y / 2.0), lg.size());
             // Only where it fits beside the name.
             if lr.min.x >= name.max.x + 24.0 {
                 p.galley(lr.min, lg, SHALLOWS);
                 if ui.interact(lr.expand(4.0), ui.scope_id().with("scan-again"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     c.scan_again = true;
+                }
+                left_edge = lr.min.x;
+            }
+        }
+        if self.can_save_report() {
+            let rg = p.layout_no_wrap("Save report".into(), FontId::proportional(13.0), SHALLOWS);
+            let rr = Rect::from_min_size(Pos2::new(left_edge - 16.0 - rg.size().x, y - rg.size().y / 2.0), rg.size());
+            // Omit Save report on narrow windows rather than overlapping the title.
+            if rr.min.x >= name.max.x + 24.0 {
+                p.galley(rr.min, rg, SHALLOWS);
+                if ui.interact(rr.expand(4.0), ui.scope_id().with("save-report"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    c.save_report = true;
                 }
             }
         }
@@ -1882,6 +1974,27 @@ impl MopperApp {
         egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_width(ui.available_width() - 6.0);
+            if let Some((msg, is_error)) = &self.report_note {
+                let accent = if *is_error { CAUTION } else { SAFE };
+                Frame::new().fill(DEEP).stroke(Stroke::new(1.0, accent)).corner_radius(6.0).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let close_w = ui.painter().layout_no_wrap("Close".into(), FontId::proportional(12.0), SHALLOWS).size().x + 4.0;
+                        let text_w = (ui.available_width() - close_w - 12.0).max(80.0);
+                        ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_width(text_w);
+                            ui.add(egui::Label::new(RichText::new(msg).size(13.0).color(if *is_error { CAUTION } else { FOAM })).wrap());
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            if link(ui, "Close", 12.0) {
+                                c.dismiss_report = true;
+                            }
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+            }
             let grew = self.grew_rows();
             if !grew.is_empty() {
                 self.grew_block(ui, &grew, c);
@@ -2368,7 +2481,7 @@ impl MopperApp {
                 hline(ui);
                 let (label, act) = match m.action {
                     ManagedAction::Tool(t) => (t.label(), m.action),
-                    ManagedAction::Directions(_) => ("How to turn off", m.action),
+                    ManagedAction::Directions { .. } => ("How to turn off", m.action),
                 };
                 let width = ui.available_width();
                 let (lg, cg) = ui.fonts_mut(|fo| {
@@ -2393,14 +2506,24 @@ impl MopperApp {
                 if r.clicked() {
                     match act {
                         ManagedAction::Tool(t) => c.tool = Some(t),
-                        ManagedAction::Directions(d) => c.directions = Some(d),
+                        ManagedAction::Directions { text, .. } => c.directions = Some(text),
                     }
                 }
-                if let ManagedAction::Directions(d) = m.action {
-                    if self.directions == Some(d) {
+                if let ManagedAction::Directions { text, command } = m.action {
+                    if self.directions == Some(text) {
+                        let key = format!("cmd:{command}");
+                        let copied = self.is_copied(&key);
+                        let copy_label = if copied { "Copied" } else { "Copy command" };
+                        let copy_color = if copied { SAFE } else { SHALLOWS };
                         ui.horizontal(|ui| {
                             ui.add_space(28.0);
-                            ui.add(egui::Label::new(RichText::new(d).size(13.0).color(FOAM)).wrap());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(FOAM)).selectable(true));
+                                if link_color(ui, copy_label, 13.0, copy_color) {
+                                    c.copy = Some((key, command.to_string()));
+                                }
+                            });
                         });
                         ui.add_space(8.0);
                     }
@@ -2587,8 +2710,12 @@ impl MopperApp {
                     if let Some(h) = self.history_line(i) {
                         bullet(ui, &h);
                     }
-                    for path in f.paths.iter().take(3) {
-                        bullet(ui, &path.display().to_string());
+                    for (idx, path) in f.paths.iter().take(3).enumerate() {
+                        let text = path.display().to_string();
+                        let key = format!("path:{i}:{idx}");
+                        if path_copy_row(ui, &text, self.is_copied(&key)) {
+                            c.copy = Some((key, text));
+                        }
                     }
                     if f.paths.len() > 3 {
                         bullet(ui, &format!("and {} more folders", f.paths.len() - 3));
@@ -3121,6 +3248,30 @@ fn bullet(ui: &mut Ui, text: &str) {
         ui.label(RichText::new("·").size(13.0).color(MIST));
         ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MIST)).wrap());
     });
+}
+
+fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
+    let label = if copied { "Copied" } else { "Copy" };
+    let color = if copied { SAFE } else { SHALLOWS };
+    let mut clicked = false;
+    Frame::new().fill(ABYSS).stroke(Stroke::new(1.0, SHORE)).corner_radius(4.0).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let copy_w = ui.painter().layout_no_wrap("Copied".into(), FontId::proportional(12.0), color).size().x + 4.0;
+            let text_w = (ui.available_width() - copy_w - 8.0).max(40.0);
+            ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(text_w);
+                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(MIST)).wrap().selectable(true));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if link_color(ui, label, 12.0, color) {
+                    clicked = true;
+                }
+            });
+        });
+    });
+    clicked
 }
 
 fn link(ui: &mut Ui, text: &str, size: f32) -> bool {
@@ -4375,5 +4526,148 @@ mod tests {
         events_tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
         assert!(app.can_scan_again());
+    }
+
+    fn click_at(ctx: &egui::Context, size: Vec2, pos: Pos2, draw: &mut impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let mut press = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(press.clone(), |ui| draw(ui));
+        out.textures_delta.clear();
+        press.events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ];
+        let mut out = ctx.run_ui(press, |ui| draw(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn copying_finding_path_and_hibernation_command_emits_copy_text() {
+        let path1 = PathBuf::from(r"C:\Users\Alex\AppData\Local\Google\Chrome\User Data\Default\Cache");
+        let path2 = PathBuf::from(r"C:\Users\Alex\AppData\Local\Google\Chrome\User Data\Default\Code Cache");
+        let mut f = crate::clean::tests::finding_for(vec![path1.clone(), path2.clone()], "thumbnails");
+        f.bytes = 256 << 20;
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.drives[0].root_files.push(("hiberfil.sys".into(), 12 << 30));
+        app.open_row = Some(0);
+        app.managed_open = true;
+        app.directions = Some("Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo.");
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(1280.0, 1200.0);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+
+        // Initial layout frame to locate the Copy and Copy command links.
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let texts = placed(&out);
+        let copy_links: Vec<&Placed> = texts.iter().filter(|p| p.text == "Copy").collect();
+        assert_eq!(copy_links.len(), 2, "expected two Copy links for the two paths");
+        let cmd_link = texts.iter().find(|p| p.text == "Copy command").expect("expected Copy command link");
+        let first_copy_center = copy_links[0].rect.center();
+        let cmd_center = cmd_link.rect.center();
+
+        // Click the first path's Copy link and verify OutputCommand::CopyText.
+        let out = click_at(&ctx, size, first_copy_center, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(t) if t == &path1.display().to_string())),
+            "expected CopyText for first path, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_path = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_path.textures_delta.clear();
+        let after_texts: Vec<String> = placed(&after_path).into_iter().map(|p| p.text).collect();
+        assert!(after_texts.iter().any(|t| t == "Copied"), "{after_texts:?}");
+        assert!(after_texts.iter().any(|t| t == "Copy"), "second path should still show Copy: {after_texts:?}");
+
+        // Click Copy command and verify OutputCommand::CopyText("powercfg /h off").
+        let out = click_at(&ctx, size, cmd_center, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(t) if t == "powercfg /h off")),
+            "expected CopyText for powercfg /h off, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_cmd = ctx.run_ui(input, |ui| app.draw(ui));
+        after_cmd.textures_delta.clear();
+        let after_cmd_texts: Vec<String> = placed(&after_cmd).into_iter().map(|p| p.text).collect();
+        assert!(after_cmd_texts.iter().any(|t| t == "Copied"), "{after_cmd_texts:?}");
+        assert!(!after_cmd_texts.iter().any(|t| t == "Copy command"), "{after_cmd_texts:?}");
+    }
+
+    static TEST_REPORT_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    fn test_pick_report(_default_name: &str) -> Option<PathBuf> {
+        TEST_REPORT_PATH.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn save_report_writes_new_file_and_refuses_existing_file() {
+        let path = std::env::temp_dir().join(format!("mopper-ui-report-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Cache")], "thumbnails");
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.pick_report_fn = test_pick_report;
+
+        // While scanning is still running, Save report is disabled and hidden.
+        assert!(!app.can_save_report());
+        let header_scanning = painted(|ui| app.header(ui, &mut Clicks::default()));
+        assert!(!header_scanning.iter().any(|t| t == "Save report"), "{header_scanning:?}");
+
+        // Once idle with a scanned drive, Save report appears in the header.
+        app.scans_running = 0;
+        app.auto_done = true;
+        assert!(app.can_save_report());
+        let header_idle = painted(|ui| app.header(ui, &mut Clicks::default()));
+        assert!(header_idle.iter().any(|t| t == "Save report"), "{header_idle:?}");
+
+        // While confirming cleanup, Save report is disabled.
+        app.clean_state = CleanState::Confirm;
+        assert!(!app.can_save_report());
+        app.clean_state = CleanState::Idle;
+
+        // On a narrow header without room beside the title, Save report is omitted rather than overlapping.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let narrow = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 48.0))), ..Default::default() };
+        let mut out = ctx.run_ui(narrow, |ui| app.header(ui, &mut Clicks::default()));
+        out.textures_delta.clear();
+        let narrow_texts: Vec<String> = placed(&out).into_iter().map(|p| p.text).collect();
+        assert!(!narrow_texts.iter().any(|t| t == "Save report"), "{narrow_texts:?}");
+
+        // Writing to a fresh path succeeds and shows an inline confirmation note.
+        *TEST_REPORT_PATH.lock().unwrap() = Some(path.clone());
+        app.apply(Clicks { save_report: true, ..Default::default() });
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("scan report"), "{written}");
+        assert!(written.contains(r"C:\Cache"), "{written}");
+        assert!(matches!(&app.report_note, Some((_, false))), "{:?}", app.report_note);
+
+        // Choosing an already-existing file must fail with AlreadyExists and never overwrite.
+        std::fs::write(&path, "keep-existing").unwrap();
+        app.apply(Clicks { save_report: true, ..Default::default() });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep-existing");
+        assert_eq!(
+            app.report_note.as_ref().map(|(m, err)| (m.as_str(), *err)),
+            Some(("That file already exists. Mopper never replaces a file; choose a new name.", true))
+        );
+        let list = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        assert!(
+            list.iter().any(|t| t == "That file already exists. Mopper never replaces a file; choose a new name."),
+            "{list:?}"
+        );
+
+        *TEST_REPORT_PATH.lock().unwrap() = None;
+        let _ = std::fs::remove_file(&path);
     }
 }

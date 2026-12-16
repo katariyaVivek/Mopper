@@ -23,7 +23,7 @@ cannot recur.
 
 | Region | Size | Shows |
 |---|---|---|
-| Header | 48 | Mopper, *Scan again* (a link, once nothing is being scanned or cleaned), per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans only when you confirm* (*Cleans the thumbnail cache only* with decision 25 off) |
+| Header | 48 | Mopper, *Save report* (a link, when idle with a scanned drive and room beside the title; writes a non-overwriting snapshot report), *Scan again* (a link, once nothing is being scanned or cleaned), per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans only when you confirm* (*Cleans the thumbnail cache only* with decision 25 off) |
 | Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks, then *Not counted* (Caution) naming any known folder that is on no listed drive, e.g. AppData on a `\\server\share` path |
 | Checklist | 830 wide | *What grew* (with history), *Windows-managed storage* line, the two fixed groups, then *Installed apps* and *History* |
 | Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". It is enabled for what this build cleans (decisions 24 and 25): *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:" with *Scan again* beside the button. With recycling (decision 25): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest". Parts that don't fit are dropped whole; amounts are never cut. |
@@ -61,7 +61,8 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   checkbox; its line gives the reason. A size with unreadable folders inside
   reads "≥ 1.2 GB".
 - **Opened row.** Consequence stated as observed fact plus what could happen;
-  *Why Mopper thinks this* (what was measured); kept personal data on one
+  *Why Mopper thinks this* (what was measured); selectable folder paths with
+  inline *Copy* (briefly *Copied*) links; kept personal data on one
   line ("Saved games kept · 80 MB"), which opens to each item with *Include
   it* / *Keep it* (decision 13; included data goes to the Recycle Bin with the
   rest) and *Show*; a receipt aligned under the size:
@@ -114,7 +115,8 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   checkboxes; not counted in "Free now". Actions open the matching Windows
   tool (decision 18): Storage settings, Recycle Bin, System Protection,
   Performance Options. Hibernation has no settings page, so its link shows
-  the `powercfg /h off` directions in place.
+  the `powercfg /h off` directions in place with an inline *Copy command*
+  (briefly *Copied*) link.
 
 ## Palette (contrast checked with the WCAG formula)
 

@@ -1057,10 +1057,62 @@ mod win {
             .raw_arg(format!("/select,\"{}\"", path.display()))
             .spawn();
     }
+
+    /// Asks the user where to save a scan report using Windows' native Save As
+    /// dialog. Returns `None` if the user cancels or the dialog cannot open.
+    pub fn pick_report_path(default_name: &str) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+        use windows::Win32::UI::Shell::{
+            FileSaveDialog, IFileSaveDialog, IShellItem, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+            SIGDN_FILESYSPATH,
+        };
+
+        let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let should_uninit = if init.is_ok() {
+            true
+        } else if init == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return None;
+        };
+
+        let picked: windows::core::Result<PathBuf> = (|| unsafe {
+            let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dialog.GetOptions().unwrap_or_default();
+            dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+            let desc = HSTRING::from("Text files (*.txt)");
+            let spec = HSTRING::from("*.txt");
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(desc.as_ptr()),
+                pszSpec: PCWSTR(spec.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&filters);
+            let _ = dialog.SetDefaultExtension(&HSTRING::from("txt"));
+            let _ = dialog.SetFileName(&HSTRING::from(default_name));
+            dialog.Show(None)?;
+            let item: IShellItem = dialog.GetResult()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = PathBuf::from(std::ffi::OsString::from_wide(pwstr.as_wide()));
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            Ok(path)
+        })();
+
+        if should_uninit {
+            unsafe { CoUninitialize() };
+        }
+        picked.ok()
+    }
 }
 
 #[cfg(windows)]
-pub use win::{Recycler, drives, free_space, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
+pub use win::{Recycler, drives, free_space, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, pick_report_path, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
 
 // ------------------------------------------------------------ elsewhere --
 
@@ -1253,6 +1305,12 @@ pub fn memory_used() -> u64 {
 #[cfg(not(windows))]
 pub fn show_in_explorer(path: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
+}
+
+#[cfg(not(windows))]
+pub fn pick_report_path(default_name: &str) -> Option<PathBuf> {
+    let dir = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    Some(dir.join(default_name))
 }
 
 /// Windows tools Mopper may open when you click them (decision 18). Opening a

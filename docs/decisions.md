@@ -26,7 +26,7 @@ question number from the planning chat so we can refer back to it.
 | 19 | History in later builds | **(B) Opt-in, stored only on this PC, sizes per app/category, no file names**, with "Forget history". Lets Mopper say "Zoom cache grew 6 GB since Nov 27". Not in build 1. Built on 2026-12-14, when the owner asked for it ("build the opt in history"): see *History, as built*. |
 | 20 | Folders Mopper can't read | **(B) Show "at least" numbers and offer "Retry as administrator"** for just the unreadable folders, read-only. Declining UAC keeps the partial view. Built: see *Retry as administrator, as built* below. |
 | 21 | Public release | **(C) Stay private for now.** No code signing yet; builds come from CI artifacts. |
-| 22 | `--report` file | **(B) Keep writing the report file, but never overwrite an existing file.** |
+| 22 | `--report` file | **(B) Keep writing the report file, but never overwrite an existing file.** Also available from the window header (*Save report*), using the same non-overwriting write. |
 | 23 | Scan speed vs the PC | **(B) Adaptive.** Scan at normal priority while the PC is idle; drop to Windows background mode while you type or click (last 2 s) or while another app writes more than 20 MB/s to disk. Memory priority stays low throughout. The status line says when the scan is going slower and why. Chosen after the 2026-12-05 test: background mode made C: 3.3× slower (38 s vs 11.5 s) with no noticeable benefit on an idle PC. |
 | 24 | Build 2: first real cleanup | **(A) Fix the trust problems first, then clean one rule end to end.** Chosen 2026-12-08 after a five-model review. Fixed while still read-only: caches found only by folder layout are *unverified*, unticked and would be recycled; sizes are recorded per folder, so a leftover around a cache is never counted twice; "you stay signed in" is no longer promised as fact; leftover ownership also checks Store apps and Start menu shortcuts, and says portable apps can't be ruled out; generic folder names ("Data", "Updates"…) are never leftovers; Windows Update downloads and temp files count only files older than 7 days, and the newer bytes left out are shown. Then **the thumbnail and icon cache is the only thing build 2 deletes**: permanently, after a second click in the dock that says it can't be undone, using the exact file test the scan used, re-checked at that moment. Files File Explorer has open are left and reported. The receipt shows what was deleted, what was left, what the scan measured and how the drive's free space changed. |
 | 25 | Cleaning beyond the thumbnail cache | **Clean what decisions 10 and 11 describe**: rebuilt caches deleted for good; temporary files, crash dumps, error reports, unverified caches and app leftovers sent to the Recycle Bin; each only after you tick it and confirm in the dock. Asked for on 2026-12-13 ("You have my full Permission to do everything necessary"), switched on with the owner's approval on 2026-12-14 (`rules::DECISION_25 = true`). See *Decision 25, as built* below. Not yet run on a real PC. |
@@ -237,9 +237,11 @@ recycled whole while it contains personal data Mopper promised to keep;
 recycling frees no space until the Bin is emptied, and the receipt must say
 so.
 
-The one file Mopper can write is the report you ask for with
-`mopper --report <file>`, and it refuses to replace a file that already
-exists (decision 22).
+The report Mopper writes — via `mopper --report <file>` or the header's
+*Save report* link — always refuses to replace a file that already exists
+(decision 22). Expanded finding rows and the hibernation directions also offer
+inline *Copy* / *Copy command* links to copy paths or `powercfg /h off` to the
+clipboard.
 
 ## History, as built (decision 19)
 
