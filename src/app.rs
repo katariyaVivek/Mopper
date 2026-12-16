@@ -55,12 +55,13 @@ fn semi() -> FontFamily {
 
 // --------------------------------------------------------------- state --
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum DriveStatus {
     NotScanned,
     Queued,
     Scanning(Instant),
     Done(f32),
+    Failed(String),
 }
 
 struct DriveState {
@@ -667,6 +668,11 @@ impl MopperApp {
                     if let Some(d) = self.drives.get_mut(drive) {
                         d.status = DriveStatus::Done(seconds);
                         d.denied = denied;
+                    }
+                }
+                ScanEvent::DriveFailed { drive, reason } => {
+                    if let Some(d) = self.drives.get_mut(drive) {
+                        d.status = DriveStatus::Failed(reason);
                     }
                 }
                 ScanEvent::Unlisted(u) => self.unlisted = u,
@@ -1367,8 +1373,11 @@ impl MopperApp {
         }
         if let Some(d) = c.scan_drive {
             if let Some(s) = self.drives.get_mut(d) {
-                if self.scan.commands.send(Command::ScanDrive(d)).is_ok() {
+                if matches!(s.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) && self.scan.commands.send(Command::ScanDrive(d)).is_ok() {
                     s.status = DriveStatus::Queued;
+                    s.tree = DirNode { name: s.info.root.display().to_string(), ..Default::default() };
+                    s.root_files.clear();
+                    s.denied.clear();
                     self.scans_running += 1;
                 }
             }
@@ -1483,7 +1492,7 @@ impl MopperApp {
             return format!("Scanning {} · {} files · {} s{why}", d.letter(), fmt_count(c.files.load(Relaxed)), secs);
         }
         let Some(sel) = self.drives.get(self.drive_sel) else { return self.phase.clone() };
-        match sel.status {
+        match &sel.status {
             DriveStatus::Done(s) => {
                 let others: Vec<String> = self.drives.iter().enumerate().filter(|(i, d)| *i != self.drive_sel && d.scanned()).map(|(_, d)| d.letter()).collect();
                 let tail = match others.len() {
@@ -1494,6 +1503,8 @@ impl MopperApp {
                 format!("{} · {} files · {:.0} s{tail}", sel.letter(), fmt_count(sel.tree.files), s)
             }
             DriveStatus::NotScanned => format!("{} not scanned", sel.letter()),
+            DriveStatus::Queued => format!("Scanning {}…", sel.letter()),
+            DriveStatus::Failed(_) => format!("{} couldn't be read", sel.letter()),
             _ => self.phase.clone(),
         }
     }
@@ -1752,16 +1763,44 @@ impl MopperApp {
 
     /// Largest folders (and big root files) by file size, opening in place.
     fn largest(&self, ui: &mut Ui, d: &DriveState, c: &mut Clicks) {
-        let done = d.scanned();
-        let title = format!("Largest on {} · {}", d.letter(), if done { "file sizes" } else { "so far" });
+        let letter = d.letter();
+        let title = match &d.status {
+            DriveStatus::Done(_) => format!("Largest on {letter} · file sizes"),
+            DriveStatus::Queued | DriveStatus::Scanning(_) => format!("Largest on {letter} · so far"),
+            DriveStatus::NotScanned | DriveStatus::Failed(_) => format!("Largest on {letter}"),
+        };
         ui.label(RichText::new(title).size(12.0).color(MIST));
         ui.add_space(4.0);
+        match &d.status {
+            DriveStatus::NotScanned => {
+                ui.label(RichText::new("Not scanned yet").size(13.0).color(MIST));
+                ui.add_space(4.0);
+                if link(ui, &format!("Scan {letter}"), 13.0) {
+                    c.scan_drive = Some(self.drive_sel);
+                }
+                return;
+            }
+            DriveStatus::Failed(reason) => {
+                ui.add(egui::Label::new(RichText::new(reason).size(13.0).color(MIST)).wrap());
+                ui.add_space(4.0);
+                if link(ui, "Try scanning again", 13.0) {
+                    c.scan_drive = Some(self.drive_sel);
+                }
+                return;
+            }
+            DriveStatus::Queued | DriveStatus::Scanning(_) | DriveStatus::Done(_) => {}
+        }
         let mut items: Vec<(String, u64, bool, u32)> = d.tree.children.iter().map(|n| (n.name.clone(), n.bytes, true, n.unreadable)).collect();
         items.extend(d.root_files.iter().filter(|f| f.1 >= 1 << 30).map(|f| (f.0.clone(), f.1, false, 0)));
         items.sort_by(|a, b| b.1.cmp(&a.1));
         items.truncate(5);
         if items.is_empty() {
-            ui.label(RichText::new(if d.info.kind == DriveKind::Internal { "Measuring…" } else { "Not scanned" }).size(13.0).color(MIST));
+            let empty = match &d.status {
+                DriveStatus::Queued | DriveStatus::Scanning(_) => "Scanning…",
+                DriveStatus::Done(_) => "No large folders.",
+                DriveStatus::NotScanned | DriveStatus::Failed(_) => unreachable!(),
+            };
+            ui.label(RichText::new(empty).size(13.0).color(MIST));
             return;
         }
         for (name, bytes, is_dir, unreadable) in items {
@@ -1860,10 +1899,11 @@ impl MopperApp {
             p.galley(Pos2::new(x, rect.min.y + 4.0), p.layout_job(job), FOAM);
             let sub = format!("{} free of {}", amount(d.info.free), amount(d.info.total));
             p.text(Pos2::new(x, rect.min.y + 32.0), Align2::LEFT_CENTER, sub, FontId::proportional(13.0), MIST);
-            if d.status == DriveStatus::NotScanned {
+            if matches!(d.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) {
                 let r = Rect::from_min_size(Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0), Vec2::new(48.0, 24.0));
                 let b = ui.interact(r, ui.scope_id().with(("scan", i)), Sense::click());
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Scan", FontId::proportional(13.0), SHALLOWS);
+                let lbl = if matches!(d.status, DriveStatus::Failed(_)) { "Retry" } else { "Scan" };
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, lbl, FontId::proportional(13.0), SHALLOWS);
                 if b.clicked() {
                     c.scan_drive = Some(i);
                     continue;
@@ -1887,8 +1927,17 @@ impl MopperApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new(format!("{} free", amount(d.info.free))).size(28.0).family(semi()).color(FOAM));
-                let after = if now > 0 { format!("about {} after cleaning · {}", amount(d.info.free + now), d.letter()) } else { d.letter() };
-                ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let after = if now > 0 { format!("about {} after cleaning · {}", amount(d.info.free + now), d.letter()) } else { d.letter() };
+                    ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
+                    if matches!(d.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) {
+                        ui.label(RichText::new("·").size(13.0).color(MIST));
+                        if link(ui, &format!("Scan {}", d.letter()), 13.0) {
+                            c.scan_drive = Some(self.drive_sel);
+                        }
+                    }
+                });
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
@@ -1930,6 +1979,12 @@ impl MopperApp {
         egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_width(ui.available_width() - 6.0);
+            if let Some(d) = self.drives.get(self.drive_sel) {
+                if matches!(d.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) {
+                    self.drive_prompt_card(ui, d, c);
+                    ui.add_space(10.0);
+                }
+            }
             let grew = self.grew_rows();
             if !grew.is_empty() {
                 self.grew_block(ui, &grew, c);
@@ -1953,6 +2008,61 @@ impl MopperApp {
             self.history_block(ui, c);
             ui.add_space(16.0);
         });
+    }
+
+    /// In-place prompt at the top of the checklist when the selected drive
+    /// hasn't been scanned yet (decision 7) or couldn't be read at the root.
+    fn drive_prompt_card(&self, ui: &mut Ui, d: &DriveState, c: &mut Clicks) {
+        let letter = d.letter();
+        let (heading, heading_color, body, cta) = match &d.status {
+            DriveStatus::NotScanned => (
+                format!("{letter} hasn't been scanned yet"),
+                FOAM,
+                "USB and network drives are scanned only when you ask. Mopper reads sizes and folders only after you click Scan.",
+                format!("Scan {letter}"),
+            ),
+            DriveStatus::Failed(reason) => (
+                format!("{letter} couldn't be read"),
+                CAUTION,
+                reason.as_str(),
+                "Try scanning again".to_string(),
+            ),
+            _ => return,
+        };
+        Frame::new()
+            .fill(DEEP)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let btn_w = ui.painter().layout_no_wrap(cta.clone(), FontId::new(15.0, semi()), FOAM).size().x + 40.0;
+                let avail = ui.available_width();
+                if avail >= btn_w + 220.0 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        ui.vertical(|ui| {
+                            ui.set_width((avail - btn_w - 16.0).max(160.0));
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(RichText::new(&heading).size(15.0).family(semi()).color(heading_color));
+                            ui.add(egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap());
+                        });
+                        if button(ui, &cta, true, true) {
+                            c.scan_drive = Some(self.drive_sel);
+                        }
+                    });
+                } else {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(RichText::new(&heading).size(15.0).family(semi()).color(heading_color));
+                        ui.add(egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap());
+                        ui.add_space(6.0);
+                        if button(ui, &cta, true, true) {
+                            c.scan_drive = Some(self.drive_sel);
+                        }
+                    });
+                }
+            });
     }
 
     /// *What grew* (decision 19): growth since earlier days, from the
@@ -2653,12 +2763,17 @@ impl MopperApp {
 
         if idx.is_empty() {
             hline(ui);
-            let msg = match g {
-                Group::CachesTemp if !self.auto_done => "Looking…",
-                Group::Leftovers if !self.apps_loaded => "Checked after caches, once the installed-app list is read.",
-                _ => "Nothing found here.",
+            let msg: String = match self.drives.get(self.drive_sel).map(|d| (d.letter(), &d.status)) {
+                Some((letter, DriveStatus::NotScanned)) => format!("Scan {letter} to check this drive."),
+                Some((letter, DriveStatus::Queued | DriveStatus::Scanning(_))) => format!("Scanning {letter}…"),
+                Some((letter, DriveStatus::Failed(_))) => format!("Couldn't read {letter}."),
+                _ => match g {
+                    Group::CachesTemp if !self.auto_done => "Looking…".into(),
+                    Group::Leftovers if !self.apps_loaded => "Checked after caches, once the installed-app list is read.".into(),
+                    _ => "Nothing found here.".into(),
+                },
             };
-            note_row(ui, msg);
+            note_row(ui, &msg);
             return;
         }
         let more = self.show_more[g as usize];
@@ -4875,5 +4990,130 @@ mod tests {
             assert_eq!(color, FOAM.gamma_multiply(0.75));
             assert!(contrast_ratio(color, WATER) >= 3.0);
         }
+    }
+
+    #[test]
+    fn unscanned_drive_shows_in_place_scan_prompt_and_transitions_through_scan() {
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let mut app = MopperApp::with(scan, KnownDirs::default());
+        let mut usb = test_drive(std::path::Path::new(r"E:\"));
+        usb.kind = DriveKind::Removable;
+        usb.label = "USB".into();
+        events_tx.send(ScanEvent::Drives(vec![test_drive(std::path::Path::new(r"C:\")), usb])).unwrap();
+        events_tx.send(ScanEvent::DriveDone { drive: 0, seconds: 1.0, files: 10, dirs: 2, bytes: 1024, unreadable: 0, denied: vec![] }).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Select the unscanned USB drive.
+        app.apply(Clicks { drive: Some(1), ..Default::default() });
+        assert_eq!(app.drive_sel, 1);
+        assert_eq!(app.drives[1].status, DriveStatus::NotScanned);
+        assert_eq!(app.status_line(), "E: not scanned");
+
+        let left = painted(|ui| app.left_column(ui, &mut Clicks::default()));
+        let narrow = painted(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+        let list_wide = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        let list_narrow = painted(|ui| app.checklist(ui, &mut Clicks::default(), true));
+
+        // Left column: no "so far", shows "Not scanned yet" and inline "Scan E:".
+        assert!(left.iter().any(|t| t == "Largest on E:"), "{left:?}");
+        assert!(!left.iter().any(|t| t.contains("so far")), "{left:?}");
+        assert!(left.iter().any(|t| t == "Not scanned yet"), "{left:?}");
+        assert!(left.iter().any(|t| t == "Scan E:"), "{left:?}");
+
+        // Narrow strip: inline "Scan E:" without opening Drive details.
+        assert!(narrow.iter().any(|t| t == "Scan E:"), "{narrow:?}");
+
+        // Checklist (desktop and narrow): in-place prompt card + accurate group empty states.
+        for list in [&list_wide, &list_narrow] {
+            assert!(list.iter().any(|t| t == "E: hasn't been scanned yet"), "{list:?}");
+            assert!(list.iter().any(|t| t == "Scan E:"), "{list:?}");
+            assert!(list.iter().any(|t| t == "Scan E: to check this drive."), "{list:?}");
+            assert!(!list.iter().any(|t| t == "Nothing found here."), "{list:?}");
+        }
+
+        // Click Scan E: -> transitions to Queued and dispatches Command::ScanDrive(1).
+        app.apply(Clicks { scan_drive: Some(1), ..Default::default() });
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.status_line(), "Scanning E:…");
+
+        let left_queued = painted(|ui| app.left_column(ui, &mut Clicks::default()));
+        let list_queued = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        assert!(left_queued.iter().any(|t| t == "Largest on E: · so far"), "{left_queued:?}");
+        assert!(left_queued.iter().any(|t| t == "Scanning…"), "{left_queued:?}");
+        assert!(list_queued.iter().any(|t| t == "Scanning E:…"), "{list_queued:?}");
+        assert!(!list_queued.iter().any(|t| t == "E: hasn't been scanned yet"), "{list_queued:?}");
+
+        // Drive starts emitting root files -> Scanning.
+        events_tx.send(ScanEvent::DriveRootFiles { drive: 1, files: vec![], bytes: 0 }).unwrap();
+        app.drain_events();
+        assert!(matches!(app.drives[1].status, DriveStatus::Scanning(_)));
+        assert!(app.status_line().starts_with("Scanning E:"), "{}", app.status_line());
+        let list_scanning = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        assert!(list_scanning.iter().any(|t| t == "Scanning E:…"), "{list_scanning:?}");
+
+        // Drive finishes empty -> Done.
+        events_tx.send(ScanEvent::DriveDone { drive: 1, seconds: 2.0, files: 0, dirs: 1, bytes: 0, unreadable: 0, denied: vec![] }).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert!(matches!(app.drives[1].status, DriveStatus::Done(_)));
+
+        let left_done = painted(|ui| app.left_column(ui, &mut Clicks::default()));
+        let list_done = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        assert!(left_done.iter().any(|t| t == "Largest on E: · file sizes"), "{left_done:?}");
+        assert!(list_done.iter().any(|t| t == "Nothing found here."), "{list_done:?}");
+    }
+
+    #[test]
+    fn failed_drive_shows_error_state_and_retries_cleanly() {
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let mut app = MopperApp::with(scan, KnownDirs::default());
+        let mut usb = test_drive(std::path::Path::new(r"E:\"));
+        usb.kind = DriveKind::Removable;
+        events_tx.send(ScanEvent::Drives(vec![test_drive(std::path::Path::new(r"C:\")), usb])).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Select and start scanning E:, then fail at the root.
+        app.apply(Clicks { drive: Some(1), scan_drive: Some(1), ..Default::default() });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        let reason = "The drive isn't connected or its root folder couldn't be found.";
+        events_tx.send(ScanEvent::DriveFailed { drive: 1, reason: reason.into() }).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        assert_eq!(app.drives[1].status, DriveStatus::Failed(reason.into()));
+        assert_eq!(app.status_line(), "E: couldn't be read");
+
+        let left = painted(|ui| app.left_column(ui, &mut Clicks::default()));
+        let narrow = painted(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+        let list = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+
+        // Left column: no "so far", shows failure reason and "Try scanning again".
+        assert!(left.iter().any(|t| t == "Largest on E:"), "{left:?}");
+        assert!(!left.iter().any(|t| t.contains("so far")), "{left:?}");
+        assert!(left.iter().any(|t| t == reason), "{left:?}");
+        assert!(left.iter().any(|t| t == "Try scanning again"), "{left:?}");
+
+        // Narrow strip: shows inline "Scan E:".
+        assert!(narrow.iter().any(|t| t == "Scan E:"), "{narrow:?}");
+
+        // Checklist: error card with reason + retry button, and group copy "Couldn't read E:.".
+        assert!(list.iter().any(|t| t == "E: couldn't be read"), "{list:?}");
+        assert!(list.iter().any(|t| t == reason), "{list:?}");
+        assert!(list.iter().any(|t| t == "Try scanning again"), "{list:?}");
+        assert!(list.iter().any(|t| t == "Couldn't read E:."), "{list:?}");
+        assert!(!list.iter().any(|t| t == "Nothing found here."), "{list:?}");
+
+        // Clicking Try scanning again re-dispatches Command::ScanDrive(1) and resets failure state.
+        app.apply(Clicks { scan_drive: Some(1), ..Default::default() });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+        assert_eq!(app.status_line(), "Scanning E:…");
     }
 }

@@ -620,7 +620,7 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     let mut root_bytes = 0;
-    let _ = list_dir(&d.root, &mut |e| {
+    let res = list_dir(&d.root, &mut |e| {
         if e.is_dir {
             if !e.is_link {
                 dirs.push(e.name);
@@ -630,6 +630,13 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
             files.push((e.name, e.size));
         }
     });
+    if let Err(err) = res {
+        pr.drive.store(usize::MAX, Relaxed);
+        if !cx.cancelled() {
+            cx.send(ScanEvent::DriveFailed { drive: i, reason: drive_error_reason(&err) });
+        }
+        return;
+    }
     files.sort_by(|a, b| b.1.cmp(&a.1));
     pr.counters.bytes.fetch_add(root_bytes, Relaxed);
     cx.send(ScanEvent::DriveRootFiles { drive: i, files, bytes: root_bytes });
@@ -654,6 +661,29 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
             unreadable: c.denied.load(Relaxed),
             denied: denied.into_inner().unwrap_or_else(|p| p.into_inner()),
         });
+    }
+}
+
+/// Plain-English reason why a drive root couldn't be read (decision 8).
+fn drive_error_reason(err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        // ERROR_NOT_READY (21), ERROR_BAD_NETPATH (53), ERROR_DEV_NOT_EXIST (55).
+        if matches!(code, 21 | 53 | 55) {
+            return "The drive isn't ready or was disconnected.".into();
+        }
+    }
+    match err.kind() {
+        ErrorKind::NotFound => "The drive isn't connected or its root folder couldn't be found.".into(),
+        ErrorKind::PermissionDenied => "Windows didn't let Mopper read this drive (access denied).".into(),
+        ErrorKind::NotConnected
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::HostUnreachable
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::TimedOut => "Couldn't reach this drive over the network.".into(),
+        _ => format!("Couldn't read this drive: {err}."),
     }
 }
 
@@ -778,6 +808,7 @@ pub(crate) mod tests {
                 ScanEvent::Finding(f) => format!("Finding({:?})", f.title),
                 ScanEvent::RecycleBin { drive, bytes } => format!("RecycleBin {{ drive: {drive}, bytes: {bytes} }}"),
                 ScanEvent::DriveDone { drive, .. } => format!("DriveDone {{ drive: {drive} }}"),
+                ScanEvent::DriveFailed { drive, reason } => format!("DriveFailed {{ drive: {drive}, reason: {reason:?} }}"),
                 ScanEvent::DriveChild { drive, node } => format!("DriveChild {{ drive: {drive}, {:?} }}", node.name),
                 ScanEvent::DriveRootFiles { drive, .. } => format!("DriveRootFiles {{ drive: {drive} }}"),
                 ScanEvent::Phase(p) => format!("Phase(\"{p}\")"),
@@ -890,5 +921,52 @@ pub(crate) mod tests {
         assert_eq!(f.personal[0].bytes, 500);
         assert!(!f.inside.iter().any(|(name, _)| name == "EmptyDir"), "empty folders should be folded: {:?}", f.inside);
         assert!(f.inside.iter().any(|(name, bytes)| name == "Files" && *bytes == 100), "{:?}", f.inside);
+    }
+
+    #[test]
+    fn walk_drive_emits_drive_failed_on_missing_root() {
+        let missing = std::env::temp_dir().join(format!("mopper-missing-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing);
+        let d = Drive {
+            root: missing,
+            label: "USB".into(),
+            kind: DriveKind::Removable,
+            total: 256 * 1024 * 1024 * 1024,
+            free: 184 * 1024 * 1024 * 1024,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: Some(true),
+        };
+        let (cx, rx) = ctx(KnownDirs::default());
+        walk_drive(&cx, 2, &d);
+        let events: Vec<ScanEvent> = rx.try_iter().collect();
+
+        assert_eq!(cx.progress.drive.load(Relaxed), usize::MAX, "progress drive should reset on failure");
+        assert!(
+            !events.iter().any(|e| matches!(e, ScanEvent::DriveDone { .. } | ScanEvent::DriveRootFiles { .. })),
+            "must not emit DriveDone or DriveRootFiles on root failure: {:?}",
+            summary(&events)
+        );
+        let failed: Vec<(usize, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                ScanEvent::DriveFailed { drive, reason } => Some((*drive, reason.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "expected exactly one DriveFailed event: {:?}", summary(&events));
+        assert_eq!(failed[0].0, 2);
+        assert!(failed[0].1.contains("connected") || failed[0].1.contains("found"), "unexpected reason: {}", failed[0].1);
+    }
+
+    #[test]
+    fn drive_error_reason_maps_common_io_errors() {
+        use std::io::{Error, ErrorKind};
+        let not_found = drive_error_reason(&Error::new(ErrorKind::NotFound, "missing"));
+        assert!(not_found.contains("connected") || not_found.contains("found"), "{not_found}");
+        let denied = drive_error_reason(&Error::new(ErrorKind::PermissionDenied, "denied"));
+        assert!(denied.contains("access denied"), "{denied}");
+        let net = drive_error_reason(&Error::new(ErrorKind::NotConnected, "offline"));
+        assert!(net.contains("network"), "{net}");
     }
 }

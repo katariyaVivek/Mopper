@@ -78,6 +78,12 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
                     denied.len(),
                 ));
             }
+            ScanEvent::DriveFailed { drive, reason } => {
+                drive_lines.push(format!(
+                    "{}  failed: {reason}",
+                    drives.get(drive).map(|d| d.root.display().to_string()).unwrap_or_default(),
+                ));
+            }
             ScanEvent::Unlisted(u) => unlisted = u,
             ScanEvent::Done => break,
             _ => {}

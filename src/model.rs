@@ -195,6 +195,9 @@ pub enum ScanEvent {
     /// `denied`: folders Windows refused to list at all (access denied), for
     /// *Retry as administrator*.
     DriveDone { drive: usize, seconds: f32, files: u64, dirs: u64, bytes: u64, unreadable: u64, denied: Vec<std::path::PathBuf> },
+    /// The drive's root folder could not be read (e.g. unplugged or access
+    /// denied). Sent instead of `DriveDone`.
+    DriveFailed { drive: usize, reason: String },
     InstalledApps(Vec<crate::platform::InstalledApp>),
     /// A drive's Recycle Bin, measured once the user opted in to the drive.
     RecycleBin { drive: usize, bytes: u64 },
