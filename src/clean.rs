@@ -2100,7 +2100,7 @@ pub(crate) mod tests {
     /// as a running program with that name started from that folder. Off
     /// Windows it's a copy of `sleep`; on Windows a copy of this test program
     /// running its waiting helper.
-    fn run_as(dir: &Path, name: &str) -> std::process::Child {
+    pub(crate) fn run_as(dir: &Path, name: &str) -> std::process::Child {
         run_as_with(dir, name, |_| {})
     }
 
@@ -2129,7 +2129,7 @@ pub(crate) mod tests {
         child
     }
 
-    fn stop(mut c: std::process::Child) {
+    pub(crate) fn stop(mut c: std::process::Child) {
         let _ = c.kill();
         let _ = c.wait();
     }
