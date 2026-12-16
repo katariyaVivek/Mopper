@@ -327,6 +327,7 @@ pub fn clean_logged(
         cutoff: if f.scope.min_age_days == 0 { 0 } else { now_unix().saturating_sub(f.scope.min_age_days as u64 * 86_400) },
         log,
         cancel,
+        #[cfg(test)]
         at: PathBuf::new(),
         busy,
         recycler: None,
@@ -337,7 +338,7 @@ pub fn clean_logged(
                 if run.cancelled() {
                     break;
                 }
-                run.at = dir.clone();
+                run.set_at(dir);
                 run.delete_named(dir);
             }
         }
@@ -346,7 +347,7 @@ pub fn clean_logged(
                 if run.cancelled() {
                     break;
                 }
-                run.at = dir.clone();
+                run.set_at(dir);
                 run.delete_tree(dir, "", 0);
             }
         }
@@ -392,8 +393,7 @@ fn authorise(f: &Finding, dirs: &KnownDirs) -> Result<&'static Rule, Refused> {
                 return Err(Refused::FolderChanged(f.paths[0].clone()));
             };
             // Installed since the scan? Then it isn't a leftover.
-            let mut apps = platform::installed_apps();
-            apps.extend(leftovers::shortcuts(dirs));
+            let apps = leftovers::known_apps(dirs);
             if let Some(a) = leftovers::owner(&c.path, &c.name, &apps) {
                 return Err(Refused::NowInstalled(a.name.clone()));
             }
@@ -459,6 +459,7 @@ struct Run<'a> {
     log: &'a Mutex<Log>,
     cancel: &'a AtomicBool,
     /// The folder being cleaned, for the test-only stop.
+    #[cfg(test)]
     at: PathBuf,
     /// Folders inside the finding that a running program was started from.
     /// Nothing in them is recycled.
@@ -485,6 +486,14 @@ impl Run<'_> {
         self.budget = self.budget.saturating_sub(n);
         self.maybe_stop();
     }
+
+    #[cfg(test)]
+    fn set_at(&mut self, dir: &Path) {
+        self.at = dir.to_path_buf();
+    }
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn set_at(&mut self, _dir: &Path) {}
 
     #[cfg(test)]
     fn maybe_stop(&self) {
@@ -522,12 +531,19 @@ impl Run<'_> {
                 return;
             }
         };
-        for (_i, e) in entries.enumerate() {
+        #[cfg(test)]
+        let mut listing_index = 0usize;
+        #[cfg_attr(test, allow(clippy::explicit_counter_loop))]
+        for e in entries {
             if self.cancelled() {
                 return;
             }
             #[cfg(test)]
-            let e = if FAIL_LISTING_AT.with(|c| c.get()) == Some(_i) { Err(std::io::Error::other("test: listing failed")) } else { e };
+            let e = {
+                let i = listing_index;
+                listing_index += 1;
+                if FAIL_LISTING_AT.with(|c| c.get()) == Some(i) { Err(std::io::Error::other("test: listing failed")) } else { e }
+            };
             let e = match e {
                 Ok(e) => e,
                 Err(err) => {
@@ -662,11 +678,11 @@ impl Run<'_> {
                 return; // links are never followed or deleted
             }
             if e.is_dir {
-                subdirs.push(e.name);
+                subdirs.push(e.name_to_string());
             } else if e.cloud {
                 cloud += e.size;
             } else {
-                files.push((e.name, e.size, e.mtime, e.ctime));
+                files.push((e.name_to_string(), e.size, e.mtime, e.ctime));
             }
         });
         if let Err(err) = listed {
@@ -687,7 +703,7 @@ impl Run<'_> {
         let f = self.f;
         if f.rule == Some("leftover") {
             let root = f.paths[0].clone();
-            self.at = root.clone();
+            self.set_at(&root);
             if recycles_whole(f) {
                 let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.recycle_unit(&root, name, true, 0);
@@ -701,7 +717,7 @@ impl Run<'_> {
                 if self.cancelled() {
                     return;
                 }
-                self.at = dir.clone();
+                self.set_at(dir);
                 self.recycle_tree(dir, "", 0);
             }
         } else {
@@ -710,7 +726,7 @@ impl Run<'_> {
                 if self.cancelled() {
                     return;
                 }
-                self.at = dir.clone();
+                self.set_at(dir);
                 self.recycle_around(dir, "", &f.exclude, 0);
             }
         }
@@ -915,7 +931,7 @@ fn measure(dir: &Path) -> Measured {
                 return;
             }
             if e.is_dir {
-                stack.push(d.join(&e.name));
+                stack.push(e.join_to(&d));
                 return;
             }
             m.cloud |= e.cloud;

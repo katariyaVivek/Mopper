@@ -11,11 +11,12 @@
 //! anything is sent: the helper that Windows started for us, and the Mopper
 //! that started it. Only sizes and counts come back, never file names.
 //! Declining the prompt changes nothing.
-// Elsewhere than Windows only the tests use the request format.
-#![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(any(windows, test))]
 use crate::walk::{Counters, Walker};
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(any(windows, test))]
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
@@ -48,10 +49,13 @@ pub struct Measured {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     /// The consent prompt was declined.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Declined,
     /// Stopped at the user's request before all folders finished.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Cancelled,
     /// The helper stopped responding before finishing.
+    #[cfg_attr(not(windows), allow(dead_code))]
     TimedOut,
     /// Anything else, in words.
     Failed(String),
@@ -88,28 +92,33 @@ impl RetryCancel {
         self.event.signal();
     }
 
+    #[cfg(any(windows, test))]
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Relaxed)
-    }
-
-    pub fn flag(&self) -> &AtomicBool {
-        &self.flag
     }
 }
 
 /// Prefix of every pipe name; the helper connects to nothing else.
-pub const PIPE_PREFIX: &str = r"\\.\pipe\mopper-retry-";
+#[cfg(any(windows, test))]
+const PIPE_PREFIX: &str = r"\\.\pipe\mopper-retry-";
+#[cfg(any(windows, test))]
 const MAGIC: &[u8; 8] = b"MOPRTRY1";
 /// Single-byte cancel signal sent from parent to helper over the duplex pipe.
+#[cfg(any(windows, test))]
 pub const CANCEL_BYTE: u8 = 0x18;
 /// Far more than a real PC has; a bigger list is refused as malformed.
+#[cfg(any(windows, test))]
 const MAX_JOBS: usize = 100_000;
 /// Windows' longest path, in UTF-16 units.
+#[cfg(any(windows, test))]
 const MAX_PATH_UNITS: usize = 32_767;
+#[cfg(any(windows, test))]
 const RESULT_LEN: usize = 8 * 4 + 4 + 1;
 /// Bounded idle timeout for each pipe I/O wait (milliseconds).
+#[cfg(windows)]
 const IO_TIMEOUT_MS: u32 = 60_000;
 
+#[cfg(any(windows, test))]
 fn path_units(p: &std::path::Path) -> Vec<u16> {
     #[cfg(windows)]
     {
@@ -123,6 +132,7 @@ fn path_units(p: &std::path::Path) -> Vec<u16> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn path_from_units(u: &[u16]) -> io::Result<PathBuf> {
     #[cfg(windows)]
     {
@@ -137,16 +147,19 @@ fn path_from_units(u: &[u16]) -> io::Result<PathBuf> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("malformed request: {what}"))
 }
 
+#[cfg(any(windows, test))]
 fn read_u32(r: &mut impl Read) -> io::Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(u32::from_le_bytes(b))
 }
 
+#[cfg(any(windows, test))]
 fn read_u64(r: &mut impl Read) -> io::Result<u64> {
     let mut b = [0u8; 8];
     r.read_exact(&mut b)?;
@@ -154,7 +167,8 @@ fn read_u64(r: &mut impl Read) -> io::Result<u64> {
 }
 
 /// The folders to measure, as Mopper sends them to the helper.
-pub fn write_jobs(w: &mut impl Write, jobs: &[Job]) -> io::Result<()> {
+#[cfg(any(windows, test))]
+fn write_jobs(w: &mut impl Write, jobs: &[Job]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(16 + jobs.len() * 64);
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&(jobs.len() as u32).to_le_bytes());
@@ -170,7 +184,8 @@ pub fn write_jobs(w: &mut impl Write, jobs: &[Job]) -> io::Result<()> {
 
 /// The helper's side: reads the request and refuses anything malformed:
 /// a wrong header, too many folders, an over-long or relative path.
-pub fn read_jobs(r: &mut impl Read) -> io::Result<Vec<Job>> {
+#[cfg(any(windows, test))]
+fn read_jobs(r: &mut impl Read) -> io::Result<Vec<Job>> {
     let mut m = [0u8; 8];
     r.read_exact(&mut m)?;
     if &m != MAGIC {
@@ -200,6 +215,7 @@ pub fn read_jobs(r: &mut impl Read) -> io::Result<Vec<Job>> {
 }
 
 /// Writes the streaming answer header: magic + total expected folder count.
+#[cfg(any(windows, test))]
 pub fn write_result_header(w: &mut impl Write, count: usize) -> io::Result<()> {
     let mut buf = [0u8; 12];
     buf[..8].copy_from_slice(MAGIC);
@@ -210,6 +226,7 @@ pub fn write_result_header(w: &mut impl Write, count: usize) -> io::Result<()> {
 
 /// Writes a single folder measurement record and flushes immediately so the
 /// parent receives live per-folder progress.
+#[cfg(any(windows, test))]
 pub fn write_one_result(w: &mut impl Write, m: &Measured) -> io::Result<()> {
     let mut buf = [0u8; RESULT_LEN];
     buf[0..8].copy_from_slice(&m.bytes.to_le_bytes());
@@ -223,6 +240,7 @@ pub fn write_one_result(w: &mut impl Write, m: &Measured) -> io::Result<()> {
 }
 
 /// Reads and validates the streaming answer header.
+#[cfg(any(windows, test))]
 pub fn read_result_header(r: &mut impl Read, expected: usize) -> io::Result<()> {
     let mut m = [0u8; 8];
     r.read_exact(&mut m)?;
@@ -236,6 +254,7 @@ pub fn read_result_header(r: &mut impl Read, expected: usize) -> io::Result<()> 
 }
 
 /// Reads and validates a single streamed `Measured` record.
+#[cfg(any(windows, test))]
 pub fn read_one_result(r: &mut impl Read) -> io::Result<Measured> {
     let (bytes, files, cloud_bytes, newest, unreadable) = (read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u32(r)?);
     let mut flag = [0u8; 1];
@@ -249,12 +268,14 @@ pub fn read_one_result(r: &mut impl Read) -> io::Result<Measured> {
 }
 
 /// Writes the cooperative cancel signal byte to the pipe.
+#[cfg(any(windows, test))]
 pub fn write_cancel(w: &mut impl Write) -> io::Result<()> {
     w.write_all(&[CANCEL_BYTE])?;
     w.flush()
 }
 
 /// The helper's answer: one result per folder, in the order asked.
+#[cfg(any(windows, test))]
 pub fn write_results(w: &mut impl Write, results: &[Measured]) -> io::Result<()> {
     write_result_header(w, results.len())?;
     for m in results {
@@ -264,6 +285,7 @@ pub fn write_results(w: &mut impl Write, results: &[Measured]) -> io::Result<()>
 }
 
 /// Mopper's side: exactly `n` results, or an error.
+#[cfg(any(windows, test))]
 pub fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
     read_result_header(r, n)?;
     (0..n).map(|_| read_one_result(r)).collect()
@@ -272,6 +294,7 @@ pub fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
 /// Lists each folder the way the scan does, streaming each completed folder to
 /// `on_measured` and checking `cancel` between folders and inside `Walker::walk`.
 /// Never emits a half-walked folder if `cancel` is triggered mid-walk.
+#[cfg(any(windows, test))]
 pub fn measure_streaming(
     jobs: &[Job],
     cancel: &AtomicBool,
@@ -299,7 +322,8 @@ pub fn measure_streaming(
 
 /// Lists each folder the way the scan does, without keeping a tree: links
 /// are not followed, nothing is opened except to list it.
-pub fn measure(jobs: &[Job]) -> Vec<Measured> {
+#[cfg(any(windows, test))]
+fn measure(jobs: &[Job]) -> Vec<Measured> {
     let cancel = AtomicBool::new(false);
     let mut out = Vec::with_capacity(jobs.len());
     let _ = measure_streaming(jobs, &cancel, |_, m| {
@@ -327,7 +351,8 @@ pub fn helper_main(args: &[String]) -> i32 {
 }
 
 /// A pipe name Mopper made: the prefix, then only letters, digits and '-'.
-pub fn valid_pipe_name(name: &str) -> bool {
+#[cfg(any(windows, test))]
+fn valid_pipe_name(name: &str) -> bool {
     name.strip_prefix(PIPE_PREFIX).is_some_and(|rest| !rest.is_empty() && rest.len() <= 64 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
@@ -357,15 +382,6 @@ fn serve_one(_pipe: &str, _parent: u32) -> io::Result<()> {
 
 /// Measures `jobs` as administrator, streaming each completed folder to
 /// `on_measured` and stopping promptly if `cancel` is triggered.
-pub fn retry_streaming(
-    jobs: &[Job],
-    cancel: &RetryCancel,
-    mut on_measured: impl FnMut(usize, Measured),
-) -> Result<usize, Failure> {
-    retry_streaming_with(jobs, true, cancel, |pipe, pid| vec!["--measure-as-admin".into(), pipe.into(), pid.to_string()], &mut on_measured)
-}
-
-/// Function-pointer-friendly wrapper around `retry_streaming` for `MopperApp`.
 pub fn retry_streaming_dyn(
     jobs: &[Job],
     cancel: &RetryCancel,
@@ -374,17 +390,11 @@ pub fn retry_streaming_dyn(
     retry_streaming_with(jobs, true, cancel, |pipe, pid| vec!["--measure-as-admin".into(), pipe.into(), pid.to_string()], on_measured)
 }
 
-/// Measures `jobs` as administrator: asks Windows (the consent prompt),
-/// starts the helper and waits for its answer. Blocks; run it off the UI
-/// thread.
-pub fn retry(jobs: &[Job]) -> Result<Vec<Measured>, Failure> {
-    retry_with(jobs, true, |pipe, pid| vec!["--measure-as-admin".into(), pipe.into(), pid.to_string()])
-}
-
 /// `retry`, with how the helper is started: `elevate` false starts it as a
 /// normal child (tests), and `args` gives its command line (tests run the
 /// test binary's helper instead of `--measure-as-admin`).
-pub(crate) fn retry_with(jobs: &[Job], elevate: bool, args: impl Fn(&str, u32) -> Vec<String>) -> Result<Vec<Measured>, Failure> {
+#[cfg(all(test, windows))]
+fn retry_with(jobs: &[Job], elevate: bool, args: impl Fn(&str, u32) -> Vec<String>) -> Result<Vec<Measured>, Failure> {
     let cancel = RetryCancel::new();
     let mut out = Vec::with_capacity(jobs.len());
     retry_streaming_with(jobs, elevate, &cancel, args, &mut |_, m| out.push(m))?;
@@ -392,7 +402,7 @@ pub(crate) fn retry_with(jobs: &[Job], elevate: bool, args: impl Fn(&str, u32) -
 }
 
 #[cfg(windows)]
-pub(crate) fn retry_streaming_with(
+fn retry_streaming_with(
     jobs: &[Job],
     elevate: bool,
     cancel: &RetryCancel,
@@ -403,7 +413,7 @@ pub(crate) fn retry_streaming_with(
 }
 
 #[cfg(not(windows))]
-pub(crate) fn retry_streaming_with(
+fn retry_streaming_with(
     _jobs: &[Job],
     _elevate: bool,
     _cancel: &RetryCancel,

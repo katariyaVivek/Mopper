@@ -326,12 +326,13 @@ pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
     for p in paths {
         let mut here = 0;
         let listed = list_dir(p, &mut |e| {
-            if !e.is_dir && !e.is_link && rules::covers(scope.only_files, cutoff, &e.name, e.mtime, e.ctime) {
+            if !e.is_dir && !e.is_link && e.with_name(|name| rules::covers(scope.only_files, cutoff, name, e.mtime, e.ctime)) {
                 here += e.size;
                 s.files += 1;
                 s.newest = s.newest.max(e.mtime);
-                s.seen.push((e.name.clone(), e.size));
-                s.inside.push((e.name, e.size));
+                let name = e.name_to_string();
+                s.seen.push((name.clone(), e.size));
+                s.inside.push((name, e.size));
             }
         });
         if listed.is_err() {
@@ -516,8 +517,7 @@ fn caches(cx: &Ctx) -> Claimed {
 }
 
 fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
-    let mut apps = platform::installed_apps();
-    apps.extend(leftovers::shortcuts(&cx.dirs));
+    let apps = leftovers::known_apps(&cx.dirs);
     cx.send(ScanEvent::InstalledApps(apps.clone()));
     let index = OwnerIndex::new(&apps);
     let candidates: Vec<_> = leftovers::candidates(&cx.dirs)
@@ -676,11 +676,11 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
     let _ = list_dir(&d.root, &mut |e| {
         if e.is_dir {
             if !e.is_link {
-                dirs.push(e.name);
+                dirs.push(e.name_to_string());
             }
         } else {
             root_bytes += e.size;
-            files.push((e.name, e.size));
+            files.push((e.name_to_string(), e.size));
         }
     });
     files.sort_by(|a, b| b.1.cmp(&a.1));
