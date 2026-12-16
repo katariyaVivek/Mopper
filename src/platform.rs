@@ -466,8 +466,52 @@ mod win {
     use windows_sys::Win32::System::Ioctl::*;
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
-    fn wide(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    pub(crate) fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+        s.as_ref().encode_wide().chain(Some(0)).collect()
+    }
+
+    /// Mopper's own window, if it is in front (it is: the user just clicked
+    /// in it), so Windows puts the prompt over it.
+    pub(crate) fn own_window() -> HWND {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        unsafe {
+            let w = GetForegroundWindow();
+            let mut pid = 0u32;
+            if !w.is_null() && GetWindowThreadProcessId(w, &mut pid) != 0 && pid == std::process::id() {
+                w
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    /// Holds a single-threaded COM apartment open on the calling thread and
+    /// uninitializes it on drop (including panic unwind). `!Send` because COM
+    /// apartments are thread-affine.
+    pub(crate) struct ComSta {
+        _not_send: std::marker::PhantomData<*const ()>,
+    }
+
+    impl ComSta {
+        pub(crate) fn try_init() -> Result<ComSta, windows::core::HRESULT> {
+            use windows::Win32::System::Com::{
+                CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            };
+            let hr = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            if hr.is_ok() {
+                Ok(ComSta { _not_send: std::marker::PhantomData })
+            } else {
+                Err(hr)
+            }
+        }
+    }
+
+    impl Drop for ComSta {
+        fn drop(&mut self) {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
     }
 
     fn query_win_dir(f: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<String> {
@@ -604,7 +648,7 @@ mod win {
 
     /// Free bytes on the volume holding `root`, as Explorer shows it.
     pub fn free_space(root: &Path) -> Option<u64> {
-        let w = wide(&root.to_string_lossy());
+        let w = wide(root);
         let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
         let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
         (ok != 0).then_some(free)
@@ -887,7 +931,7 @@ mod win {
     pub fn start_uninstaller(cmd: &str) -> Result<Option<UninstallProcess>, NotStarted> {
         use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::UI::Shell::*;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL};
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         let (raw_file, params) = split_command(cmd);
         let file = resolve_uninstaller_exe_with(
             &raw_file,
@@ -896,31 +940,23 @@ mod win {
             |p| Path::new(p).is_file(),
         )
         .map_err(NotStarted::Failed)?;
-        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
         let (file_w, params_w) = (wide(&file), wide(&params));
         // ShellExecuteExW may hand the work to shell extensions, which need
         // COM on this thread.
-        let com = unsafe {
-            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED | windows::Win32::System::Com::COINIT_DISABLE_OLE1DDE)
-        }
-        .is_ok();
+        let _com = ComSta::try_init().ok();
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         // NOASYNC: this thread ends soon after. FLAG_NO_UI: Mopper says what
         // went wrong itself. NOCLOSEPROCESS: keep the process handle so Mopper
         // can tell if the uninstaller closes while Windows still lists the app.
         info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS;
-        info.hwnd = unsafe {
-            let w = GetForegroundWindow();
-            let mut pid = 0u32;
-            if !w.is_null() && GetWindowThreadProcessId(w, &mut pid) != 0 && pid == std::process::id() { w } else { std::ptr::null_mut() }
-        };
+        info.hwnd = own_window();
         info.lpFile = file_w.as_ptr();
         if !params.is_empty() {
             info.lpParameters = params_w.as_ptr();
         }
         info.nShow = SW_SHOWNORMAL;
-        let r = unsafe {
+        unsafe {
             if ShellExecuteExW(&mut info) != 0 {
                 let proc = if !info.hProcess.is_null() && info.hProcess != INVALID_HANDLE_VALUE {
                     Some(UninstallProcess(UninstallProcInner::Handle(info.hProcess)))
@@ -937,11 +973,7 @@ mod win {
                     _ => format!("Windows didn't start it ({e})"),
                 }))
             }
-        };
-        if com {
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
-        r
     }
 
     /// The calendar date of a Unix time in this PC's time zone, with the
@@ -1135,18 +1167,14 @@ mod win {
     /// this thread for as long as it lives, so it is created once per
     /// cleaning and isn't sent to another thread.
     pub struct Recycler {
-        _not_send: std::marker::PhantomData<*const ()>,
+        _com: ComSta,
     }
 
     impl Recycler {
         pub fn new() -> std::io::Result<Recycler> {
-            use windows::Win32::System::Com::*;
             // The shell's file operations need a single-threaded apartment.
-            let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-            if init.is_err() {
-                return Err(hresult_error(init));
-            }
-            Ok(Recycler { _not_send: std::marker::PhantomData })
+            let _com = ComSta::try_init().map_err(hresult_error)?;
+            Ok(Recycler { _com })
         }
 
         /// Before Windows removes the item it says whether it can recycle it
@@ -1236,12 +1264,6 @@ mod win {
         }
     }
 
-    impl Drop for Recycler {
-        fn drop(&mut self) {
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
-        }
-    }
-
     /// A Windows error code as an `io::Error`; Win32 codes keep their number
     /// (so "in use" and "access denied" are recognised), and so do the
     /// shell's copy-engine codes for the same things. Others keep their hex.
@@ -1276,6 +1298,8 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{Recycler, UninstallProcess, drives, free_space, harden_process_search_paths, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
+#[cfg(windows)]
+pub(crate) use win::{ComSta, own_window, wide};
 
 // ------------------------------------------------------------ elsewhere --
 
