@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Mopper — see what's using your disk, what removing it would do, and why.
 
+mod a11y;
 mod app;
 mod clean;
 mod elevated;
