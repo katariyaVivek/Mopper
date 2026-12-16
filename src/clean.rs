@@ -331,7 +331,7 @@ pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mute
     drop(pins);
     let mut r = run.r;
     for t in [&mut r.in_use, &mut r.denied, &mut r.changed, &mut r.no_bin] {
-        t.names.sort_by(|a, b| b.1.cmp(&a.1));
+        t.names.sort_by_key(|a| std::cmp::Reverse(a.1));
     }
     r.free_after = platform::free_space(drive_root);
     Ok(r)
@@ -1732,7 +1732,10 @@ pub(crate) mod tests {
         assert!(!ex.join(&log.deleted.names[0].0).exists(), "the logged file is really gone");
         assert_eq!(after.len(), 2);
         assert_eq!(head, "Cleaning stopped partway");
-        assert_eq!(line.iter().map(|l| l.replace('\u{a0}', " ")).collect::<Vec<_>>(), vec!["Before it stopped: deleted 100 B. Scan again to see what's left".to_string()]);
+        assert_eq!(
+            line.iter().map(|l| l.replace('\u{a0}', " ")).collect::<Vec<_>>(),
+            vec!["Before it stopped: deleted 100 B".to_string(), "Scan again to see what's left".to_string()]
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 

@@ -77,24 +77,9 @@ thread_local! {
     static IN_BACKGROUND: Cell<bool> = const { Cell::new(false) };
 }
 
-#[cfg(test)]
-static TEST_REASON: AtomicU8 = AtomicU8::new(u8::MAX);
-
 /// Current reason (FAST, INPUT, DISK or FORCED).
 pub fn reason() -> u8 {
-    #[cfg(test)]
-    {
-        let r = TEST_REASON.load(Relaxed);
-        if r != u8::MAX {
-            return r;
-        }
-    }
     STATE.load(Relaxed)
-}
-
-#[cfg(test)]
-pub fn set_reason_for_test(r: u8) -> u8 {
-    TEST_REASON.swap(r, Relaxed)
 }
 
 /// Called by scanning threads before each folder.
