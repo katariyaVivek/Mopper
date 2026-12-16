@@ -2957,14 +2957,16 @@ fn paint_tabular(
     if !text.bytes().any(|b| b.is_ascii_digit()) {
         return p.text(pos, anchor, text, font, color);
     }
+    let fmt = TextFormat { font_id: font, color, ..Default::default() };
     let widths: [f32; 10] = std::array::from_fn(|i| {
         let ch = (b'0' + i as u8) as char;
-        p.layout_no_wrap(ch.to_string(), font.clone(), color).size().x
+        let mut digit_job = LayoutJob::single_section(ch.to_string(), fmt.clone());
+        digit_job.round_output_to_gui = false;
+        p.layout_job(digit_job).size().x
     });
     let cell_w = widths.iter().copied().fold(0.0f32, f32::max);
-    let fmt = TextFormat { font_id: font, color, ..Default::default() };
 
-    let mut job = LayoutJob::default();
+    let mut job = LayoutJob { round_output_to_gui: false, ..Default::default() };
     let mut pending_pad = 0.0f32;
     let mut run_start: Option<usize> = None;
 
