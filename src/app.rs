@@ -1444,7 +1444,7 @@ impl MopperApp {
         let pill_text = if crate::rules::DECISION_25 { "Cleans only when you confirm" } else { "Cleans the thumbnail cache only" };
         let g = p.layout_no_wrap(pill_text.into(), FontId::proportional(12.0), MIST);
         let pill = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 20.0, y - 11.0), Vec2::new(g.size().x + 20.0, 22.0));
-        p.rect_stroke(pill, 11.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
+        p.rect_stroke(pill, 11.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
         p.galley(Pos2::new(pill.min.x + 10.0, y - g.size().y / 2.0), g, MIST);
         let sg = p.layout_no_wrap(self.status_line(), FontId::proportional(13.0), MIST);
         let status_x = pill.min.x - 12.0 - sg.size().x;
@@ -1744,7 +1744,7 @@ impl MopperApp {
         }
         for k in 1..=4 {
             let y = inner.max.y - inner.height() * k as f32 / 5.0;
-            p.line_segment([Pos2::new(inner.min.x, y), Pos2::new(inner.min.x + 8.0, y)], Stroke::new(1.0, FOAM.gamma_multiply(0.55)));
+            p.line_segment([Pos2::new(inner.min.x, y), Pos2::new(inner.min.x + 8.0, y)], Stroke::new(1.0, FOAM.gamma_multiply(0.75)));
         }
         p.rect_stroke(rect, 6.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
         rect
@@ -3347,7 +3347,10 @@ fn chip(ui: &mut Ui, text: &str, on: bool) -> bool {
     let g = ui.painter().layout_no_wrap(text.into(), FontId::proportional(13.0), if on { FOAM } else { MIST });
     let (r, resp) = ui.allocate_exact_size(g.size() + Vec2::new(24.0, 12.0), Sense::click());
     let p = ui.painter();
-    p.rect_stroke(r, r.height() / 2.0, Stroke::new(1.0, if on { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
+    if on {
+        p.rect_filled(r, r.height() / 2.0, CURRENT);
+    }
+    p.rect_stroke(r, r.height() / 2.0, Stroke::new(1.0, if on { SHALLOWS } else { OUTLINE }), egui::StrokeKind::Inside);
     p.galley(r.center() - g.size() / 2.0, g, FOAM);
     resp.clicked()
 }
@@ -3424,9 +3427,9 @@ fn setup_style(ctx: &egui::Context) {
         s.visuals.hyperlink_color = SHALLOWS;
         s.visuals.selection.bg_fill = WATER;
         s.visuals.widgets.noninteractive.fg_stroke.color = FOAM;
-        s.visuals.widgets.inactive.bg_fill = SHORE;
-        s.visuals.widgets.hovered.bg_fill = OUTLINE;
-        s.visuals.widgets.active.bg_fill = OUTLINE;
+        s.visuals.widgets.inactive.bg_fill = OUTLINE;
+        s.visuals.widgets.hovered.bg_fill = MIST;
+        s.visuals.widgets.active.bg_fill = MIST;
     });
 }
 
@@ -4724,5 +4727,153 @@ mod tests {
         events_tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
         assert!(app.can_scan_again());
+    }
+
+    /// Relative luminance of an opaque sRGB channel value (0..=255) per WCAG 2.1.
+    fn srgb_channel_luminance(c: f64) -> f64 {
+        let s = c / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    }
+
+    /// Relative luminance of an opaque `(r, g, b)` color per WCAG 2.1.
+    fn relative_luminance(r: f64, g: f64, b: f64) -> f64 {
+        0.2126 * srgb_channel_luminance(r) + 0.7152 * srgb_channel_luminance(g) + 0.0722 * srgb_channel_luminance(b)
+    }
+
+    /// WCAG 2.1 contrast ratio of `fg` (premultiplied alpha) composited over
+    /// opaque `bg`.
+    fn contrast_ratio(fg: Color32, bg: Color32) -> f64 {
+        let a = fg.a() as f64 / 255.0;
+        let r = (fg.r() as f64 + bg.r() as f64 * (1.0 - a)).clamp(0.0, 255.0);
+        let g = (fg.g() as f64 + bg.g() as f64 * (1.0 - a)).clamp(0.0, 255.0);
+        let b = (fg.b() as f64 + bg.b() as f64 * (1.0 - a)).clamp(0.0, 255.0);
+        let l1 = relative_luminance(r, g, b);
+        let l2 = relative_luminance(bg.r() as f64, bg.g() as f64, bg.b() as f64);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Collect all shapes emitted while drawing `draw`.
+    fn painted_shapes(draw: impl FnMut(&mut Ui)) -> Vec<egui::Shape> {
+        fn flatten(s: &egui::Shape, out: &mut Vec<egui::Shape>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|c| flatten(c, out)),
+                other => out.push(other.clone()),
+            }
+        }
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, draw);
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        out.shapes.iter().for_each(|c| flatten(&c.shape, &mut shapes));
+        shapes
+    }
+
+    /// Active non-text UI components (header pill border, drive chip borders,
+    /// submerged tank ticks, and scrollbar thumbs) must meet WCAG 2.1 AA 1.4.11
+    /// (>= 3.0:1 contrast).
+    #[test]
+    fn active_non_text_contrast_meets_wcag_aa() {
+        let pairings = [
+            ("header pill / unselected chip OUTLINE on ABYSS", OUTLINE, ABYSS),
+            ("selected chip SHALLOWS on ABYSS", SHALLOWS, ABYSS),
+            ("selected chip SHALLOWS on CURRENT", SHALLOWS, CURRENT),
+            ("submerged tank tick FOAM*0.75 on WATER", FOAM.gamma_multiply(0.75), WATER),
+            ("above-water tank tick FOAM*0.75 on DEEP", FOAM.gamma_multiply(0.75), DEEP),
+            ("tank outline / unchecked box OUTLINE on DEEP", OUTLINE, DEEP),
+        ];
+        for (name, fg, bg) in pairings {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(ratio >= 3.0, "{name} contrast {ratio:.2}:1 is below 3.0:1");
+        }
+        // Selected chip text must also meet WCAG AA normal text contrast (>= 4.5:1).
+        let chip_text = contrast_ratio(FOAM, CURRENT);
+        assert!(chip_text >= 4.5, "selected chip FOAM on CURRENT contrast {chip_text:.2}:1 is below 4.5:1");
+
+        // Verify setup_style() scrollbar fills meet >= 3.0:1 on both ABYSS and DEEP
+        // and keep hover/active states visually distinct from inactive.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let style = ctx.global_style();
+        let inactive = style.visuals.widgets.inactive.bg_fill;
+        let hovered = style.visuals.widgets.hovered.bg_fill;
+        let active = style.visuals.widgets.active.bg_fill;
+        assert_eq!(inactive, OUTLINE);
+        assert_eq!(hovered, MIST);
+        assert_eq!(active, MIST);
+        assert_ne!(inactive, hovered);
+        assert_ne!(inactive, active);
+        for (label, fill) in [("inactive", inactive), ("hovered", hovered), ("active", active)] {
+            for (bg_name, bg) in [("ABYSS", ABYSS), ("DEEP", DEEP)] {
+                let ratio = contrast_ratio(fill, bg);
+                assert!(ratio >= 3.0, "scrollbar {label} on {bg_name} contrast {ratio:.2}:1 is below 3.0:1");
+            }
+        }
+    }
+
+    /// Painted shapes for header pill, drive chips, and tank ticks use the
+    /// high-contrast Water palette tokens rather than decorative SHORE or
+    /// low-alpha ticks.
+    #[test]
+    fn painted_controls_use_high_contrast_tokens() {
+        let (app, _tx) = bare_app(KnownDirs::default());
+        let header_shapes = painted_shapes(|ui| app.header(ui, &mut Clicks::default()));
+        let pill_strokes: Vec<Color32> = header_shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) if r.stroke.width == 1.0 && r.corner_radius.nw == 11 => Some(r.stroke.color),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pill_strokes, vec![OUTLINE], "header pill should stroke with OUTLINE");
+
+        let selected_chip = painted_shapes(|ui| {
+            chip(ui, "C: 142 GB free", true);
+        });
+        assert!(
+            selected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == CURRENT)),
+            "selected chip should fill with CURRENT"
+        );
+        assert!(
+            selected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.color == SHALLOWS)),
+            "selected chip should stroke with SHALLOWS"
+        );
+
+        let unselected_chip = painted_shapes(|ui| {
+            chip(ui, "D: 410 GB", false);
+        });
+        assert!(
+            !unselected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == CURRENT)),
+            "unselected chip should not fill with CURRENT"
+        );
+        assert!(
+            unselected_chip.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.color == OUTLINE)),
+            "unselected chip should stroke with OUTLINE"
+        );
+
+        let d = DriveState {
+            info: test_drive(std::path::Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        };
+        let tank_shapes = painted_shapes(|ui| {
+            app.tank(ui, &d, 0, Vec2::new(88.0, 320.0));
+        });
+        let tick_colors: Vec<Color32> = tank_shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::LineSegment { points, stroke } if (points[1].x - points[0].x - 8.0).abs() < 0.01 => Some(stroke.color),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tick_colors.len(), 4, "tank should draw 4 interval ticks");
+        for color in tick_colors {
+            assert_eq!(color, FOAM.gamma_multiply(0.75));
+            assert!(contrast_ratio(color, WATER) >= 3.0);
+        }
     }
 }
