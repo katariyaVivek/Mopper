@@ -4,7 +4,7 @@
 //! cache walks first, then leftovers, then the full drive walk (C: first,
 //! other internal drives next, removable/network only on request — 7A).
 
-use crate::leftovers::{self, owner, personal_label, squash};
+use crate::leftovers::{self, personal_label, squash, OwnerIndex};
 use crate::model::*;
 use crate::pace;
 use crate::platform::{self, is_within, KnownDirs};
@@ -470,9 +470,10 @@ fn caches(cx: &Ctx) -> Claimed {
 fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
     let apps = leftovers::known_apps(&cx.dirs);
     cx.send(ScanEvent::InstalledApps(apps.clone()));
+    let index = OwnerIndex::new(&apps);
     let candidates: Vec<_> = leftovers::candidates(&cx.dirs)
         .into_iter()
-        .filter(|c| squash(&c.name).len() >= 3 && owner(&c.path, &c.name, &apps).is_none())
+        .filter(|c| squash(&c.name).len() >= 3 && index.owner(&c.path, &c.name).is_none())
         .collect();
     // Only caches with a row of their own are taken out; a cache too small
     // for a row stays counted in the leftover, so its bytes don't vanish.

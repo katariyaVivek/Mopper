@@ -12,7 +12,7 @@
 //!
 //! Store apps are uninstalled in Settings › Apps: Mopper opens that page.
 
-use crate::leftovers::{self, owner, squash};
+use crate::leftovers::{self, squash, OwnerIndex};
 use crate::model::Finding;
 use crate::platform::{self, is_within, InstalledApp, KnownDirs, NotStarted};
 use std::path::PathBuf;
@@ -78,12 +78,15 @@ pub fn own_folder(app: &InstalledApp, dirs: &KnownDirs) -> Option<PathBuf> {
 pub fn left_behind(app: &InstalledApp, now: Vec<InstalledApp>, dirs: &KnownDirs, listed_caches: &[(PathBuf, Option<u64>)], cancel: &AtomicBool) -> Left {
     let own = own_folder(app, dirs);
     let mine = InstalledApp { location: own.clone(), ..app.clone() };
+    let mine_index = OwnerIndex::new(std::slice::from_ref(&mine));
+    let mut now_index: Option<OwnerIndex<'_>> = None;
     let mut left = Left::default();
     for c in leftovers::candidates(dirs) {
-        if squash(&c.name).len() < 3 || owner(&c.path, &c.name, std::slice::from_ref(&mine)).is_none() {
+        if squash(&c.name).len() < 3 || mine_index.owner(&c.path, &c.name).is_none() {
             continue;
         }
-        if let Some(other) = owner(&c.path, &c.name, &now) {
+        let now_index = now_index.get_or_insert_with(|| OwnerIndex::new(&now));
+        if let Some(other) = now_index.owner(&c.path, &c.name) {
             // A shortcut the uninstaller left behind is matched by name only.
             let why = match other.source {
                 platform::AppSource::Shortcut => format!("a Start menu shortcut named “{}” is still there", other.name),
@@ -103,6 +106,7 @@ pub fn left_behind(app: &InstalledApp, now: Vec<InstalledApp>, dirs: &KnownDirs,
         f.left_by = Some(app.name.clone());
         left.findings.push(f);
     }
+    drop(now_index);
     // An install folder Mopper doesn't look in (another drive, say) that is
     // still there: shown, never cleaned.
     left.elsewhere = own

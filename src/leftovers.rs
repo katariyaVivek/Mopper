@@ -5,7 +5,7 @@
 //! *possible* leftover: Mopper cannot prove who owns it, so it is shown
 //! unchecked with the reason (decision 9A).
 
-use crate::platform::{self, is_within, AppSource, InstalledApp, KnownDirs};
+use crate::platform::{self, is_within_norm, norm, AppSource, InstalledApp, KnownDirs};
 use crate::walk::list_dir;
 use std::path::{Path, PathBuf};
 
@@ -58,27 +58,112 @@ pub fn squash(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// Returns the installed app this folder most likely belongs to, if any.
-pub fn owner<'a>(folder: &Path, name: &str, apps: &'a [InstalledApp]) -> Option<&'a InstalledApp> {
+fn folder_stem(name: &str) -> String {
     // Electron apps keep pending updates in "<app>-updater"; judge it by <app>.
     let lower = name.to_lowercase();
     let stem = lower.strip_suffix("-updater").or_else(|| lower.strip_suffix("_updater")).unwrap_or(&lower);
-    let f = squash(stem);
+    squash(stem)
+}
+
+struct IndexedApp<'a> {
+    app: &'a InstalledApp,
+    location: Option<String>,
+    name_sq: String,
+    publisher_sq: String,
+    name_first: Option<String>,
+    publisher_first: Option<String>,
+}
+
+/// Precomputed normalized app fields for repeated [`owner`] lookups.
+pub struct OwnerIndex<'a> {
+    apps: Vec<IndexedApp<'a>>,
+}
+
+impl<'a> OwnerIndex<'a> {
+    pub fn new(apps: &'a [InstalledApp]) -> Self {
+        let apps = apps
+            .iter()
+            .map(|app| IndexedApp {
+                app,
+                location: app.location.as_deref().map(norm),
+                name_sq: squash(&app.name),
+                publisher_sq: squash(&app.publisher),
+                name_first: first_word(&app.name).filter(|w| w.len() >= 4),
+                publisher_first: first_word(&app.publisher),
+            })
+            .collect();
+        Self { apps }
+    }
+
+    /// Returns the installed app this folder most likely belongs to, if any.
+    pub fn owner(&self, folder: &Path, name: &str) -> Option<&'a InstalledApp> {
+        if self.apps.is_empty() {
+            return None;
+        }
+        let folder_norm = norm(folder);
+        // 1. An app is installed in (or contains) this folder.
+        if let Some(a) = self.apps.iter().find(|a| {
+            a.location
+                .as_deref()
+                .is_some_and(|l| is_within_norm(l, &folder_norm) || is_within_norm(&folder_norm, l))
+        }) {
+            return Some(a.app);
+        }
+        // 2. The folder name matches an app name or publisher.
+        let f = folder_stem(name);
+        if f.is_empty() {
+            return None;
+        }
+        if f.len() < 3 {
+            return self
+                .apps
+                .iter()
+                .find(|a| a.publisher_first.as_deref() == Some(f.as_str()))
+                .map(|a| a.app);
+        }
+        let close = |x: &str| !x.is_empty() && (x.contains(&f) || (x.len() >= 4 && f.contains(x)));
+        self.apps
+            .iter()
+            .find(|a| {
+                close(&a.name_sq)
+                    || close(&a.publisher_sq)
+                    || a.publisher_first.as_deref() == Some(f.as_str())
+                    || a.name_first.as_deref().is_some_and(|w| f.starts_with(w))
+            })
+            .map(|a| a.app)
+    }
+}
+
+/// Returns the installed app this folder most likely belongs to, if any.
+pub fn owner<'a>(folder: &Path, name: &str, apps: &'a [InstalledApp]) -> Option<&'a InstalledApp> {
+    if apps.is_empty() {
+        return None;
+    }
+    let folder_norm = norm(folder);
     // 1. An app is installed in (or contains) this folder.
     if let Some(a) = apps.iter().find(|a| {
-        a.location.as_deref().is_some_and(|l| is_within(l, folder) || is_within(folder, l))
+        a.location.as_deref().is_some_and(|l| {
+            let l = norm(l);
+            is_within_norm(&l, &folder_norm) || is_within_norm(&folder_norm, &l)
+        })
     }) {
         return Some(a);
     }
     // 2. The folder name matches an app name or publisher.
+    let f = folder_stem(name);
+    if f.is_empty() {
+        return None;
+    }
+    if f.len() < 3 {
+        return apps.iter().find(|a| first_word(&a.publisher).as_deref() == Some(f.as_str()));
+    }
+    let close = |x: &str| !x.is_empty() && (x.contains(&f) || (x.len() >= 4 && f.contains(x)));
     apps.iter().find(|a| {
         let n = squash(&a.name);
         let p = squash(&a.publisher);
-        let close = |x: &str| {
-            !x.is_empty()
-                && ((f.len() >= 3 && x.contains(&f)) || (x.len() >= 4 && f.contains(x)))
-        };
-        close(&n) || close(&p) || first_word(&a.publisher).is_some_and(|w| w == f)
+        close(&n)
+            || close(&p)
+            || first_word(&a.publisher).as_deref() == Some(f.as_str())
             || first_word(&a.name).is_some_and(|w| w.len() >= 4 && f.starts_with(&w))
     })
 }
@@ -344,5 +429,70 @@ mod tests {
             "expected Start menu shortcut in known_apps"
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn owner_index_matches_owner() {
+        let apps = vec![
+            // Appears first and matches by name in Pass 2, to test that a later Pass 1 path match still wins.
+            app("Nova Studio", "Nova Labs", None),
+            app("Other Tool", "Other Corp", Some(r"C:\Program Files\Nova\Sub")),
+            app("Visual Studio Code", "Microsoft Corporation", None),
+            app("Steam", "Valve Corporation", Some(r"C:\Program Files (x86)\Steam\")),
+            app("Adobe Acrobat (64-bit)", "Adobe", None),
+            app("JetBrains Toolbox", "JetBrains s.r.o.", None),
+            app("Notion 3.1.0", "Notion Labs, Inc", None),
+            app("Rooted App", "Root Corp", Some(r"D:\")),
+            app("Short Pub App", "EA Games", None),
+            app("Café Übung", "Straße GmbH", None),
+            app("First Match One", "SharedPub Inc", None),
+            app("First Match Two", "SharedPub Inc", None),
+        ];
+        let index = OwnerIndex::new(&apps);
+
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            // Pass 1 path containment (exact, child, parent, trailing slash, drive root, slash/case normalization)
+            (r"C:\Program Files (x86)\Steam", "Steam", Some("Steam")),
+            (r"c:/program files (x86)/steam/userdata", "userdata", Some("Steam")),
+            (r"C:\Program Files\Nova", "Nova", Some("Other Tool")), // Pass 1 beats earlier Pass 2 ("Nova Studio")
+            (r"C:\Program Files\Nova2", "Unrelated", None),          // sibling prefix must not match
+            (r"D:\SomeFolder", "Unrelated", Some("Rooted App")),     // drive root containment
+            // Pass 2 fuzzy name, publisher, first_word, and updater suffixes
+            (r"C:\Users\a\AppData\Roaming\Code", "Code", Some("Visual Studio Code")),
+            (r"C:\Users\a\AppData\Roaming\Adobe", "Adobe", Some("Adobe Acrobat (64-bit)")),
+            (r"C:\Users\a\AppData\Local\JetBrains", "JetBrains", Some("JetBrains Toolbox")),
+            (r"C:\Users\a\AppData\Roaming\Valve", "Valve", Some("Steam")),
+            (r"C:\Users\a\AppData\Local\notion-updater", "notion-updater", Some("Notion 3.1.0")),
+            (r"C:\Users\a\AppData\Local\NOTION_UPDATER", "NOTION_UPDATER", Some("Notion 3.1.0")),
+            (r"C:\Users\a\AppData\Local\figma-updater", "figma-updater", None),
+            // First-match ordering preserved
+            (r"C:\Users\a\AppData\Roaming\SharedPub", "SharedPub", Some("First Match One")),
+            // Short squashed names (< 3 bytes)
+            (r"C:\Users\a\AppData\Roaming\EA", "EA", Some("Short Pub App")),
+            (r"C:\Users\a\AppData\Roaming\xy", "xy", None),
+            (r"C:\Users\a\AppData\Roaming\---", "---", None),
+            // Unicode case folding
+            (r"C:\Users\a\AppData\Roaming\CAFÉ", "CAFÉ", Some("Café Übung")),
+            (r"C:\Users\a\AppData\Roaming\übung", "übung", Some("Café Übung")),
+            (r"C:\Users\a\AppData\Roaming\STRAßE", "STRAßE", Some("Café Übung")),
+            // Unmatched
+            (r"C:\Users\a\AppData\Local\Blender Foundation", "Blender Foundation", None),
+            (r"C:\Users\a\AppData\Roaming\Zoom", "Zoom", None),
+        ];
+
+        for &(path, name, expected) in cases {
+            let p = PathBuf::from(path);
+            let got_owner = owner(&p, name, &apps).map(|a| a.name.as_str());
+            let got_index = index.owner(&p, name).map(|a| a.name.as_str());
+            assert_eq!(got_owner, expected, "owner mismatch for ({path}, {name})");
+            assert_eq!(got_index, got_owner, "OwnerIndex mismatch for ({path}, {name})");
+        }
+
+        // Empty apps slice
+        let empty: Vec<InstalledApp> = Vec::new();
+        let empty_index = OwnerIndex::new(&empty);
+        let p = PathBuf::from(r"C:\Users\a\AppData\Roaming\Steam");
+        assert!(owner(&p, "Steam", &empty).is_none());
+        assert!(empty_index.owner(&p, "Steam").is_none());
     }
 }
