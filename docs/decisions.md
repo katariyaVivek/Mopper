@@ -302,7 +302,12 @@ when.
   marked *NoRemove*. Each row has its install folder's size when the drive
   walk measured it ("not measured" otherwise, said why below the list),
   largest first, listed once when you open the card so rows never move
-  (decision 12). The largest 12 show; *Show all* shows the rest.
+  on their own (decision 12). The largest 12 show; *Show all* shows the
+  rest. A compact toolbar at the top of the opened card lets you filter
+  by name or publisher (bypassing the 12-row limit while searching) and
+  re-sort explicitly by *Largest*, *Name A-Z*, or *Name Z-A*; an active
+  uninstall stays visible regardless of filter or sort, and both reset
+  when the card closes or on *Scan again*.
 - **Asking.** *Uninstall* opens, under that row: "Mopper starts the
   uninstaller that came with {app}, the same one Windows Settings runs.
   Follow its steps; it decides what to remove." and that Mopper then looks
