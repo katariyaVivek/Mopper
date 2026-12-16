@@ -1632,9 +1632,6 @@ impl MopperApp {
             }
             right_edge = sb.min.x;
         }
-        // Everything left of the buttons must fit beside them: lower-priority
-        // parts are dropped whole, never cut, so no amount is ever hidden.
-        let room = (right_edge - 16.0 - rect.min.x).max(0.0);
         let (primary, secondary, caution) = if confirm {
             // The question names what can't be undone, in Caution, where it
             // can't be crowded out (decision 24).
@@ -1670,6 +1667,25 @@ impl MopperApp {
         };
         let primary = p.layout_no_wrap(primary, FontId::new(15.0, semi()), FOAM);
         let sec_color = if caution { CAUTION } else { MIST };
+        // After recycling, offer Open Recycle Bin beside Scan again when it
+        // won't crowd the primary status line (decision 18); on narrow windows
+        // the expanded row receipt still provides the link.
+        if done.is_some_and(|l| l.recycled > 0) && !confirm {
+            let bg = p.layout_no_wrap(WinTool::RecycleBin.label().into(), FontId::proportional(15.0), FOAM);
+            let bb = Rect::from_min_size(Pos2::new(right_edge - 12.0 - bg.size().x - 32.0, y - 22.0), Vec2::new(bg.size().x + 32.0, 44.0));
+            let min_left = primary.size().x.max(secondary.first().map_or(0.0, |s| p.layout_no_wrap(s.clone(), FontId::proportional(13.0), sec_color).size().x));
+            if bb.min.x - 16.0 - rect.min.x >= min_left {
+                p.rect_stroke(bb, 8.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
+                p.galley(bb.center() - bg.size() / 2.0, bg, FOAM);
+                if ui.interact(bb, ui.scope_id().with("open-recycle-bin"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    c.tool = Some(WinTool::RecycleBin);
+                }
+                right_edge = bb.min.x;
+            }
+        }
+        // Everything left of the buttons must fit beside them: lower-priority
+        // parts are dropped whole, never cut, so no amount is ever hidden.
+        let room = (right_edge - 16.0 - rect.min.x).max(0.0);
         let secondary = fit_parts(&p, &secondary, 13.0, sec_color, room);
         let left_w = primary.size().x.max(secondary.as_ref().map_or(0.0, |g| g.size().x));
         p.galley(Pos2::new(rect.min.x, y - 9.0 - primary.size().y / 2.0), primary, FOAM);
@@ -2510,6 +2526,7 @@ impl MopperApp {
                 }
             });
         }
+        let recycled_any = rows.iter().any(|&i| matches!(&self.outcome[i], Some(Ok(r)) if !r.recycled.is_empty()));
         if !to_clean.is_empty() && !mine_running {
             let total: u64 = to_clean.iter().map(|&i| self.reclaimable(i)).sum();
             small(ui, if to_clean.len() == 1 {
@@ -2536,8 +2553,18 @@ impl MopperApp {
             if link(ui, "Close", 13.0) {
                 c.uninstall_close = true;
             }
-        } else if !mine_running && link(ui, "Close", 13.0) {
-            c.uninstall_close = true;
+        } else if !mine_running {
+            ui.horizontal(|ui| {
+                if recycled_any {
+                    if link(ui, WinTool::RecycleBin.label(), 13.0) {
+                        c.tool = Some(WinTool::RecycleBin);
+                    }
+                    ui.add_space(12.0);
+                }
+                if link(ui, "Close", 13.0) {
+                    c.uninstall_close = true;
+                }
+            });
         }
     }
 
@@ -2949,7 +2976,7 @@ impl MopperApp {
                 ui.vertical(|ui| {
                     ui.set_width(200.0);
                     match &self.outcome[i] {
-                        Some(o) => what_happened(ui, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default()),
+                        Some(o) => what_happened(ui, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default(), c),
                         None => receipt(ui, f, self.reclaimable(i), kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
                     }
                 });
@@ -3089,7 +3116,7 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c
 
 /// The receipt after cleaning: what actually happened, next to what the
 /// scan measured.
-fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
+fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str, c: &mut Clicks) {
     let r = match o {
         Ok(r) => r,
         Err(why) => {
@@ -3156,6 +3183,9 @@ fn what_happened(ui: &mut Ui, o: &Result<Receipt, String>, letter: &str) {
     for n in notes {
         ui.add(egui::Label::new(RichText::new(n).size(12.0).color(MIST)).wrap());
         ui.add_space(4.0);
+    }
+    if !r.recycled.is_empty() && link(ui, WinTool::RecycleBin.label(), 12.0) {
+        c.tool = Some(WinTool::RecycleBin);
     }
 }
 
@@ -3655,7 +3685,7 @@ mod tests {
         let on_disk = listing(&ex);
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
         let row = row_line(&app.findings[0], app.outcome[0].as_ref(), None);
-        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:"));
+        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:", &mut Clicks::default()));
         let f = &app.findings[0];
         eprintln!("UI STOP: build: {}; folder {}", if cfg!(debug_assertions) { "debug" } else { "release" }, rel(&ex));
         eprintln!("UI STOP: dock before: {before:?}");
@@ -3668,6 +3698,7 @@ mod tests {
         assert!(dock.iter().any(|t| t == "Cleaning stopped partway"), "{dock:?}");
         assert!(dock.iter().any(|t| t == "Before it stopped: deleted 100 B. Scan again to see what's left"), "{dock:?}");
         assert!(dock.iter().any(|t| t == "Nothing selected"), "the stale row must not stay ticked: {dock:?}");
+        assert!(!dock.iter().any(|t| t == "Open Recycle Bin"), "permanent-only clean must not show Open Recycle Bin: {dock:?}");
         assert!(!app.checked[0]);
         assert_eq!(sp(&row), "Stopped partway: 100 B deleted. Open for why.");
         assert_eq!((f.bytes, f.files, f.seen.len()), (200, 2, 2));
@@ -3675,6 +3706,7 @@ mod tests {
         assert!(receipt.iter().any(|t| t == "Cleaning stopped partway"), "{receipt:?}");
         assert!(receipt.iter().any(|t| t.starts_with("Cleaning stopped partway. Above is what Mopper logged")), "{receipt:?}");
         assert!(!receipt.iter().any(|t| t.starts_with("Left, in use")), "nothing is claimed about what was left: {receipt:?}");
+        assert!(!receipt.iter().any(|t| t == "Open Recycle Bin"), "permanent-only receipt must not show Open Recycle Bin: {receipt:?}");
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -3716,7 +3748,7 @@ mod tests {
         clean_now(&mut app);
         let dock = painted(|ui| app.dock(ui, &mut Clicks::default()));
         let row = row_line(&app.findings[0], app.outcome[0].as_ref(), app.kept_label(0).as_deref());
-        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:"));
+        let receipt = painted(|ui| what_happened(ui, app.outcome[0].as_ref().unwrap(), "C:", &mut Clicks::default()));
         eprintln!("UI LEFTOVER: dock with saves kept {kept:?}; row {row_kept:?}");
         eprintln!("UI LEFTOVER: dock with saves included {included:?}; asking {asking:?}");
         eprintln!("UI LEFTOVER: after: dock {dock:?}; row {row:?}; receipt {receipt:?}; folder now {:?}", tree(&lo));
@@ -3727,9 +3759,11 @@ mod tests {
         assert!(asking.iter().any(|t| t.starts_with("You can restore it from the Recycle Bin")), "{asking:?}");
         assert!(dock.iter().any(|t| t == "Moved 150 B to the Recycle Bin"), "{dock:?}");
         assert!(dock.iter().any(|t| t.contains("empty the Bin to free the rest")), "{dock:?}");
+        assert!(dock.iter().any(|t| t == "Open Recycle Bin"), "{dock:?}");
         assert_eq!(sp(&row), "Cleaned: 150 B moved to the Recycle Bin.");
         assert!(receipt.iter().any(|t| t == "Recycled · 3 files"), "{receipt:?}");
         assert!(receipt.iter().any(|t| t.starts_with("Recycled files still take up space")), "{receipt:?}");
+        assert!(receipt.iter().any(|t| t == "Open Recycle Bin"), "{receipt:?}");
         assert!(!lo.exists(), "everything went, as one folder");
         assert!(app.findings[0].personal.is_empty() && app.include_personal.is_empty());
         assert!(!app.checked[0]);
@@ -3871,8 +3905,10 @@ mod tests {
         assert!(opened_sentence(&app.findings[i], 700, Some("Saved progress")).starts_with("ZzqPaint left this when you uninstalled it with Mopper."));
         assert!(after.iter().any(|t| t == "ZzqPaint is uninstalled. Moved 300 B to the Recycle Bin."), "{after:?}");
         assert!(after.iter().any(|t| sp(t) == format!("{} · recycled 300 B · Saved progress kept, 700 B", lo.display())), "{after:?}");
+        assert!(after.iter().any(|t| t == "Open Recycle Bin"), "{after:?}");
         assert!(!after.iter().any(|t| t.starts_with("Recycle ")), "nothing left to offer: {after:?}");
         assert!(dock.iter().any(|t| t == "Moved 300 B to the Recycle Bin"), "{dock:?}");
+        assert!(dock.iter().any(|t| t == "Open Recycle Bin"), "{dock:?}");
         assert!(!lo.join("settings.json").exists() && lo.join("Saves").join("art.sav").exists(), "your saves stay");
         assert!(roaming.join("Unrelated").join("x").exists());
         std::fs::remove_dir_all(&base).unwrap();
@@ -4836,6 +4872,182 @@ mod tests {
         events_tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
         assert!(app.can_scan_again());
+    }
+
+    /// Like `painted`, but at a specific viewport width.
+    fn painted_at(width: f32, draw: impl FnMut(&mut Ui)) -> Vec<String> {
+        fn texts(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1200.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, draw);
+        out.textures_delta.clear();
+        let mut v = Vec::new();
+        out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
+        v.into_iter().map(|t| sp(&t)).collect()
+    }
+
+    /// Finds the painted text `target` on frame 1 and clicks its center across
+    /// frames 2–3, returning the `Clicks` collected on the release frame.
+    fn click_text(width: f32, target: &str, mut draw: impl FnMut(&mut Ui, &mut Clicks)) -> Clicks {
+        fn find(s: &egui::Shape, target: &str) -> Option<Pos2> {
+            match s {
+                egui::Shape::Text(t) if sp(t.galley.text()) == target => {
+                    Some(t.pos + t.galley.size() / 2.0)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, target)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1200.0)));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| {
+            draw(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+        let pos = out.shapes.iter().find_map(|c| find(&c.shape, target))
+            .unwrap_or_else(|| panic!("text {target:?} not painted"));
+        let press = egui::RawInput {
+            screen_rect: screen,
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(press, |ui| {
+            draw(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+        let release = egui::RawInput {
+            screen_rect: screen,
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut clicks = Clicks::default();
+        let mut out = ctx.run_ui(release, |ui| {
+            draw(ui, &mut clicks);
+        });
+        out.textures_delta.clear();
+        clicks
+    }
+
+    /// Post-recycle surfaces (dock, expanded row receipt, uninstall leftover
+    /// panel) render Open Recycle Bin and wire clicks to WinTool::RecycleBin,
+    /// while omitting it whenever nothing was recycled.
+    #[test]
+    fn open_recycle_bin_actions_wire_clicks_and_omit_when_nothing_recycled() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut d = test_drive(std::path::Path::new(r"C:\"));
+        d.free = 142 * (1 << 30);
+        app.drives.push(DriveState { info: d, tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0), denied: vec![] });
+        app.scans_running = 0;
+
+        // 1. Dock: shown and clickable when recycled > 0.
+        app.last_clean = Some(Cleaned { drive: 0, deleted: 0, recycled: 1_200_000_000, ..Default::default() });
+        let clicks = click_text(1280.0, "Open Recycle Bin", |ui, c| app.dock(ui, c));
+        assert_eq!(clicks.tool, Some(WinTool::RecycleBin));
+
+        // Dock: omitted while confirming even if last_clean recycled files.
+        app.clean_state = CleanState::Confirm;
+        let confirming = painted_at(1280.0, |ui| app.dock(ui, &mut Clicks::default()));
+        assert!(!confirming.iter().any(|t| t == "Open Recycle Bin"), "{confirming:?}");
+        app.clean_state = CleanState::Idle;
+
+        // Dock: omitted for permanent-only clean (recycled == 0).
+        app.last_clean = Some(Cleaned { drive: 0, deleted: 440_000_000, recycled: 0, ..Default::default() });
+        let perm_only = painted_at(1280.0, |ui| app.dock(ui, &mut Clicks::default()));
+        assert!(!perm_only.iter().any(|t| t == "Open Recycle Bin"), "{perm_only:?}");
+
+        // 2. what_happened: shown and clickable when !r.recycled.is_empty().
+        let mut rec_receipt = Receipt { measured: 1_200_000_000, ..Default::default() };
+        rec_receipt.recycled.add_many("OldApp".into(), 1_200_000_000, 184);
+        let ok_rec = Ok(rec_receipt);
+        let clicks = click_text(1280.0, "Open Recycle Bin", |ui, c| what_happened(ui, &ok_rec, "C:", c));
+        assert_eq!(clicks.tool, Some(WinTool::RecycleBin));
+
+        // what_happened: omitted for permanent-only receipt and Err receipt.
+        let mut del_receipt = Receipt { measured: 500, ..Default::default() };
+        del_receipt.deleted.add("thumbcache_32.db".into(), 500);
+        let ok_del = Ok(del_receipt);
+        let perm_receipt = painted_at(1280.0, |ui| what_happened(ui, &ok_del, "C:", &mut Clicks::default()));
+        assert!(!perm_receipt.iter().any(|t| t == "Open Recycle Bin"), "{perm_receipt:?}");
+        let err_outcome: Result<Receipt, String> = Err("Close the app first.".into());
+        let err_receipt = painted_at(1280.0, |ui| what_happened(ui, &err_outcome, "C:", &mut Clicks::default()));
+        assert!(!err_receipt.iter().any(|t| t == "Open Recycle Bin"), "{err_receipt:?}");
+
+        // 3. found_panel: shown beside Close and clickable when any row recycled.
+        let mut f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Users\me\AppData\Roaming\OldApp")], "leftover");
+        f.bytes = 1_200_000_000;
+        app.findings.push(f);
+        app.checked.push(false);
+        app.outcome.push(Some(ok_rec));
+        let clicks = click_text(1280.0, "Open Recycle Bin", |ui, c| app.found_panel(ui, "OldApp", &[0], &[], None, c));
+        assert_eq!(clicks.tool, Some(WinTool::RecycleBin));
+
+        // found_panel: omitted when rows had nothing recycled or rows is empty.
+        app.outcome[0] = Some(Ok(Receipt::default()));
+        let zero_panel = painted_at(1280.0, |ui| app.found_panel(ui, "OldApp", &[0], &[], None, &mut Clicks::default()));
+        assert!(!zero_panel.iter().any(|t| t == "Open Recycle Bin"), "{zero_panel:?}");
+        assert!(zero_panel.iter().any(|t| t == "Close"), "{zero_panel:?}");
+        let empty_panel = painted_at(1280.0, |ui| app.found_panel(ui, "OldApp", &[], &[], None, &mut Clicks::default()));
+        assert!(!empty_panel.iter().any(|t| t == "Open Recycle Bin"), "{empty_panel:?}");
+        assert!(empty_panel.iter().any(|t| t == "Close"), "{empty_panel:?}");
+    }
+
+    /// On narrow windows, dock keeps Open Recycle Bin while fit_parts drops
+    /// trailing secondary parts whole, and omits Open Recycle Bin once adding
+    /// the third button would crowd the primary status line.
+    #[test]
+    fn dock_open_recycle_bin_respects_narrow_widths_and_fit_parts() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut d = test_drive(std::path::Path::new(r"C:\"));
+        d.free = 142 * (1 << 30);
+        app.drives.push(DriveState { info: d, tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0), denied: vec![] });
+        app.scans_running = 0;
+        app.last_clean = Some(Cleaned { drive: 0, deleted: 0, recycled: 1_288_490_189, ..Default::default() });
+
+        let wide = painted_at(1280.0, |ui| app.dock(ui, &mut Clicks::default()));
+        assert!(wide.iter().any(|t| t == "Open Recycle Bin"), "{wide:?}");
+        assert!(wide.iter().any(|t| t == "Scan again"), "{wide:?}");
+        assert!(wide.iter().any(|t| t == "Moved 1.20 GB to the Recycle Bin"), "{wide:?}");
+        assert!(wide.iter().any(|t| t.contains("empty the Bin to free the rest")), "{wide:?}");
+
+        // Sweep from wide to narrow so font metric differences between Linux
+        // and Windows (Segoe UI) never make the test brittle: there must be a
+        // medium-narrow width where Open Recycle Bin still fits while fit_parts
+        // drops the trailing Bin hint whole, and a narrow width where Open
+        // Recycle Bin is omitted so it never crowds the primary status line.
+        let mut saw_dropped_hint_with_btn = false;
+        let mut saw_omitted_btn = false;
+        for w in (500..=1100).step_by(20) {
+            let texts = painted_at(w as f32, |ui| app.dock(ui, &mut Clicks::default()));
+            let has_btn = texts.iter().any(|t| t == "Open Recycle Bin");
+            let has_scan = texts.iter().any(|t| t == "Scan again");
+            let has_primary = texts.iter().any(|t| t == "Moved 1.20 GB to the Recycle Bin");
+            let has_free = texts.iter().any(|t| t.starts_with("C: now has 142 GB free"));
+            let has_hint = texts.iter().any(|t| t.contains("empty the Bin to free the rest"));
+            assert!(has_scan && has_primary && has_free, "width {w}: {texts:?}");
+            if has_btn && !has_hint {
+                assert!(texts.iter().any(|t| t == "C: now has 142 GB free"), "trailing part must drop whole at width {w}: {texts:?}");
+                saw_dropped_hint_with_btn = true;
+            }
+            if !has_btn {
+                saw_omitted_btn = true;
+            }
+        }
+        assert!(saw_dropped_hint_with_btn, "expected a width where Open Recycle Bin fits and fit_parts drops the trailing hint");
+        assert!(saw_omitted_btn, "expected a narrow width where Open Recycle Bin is omitted");
     }
 
     fn bench_app() -> MopperApp {
