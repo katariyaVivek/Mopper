@@ -5,7 +5,9 @@
 use crate::model::Action;
 use crate::platform::KnownDirs;
 use crate::walk::list_dir;
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct Rule {
     /// Stable id, used by cleanup and in tests. Never shown.
@@ -398,22 +400,59 @@ pub struct ChromiumCache {
     pub dirs: Vec<PathBuf>,
 }
 
+const CHROMIUM_DIR_BUDGET: usize = 30_000;
+const TOP_LEVEL_SKIP: &[&str] = &["packages", "temp", "programs", "crashdumps", "d3dscache"];
+
 /// Find Chromium/Electron caches (Chrome, Edge, Brave, Discord, Slack, Teams,
 /// VS Code…) by their folder layout rather than one rule per app.
 ///
 /// A folder counts when it contains `GPUCache` and either `Cache` or
 /// `Code Cache`: that combination is Chromium's own layout.
 pub fn find_chromium_caches(dirs: &KnownDirs) -> Vec<ChromiumCache> {
-    let mut found: Vec<ChromiumCache> = Vec::new();
-    for root in [&dirs.local_appdata, &dirs.appdata].into_iter().flatten() {
-        let mut budget = 30_000usize;
-        visit(root, root, 0, &mut budget, &mut found);
+    find_chromium_caches_with_budget(dirs, CHROMIUM_DIR_BUDGET)
+}
+
+fn find_chromium_caches_with_budget(dirs: &KnownDirs, budget: usize) -> Vec<ChromiumCache> {
+    let roots: Vec<&Path> = [&dirs.local_appdata, &dirs.appdata].into_iter().flatten().map(PathBuf::as_path).collect();
+    let per_root: Vec<Vec<ChromiumCache>> = if roots.len() > 1 {
+        roots.into_par_iter().map(|root| visit_root(root, budget)).collect()
+    } else {
+        roots.into_iter().map(|root| visit_root(root, budget)).collect()
+    };
+    merge_caches(per_root.into_iter().flatten())
+}
+
+fn visit_root(root: &Path, budget: usize) -> Vec<ChromiumCache> {
+    let consumed = AtomicUsize::new(0);
+    let mut out = Vec::new();
+    visit(root, root, 0, &consumed, budget, &mut out);
+    out
+}
+
+fn push_cache(out: &mut Vec<ChromiumCache>, entry: ChromiumCache) {
+    match out.iter_mut().find(|c| c.app == entry.app) {
+        Some(c) => {
+            c.known &= entry.known;
+            c.dirs.extend(entry.dirs);
+        }
+        None => out.push(entry),
     }
+}
+
+fn merge_caches(entries: impl IntoIterator<Item = ChromiumCache>) -> Vec<ChromiumCache> {
+    let mut found = Vec::new();
+    for entry in entries {
+        push_cache(&mut found, entry);
+    }
+    for c in &mut found {
+        c.dirs.sort();
+    }
+    found.sort_by(|a, b| a.app.cmp(&b.app));
     found
 }
 
-fn visit(root: &Path, dir: &Path, depth: u32, budget: &mut usize, out: &mut Vec<ChromiumCache>) {
-    if depth > 4 || *budget == 0 {
+fn visit(root: &Path, dir: &Path, depth: u32, consumed: &AtomicUsize, budget: usize, out: &mut Vec<ChromiumCache>) {
+    if depth > 4 || consumed.load(Ordering::Relaxed) >= budget {
         return;
     }
     let mut subdirs = Vec::new();
@@ -422,7 +461,7 @@ fn visit(root: &Path, dir: &Path, depth: u32, budget: &mut usize, out: &mut Vec<
             subdirs.push(e.name);
         }
     });
-    *budget = budget.saturating_sub(subdirs.len());
+    consumed.fetch_add(subdirs.len(), Ordering::Relaxed);
     let has = |n: &str| subdirs.iter().any(|s| s.eq_ignore_ascii_case(n));
     let chromium_layout = has("GPUCache") && (has("Cache") || has("Code Cache"));
     // Chromium's per-install shader caches sit beside "Local State" in User Data.
@@ -436,25 +475,57 @@ fn visit(root: &Path, dir: &Path, depth: u32, budget: &mut usize, out: &mut Vec<
             .collect();
         if !caches.is_empty() {
             let (app, known) = app_name_for(root, dir);
-            match out.iter_mut().find(|c| c.app == app) {
-                Some(c) => c.dirs.extend(caches),
-                None => out.push(ChromiumCache { app, known, dirs: caches }),
-            }
+            push_cache(out, ChromiumCache { app, known, dirs: caches });
         }
     }
-    if chromium_layout {
-        // Profiles never nest inside a profile; no need to go deeper.
+    if chromium_layout || depth >= 4 || consumed.load(Ordering::Relaxed) >= budget {
+        // Profiles never nest inside a profile, depth 4 is the deepest checked,
+        // and there is no work to do once the root's directory budget is spent.
         return;
     }
+    if depth == 0 {
+        let children: Vec<PathBuf> = subdirs
+            .into_iter()
+            .filter(|s| {
+                !TOP_LEVEL_SKIP.iter().any(|k| s.eq_ignore_ascii_case(k))
+                    && !CHROMIUM_CACHE_DIRS.iter().any(|c| c.eq_ignore_ascii_case(s))
+            })
+            .map(|s| dir.join(s))
+            .collect();
+        let branches: Vec<Vec<ChromiumCache>> = if children.len() > 1 {
+            children
+                .into_par_iter()
+                .map(|child| {
+                    let mut branch = Vec::new();
+                    visit(root, &child, 1, consumed, budget, &mut branch);
+                    branch
+                })
+                .collect()
+        } else {
+            children
+                .into_iter()
+                .map(|child| {
+                    let mut branch = Vec::new();
+                    visit(root, &child, 1, consumed, budget, &mut branch);
+                    branch
+                })
+                .collect()
+        };
+        for entry in branches.into_iter().flatten() {
+            push_cache(out, entry);
+        }
+        return;
+    }
+    let is_microsoft = depth == 1 && dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Microsoft"));
     for s in subdirs {
-        // Compared with the path below the AppData root, so the two-part
-        // "microsoft\\windows" entry can match (a single name never could).
-        let child = crate::platform::norm(&dir.join(&s));
-        let rel = child.strip_prefix(&crate::platform::norm(root)).unwrap_or(&child).trim_start_matches('\\');
-        let skip = ["packages", "temp", "microsoft\\windows", "programs", "crashdumps", "d3dscache"].contains(&rel);
-        let skip = skip || CHROMIUM_CACHE_DIRS.iter().any(|c| c.eq_ignore_ascii_case(&s));
+        if consumed.load(Ordering::Relaxed) >= budget {
+            break;
+        }
+        let skip = (is_microsoft && s.eq_ignore_ascii_case("Windows"))
+            || CHROMIUM_CACHE_DIRS.iter().any(|c| c.eq_ignore_ascii_case(&s));
         if !skip {
-            visit(root, &dir.join(&s), depth + 1, budget, out);
+            let child = dir.join(&s);
+            visit(root, &child, depth + 1, consumed, budget, out);
         }
     }
 }
@@ -629,5 +700,119 @@ mod tests {
         // Old change time, but created recently (unpacked from an archive).
         assert!(!covers(&[], 1000, "a.tmp", 999, 1000), "a newly created file passed the age limit");
         assert!(covers(&[], 1000, "a.tmp", 999, 999));
+    }
+
+    #[test]
+    fn chromium_skip_rules_apply_only_at_expected_depths() {
+        let base = std::env::temp_dir().join(format!("mopper-skip-depth-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // Single-segment skip names at depth 0 must be skipped (case-insensitively).
+        for top in ["Packages", "TEMP", "programs", "CrashDumps", "D3DSCache"] {
+            for d in ["GPUCache", "Cache"] {
+                fs::create_dir_all(base.join(top).join("HiddenApp").join(d)).unwrap();
+            }
+        }
+        // Same names nested deeper (depth 1) must NOT be skipped.
+        for d in ["GPUCache", "Cache"] {
+            fs::create_dir_all(base.join("MyApp").join("Temp").join(d)).unwrap();
+            fs::create_dir_all(base.join("OtherVendor").join("Windows").join(d)).unwrap();
+        }
+        // Microsoft\Windows at depth 1 must be skipped, case-insensitively.
+        for d in ["GPUCache", "Cache"] {
+            fs::create_dir_all(base.join("MICROSOFT").join("windows").join("Skipped").join(d)).unwrap();
+        }
+        let dirs = KnownDirs { local_appdata: Some(base.clone()), ..Default::default() };
+        let found = find_chromium_caches(&dirs);
+        fs::remove_dir_all(&base).unwrap();
+        let apps: Vec<&str> = found.iter().map(|c| c.app.as_str()).collect();
+        assert_eq!(apps, vec!["MyApp", "OtherVendor"]);
+    }
+
+    #[test]
+    fn chromium_discovery_stops_at_depth_four() {
+        let base = std::env::temp_dir().join(format!("mopper-depth4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // Depth 4: base (0) / A (1) / B (2) / C (3) / D (4) -> should be found.
+        for d in ["GPUCache", "Cache"] {
+            fs::create_dir_all(base.join("DepthFourApp/B/C/D").join(d)).unwrap();
+        }
+        // Depth 5: base (0) / A (1) / B (2) / C (3) / D (4) / E (5) -> must NOT be found.
+        for d in ["GPUCache", "Cache"] {
+            fs::create_dir_all(base.join("DepthFiveApp/B/C/D/E").join(d)).unwrap();
+        }
+        let dirs = KnownDirs { local_appdata: Some(base.clone()), ..Default::default() };
+        let found = find_chromium_caches(&dirs);
+        fs::remove_dir_all(&base).unwrap();
+        let apps: Vec<&str> = found.iter().map(|c| c.app.as_str()).collect();
+        assert_eq!(apps, vec!["DepthFourApp"]);
+    }
+
+    #[test]
+    fn chromium_discovery_respects_directory_budget() {
+        let base = std::env::temp_dir().join(format!("mopper-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for i in 0..40 {
+            let app = base.join(format!("App{i:02}"));
+            for filler in 0..4 {
+                fs::create_dir_all(app.join(format!("Filler{filler}"))).unwrap();
+            }
+            for d in ["GPUCache", "Cache"] {
+                fs::create_dir_all(app.join("Sub").join(d)).unwrap();
+            }
+        }
+        let dirs = KnownDirs { local_appdata: Some(base.clone()), ..Default::default() };
+        // With budget = 0, nothing is listed or found.
+        assert!(find_chromium_caches_with_budget(&dirs, 0).is_empty());
+        // Root itself lists 40 subdirs, immediately exhausting a budget of 5.
+        let found_zero = find_chromium_caches_with_budget(&dirs, 5);
+        assert!(found_zero.is_empty(), "expected budget stop at root, got {} apps", found_zero.len());
+        // Mid-tree budget: root consumes 40, leaving 10 across parallel workers, so it stops well before all 40 apps.
+        let found_partial = find_chromium_caches_with_budget(&dirs, 50);
+        assert!(found_partial.len() < 40, "expected mid-tree budget stop, got all {} apps", found_partial.len());
+        // With a generous budget, all 40 apps are found.
+        let found_all = find_chromium_caches_with_budget(&dirs, 10_000);
+        fs::remove_dir_all(&base).unwrap();
+        assert_eq!(found_all.len(), 40);
+    }
+
+    #[test]
+    fn chromium_discovery_merges_and_sorts_deterministically() {
+        let base = std::env::temp_dir().join(format!("mopper-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let roaming = base.join("Roaming");
+        // Same app ("Discord") split across both roots, plus multiple profiles for Chrome.
+        for p in [
+            "Google/Chrome/User Data/Profile 2/Cache",
+            "Google/Chrome/User Data/Profile 2/GPUCache",
+            "Google/Chrome/User Data/Default/Cache",
+            "Google/Chrome/User Data/Default/GPUCache",
+            "Discord/Cache",
+            "Discord/GPUCache",
+            "ZetaApp/Cache",
+            "ZetaApp/GPUCache",
+            "AlphaApp/Cache",
+            "AlphaApp/GPUCache",
+        ] {
+            fs::create_dir_all(local.join(p)).unwrap();
+        }
+        for p in ["Discord/Code Cache", "Discord/GPUCache"] {
+            fs::create_dir_all(roaming.join(p)).unwrap();
+        }
+        let dirs = KnownDirs { local_appdata: Some(local), appdata: Some(roaming), ..Default::default() };
+        let first = find_chromium_caches(&dirs);
+        let second = find_chromium_caches(&dirs);
+        fs::remove_dir_all(&base).unwrap();
+
+        let names: Vec<&str> = first.iter().map(|c| c.app.as_str()).collect();
+        assert_eq!(names, vec!["AlphaApp", "Discord", "Google Chrome", "ZetaApp"]);
+        let discord = first.iter().find(|c| c.app == "Discord").unwrap();
+        assert!(discord.known);
+        assert_eq!(discord.dirs.len(), 4);
+        assert!(discord.dirs.windows(2).all(|w| w[0] <= w[1]), "dirs not sorted: {:?}", discord.dirs);
+        assert_eq!(
+            first.iter().map(|c| (&c.app, c.known, &c.dirs)).collect::<Vec<_>>(),
+            second.iter().map(|c| (&c.app, c.known, &c.dirs)).collect::<Vec<_>>(),
+        );
     }
 }
