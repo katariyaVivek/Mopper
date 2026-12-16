@@ -15,10 +15,10 @@
 //! and it writes nothing else (CLAUDE.md).
 
 use crate::model::{DirNode, Finding};
-use crate::platform::{self, is_within, rel_comps, KnownDirs};
+use crate::platform::{self, check_chain, is_reparse, is_within, pin, rel_comps, ChainError, Held, KnownDirs, PinError};
 use std::collections::HashMap;
-use std::io::{self, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
 
 /// The file, in [`folder`].
 pub const FILE: &str = "history.txt";
@@ -127,6 +127,32 @@ pub struct DriveView<'a> {
     pub scanned: bool,
 }
 
+/// What this scan couldn't keep in history for one drive because Windows
+/// refused some subfolders (lower bounds are never recorded).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Skipped {
+    /// Index into the window's drive list.
+    pub drive: usize,
+    /// Built-in standard folder labels from [`standard_folders`] skipped due
+    /// to `unreadable > 0` or `denied`.
+    pub folders: Vec<&'static str>,
+    /// Number of catalog findings on this drive skipped due to `unreadable > 0`.
+    pub findings: usize,
+}
+
+impl Skipped {
+    pub fn is_empty(&self) -> bool {
+        self.folders.is_empty() && self.findings == 0
+    }
+}
+
+/// Complete measurements and any coverage gaps from [`measured`].
+#[derive(Clone, Debug, Default)]
+pub struct Measured {
+    pub current: Vec<Current>,
+    pub skipped: Vec<Skipped>,
+}
+
 /// Where the file lives: `%LOCALAPPDATA%\Mopper`. None when Windows gave no
 /// local app data folder (Mopper then can't keep history).
 pub fn folder(dirs: &KnownDirs) -> Option<PathBuf> {
@@ -140,37 +166,59 @@ pub fn load(dir: &Path) -> Loaded {
         Ok(false) => return Loaded::Off,
         Err(e) => return Loaded::Unreadable(e.to_string()),
     }
-    let path = dir.join(FILE);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Loaded::Off,
-        Err(e) => return Loaded::Unreadable(format!("Windows didn't let Mopper read it ({e})")),
+    let _pin = match pin_dir(dir) {
+        Ok(Some(h)) => h,
+        Ok(None) => return Loaded::Off,
+        Err(e) => return Loaded::Unreadable(e.to_string()),
     };
-    if !meta.is_file() {
-        return Loaded::Unreadable("it isn't a plain file".into());
+    let file = match open_read_plain_file(dir, FILE) {
+        Ok(Some(f)) => f,
+        Ok(None) => return Loaded::Off,
+        Err(msg) => return Loaded::Unreadable(msg),
+    };
+    let mut bytes = Vec::new();
+    if let Err(e) = file.take(MAX_FILE + 1).read_to_end(&mut bytes) {
+        return Loaded::Unreadable(format!("Windows didn't let Mopper read it ({e})"));
     }
-    if meta.len() > MAX_FILE {
+    if bytes.len() as u64 > MAX_FILE {
         return Loaded::Unreadable("it's far bigger than Mopper ever makes it".into());
     }
-    match std::fs::read_to_string(&path) {
-        Ok(text) => parse(&text).map_or_else(Loaded::Unreadable, Loaded::On),
-        Err(e) => Loaded::Unreadable(format!("Windows didn't let Mopper read it ({e})")),
-    }
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => return Loaded::Unreadable(format!("Windows didn't let Mopper read it ({e})")),
+    };
+    parse(&text).map_or_else(Loaded::Unreadable, Loaded::On)
 }
 
 /// Writes the history: a new file next to the old one, then renamed over it.
 /// Creates Mopper's folder if it isn't there; never writes through a link.
 pub fn save(dir: &Path, h: &History) -> io::Result<()> {
     if !folder_state(dir)? {
-        std::fs::create_dir(dir)?;
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
+    let _pin = pin_dir(dir)?.ok_or_else(|| moved_error(dir))?;
+    verify_plain_file_if_there(dir, FILE)?;
+    remove_plain_file_if_there(dir, TEMP)?;
     let tmp = dir.join(TEMP);
-    remove_if_there(&tmp)?;
-    {
-        // create_new: fails rather than write into anything already there.
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    // A failed create grants no ownership of the path. Never clean up a
+    // file another writer created between the check and this call.
+    let mut f = create_new_plain_file(&tmp)?;
+    let write_res = (move || -> io::Result<()> {
         f.write_all(text(h).as_bytes())?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = remove_plain_file_if_there(dir, TEMP);
+        return Err(e);
+    }
+    if let Err(e) = verify_plain_file_if_there(dir, FILE) {
+        let _ = remove_plain_file_if_there(dir, TEMP);
+        return Err(e);
     }
     std::fs::rename(&tmp, dir.join(FILE))
 }
@@ -181,30 +229,271 @@ pub fn forget(dir: &Path) -> io::Result<()> {
     if !folder_state(dir)? {
         return Ok(());
     }
-    remove_if_there(&dir.join(FILE))?;
-    remove_if_there(&dir.join(TEMP))?;
+    // Hold the pinned directory handle only while deleting the files; dropping
+    // it before `remove_dir` lets Windows remove the empty folder cleanly.
+    {
+        let Some(_pin) = pin_dir(dir)? else {
+            return Ok(());
+        };
+        remove_plain_file_if_there(dir, FILE)?;
+        remove_plain_file_if_there(dir, TEMP)?;
+    }
     // Only succeeds if the folder is empty: anything else in it stays.
     let _ = std::fs::remove_dir(dir);
     Ok(())
 }
 
-/// Whether Mopper's folder is there. An error if something other than a
-/// plain folder is in its place: Mopper never reads or writes through a link.
+fn linked_error(dir: &Path) -> io::Error {
+    io::Error::other(format!(
+        "{} is reached through a link (a junction or symbolic link), so Mopper doesn't read or write history there. This can be a deliberate setup, such as AppData moved to another drive",
+        dir.display()
+    ))
+}
+
+fn moved_error(dir: &Path) -> io::Error {
+    io::Error::other(format!("{} changed or moved while Mopper was checking it", dir.display()))
+}
+
+fn linked_or_moved(dir: &Path) -> io::Error {
+    match check_chain(dir) {
+        Err(ChainError::Linked) => linked_error(dir),
+        _ => moved_error(dir),
+    }
+}
+
+/// Whether Mopper's folder is there. Validates every ancestor component from
+/// the drive/root down: an error if anything other than plain folders is in
+/// the way, since Mopper never reads or writes through a link.
 fn folder_state(dir: &Path) -> io::Result<bool> {
+    if dir.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir)) {
+        return Err(io::Error::other(format!("{} isn't a plain folder path", dir.display())));
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match check_chain(parent) {
+            Ok(()) => {}
+            Err(ChainError::Linked) => return Err(linked_error(dir)),
+            Err(ChainError::NotFound) => return Ok(false),
+            Err(ChainError::NotDir) => return Err(io::Error::other(format!("{} isn't a folder", parent.display()))),
+            Err(ChainError::Invalid) => return Err(io::Error::other(format!("{} isn't a plain folder path", dir.display()))),
+            Err(ChainError::Io(e)) => return Err(e),
+        }
+    }
     match std::fs::symlink_metadata(dir) {
-        Ok(m) if m.file_type().is_symlink() => Err(io::Error::other(format!(
-            "{} is a link to another place, and Mopper doesn't read or write through links",
-            dir.display()
-        ))),
-        Ok(m) if m.is_dir() => Ok(true),
+        Ok(m) if is_reparse(&m) => Err(linked_error(dir)),
+        Ok(m) if m.file_type().is_dir() => Ok(true),
         Ok(_) => Err(io::Error::other(format!("{} isn't a folder", dir.display()))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
 }
 
-fn remove_if_there(p: &Path) -> io::Result<()> {
-    match std::fs::remove_file(p) {
+/// Pins `dir` and re-checks its ancestor chain while held. Returns `Ok(None)`
+/// if `dir` disappeared before it could be pinned.
+fn pin_dir(dir: &Path) -> io::Result<Option<Held>> {
+    let held = match pin(dir) {
+        Ok(h) => h,
+        Err(PinError::Open(e)) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(PinError::Open(e)) => return Err(e),
+        Err(PinError::Moved) => return Err(linked_or_moved(dir)),
+    };
+    match check_chain(dir) {
+        Ok(()) => Ok(Some(held)),
+        Err(ChainError::Linked) => Err(linked_error(dir)),
+        Err(_) => Err(moved_error(dir)),
+    }
+}
+
+/// Opens `dir/name` for reading without following links and verifies through
+/// the open handle that it is a plain file directly in `dir` within `MAX_FILE`.
+#[cfg(windows)]
+fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
+    };
+    let path = dir.join(name);
+    let file = match std::fs::OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Windows didn't let Mopper read it ({e})")),
+    };
+    let meta = file.metadata().map_err(|e| format!("Windows didn't let Mopper read it ({e})"))?;
+    if !meta.is_file() || meta.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err("it isn't a plain file".into());
+    }
+    match platform::final_path(file.as_raw_handle()) {
+        Some(real) if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => {}
+        _ => return Err("it moved while Mopper was checking it".into()),
+    }
+    if meta.len() > MAX_FILE {
+        return Err("it's far bigger than Mopper ever makes it".into());
+    }
+    Ok(Some(file))
+}
+
+#[cfg(not(windows))]
+fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(name);
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err("it isn't a plain file".into()),
+        Err(e) => return Err(format!("Windows didn't let Mopper read it ({e})")),
+    };
+    let meta = file.metadata().map_err(|e| format!("Windows didn't let Mopper read it ({e})"))?;
+    if !meta.is_file() {
+        return Err("it isn't a plain file".into());
+    }
+    if meta.len() > MAX_FILE {
+        return Err("it's far bigger than Mopper ever makes it".into());
+    }
+    Ok(Some(file))
+}
+
+#[cfg(windows)]
+fn create_new_plain_file(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn create_new_plain_file(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Verifies that `dir/name`, if present, is a plain file (not a link,
+/// reparse point, or directory) and resolves directly inside `dir`.
+#[cfg(windows)]
+fn verify_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let path = dir.join(name);
+    let file = match std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let h = file.as_raw_handle();
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(h as _, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(format!("{} is a link, and Mopper doesn't read or write through links", path.display())));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::Error::other(format!("{} isn't a plain file", path.display())));
+    }
+    match platform::final_path(h) {
+        Some(real) if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => Ok(()),
+        _ => Err(io::Error::other("it moved while Mopper was checking it")),
+    }
+}
+
+#[cfg(not(windows))]
+fn verify_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
+    let path = dir.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if is_reparse(&m) => Err(io::Error::other(format!("{} is a link, and Mopper doesn't read or write through links", path.display()))),
+        Ok(m) if !m.file_type().is_file() => Err(io::Error::other(format!("{} isn't a plain file", path.display()))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes `dir/name` if it exists and is a plain file. On Windows, opens
+/// without following reparse points, checks handle attributes and final path,
+/// and deletes through that handle (matching `clean::remove_checked`).
+#[cfg(windows)]
+fn remove_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FileDispositionInfo, FileDispositionInfoEx, SYNCHRONIZE,
+    };
+    let path = dir.join(name);
+    let file = match std::fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let h = file.as_raw_handle();
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(h as _, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(format!("{} is a link, and Mopper doesn't touch links", path.display())));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::Error::other(format!("{} isn't a plain file", path.display())));
+    }
+    match platform::final_path(h) {
+        Some(real) if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => {}
+        _ => return Err(io::Error::other("it moved while Mopper was checking it")),
+    }
+    let ex = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
+    let ok = unsafe { SetFileInformationByHandle(h as _, FileDispositionInfoEx, &ex as *const _ as *const _, std::mem::size_of_val(&ex) as u32) };
+    if ok == 0 {
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(1 | 50 | 87)) {
+            return Err(err);
+        }
+        let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        if unsafe { SetFileInformationByHandle(h as _, FileDispositionInfo, &old as *const _ as *const _, std::mem::size_of_val(&old) as u32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    drop(file);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn remove_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
+    verify_plain_file_if_there(dir, name)?;
+    match std::fs::remove_file(dir.join(name)) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
@@ -471,19 +760,35 @@ fn drive_letter(s: &str) -> bool {
 /// for each drive in `drives_to_keep` that was walked to the end, its used
 /// space and standard folders. Only complete measurements: a size with an
 /// unreadable folder inside is a lower bound, and comparing lower bounds
-/// would call newly readable bytes growth.
-pub fn measured(findings: Option<&[Finding]>, drives: &[DriveView], drives_to_keep: &[usize], dirs: &KnownDirs, now: u64) -> Vec<Current> {
+/// would call newly readable bytes growth. Also returns any skipped standard
+/// folder labels and skipped catalog finding counts per drive.
+pub fn measured(findings: Option<&[Finding]>, drives: &[DriveView], drives_to_keep: &[usize], dirs: &KnownDirs, now: u64) -> Measured {
     let mut out = Vec::new();
+    let mut skipped: Vec<Skipped> = Vec::new();
+    let mut skipped_keys: Vec<String> = Vec::new();
+    fn skipped_for(skipped: &mut Vec<Skipped>, drive: usize) -> &mut Skipped {
+        if let Some(pos) = skipped.iter().position(|s| s.drive == drive) {
+            &mut skipped[pos]
+        } else {
+            skipped.push(Skipped { drive, ..Default::default() });
+            skipped.last_mut().unwrap()
+        }
+    }
     let drive_of = |p: &Path| drives.iter().position(|d| is_within(p, d.root)).unwrap_or(0);
     for f in findings.unwrap_or_default() {
-        if f.unreadable > 0 {
-            continue;
-        }
         if let Some((key, basis)) = key_of(f) {
+            let drive = f.paths.first().map(|p| drive_of(p)).unwrap_or(0);
+            if f.unreadable > 0 {
+                if !out.iter().any(|c: &Current| c.size.key == key) && !skipped_keys.contains(&key) {
+                    skipped_keys.push(key);
+                    skipped_for(&mut skipped, drive).findings += 1;
+                }
+                continue;
+            }
             if out.iter().any(|c: &Current| c.size.key == key) {
                 continue;
             }
-            out.push(Current { size: Size { at: now, key, basis, bytes: f.bytes }, label: f.title.clone(), drive: drive_of(&f.paths[0]) });
+            out.push(Current { size: Size { at: now, key, basis, bytes: f.bytes }, label: f.title.clone(), drive });
         }
     }
     let folders = standard_folders(dirs);
@@ -508,12 +813,20 @@ pub fn measured(findings: Option<&[Finding]>, drives: &[DriveView], drives_to_ke
             }
             // Under 1 MB folders are folded into their parent, so a missing
             // folder has no size of its own to keep.
-            if let Some(n) = node.filter(|n| n.unreadable == 0 && !n.denied) {
-                out.push(Current { size: Size { at: now, key: format!("dir:{k}"), basis, bytes: n.bytes }, label: (*label).into(), drive: i });
+            if let Some(n) = node {
+                if n.unreadable == 0 && !n.denied {
+                    out.push(Current { size: Size { at: now, key: format!("dir:{k}"), basis, bytes: n.bytes }, label: (*label).into(), drive: i });
+                } else {
+                    let s = skipped_for(&mut skipped, i);
+                    if !s.folders.contains(label) {
+                        s.folders.push(*label);
+                    }
+                }
             }
         }
     }
-    out
+    skipped.retain(|s| !s.is_empty());
+    Measured { current: out, skipped }
 }
 
 #[cfg(test)]
@@ -622,7 +935,23 @@ mod tests {
         assert!(!dir.exists());
         assert_eq!(load(&dir), Loaded::Off);
 
-        // Never through a link.
+        // Files exceeding MAX_FILE are refused by load, deleted by forget, and
+        // overwritten cleanly by save.
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = vec![b'x'; (MAX_FILE + 1) as usize];
+        std::fs::write(dir.join(FILE), &big).unwrap();
+        assert!(matches!(load(&dir), Loaded::Unreadable(ref why) if why.contains("bigger")));
+        forget(&dir).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(load(&dir), Loaded::Off);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE), &big).unwrap();
+        save(&dir, &h).unwrap();
+        assert_eq!(load(&dir), Loaded::On(h.clone()));
+        forget(&dir).unwrap();
+        assert!(!dir.exists());
+
+        // Never through a link (leaf folder, ancestor folder, or history.txt).
         #[cfg(unix)]
         {
             let elsewhere = base.join("elsewhere");
@@ -630,8 +959,41 @@ mod tests {
             std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
             assert!(save(&dir, &h).is_err());
             assert!(forget(&dir).is_err());
-            assert!(matches!(load(&dir), Loaded::Unreadable(_)));
+            assert!(matches!(load(&dir), Loaded::Unreadable(ref why) if why.contains("link")));
             assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+            std::fs::remove_file(&dir).unwrap();
+
+            // Symlinked ancestor directory (e.g. redirected %LOCALAPPDATA%).
+            let real_appdata = base.join("real-appdata");
+            std::fs::create_dir_all(real_appdata.join("Mopper")).unwrap();
+            std::fs::write(real_appdata.join("Mopper").join(FILE), super::text(&h)).unwrap();
+            let link_appdata = base.join("link-appdata");
+            std::os::unix::fs::symlink(&real_appdata, &link_appdata).unwrap();
+            let linked_dir = link_appdata.join("Mopper");
+            assert!(matches!(load(&linked_dir), Loaded::Unreadable(ref why) if why.contains("link")));
+            assert!(save(&linked_dir, &h).is_err());
+            assert!(forget(&linked_dir).is_err());
+            assert!(real_appdata.join("Mopper").join(FILE).exists());
+            // Also when the leaf Mopper folder does not exist under the linked ancestor.
+            let linked_missing = link_appdata.join("MopperNew");
+            assert!(matches!(load(&linked_missing), Loaded::Unreadable(ref why) if why.contains("link")));
+            assert!(save(&linked_missing, &h).is_err());
+            assert!(forget(&linked_missing).is_err());
+            assert!(!real_appdata.join("MopperNew").exists());
+
+            // Symlinked history.txt file.
+            std::fs::create_dir(&dir).unwrap();
+            let target = elsewhere.join("secret.txt");
+            std::fs::write(&target, super::text(&h)).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join(FILE)).unwrap();
+            assert!(matches!(load(&dir), Loaded::Unreadable(_)));
+            assert!(save(&dir, &h).is_err());
+            assert!(!dir.join(TEMP).exists());
+            assert!(forget(&dir).is_err());
+            assert!(target.exists());
+            assert!(std::fs::symlink_metadata(dir.join(FILE)).unwrap().file_type().is_symlink());
+            std::fs::remove_file(dir.join(FILE)).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
         }
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -682,10 +1044,71 @@ mod tests {
         let dirs = KnownDirs { userprofile: Some(PathBuf::from("/d/Users/me")), ..Default::default() };
         let view = |letter: &str| DriveView { letter: letter.into(), root: Path::new("/d"), total: 1000, free: 400, tree: &tree, scanned: true };
         let got = measured(None, &[view("D:")], &[0], &dirs, NOW);
-        let keys: Vec<&str> = got.iter().map(|c| c.size.key.as_str()).collect();
-        // Videos had an unreadable folder: a lower bound isn't kept.
+        let keys: Vec<&str> = got.current.iter().map(|c| c.size.key.as_str()).collect();
+        // Videos had an unreadable folder: a lower bound isn't kept, and it is reported as skipped.
         assert_eq!(keys, ["used:D:", "dir:downloads"]);
-        assert_eq!(got[0].size.bytes, 600);
-        assert!(measured(None, &[view("mydisk")], &[0], &dirs, NOW).is_empty());
+        assert_eq!(got.current[0].size.bytes, 600);
+        assert_eq!(got.skipped, vec![Skipped { drive: 0, folders: vec!["Your Videos folder"], findings: 0 }]);
+        assert!(measured(None, &[view("mydisk")], &[0], &dirs, NOW).current.is_empty());
+    }
+
+    #[test]
+    fn reports_skipped_standard_folders_and_catalog_findings_per_drive() {
+        use crate::model::{Action, Confidence, Group, Scope};
+        let make_finding = |rule: &'static str, path: &str, unreadable: u32| Finding {
+            group: Group::CachesTemp,
+            title: rule.into(),
+            app: "Windows".into(),
+            paths: vec![PathBuf::from(path)],
+            bytes: 500,
+            files: 2,
+            newest: 0,
+            confidence: Confidence::Verified,
+            action: Action::DeleteNow,
+            consequence: String::new(),
+            evidence: vec![],
+            personal: vec![],
+            inside: vec![],
+            preselect: true,
+            rebuilt: true,
+            rule: Some(rule),
+            scope: Scope::default(),
+            seen: vec![],
+            measured_at: 0,
+            unreadable,
+            exclude: vec![],
+            denied: vec![],
+            left_by: None,
+        };
+        let mut tree_c = DirNode { name: "/c".into(), ..Default::default() };
+        tree_c.children.push(DirNode { name: "Windows".into(), bytes: 2000, unreadable: 2, ..Default::default() });
+        tree_c.children.push(DirNode { name: "ProgramData".into(), bytes: 1000, denied: true, ..Default::default() });
+        tree_c.children.push(DirNode { name: "Program Files".into(), bytes: 1500, ..Default::default() });
+
+        let dirs = KnownDirs {
+            windir: Some(PathBuf::from("/c/Windows")),
+            programdata: Some(PathBuf::from("/c/ProgramData")),
+            program_files: Some(PathBuf::from("/c/Program Files")),
+            ..Default::default()
+        };
+        let views = [DriveView { letter: "C:".into(), root: Path::new("/c"), total: 10_000, free: 4_000, tree: &tree_c, scanned: true }];
+        let findings = [
+            make_finding("windows-temp", "/c/Windows/Temp", 1),
+            make_finding("thumbnails", "/c/Users/me/Explorer", 0),
+            // Non-catalog finding with unreadable > 0 is never tracked, so not counted as skipped.
+            make_finding("leftover", "/c/Users/me/OldApp", 3),
+        ];
+
+        let got = measured(Some(&findings), &views, &[0], &dirs, NOW);
+        let keys: Vec<&str> = got.current.iter().map(|c| c.size.key.as_str()).collect();
+        assert_eq!(keys, ["rule:thumbnails", "used:C:", "dir:program-files"]);
+        assert_eq!(
+            got.skipped,
+            vec![Skipped {
+                drive: 0,
+                folders: vec!["ProgramData", "Windows folder"],
+                findings: 1,
+            }]
+        );
     }
 }
