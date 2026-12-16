@@ -66,6 +66,7 @@ use crate::walk::list_dir;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
 /// Files or folders that went one way, with exact totals. Names are kept for
@@ -228,7 +229,7 @@ impl Refused {
 /// Clean one finding. `drive_root` is only used to read free space.
 #[cfg(test)]
 pub fn clean(f: &Finding, dirs: &KnownDirs, drive_root: &Path) -> Result<Receipt, Refused> {
-    clean_logged(f, dirs, drive_root, &Mutex::new(Log::default()))
+    clean_logged(f, dirs, drive_root, &Mutex::new(Log::default()), &AtomicBool::new(false))
 }
 
 /// Tests only: a callback run at named moments during cleaning.
@@ -366,8 +367,25 @@ impl CleanBatch {
 
     /// Clean one finding within this batch, logging each deleted file and
     /// recycled item the moment it is gone, so a caller can still report it
-    /// if cleaning stops partway.
-    pub fn clean_logged(&mut self, f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mutex<Log>) -> Result<Receipt, Refused> {
+    /// if cleaning stops partway. Checks `cancel` cooperatively between items
+    /// without interrupting an in-flight file deletion handle or shell recycle call.
+    pub fn clean_logged(
+        &mut self,
+        f: &Finding,
+        dirs: &KnownDirs,
+        drive_root: &Path,
+        log: &Mutex<Log>,
+        cancel: &AtomicBool,
+    ) -> Result<Receipt, Refused> {
+        if cancel.load(Relaxed) {
+            let free = platform::free_space(drive_root);
+            let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let mut r = Receipt::stopped_partway(f.bytes, done);
+            r.free_before = free;
+            r.free_after = free;
+            r.problems = vec![USER_STOPPED.into()];
+            return Ok(r);
+        }
         self.chromium_caches = None;
         self.leftover_candidates = None;
         self.installed_apps = None;
@@ -401,6 +419,7 @@ impl CleanBatch {
             budget: f.reclaimable(),
             cutoff: f.scope.cutoff(),
             log,
+            cancel,
             #[cfg(test)]
             at: PathBuf::new(),
             busy,
@@ -409,12 +428,18 @@ impl CleanBatch {
         match f.action {
             Action::DeleteNow if !f.scope.only_files.is_empty() => {
                 for dir in &f.paths {
+                    if run.cancelled() {
+                        break;
+                    }
                     run.set_at(dir);
                     run.delete_named(dir);
                 }
             }
             Action::DeleteNow => {
                 for dir in &f.paths {
+                    if run.cancelled() {
+                        break;
+                    }
                     run.set_at(dir);
                     run.delete_tree(dir, "", 0);
                 }
@@ -422,6 +447,14 @@ impl CleanBatch {
             Action::Recycle => run.recycle(),
         }
         drop(pins);
+        if cancel.load(Relaxed) {
+            let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let mut r = Receipt::stopped_partway(f.bytes, done);
+            r.free_before = run.r.free_before;
+            r.free_after = platform::free_space(drive_root);
+            r.problems = vec![USER_STOPPED.into()];
+            return Ok(r);
+        }
         let mut r = run.r;
         for t in [&mut r.in_use, &mut r.denied, &mut r.changed, &mut r.no_bin] {
             t.names.sort_by_key(|a| std::cmp::Reverse(a.1));
@@ -434,9 +467,11 @@ impl CleanBatch {
 /// Clean one finding, logging each deleted file and recycled item the moment
 /// it is gone, so a caller can still report it if cleaning stops partway.
 #[allow(dead_code)]
-pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mutex<Log>) -> Result<Receipt, Refused> {
-    CleanBatch::new().clean_logged(f, dirs, drive_root, log)
+pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mutex<Log>, cancel: &AtomicBool) -> Result<Receipt, Refused> {
+    CleanBatch::new().clean_logged(f, dirs, drive_root, log, cancel)
 }
+
+const USER_STOPPED: &str = "Stopped at your request. Above is what Mopper logged before it stopped; untouched items were left in place. Scan again to see what's left.";
 
 /// The rule that lets Mopper clean this finding, after checking that the
 /// finding is still what that rule measured on this PC.
@@ -534,6 +569,7 @@ struct Run<'a> {
     /// The rule's age limit as a Unix time (0 = none).
     cutoff: u64,
     log: &'a Mutex<Log>,
+    cancel: &'a AtomicBool,
     /// The folder being cleaned, for the test-only stop.
     #[cfg(test)]
     at: PathBuf,
@@ -545,6 +581,10 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Relaxed)
+    }
+
     fn deleted(&mut self, name: String, n: u64, files: u64) {
         self.log.lock().unwrap_or_else(|p| p.into_inner()).deleted.add_many(name.clone(), n, files);
         self.r.deleted.add_many(name, n, files);
@@ -592,6 +632,9 @@ impl Run<'_> {
     /// Named files directly in `dir` (the thumbnail cache): only names the
     /// scan measured, each no bigger than then.
     fn delete_named(&mut self, dir: &Path) {
+        if self.cancelled() {
+            return;
+        }
         let f = self.f;
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
@@ -604,6 +647,9 @@ impl Run<'_> {
         let mut listing_index = 0usize;
         #[cfg_attr(test, allow(clippy::explicit_counter_loop))]
         for e in entries {
+            if self.cancelled() {
+                return;
+            }
             #[cfg(test)]
             let e = {
                 let i = listing_index;
@@ -648,6 +694,9 @@ impl Run<'_> {
                 }
             };
             hook("listed", dir, &name);
+            if self.cancelled() {
+                return;
+            }
             // Checked and deleted through one handle. Named cache files are
             // rewritten all the time, so "changed since the scan" is judged
             // by name and size here, not by time.
@@ -672,9 +721,15 @@ impl Run<'_> {
     /// Every plain file in `dir` and below that the scope covers, created and
     /// last changed before the scan measured it, up to the measured total.
     fn delete_tree(&mut self, dir: &Path, rel: &str, depth: u32) {
+        if self.cancelled() {
+            return;
+        }
         let Some(listing) = self.open_folder(dir, rel, depth) else { return };
         let (files, subdirs, _pin) = listing;
         for (name, size, mtime, ctime) in files {
+            if self.cancelled() {
+                return;
+            }
             let shown = join(rel, &name);
             if !rules::covers(&[], self.cutoff, &name, mtime, ctime) {
                 continue; // too new for the age limit: the scan didn't count it either
@@ -684,10 +739,16 @@ impl Run<'_> {
                 continue;
             }
             hook("listed", dir, &name);
+            if self.cancelled() {
+                return;
+            }
             let limits = Limits { max: self.budget, cutoff: self.cutoff, before: self.f.measured_at };
             self.remove(dir, &name, shown, size, limits);
         }
         for s in subdirs {
+            if self.cancelled() {
+                return;
+            }
             self.delete_tree(&dir.join(&s), &join(rel, &s), depth + 1);
         }
     }
@@ -748,6 +809,9 @@ impl Run<'_> {
     // ------------------------------------------------------------ recycle --
 
     fn recycle(&mut self) {
+        if self.cancelled() {
+            return;
+        }
         // Start COM / the shell Recycler before validating the first item so
         // initialization doesn't sit inside the check-to-use gap.
         if self.recycler.is_none() {
@@ -767,6 +831,9 @@ impl Run<'_> {
         } else if f.scope.min_age_days > 0 {
             // Old files only: one by one, folders stay.
             for dir in &f.paths {
+                if self.cancelled() {
+                    return;
+                }
                 self.set_at(dir);
                 let summaries = measure_tree(dir, &self.busy);
                 self.recycle_tree(dir, "", 0, &summaries);
@@ -774,6 +841,9 @@ impl Run<'_> {
         } else {
             // Everything inside each folder; the folder itself stays.
             for dir in &f.paths {
+                if self.cancelled() {
+                    return;
+                }
                 self.set_at(dir);
                 self.recycle_around(dir, "", &f.exclude, 0);
             }
@@ -783,11 +853,14 @@ impl Run<'_> {
     /// Recycles everything in `dir` except `keep` (and the folders on the way
     /// to it), which stays where it is.
     fn recycle_around(&mut self, dir: &Path, rel: &str, keep: &[PathBuf], depth: u32) {
-        if self.is_busy(dir, rel) {
+        if self.cancelled() || self.is_busy(dir, rel) {
             return;
         }
         let Some((files, subdirs, _pin)) = self.open_folder(dir, rel, depth) else { return };
         for (name, ..) in files {
+            if self.cancelled() {
+                return;
+            }
             let p = dir.join(&name);
             if keep.iter().any(|k| is_within(&p, k)) {
                 continue;
@@ -795,6 +868,9 @@ impl Run<'_> {
             self.recycle_unit(&p, join(rel, &name), false, depth + 1, None);
         }
         for s in subdirs {
+            if self.cancelled() {
+                return;
+            }
             let p = dir.join(&s);
             let shown = join(rel, &s);
             if let Some(k) = keep.iter().find(|k| is_within(&p, k)) {
@@ -814,23 +890,32 @@ impl Run<'_> {
     /// Old enough files in `dir` and below. A folder whose files are all old
     /// enough goes as one item; otherwise Mopper looks inside it.
     fn recycle_tree(&mut self, dir: &Path, rel: &str, depth: u32, summaries: &HashMap<PathBuf, Measured>) {
-        if self.is_busy(dir, rel) {
+        if self.cancelled() || self.is_busy(dir, rel) {
             return;
         }
         let Some((files, subdirs, _pin)) = self.open_folder(dir, rel, depth) else { return };
         for (name, ..) in files {
+            if self.cancelled() {
+                return;
+            }
             self.recycle_unit(&dir.join(&name), join(rel, &name), false, depth + 1, None);
         }
         for s in subdirs {
+            if self.cancelled() {
+                return;
+            }
             let p = dir.join(&s);
             let shown = join(rel, &s);
             let whole = if self.busy.iter().any(|b| is_within(b, &p)) {
                 None
             } else {
                 summaries.get(&p).copied().filter(|m| {
-                    m.files > 0 && m.unreadable == 0 && !m.cloud && m.links == 0 && m.newest_m != 0 && rules::covers(&[], self.cutoff, "", m.newest_m, m.newest_c)
+                    m.files > 0 && m.unreadable == 0 && !m.cloud && m.links == 0 && m.hard_links == 0 && m.newest_m != 0 && rules::covers(&[], self.cutoff, "", m.newest_m, m.newest_c)
                 })
             };
+            if self.cancelled() {
+                return;
+            }
             if let Some(m) = whole {
                 self.recycle_unit(&p, shown, true, depth + 1, Some(m));
             } else {
@@ -854,6 +939,9 @@ impl Run<'_> {
     /// Windows to move it to the Recycle Bin. `depth` is the item's own
     /// depth below the finding's folder.
     fn recycle_unit(&mut self, path: &Path, shown: String, is_dir: bool, depth: u32, measured: Option<Measured>) {
+        if self.cancelled() {
+            return;
+        }
         let (bytes, files) = if is_dir {
             let m = measured.unwrap_or_else(|| measure(path));
             // An empty folder has no times to check; it holds nothing new.
@@ -901,6 +989,9 @@ impl Run<'_> {
         };
         let parent = path.parent().unwrap_or(path).to_path_buf();
         hook("before recycle", &parent, &shown);
+        if self.cancelled() {
+            return;
+        }
         // Each item must still match the size charged to its receipt. The rest
         // of the confirmed budget belongs to subsequent items.
         let limits = Limits { max: bytes, cutoff: self.cutoff, before: self.f.measured_at };
@@ -1964,7 +2055,7 @@ pub(crate) mod tests {
         let log = std::sync::Arc::new(Mutex::new(Log::default()));
         let (d, b) = (log.clone(), base.clone());
         stop_after(&ex, 1);
-        let joined = std::thread::spawn(move || clean_logged(&f, &dirs, &b, &d)).join();
+        let joined = std::thread::spawn(move || clean_logged(&f, &dirs, &b, &d, &AtomicBool::new(false))).join();
         dont_stop(&ex);
         let log = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let after = listing(&ex);
@@ -2425,12 +2516,14 @@ pub(crate) mod tests {
             clean(&f, &dirs, &base).unwrap()
         } else {
             let log = Mutex::new(Log::default());
+            let cancel = AtomicBool::new(false);
             let mut run = Run {
                 f: &f,
                 r: Receipt { measured: f.bytes, ..Default::default() },
                 budget: f.reclaimable(),
                 cutoff: f.measured_at,
                 log: &log,
+                cancel: &cancel,
                 at: temp.clone(),
                 busy: Vec::new(),
                 recycler: None,
@@ -2768,12 +2861,14 @@ pub(crate) mod tests {
         f.measured_at = now + 120;
 
         let log = Mutex::new(Log::default());
+        let cancel = AtomicBool::new(false);
         let mut run = Run {
             f: &f,
             r: Receipt { measured: f.bytes, ..Default::default() },
             budget: f.bytes,
             cutoff: now + 60,
             log: &log,
+            cancel: &cancel,
             at: temp.clone(),
             busy: vec![busy_dir.clone()],
             recycler: None,
@@ -2902,7 +2997,7 @@ pub(crate) mod tests {
             let mut f = finding(vec![dir.clone()], id);
             scan(&mut f);
             assert!(!f.cleanable(), "{id} must not be cleanable when DECISION_28 is false");
-            let res = clean_logged(&f, &dirs, &base, &Mutex::new(Log::default()));
+            let res = clean_logged(&f, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false));
             assert_eq!(res.unwrap_err(), Refused::NotCleanable, "{id} must be refused");
             assert!(dir.join("cached.bin").exists(), "{id} file must remain untouched");
         }
@@ -2942,7 +3037,7 @@ pub(crate) mod tests {
             scan(&mut f_gradle);
             assert!(f_gradle.cleanable());
             let child = run_as(&base.join("bin"), "java.exe");
-            let refused = clean_logged(&f_gradle, &dirs, &base, &Mutex::new(Log::default()));
+            let refused = clean_logged(&f_gradle, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false));
             let left_while_running = gradle_caches.join("modules").join("dep.jar").exists();
             stop(child);
             let start = std::time::Instant::now();
@@ -2958,7 +3053,7 @@ pub(crate) mod tests {
 
             // 2. After closing java.exe, deletes only inside `.gradle\caches`,
             // leaving `.gradle\gradle.properties` untouched.
-            let r = clean_logged(&f_gradle, &dirs, &base, &Mutex::new(Log::default())).unwrap();
+            let r = clean_logged(&f_gradle, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false)).unwrap();
             assert_eq!((r.deleted.files, r.deleted.bytes), (1, 120));
             assert!(!gradle_caches.join("modules").join("dep.jar").exists());
             assert!(gradle_props.exists(), "gradle.properties must not be touched");
@@ -2966,7 +3061,7 @@ pub(crate) mod tests {
             // 3. pip-cache deletes only inside `pip\Cache`, leaving `pip\pip.ini`.
             let mut f_pip = finding(vec![pip_cache.clone()], "pip-cache");
             scan(&mut f_pip);
-            let r_pip = clean_logged(&f_pip, &dirs, &base, &Mutex::new(Log::default())).unwrap();
+            let r_pip = clean_logged(&f_pip, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false)).unwrap();
             assert_eq!((r_pip.deleted.files, r_pip.deleted.bytes), (1, 90));
             assert!(!pip_cache.join("wheel.whl").exists());
             assert!(pip_ini.exists(), "pip.ini must not be touched");
@@ -2981,12 +3076,47 @@ pub(crate) mod tests {
             f_linked.bytes = 80;
             f_linked.files = 1;
             f_linked.measured_at = now_unix();
-            let linked = clean_logged(&f_linked, &dirs, &base, &Mutex::new(Log::default()));
+            let linked = clean_logged(&f_linked, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false));
             unlink(&dot_gradle);
             assert!(matches!(linked, Err(Refused::Linked(_))), "{linked:?}");
             assert!(real_gradle.join("caches").join("keep.jar").exists(), "linked target must never be deleted");
         });
 
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cooperative_cancel_stops_deletion_and_recycling_between_items() {
+        // 1. Delete path (thumbnail cache): pre-cancelled stops before deleting any file.
+        let (base, dirs, ex) = setup("cancel-del");
+        for n in ["thumbcache_16.db", "thumbcache_32.db", "thumbcache_48.db"] {
+            write(&ex.join(n), 100);
+        }
+        let f = scanned(vec![ex.clone()]);
+        let cancel = AtomicBool::new(true);
+        let log = Mutex::new(Log::default());
+        let r = clean_logged(&f, &dirs, &base, &log, &cancel).unwrap();
+        assert!(r.stopped, "expected stopped receipt");
+        assert!(r.deleted.is_empty(), "no files deleted after cancel: {:?}", r.deleted);
+        assert!(r.free_before.is_some() && r.free_after.is_some());
+        assert!(r.problems.iter().any(|p| p.contains("Stopped at your request.")), "{:?}", r.problems);
+        assert_eq!(listing(&ex).len(), 3, "all files remain untouched");
+        fs::remove_dir_all(&base).unwrap();
+
+        // 2. Recycle path (leftover): pre-cancelled stops before recycling anything.
+        let (base, dirs, roaming) = leftover_setup("cancel-rec");
+        let lo = roaming.join("QzxCancelApp");
+        write(&lo.join("a.bin"), 100);
+        write(&lo.join("b.bin"), 200);
+        settle();
+        let f = leftover(&lo, vec![]);
+        let cancel = AtomicBool::new(true);
+        let log = Mutex::new(Log::default());
+        let r = clean_logged(&f, &dirs, &base, &log, &cancel).unwrap();
+        assert!(r.stopped, "expected stopped receipt for recycle");
+        assert!(r.recycled.is_empty(), "nothing recycled after cancel: {:?}", r.recycled);
+        assert!(r.problems.iter().any(|p| p.contains("Stopped at your request.")), "{:?}", r.problems);
+        assert!(lo.join("a.bin").exists() && lo.join("b.bin").exists());
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -3033,9 +3163,10 @@ pub(crate) mod tests {
         let lo1_finding = leftover(&lo1, vec![]);
         let lo2_finding = leftover(&lo2, vec![]);
 
+        let cancel = AtomicBool::new(false);
         let mut batch = CleanBatch::new();
         for f in &chromium_findings {
-            let r = batch.clean_logged(f, &dirs, &base, &Mutex::new(Log::default())).unwrap();
+            let r = batch.clean_logged(f, &dirs, &base, &Mutex::new(Log::default()), &cancel).unwrap();
             assert!(r.problems.is_empty(), "{:?}", r.problems);
             if f.action == Action::DeleteNow {
                 assert_eq!(r.deleted.bytes, f.bytes);
@@ -3043,8 +3174,8 @@ pub(crate) mod tests {
                 assert_eq!(r.recycled.bytes, f.bytes);
             }
         }
-        let r1 = batch.clean_logged(&lo1_finding, &dirs, &base, &Mutex::new(Log::default())).unwrap();
-        let r2 = batch.clean_logged(&lo2_finding, &dirs, &base, &Mutex::new(Log::default())).unwrap();
+        let r1 = batch.clean_logged(&lo1_finding, &dirs, &base, &Mutex::new(Log::default()), &cancel).unwrap();
+        let r2 = batch.clean_logged(&lo2_finding, &dirs, &base, &Mutex::new(Log::default()), &cancel).unwrap();
         assert_eq!(r1.recycled.bytes, 80);
         assert_eq!(r2.recycled.bytes, 90);
         assert!(!lo1.exists() && !lo2.exists());
@@ -3090,7 +3221,7 @@ pub(crate) mod tests {
         let f = scanned(vec![ex.clone()]);
 
         let mut batch = CleanBatch::new();
-        let r = batch.clean_logged(&f, &dirs, &base, &Mutex::new(Log::default())).unwrap();
+        let r = batch.clean_logged(&f, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false)).unwrap();
         assert_eq!((r.deleted.files, r.deleted.bytes), (1, 200));
         assert_eq!(batch.counts, LookupCounts::default());
         fs::remove_dir_all(&base).unwrap();
@@ -3112,11 +3243,12 @@ pub(crate) mod tests {
         scan(&mut ff);
         let lo_finding = leftover(&lo, vec![]);
 
+        let cancel = AtomicBool::new(false);
         let mut batch = CleanBatch::new();
         FAIL_PROCESS_LIST.with(|c| c.set(true));
-        let r_ff = batch.clean_logged(&ff, &dirs, &base, &Mutex::new(Log::default()));
-        let r_lo = batch.clean_logged(&lo_finding, &dirs, &base, &Mutex::new(Log::default()));
-        let r_thumbs = batch.clean_logged(&thumbs, &dirs, &base, &Mutex::new(Log::default()));
+        let r_ff = batch.clean_logged(&ff, &dirs, &base, &Mutex::new(Log::default()), &cancel);
+        let r_lo = batch.clean_logged(&lo_finding, &dirs, &base, &Mutex::new(Log::default()), &cancel);
+        let r_thumbs = batch.clean_logged(&thumbs, &dirs, &base, &Mutex::new(Log::default()), &cancel);
         clear_faults();
 
         assert!(matches!(&r_ff, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"), "{r_ff:?}");
