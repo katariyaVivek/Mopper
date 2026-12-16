@@ -58,7 +58,7 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
             ScanEvent::Drives(d) => drives = d,
             ScanEvent::Finding(f) => {
                 first.get_or_insert(start.elapsed());
-                findings.push(f);
+                findings.push(*f);
             }
             ScanEvent::InstalledApps(a) => apps = a.len(),
             ScanEvent::RecycleBin { drive, bytes } => {

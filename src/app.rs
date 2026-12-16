@@ -846,7 +846,7 @@ impl MopperApp {
                     self.outcome.push(None);
                     self.finding_drive.push(drive);
                     self.order[f.group as usize].push(self.findings.len());
-                    self.findings.push(f);
+                    self.findings.push(*f);
                 }
                 ScanEvent::InstalledApps(a) => {
                     self.apps = a;
@@ -869,7 +869,7 @@ impl MopperApp {
                         d.tree.files += node.files;
                         d.tree.unreadable += node.unreadable;
                         d.tree.children.push(node);
-                        d.tree.children.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                        d.tree.children.sort_by_key(|a| std::cmp::Reverse(a.bytes));
                     }
                 }
                 ScanEvent::RecycleBin { drive, bytes } => {
@@ -2268,7 +2268,7 @@ impl MopperApp {
         ui.add_space(4.0);
         let mut items: Vec<(String, u64, bool, u32)> = d.tree.children.iter().map(|n| (n.name.clone(), n.bytes, true, n.unreadable)).collect();
         items.extend(d.root_files.iter().filter(|f| f.1 >= 1 << 30).map(|f| (f.0.clone(), f.1, false, 0)));
-        items.sort_by(|a, b| b.1.cmp(&a.1));
+        items.sort_by_key(|a| std::cmp::Reverse(a.1));
         if items.is_empty() {
             let empty = match d.status {
                 DriveStatus::Stopped => "Scan stopped",
@@ -4086,7 +4086,7 @@ fn add_measured(tree: &mut DirNode, root: &std::path::Path, path: &std::path::Pa
         } else {
             node.other_bytes += m.bytes;
         }
-        node.children.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        node.children.sort_by_key(|a| std::cmp::Reverse(a.bytes));
     }
     go(tree, &parts, m);
 }
@@ -5146,7 +5146,7 @@ mod tests {
         f.bytes = 10;
         let (mut app, tx) = bare_app(dirs);
         tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
-        tx.send(ScanEvent::Finding(f)).unwrap();
+        tx.send(ScanEvent::Finding(Box::new(f))).unwrap();
         app.drain_events();
         let ticked_at_start = app.checked[0];
         app.apply(Clicks { toggle_check: Some(0), ..Default::default() });
@@ -5925,7 +5925,7 @@ mod tests {
         let mut d_usb = test_drive(&d);
         d_usb.kind = DriveKind::Removable;
         events_tx.send(ScanEvent::Drives(vec![test_drive(&c), d_usb])).unwrap();
-        events_tx.send(ScanEvent::Finding(row(&c, 100))).unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(row(&c, 100)))).unwrap();
         assert!(!app.can_scan_again(), "before the first scan ends");
         events_tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
@@ -5936,7 +5936,7 @@ mod tests {
         assert!(!app.can_scan_again() && !header.iter().any(|t| t == "Scan again"), "{header:?}");
         app.apply(Clicks { scan_again: true, ..Default::default() });
         assert!(!app.restarting, "a click while a scan runs does nothing");
-        events_tx.send(ScanEvent::Finding(row(&d, 200))).unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(row(&d, 200)))).unwrap();
         events_tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
         app.clean_state = CleanState::Confirm;
@@ -5944,7 +5944,7 @@ mod tests {
         app.clean_state = CleanState::Idle;
         app.apply(Clicks { scan_again: true, ..Default::default() });
         // Sent by the last scan after the click, before the scanner saw it.
-        events_tx.send(ScanEvent::Finding(row(&c, 999))).unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(row(&c, 999)))).unwrap();
         events_tx.send(ScanEvent::Done).unwrap();
         // The new scan: the USB drive is now the only one, and waits again.
         events_tx.send(ScanEvent::Restarted).unwrap();
@@ -5954,7 +5954,7 @@ mod tests {
             u
         }]))
         .unwrap();
-        events_tx.send(ScanEvent::Finding(row(&c, 300))).unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(row(&c, 300)))).unwrap();
         app.drain_events();
         let sent: Vec<String> = commands_rx.try_iter().map(|c| match c {
             Command::ScanDrive(i) => format!("ScanDrive({i})"),
@@ -6361,7 +6361,7 @@ mod tests {
                 ff(vec![root.join("AppData").join("Local").join("Temp").join(format!("Cache{i:02}"))], "user-temp")
             };
             f.bytes = (i as u64 + 1) * 10 * 1024 * 1024;
-            tx.send(ScanEvent::Finding(f)).unwrap();
+            tx.send(ScanEvent::Finding(Box::new(f))).unwrap();
         }
         tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
@@ -6415,7 +6415,7 @@ mod tests {
         // then recomputes once ScanEvent::Drives arrives.
         let mut early = ff(vec![PathBuf::from(r"D:\Temp\Early")], "user-temp");
         early.bytes = 100;
-        tx.send(ScanEvent::Finding(early)).unwrap();
+        tx.send(ScanEvent::Finding(Box::new(early))).unwrap();
         app.drain_events();
         assert_eq!(app.finding_drive, vec![0]);
         assert_eq!(app.finding_drive_of(0), 0);
@@ -6432,8 +6432,8 @@ mod tests {
         on_c.bytes = 250;
         let mut on_d = ff(vec![PathBuf::from(r"D:\Cache\Thumb")], "thumbnails");
         on_d.bytes = 400;
-        tx.send(ScanEvent::Finding(on_c)).unwrap();
-        tx.send(ScanEvent::Finding(on_d)).unwrap();
+        tx.send(ScanEvent::Finding(Box::new(on_c))).unwrap();
+        tx.send(ScanEvent::Finding(Box::new(on_d))).unwrap();
         tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
         assert_eq!(app.finding_drive, vec![1, 0, 1]);
@@ -7576,7 +7576,7 @@ mod tests {
         };
         let mut app = MopperApp::with(scan, dirs);
         events_tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
-        events_tx.send(ScanEvent::Finding(crate::clean::tests::finding_for(vec![ex.clone()], "thumbnails"))).unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(crate::clean::tests::finding_for(vec![ex.clone()], "thumbnails")))).unwrap();
         app.drain_events();
 
         // While scanning: header shows Stop, Scan again is blocked with a clear reason.
