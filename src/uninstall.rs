@@ -22,7 +22,7 @@ use std::sync::atomic::AtomicBool;
 #[derive(Clone, Copy)]
 pub struct Os {
     /// Reads the app's uninstall command and starts it.
-    pub start: fn(&InstalledApp) -> Result<(), NotStarted>,
+    pub start: fn(&InstalledApp) -> Result<Option<platform::UninstallProcess>, NotStarted>,
     /// Windows still lists the app as installed.
     pub listed: fn(&InstalledApp) -> bool,
     /// What is installed now: programs, Store apps and Start menu shortcuts.
@@ -31,7 +31,7 @@ pub struct Os {
 
 pub const WINDOWS: Os = Os { start: start_on_windows, listed: listed_on_windows, apps: leftovers::known_apps };
 
-fn start_on_windows(app: &InstalledApp) -> Result<(), NotStarted> {
+fn start_on_windows(app: &InstalledApp) -> Result<Option<platform::UninstallProcess>, NotStarted> {
     let entry = app.entry.as_ref().ok_or_else(|| NotStarted::Failed("Windows has no uninstaller for it".into()))?;
     let cmd = platform::uninstall_command(entry).map_err(NotStarted::Failed)?;
     platform::start_uninstaller(&cmd)

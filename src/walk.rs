@@ -202,7 +202,7 @@ impl Walker<'_> {
             }
         }
         if node.children.len() > 1 {
-            node.children.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes));
+            node.children.sort_unstable_by_key(|a| std::cmp::Reverse(a.bytes));
         }
         node
     }

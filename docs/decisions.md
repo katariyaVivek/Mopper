@@ -266,7 +266,14 @@ nothing for history.
   recognised by their layout are named after folders on your disk, so they
   are never kept. Only complete measurements are kept: a size with a folder
   Windows wouldn't let Mopper read is a lower bound, and comparing lower
-  bounds would call newly readable bytes growth.
+  bounds would call newly readable bytes growth. When any standard folder or
+  catalog finding is skipped for that reason, the History footer and expanded
+  *What grew* card name the skipped built-in folder labels (never raw paths)
+  and point to *Retry as administrator*; once *Retry as administrator*
+  finishes, newly complete sizes are recorded and *What grew* updates in
+  place. When `history.txt` can't be read or a write fails, an inline
+  Caution-accented warning card appears at the top of the list with *Open
+  folder*, *Try again*, and *Forget history*.
 - **How long.** One entry per thing per day (scanning again the same day
   replaces it), up to 60 days of scans, nothing older than a year.
 - **What it says.** When a scan finishes, each size is compared with the
@@ -330,13 +337,23 @@ when.
   `.exe` it names that exists; unlike Windows, it never runs a different
   program (a stray `C:\Program.exe`). Saying no to Windows' prompt changes
   nothing and says so; a missing uninstaller says it isn't there any more.
-- **Waiting.** Mopper checks once a second whether Windows still lists the
-  app (its registry entry). Only "the entry is gone" counts; an entry
-  Mopper can't read counts as still there. It must stay gone for 3 seconds
-  (an installer that rolls back lists the app again; an uninstaller removes
-  its entry near its end). *Stop waiting* ends the wait and says Scan again
-  finds what it left later. Scan again isn't offered while an uninstall is
-  under way.
+- **Waiting.** Mopper asks Windows for the uninstaller's process handle
+  (`SEE_MASK_NOCLOSEPROCESS`) and checks once a second both whether Windows
+  still lists the app (its registry entry) and whether that process has
+  exited (non-blocking). Only "the entry is gone" counts; an entry Mopper
+  can't read counts as still there. When the entry disappears, it must stay
+  gone for 3 seconds (an installer that rolls back lists the app again; an
+  uninstaller removes its entry near its end). When the started process
+  closes while Windows still lists the app for 3 seconds (cancelled,
+  repaired, failed, or a stub uninstaller that handed off to another
+  window), Mopper leaves the blocking wait state, re-enables *Scan again*
+  and other *Uninstall* links, and shows a note with *Check again* (which
+  re-checks whether Windows still lists the app and looks for leftovers if
+  gone) and *Close*. If Windows didn't return a process handle or the
+  uninstaller stays open past 2 minutes, Mopper keeps polling with *Stop
+  waiting* available and shows a reminder. *Stop waiting* ends the wait and
+  says Scan again finds what it left later. Scan again isn't offered while
+  an uninstall is under way.
 - **Looking.** Then, off the window's thread, Mopper reads the installed
   apps again and looks for the folders that belonged to the app in the
   places leftovers are looked for (AppData Local and Roaming, the per-user
@@ -362,10 +379,11 @@ when.
   include them in the row (decision 13), nothing else that is ticked. The
   panel and the dock then say what went and what stayed.
 - What hasn't been checked: CI's Windows runner starts a real uninstaller
-  (a test entry whose uninstaller removes itself) and sees Windows stop
-  listing it, and checks the MSI command and *NoRemove*. No real app has
-  been uninstalled through Mopper on a real PC yet, nor a Windows Installer
-  product, nor an uninstaller that asks for permission.
+  (a test entry whose uninstaller removes itself), sees its process handle
+  report exit and Windows stop listing it, and checks the MSI command and
+  *NoRemove*. No real app has been uninstalled through Mopper on a real PC
+  yet, nor a Windows Installer product, nor an uninstaller that asks for
+  permission.
 
 ## Developer caches, as built (decision 28)
 
@@ -402,4 +420,3 @@ caches were invisible in Mopper's checklist.
   symlinks/junctions) and `rules::covers`, and refuses cleanup while a
   toolchain executable in `close_first` (`node.exe`, `python.exe`, `cargo.exe`,
   `rustc.exe`, `dotnet.exe`, `msbuild.exe`, `java.exe`, `uv.exe`) is running.
-
