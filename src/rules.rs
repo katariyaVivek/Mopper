@@ -362,7 +362,7 @@ pub fn expand(pattern: &str, dirs: &KnownDirs) -> Vec<PathBuf> {
             if part == "*" {
                 let _ = list_dir(c, &mut |e| {
                     if e.is_dir && !e.is_link {
-                        next.push(c.join(&e.name));
+                        next.push(e.join_to(c));
                     }
                 });
             } else {
@@ -419,7 +419,7 @@ fn visit(root: &Path, dir: &Path, depth: u32, budget: &mut usize, out: &mut Vec<
     let mut subdirs = Vec::new();
     let _ = list_dir(dir, &mut |e| {
         if e.is_dir && !e.is_link {
-            subdirs.push(e.name);
+            subdirs.push(e.name_to_string());
         }
     });
     *budget = budget.saturating_sub(subdirs.len());
