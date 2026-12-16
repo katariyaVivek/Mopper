@@ -265,7 +265,14 @@ nothing for history.
   recognised by their layout are named after folders on your disk, so they
   are never kept. Only complete measurements are kept: a size with a folder
   Windows wouldn't let Mopper read is a lower bound, and comparing lower
-  bounds would call newly readable bytes growth.
+  bounds would call newly readable bytes growth. When any standard folder or
+  catalog finding is skipped for that reason, the History footer and expanded
+  *What grew* card name the skipped built-in folder labels (never raw paths)
+  and point to *Retry as administrator*; once *Retry as administrator*
+  finishes, newly complete sizes are recorded and *What grew* updates in
+  place. When `history.txt` can't be read or a write fails, an inline
+  Caution-accented warning card appears at the top of the list with *Open
+  folder*, *Try again*, and *Forget history*.
 - **How long.** One entry per thing per day (scanning again the same day
   replaces it), up to 60 days of scans, nothing older than a year.
 - **What it says.** When a scan finishes, each size is compared with the
