@@ -135,6 +135,8 @@ struct Clicks {
     tool: Option<WinTool>,
     explorer: Option<PathBuf>,
     folder: Option<Vec<String>>,
+    largest_all: bool,
+    folder_children_all: Option<Vec<String>>,
     drive: Option<usize>,
     scan_drive: Option<usize>,
     kept: bool,
@@ -169,7 +171,7 @@ struct Clicks {
 
 /// A running `mopper-inspect` thread. Dropping it cancels the walk.
 struct InspectWalk {
-    handle: Option<std::thread::JoinHandle<DirNode>>,
+    handle: Option<std::thread::JoinHandle<(DirNode, Vec<(String, u64)>)>>,
     cancel: Arc<AtomicBool>,
     counters: Arc<walk::Counters>,
 }
@@ -187,7 +189,7 @@ enum InspectStage {
     /// Background `mopper-inspect` walk is running with `keep_min = 0`.
     Measuring { preview: Option<DirNode>, walk: InspectWalk },
     /// Full subtree measured with `keep_min = 0` (no depth cap, small folders kept).
-    Ready { root_node: DirNode },
+    Ready { root_node: DirNode, big_files: Vec<(String, u64)> },
     /// User dropped a file: explain it in place and offer its parent folder.
     File { size: u64 },
     /// Target itself is a symbolic link or junction: never followed.
@@ -214,16 +216,38 @@ impl InspectedFolder {
 
     fn current_node(&self) -> Option<&DirNode> {
         let root = match &self.stage {
-            InspectStage::Ready { root_node } => Some(root_node),
+            InspectStage::Ready { root_node, .. } => Some(root_node),
             InspectStage::Measuring { preview: Some(p), .. } => Some(p),
             _ => None,
         }?;
         node_at(root, &self.rel_path)
     }
 
+    fn refresh_big_files(&mut self) {
+        let path = self.current_path();
+        if let InspectStage::Ready { big_files, .. } = &mut self.stage {
+            *big_files = top_direct_files(&path);
+        }
+    }
+
     fn is_measuring(&self) -> bool {
         matches!(self.stage, InspectStage::Measuring { .. })
     }
+}
+
+/// Largest direct files in a single directory (at most 5), ignoring cloud-only
+/// placeholders. Used only for the on-demand *Inspected folder* card so
+/// `DirNode` stays lean for full-drive scans.
+fn top_direct_files(path: &Path) -> Vec<(String, u64)> {
+    let mut big: Vec<(String, u64)> = Vec::new();
+    let _ = walk::list_dir(path, &mut |e| {
+        if !e.is_dir && !e.cloud {
+            big.push((e.name_to_string(), e.size));
+        }
+    });
+    big.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    big.truncate(5);
+    big
 }
 
 /// Sort order for *Installed apps* (explicit user choice; defaults to Largest).
@@ -397,6 +421,8 @@ pub struct MopperApp {
     /// Everything else in `personal` is kept (decision 13).
     include_personal: std::collections::HashSet<(usize, usize)>,
     open_folder: Vec<String>,
+    largest_all: bool,
+    folder_children_all: std::collections::HashSet<Vec<String>>,
     /// Cached explanations for the active `open_folder` chain (up to depth 3).
     folder_explanations: std::collections::HashMap<PathBuf, knowledge::Explanation>,
     /// `apps_loaded` value when `folder_explanations` was last populated.
@@ -492,6 +518,8 @@ impl MopperApp {
             open_kept: false,
             include_personal: Default::default(),
             open_folder: vec![],
+            largest_all: false,
+            folder_children_all: Default::default(),
             folder_explanations: std::collections::HashMap::new(),
             folder_explanations_apps_loaded: false,
             managed_open: false,
@@ -604,10 +632,11 @@ impl MopperApp {
                     .unwrap_or_else(|| path.display().to_string());
                 let repaint = repaint_window();
                 match std::thread::Builder::new().name("mopper-inspect".into()).spawn(move || {
-                    let w = walk::Walker { cancel: &c_flag, counters: &c_cnt, keep_min: 0, keep_big_files: true, max_depth: usize::MAX, older_than: 0, denied: None };
+                    let w = walk::Walker { cancel: &c_flag, counters: &c_cnt, keep_min: 0, max_depth: usize::MAX, older_than: 0, denied: None };
                     let node = w.walk(&walk_path, name);
+                    let big_files = if c_flag.load(Relaxed) { Vec::new() } else { top_direct_files(&walk_path) };
                     repaint();
-                    node
+                    (node, big_files)
                 }) {
                     Ok(handle) => InspectStage::Measuring { preview, walk: InspectWalk { handle: Some(handle), cancel, counters } },
                     Err(e) => InspectStage::Error(format!("Couldn't start measuring that folder: {e}")),
@@ -628,6 +657,7 @@ impl MopperApp {
             if is_within(&target, &insp.root_path) && matches!(insp.stage, InspectStage::Ready { .. } | InspectStage::Measuring { preview: Some(_), .. }) {
                 insp.rel_path = platform::rel_comps(&target, &insp.root_path);
                 insp.show_all = false;
+                insp.refresh_big_files();
                 return;
             }
         }
@@ -670,7 +700,7 @@ impl MopperApp {
                 let old = std::mem::replace(&mut insp.stage, InspectStage::Error(String::new()));
                 if let InspectStage::Measuring { mut walk, .. } = old {
                     insp.stage = match walk.handle.take().map(|h| h.join()) {
-                        Some(Ok(root_node)) => InspectStage::Ready { root_node },
+                        Some(Ok((root_node, big_files))) => InspectStage::Ready { root_node, big_files },
                         _ => InspectStage::Error("Measuring that folder stopped unexpectedly.".into()),
                     };
                 }
@@ -831,6 +861,8 @@ impl MopperApp {
         self.open_kept = false;
         self.include_personal.clear();
         self.open_folder.clear();
+        self.largest_all = false;
+        self.folder_children_all.clear();
         self.show_more = [false, false];
         self.outcome.clear();
         self.last_clean = None;
@@ -1694,10 +1726,20 @@ impl MopperApp {
             // Clicking the open folder closes it; clicking another opens that one.
             self.open_folder = if self.open_folder == p { p[..p.len() - 1].to_vec() } else { p };
         }
+        if c.largest_all {
+            self.largest_all = !self.largest_all;
+        }
+        if let Some(p) = c.folder_children_all {
+            if !self.folder_children_all.remove(&p) {
+                self.folder_children_all.insert(p);
+            }
+        }
         if let Some(d) = c.drive {
             if d != self.drive_sel {
                 self.drive_sel = d;
                 self.open_folder.clear();
+                self.largest_all = false;
+                self.folder_children_all.clear();
                 self.open_row = None;
             }
         }
@@ -1791,6 +1833,7 @@ impl MopperApp {
             if let Some(insp) = self.inspected.as_mut() {
                 insp.rel_path.push(child);
                 insp.show_all = false;
+                insp.refresh_big_files();
             }
         }
         if let Some(target) = c.inspect_breadcrumb {
@@ -2215,22 +2258,39 @@ impl MopperApp {
         let mut items: Vec<(String, u64, bool, u32)> = d.tree.children.iter().map(|n| (n.name.clone(), n.bytes, true, n.unreadable)).collect();
         items.extend(d.root_files.iter().filter(|f| f.1 >= 1 << 30).map(|f| (f.0.clone(), f.1, false, 0)));
         items.sort_by(|a, b| b.1.cmp(&a.1));
-        items.truncate(5);
         if items.is_empty() {
             ui.label(RichText::new(if d.info.kind == DriveKind::Internal { "Measuring…" } else { "Not scanned" }).size(13.0).color(MIST));
         } else {
-            for (name, bytes, is_dir, unreadable) in items {
+            const ROOT_LIMIT: usize = 5;
+            let visible = if self.largest_all { items.len() } else { items.len().min(ROOT_LIMIT) };
+            for (name, bytes, is_dir, unreadable) in &items[..visible] {
                 let path = vec![name.clone()];
-                let open = is_dir && self.open_folder.first() == Some(&name);
-                if folder_row(ui, &name, bytes, unreadable > 0, is_dir, open, 0) && is_dir {
+                let open = *is_dir && self.open_folder.first() == Some(name);
+                if folder_row(ui, name, *bytes, *unreadable > 0, *is_dir, open, 0) && *is_dir {
                     c.folder = Some(path.clone());
                 }
-                if unreadable > 0 {
-                    small_note(ui, &format!("{unreadable} folder{} couldn't be read", if unreadable == 1 { "" } else { "s" }), 22.0);
+                if *unreadable > 0 {
+                    small_note(ui, &format!("{unreadable} folder{} couldn't be read", if *unreadable == 1 { "" } else { "s" }), 22.0);
                 }
                 if open {
                     self.folder_detail(ui, d, &path, c, 1);
                 }
+            }
+            if items.len() > ROOT_LIMIT {
+                let text = if self.largest_all {
+                    "Show fewer".to_string()
+                } else {
+                    let hidden = &items[ROOT_LIMIT..];
+                    let hidden_bytes: u64 = hidden.iter().map(|item| item.1).sum();
+                    format!("Show {} more · {}", hidden.len(), amount(hidden_bytes))
+                };
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    if link(ui, &text, 12.0) {
+                        c.largest_all = true;
+                    }
+                });
             }
         }
         ui.add_space(10.0);
@@ -2323,16 +2383,36 @@ impl MopperApp {
         if ex.verdict == knowledge::Verdict::Personal {
             small_note(ui, "Your own files. Mopper never selects these.", indent);
         }
-        for child in node.children.iter().take(6) {
+        const SUBFOLDER_LIMIT: usize = 6;
+        let show_all = self.folder_children_all.contains(path);
+        let visible = if show_all { node.children.len() } else { node.children.len().min(SUBFOLDER_LIMIT) };
+        let can_open = depth < 3;
+        for child in &node.children[..visible] {
             let mut p = path.to_vec();
             p.push(child.name.clone());
-            let open = self.open_folder.starts_with(&p);
-            if folder_row(ui, &child.name, child.bytes, child.unreadable > 0, true, open, depth) && depth < 3 {
+            let open = can_open && self.open_folder.starts_with(&p);
+            if folder_row(ui, &child.name, child.bytes, child.unreadable > 0, can_open, open, depth) && can_open {
                 c.folder = Some(p.clone());
             }
-            if open && depth < 3 {
+            if open {
                 self.folder_detail(ui, d, &p, c, depth + 1);
             }
+        }
+        if node.children.len() > SUBFOLDER_LIMIT {
+            let text = if show_all {
+                "Show fewer".to_string()
+            } else {
+                let hidden = &node.children[SUBFOLDER_LIMIT..];
+                let hidden_bytes: u64 = hidden.iter().map(|ch| ch.bytes).sum();
+                format!("Show {} more · {}", hidden.len(), amount(hidden_bytes))
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                if link(ui, &text, 12.0) {
+                    c.folder_children_all = Some(path.to_vec());
+                }
+            });
+            ui.add_space(2.0);
         }
         if node.other_bytes > 0 {
             folder_row(ui, "Files and small folders", node.other_bytes, false, false, false, depth);
@@ -2419,14 +2499,17 @@ impl MopperApp {
         });
         if self.details_open {
             ui.add_space(8.0);
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(260.0);
-                    self.largest(ui, d, c);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(300.0);
-                    self.other_drives(ui, c);
+            let max_h = (ui.available_height() * 0.55).max(160.0);
+            egui::ScrollArea::vertical().id_salt("narrow_details").max_height(max_h).show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(260.0);
+                        self.largest(ui, d, c);
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(300.0);
+                        self.other_drives(ui, c);
+                    });
                 });
             });
         }
@@ -2625,8 +2708,7 @@ impl MopperApp {
                         // Why Mopper thinks this (evidence box)
                         let node_opt = insp.current_node();
                         let extra_unreadable = node_opt.map_or(0, |n| n.unreadable);
-                        let extra_cloud = node_opt.map_or(0, |n| n.cloud_bytes);
-                        if !ex.evidence.is_empty() || extra_unreadable > 0 || extra_cloud > 0 {
+                        if !ex.evidence.is_empty() || extra_unreadable > 0 {
                             Frame::new()
                                 .fill(ABYSS)
                                 .stroke(Stroke::new(1.0, SHORE))
@@ -2652,19 +2734,6 @@ impl MopperApp {
                                             .wrap(),
                                         );
                                     }
-                                    if extra_cloud > 0 {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!(
-                                                    "{} is online-only in the cloud and uses no space on this PC.",
-                                                    amount(extra_cloud)
-                                                ))
-                                                .size(12.0)
-                                                .color(MIST),
-                                            )
-                                            .wrap(),
-                                        );
-                                    }
                                 });
                         }
 
@@ -2679,16 +2748,20 @@ impl MopperApp {
                             ui.label(RichText::new(status).size(12.0).color(MIST));
                         }
 
-                        // Child folders, top big_files, and Files and small folders summary
+                        // Child folders, top direct files, and Files and small folders summary
                         if let Some(node) = node_opt {
                             let shown = if insp.show_all {
                                 node.children.len()
                             } else {
                                 node.children.len().min(INSPECT_CHILDREN_SHOWN)
                             };
-                            let big_sum: u64 = node.big_files.iter().map(|(_, b)| *b).sum();
+                            let big_files: &[(String, u64)] = match &insp.stage {
+                                InspectStage::Ready { big_files, .. } => big_files,
+                                _ => &[],
+                            };
+                            let big_sum: u64 = big_files.iter().map(|(_, b)| *b).sum();
                             let rest_other = node.other_bytes.saturating_sub(big_sum);
-                            let has_rows = !node.children.is_empty() || !node.big_files.is_empty() || rest_other > 0;
+                            let has_rows = !node.children.is_empty() || !big_files.is_empty() || rest_other > 0;
                             if has_rows {
                                 ui.add_space(2.0);
                                 for child in node.children.iter().take(shown) {
@@ -2715,7 +2788,7 @@ impl MopperApp {
                                     }
                                     ui.add_space(4.0);
                                 }
-                                for (fname, fbytes) in &node.big_files {
+                                for (fname, fbytes) in big_files {
                                     hline(ui);
                                     inspect_item_row(ui, fname, &amount(*fbytes), false);
                                 }
@@ -4207,7 +4280,6 @@ fn add_measured(tree: &mut DirNode, root: &std::path::Path, path: &std::path::Pa
     fn go(node: &mut DirNode, parts: &[String], m: &elevated::Measured) {
         node.bytes += m.bytes;
         node.files += m.files;
-        node.cloud_bytes += m.cloud_bytes;
         node.newest = node.newest.max(m.newest);
         node.unreadable = (node.unreadable + m.unreadable).saturating_sub(1);
         let Some((first, rest)) = parts.split_first() else {
@@ -4224,7 +4296,6 @@ fn add_measured(tree: &mut DirNode, root: &std::path::Path, path: &std::path::Pa
                 name: first.clone(),
                 bytes: m.bytes,
                 files: m.files,
-                cloud_bytes: m.cloud_bytes,
                 newest: m.newest,
                 other_bytes: m.bytes,
                 unreadable: m.unreadable,
@@ -5123,7 +5194,7 @@ mod tests {
             job: elevated::Job { path: pf_dir.join("Alpha Tool").join("Locked"), older_than: 0 },
             targets: vec![RetryTarget::Drive(0)],
         }];
-        let measured = vec![elevated::Measured { bytes: 4 * GB, cloud_bytes: 0, files: 10, newest: 0, unreadable: 0, listed: true }];
+        let measured = vec![elevated::Measured { bytes: 4 * GB, files: 10, newest: 0, unreadable: 0, listed: true }];
         app.apply_retry(&jobs, &measured);
         assert!(app.apps_sizes_updated);
         assert_eq!(app.apps_view[1].size, Some((4 * GB + 50 * MB_, false)));
@@ -5556,7 +5627,7 @@ mod tests {
     // ------------------------------------------------ retry as administrator --
 
     fn measured(bytes: u64, files: u64, unreadable: u32) -> elevated::Measured {
-        elevated::Measured { bytes, files, cloud_bytes: 0, newest: 1, unreadable, listed: true }
+        elevated::Measured { bytes, files, newest: 1, unreadable, listed: true }
     }
 
     /// A folder even an administrator couldn't list.
@@ -6798,6 +6869,203 @@ mod tests {
             assert_eq!(color, FOAM.gamma_multiply(0.75));
             assert!(contrast_ratio(color, WATER) >= 3.0);
         }
+    }
+
+    fn dir_node(name: &str, bytes: u64, children: Vec<DirNode>) -> DirNode {
+        DirNode { name: name.into(), bytes, children, ..Default::default() }
+    }
+
+    fn app_with_tree(tree: DirNode) -> MopperApp {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.drives.push(DriveState {
+            info: test_drive(std::path::Path::new(r"C:\")),
+            tree,
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        });
+        app
+    }
+
+    #[test]
+    fn depth_three_folder_rows_have_no_disclosure_triangle_and_ignore_clicks() {
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node(
+                "Users",
+                150 << 30,
+                vec![dir_node(
+                    "alex",
+                    140 << 30,
+                    vec![dir_node(
+                        "AppData",
+                        56 << 30,
+                        vec![
+                            dir_node("Local", 42 << 30, vec![dir_node("Temp", 10 << 30, vec![])]),
+                            dir_node("Roaming", 11 << 30, vec![]),
+                            dir_node("LocalLow", 2 << 30, vec![]),
+                        ],
+                    )],
+                )],
+            )],
+        );
+        let mut app = app_with_tree(tree);
+        app.open_folder = vec!["Users".into(), "alex".into(), "AppData".into()];
+
+        let texts = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(texts.iter().any(|t| t == "Local"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Roaming"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "LocalLow"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Temp"), "depth-4 child should never expand: {texts:?}");
+
+        let shapes = painted_shapes(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        let triangles = shapes
+            .iter()
+            .filter(|s| matches!(s, egui::Shape::Mesh(_)) || matches!(s, egui::Shape::Path(_)))
+            .count();
+        // `egui::Shape::convex_polygon` is a `Shape::Path` with 3 points and MIST fill.
+        let disclosure_triangles = shapes
+            .iter()
+            .filter(|s| matches!(s, egui::Shape::Path(p) if p.points.len() == 3 && p.fill == MIST))
+            .count();
+        assert_eq!(
+            disclosure_triangles, 3,
+            "only Users, alex, and AppData should paint disclosure triangles (total mesh/path={triangles})"
+        );
+
+        // Even if a user clicks on the depth-3 Local row, it must not emit a folder click.
+        let mut local_rect = None;
+        for shape in &shapes {
+            if let egui::Shape::Text(t) = shape {
+                if t.galley.text() == "Local" {
+                    local_rect = Some(Rect::from_min_size(t.pos, t.galley.size()));
+                }
+            }
+        }
+        let pos = local_rect.expect("Local text rect").center();
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut clicks = Clicks::default();
+        let press = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(press, |ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut clicks);
+        });
+        out.textures_delta.clear();
+        let release = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(release, |ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut clicks);
+        });
+        out.textures_delta.clear();
+        assert!(clicks.folder.is_none(), "clicking depth-3 row must not trigger folder click");
+    }
+
+    #[test]
+    fn largest_root_and_subfolder_show_more_links_toggle_and_reset() {
+        let subfolders: Vec<DirNode> = (1..=10).map(|i| dir_node(&format!("Sub{i}"), (11 - i) << 30, vec![])).collect();
+        let roots: Vec<DirNode> = vec![
+            dir_node("Users", 100 << 30, subfolders),
+            dir_node("Windows", 80 << 30, vec![]),
+            dir_node("Program Files", 60 << 30, vec![]),
+            dir_node("ProgramData", 40 << 30, vec![]),
+            dir_node("Games", 20 << 30, vec![]),
+            dir_node("Extra1", 3 << 30, vec![]),
+            dir_node("Extra2", 2 << 30, vec![]),
+            dir_node("Extra3", 1 << 30, vec![]),
+        ];
+        let mut app = app_with_tree(dir_node(r"C:\", 306 << 30, roots));
+        app.drives.push(DriveState {
+            info: test_drive(std::path::Path::new(r"D:\")),
+            tree: dir_node(r"D:\", 0, vec![]),
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        });
+
+        // Root list starts truncated at 5 with "Show 3 more · 6.00 GB".
+        let collapsed = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(collapsed.iter().any(|t| t == "Games"), "{collapsed:?}");
+        assert!(!collapsed.iter().any(|t| t == "Extra1"), "{collapsed:?}");
+        assert!(collapsed.iter().any(|t| t == "Show 3 more · 6.00 GB"), "{collapsed:?}");
+
+        // Toggling largest_all reveals all 8 root entries and switches link to "Show fewer".
+        app.apply(Clicks { largest_all: true, ..Default::default() });
+        let expanded = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(expanded.iter().any(|t| t == "Extra1"), "{expanded:?}");
+        assert!(expanded.iter().any(|t| t == "Extra3"), "{expanded:?}");
+        assert!(expanded.iter().any(|t| t == "Show fewer"), "{expanded:?}");
+
+        // Open Users: subfolder list starts truncated at 6 with "Show 4 more · 10.0 GB" (4+3+2+1 GiB).
+        app.open_folder = vec!["Users".into()];
+        let sub_collapsed = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(sub_collapsed.iter().any(|t| t == "Sub6"), "{sub_collapsed:?}");
+        assert!(!sub_collapsed.iter().any(|t| t == "Sub7"), "{sub_collapsed:?}");
+        assert!(sub_collapsed.iter().any(|t| t == "Show 4 more · 10.0 GB"), "{sub_collapsed:?}");
+
+        // Toggling folder_children_all for Users reveals Sub7..Sub10 and shows "Show fewer".
+        app.apply(Clicks { folder_children_all: Some(vec!["Users".into()]), ..Default::default() });
+        let sub_expanded = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(sub_expanded.iter().any(|t| t == "Sub10"), "{sub_expanded:?}");
+        assert_eq!(sub_expanded.iter().filter(|t| t.as_str() == "Show fewer").count(), 2, "{sub_expanded:?}");
+
+        // If a drive scan drops counts to <= 5 / <= 6 while expanded, hide the toggle links automatically.
+        app.drives[0].tree.children[0].children.truncate(6);
+        app.drives[0].tree.children.truncate(5);
+        let shrunk = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(!shrunk.iter().any(|t| t == "Show fewer" || t.contains(" more · ")), "{shrunk:?}");
+
+        // Switching drives resets largest_all and folder_children_all.
+        assert!(app.largest_all);
+        assert!(!app.folder_children_all.is_empty());
+        app.apply(Clicks { drive: Some(1), ..Default::default() });
+        assert!(!app.largest_all);
+        assert!(app.folder_children_all.is_empty());
+        assert!(app.open_folder.is_empty());
+
+        // scan_again also resets both expansion states.
+        app.largest_all = true;
+        app.folder_children_all.insert(vec!["Users".into()]);
+        app.apply(Clicks { scan_again: true, ..Default::default() });
+        assert!(!app.largest_all);
+        assert!(app.folder_children_all.is_empty());
     }
 
     fn a11y_tree_at(ctx: &egui::Context, time: f64, draw: impl FnMut(&mut Ui)) -> egui::accesskit::TreeUpdate {

@@ -121,8 +121,6 @@ pub struct Walker<'a> {
     pub counters: &'a Counters,
     /// Folders smaller than this are folded into their parent.
     pub keep_min: u64,
-    /// Whether to keep the largest individual files (`big_files`) per folder.
-    pub keep_big_files: bool,
     /// Maximum child depth retained as `DirNode`s (0 folds all children into
     /// `other_bytes`). Deeper folders are still walked for totals.
     pub max_depth: usize,
@@ -136,8 +134,6 @@ pub struct Walker<'a> {
     pub denied: Option<&'a std::sync::Mutex<Vec<PathBuf>>>,
 }
 
-const BIG_FILES: usize = 5;
-
 impl Walker<'_> {
     pub fn walk(&self, path: &Path, name: String) -> DirNode {
         self.walk_at(path, name, 0)
@@ -150,7 +146,6 @@ impl Walker<'_> {
         }
         let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
         let mut files = 0u64;
-        let mut big: Vec<(String, u64)> = Vec::new();
         let mut seen = 0u64;
         let res = list_dir(path, &mut |e| {
             seen += 1;
@@ -170,14 +165,10 @@ impl Walker<'_> {
             files += 1;
             node.newest = node.newest.max(e.mtime);
             if e.cloud {
-                node.cloud_bytes += e.size;
                 return;
             }
             node.bytes += e.size;
             node.other_bytes += e.size;
-            if self.keep_big_files && e.size >= self.keep_min {
-                big.push((e.name_to_string(), e.size));
-            }
         });
         if let Err(e) = res {
             node.denied = true;
@@ -191,11 +182,6 @@ impl Walker<'_> {
         self.counters.files.fetch_add(files, Relaxed);
         self.counters.dirs.fetch_add(1, Relaxed);
         self.counters.bytes.fetch_add(node.bytes, Relaxed);
-        if self.keep_big_files {
-            big.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-            big.truncate(BIG_FILES);
-            node.big_files = big;
-        }
 
         let next_depth = depth.saturating_add(1);
         let children: Vec<DirNode> = if subdirs.len() > 1 {
@@ -206,7 +192,6 @@ impl Walker<'_> {
         for c in children {
             node.bytes += c.bytes;
             node.files += c.files;
-            node.cloud_bytes += c.cloud_bytes;
             node.newest = node.newest.max(c.newest);
             // Kept even when the child is folded away, so totals can say "at least".
             node.unreadable += c.unreadable;
@@ -391,14 +376,14 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
-        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1000, keep_big_files: true, max_depth: usize::MAX, older_than: 0, denied: None };
+        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1000, max_depth: usize::MAX, older_than: 0, denied: None };
         let n = w.walk(&dir, "root".into());
         assert_eq!(n.bytes, 250_007);
         assert_eq!(n.files, 4);
         assert_eq!(n.children.len(), 1, "small folder folded away");
         assert_eq!(n.children[0].name, "big");
         assert_eq!(n.other_bytes, 7);
-        assert_eq!(n.children[0].child("inner").unwrap().big_files[0].1, 200_000);
+        assert_eq!(n.children[0].child("inner").unwrap().bytes, 200_000);
         assert_eq!(counters.files.load(Relaxed), 4);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -429,7 +414,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 0, keep_big_files: true, max_depth: usize::MAX, older_than: now - 7 * 86_400, denied: None };
+        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 0, max_depth: usize::MAX, older_than: now - 7 * 86_400, denied: None };
         let n = w.walk(&dir, "t".into());
         eprintln!("AGE: creation times known here: {birth_known}; counted {} B in {} file(s); left out as too new {} B", n.bytes, n.files, counters.too_new.load(Relaxed));
         let expected = match (cfg!(windows), birth_known) {
@@ -556,27 +541,25 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
-        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1_000, keep_big_files: true, max_depth: usize::MAX, older_than: 0, denied: None };
+        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1_000, max_depth: usize::MAX, older_than: 0, denied: None };
         let n = w.walk(&dir, "root".into());
         assert_eq!(n.bytes, 5_225);
         assert_eq!(n.files, 22);
-        assert_eq!(n.big_files, vec![("large.bin".to_string(), 5_000)]);
         assert!(n.children.is_empty(), "sub folder below keep_min is folded");
 
-        // As in elevated::measure (keep_min = u64::MAX), no file names are kept.
+        // As in elevated::measure (keep_min = u64::MAX), no folders are kept.
         let counters2 = Counters::default();
-        let w2 = Walker { cancel: &cancel, counters: &counters2, keep_min: u64::MAX, keep_big_files: true, max_depth: usize::MAX, older_than: 0, denied: None };
+        let w2 = Walker { cancel: &cancel, counters: &counters2, keep_min: u64::MAX, max_depth: usize::MAX, older_than: 0, denied: None };
         let n2 = w2.walk(&dir, "root".into());
         assert_eq!(n2.bytes, 5_225);
         assert_eq!(n2.files, 22);
-        assert!(n2.big_files.is_empty());
         assert!(n2.children.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn skips_big_files_and_folds_beyond_max_depth_without_losing_totals() {
+    fn folds_beyond_max_depth_without_losing_totals() {
         let dir = std::env::temp_dir().join(format!("mopper-depth-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("a/b/c")).unwrap();
@@ -609,7 +592,6 @@ mod tests {
             cancel: &cancel,
             counters: &counters,
             keep_min: 1,
-            keep_big_files: false,
             max_depth: 2,
             older_than: 0,
             denied: None,
@@ -626,18 +608,15 @@ mod tests {
         assert_eq!(n.bytes, 1_000);
         assert_eq!(n.files, 4);
         assert_eq!(n.newest, expected_newest);
-        assert!(n.big_files.is_empty(), "big_files must be skipped when keep_big_files is false");
         // Empty top-level folder is folded away; only "a" remains at depth 1.
         assert_eq!(n.children.len(), 1);
         assert_eq!(n.other_bytes, 100);
         let a = &n.children[0];
         assert_eq!(a.name, "a");
-        assert!(a.big_files.is_empty());
         // "b" at depth 2 is retained, while "c" at depth 3 is folded into b.other_bytes.
         assert_eq!(a.children.len(), 1);
         let b = &a.children[0];
         assert_eq!(b.name, "b");
-        assert!(b.big_files.is_empty());
         assert!(b.children.is_empty(), "depth 3 child must be folded at max_depth=2");
         assert_eq!(b.bytes, 700);
         assert_eq!(b.other_bytes, 700);
