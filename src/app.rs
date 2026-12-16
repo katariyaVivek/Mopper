@@ -1338,6 +1338,7 @@ impl MopperApp {
     /// One frame of the window. Separate from `ui` so tests can draw it
     /// without eframe.
     fn draw(&mut self, ui: &mut Ui) {
+        update_keyboard_focus_mode(ui.ctx());
         self.drain_events();
         if let CleanState::Running(h, _) = &self.clean_state {
             if h.is_finished() {
@@ -1622,7 +1623,7 @@ impl MopperApp {
                     let uy = (lr.max.y).min(hit.max.y - 1.0);
                     p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
                 }
-                paint_focus_ring(ui, &r, hit, 4.0, false);
+                paint_focus_ring(ui, hit, 4.0, &r);
                 if r.clicked() {
                     c.scan_again = true;
                 }
@@ -1735,8 +1736,10 @@ impl MopperApp {
         } else {
             r
         };
+        if enabled {
+            paint_focus_ring(ui, b, 8.0, &r);
+        }
         a11y::button(&r, &label, enabled, clean_desc);
-        paint_focus_ring(ui, &r, b, 8.0, enabled);
         if r.clicked() {
             c.clean = Some(if confirm { CleanClick::Confirm } else { CleanClick::Ask });
             if !confirm {
@@ -1750,10 +1753,10 @@ impl MopperApp {
             let cb = Rect::from_min_size(Pos2::new(b.min.x - 12.0 - cg.size().x - 32.0, y - 22.0), Vec2::new(cg.size().x + 32.0, 44.0));
             p.rect_stroke(cb, 8.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
             p.galley(cb.center() - cg.size() / 2.0, cg, FOAM);
-            let cr = ui.interact(cb, ui.scope_id().with("cancel"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            a11y::button(&cr, "Cancel", true, None);
-            paint_focus_ring(ui, &cr, cb, 8.0, false);
-            if cr.clicked() {
+            let r = ui.interact(cb, ui.scope_id().with("cancel"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            paint_focus_ring(ui, cb, 8.0, &r);
+            a11y::button(&r, "Cancel", true, None);
+            if r.clicked() {
                 c.clean = Some(CleanClick::Cancel);
             }
             right_edge = cb.min.x;
@@ -1771,14 +1774,13 @@ impl MopperApp {
             let r = ui.interact(sb, ui.scope_id().with("scan-again"), if can { Sense::click() } else { Sense::hover() });
             let scan_desc = (!can).then_some("Available once the scan that's running finishes.");
             let r = if can {
-                r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+                paint_focus_ring(ui, sb, 8.0, &r);
+                r
             } else {
                 r.on_hover_text(scan_desc.unwrap())
             };
             a11y::button(&r, "Scan again", can, scan_desc);
-            if can {
-                paint_focus_ring(ui, &r, sb, 8.0, false);
-            }
             if can && r.clicked() {
                 c.scan_again = true;
             }
@@ -1834,10 +1836,10 @@ impl MopperApp {
             if bb.min.x - 16.0 - rect.min.x >= min_left {
                 p.rect_stroke(bb, 8.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
                 p.galley(bb.center() - bg.size() / 2.0, bg, FOAM);
-                let br = ui.interact(bb, ui.scope_id().with("open-recycle-bin"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                a11y::button(&br, WinTool::RecycleBin.label(), true, None);
-                paint_focus_ring(ui, &br, bb, 8.0, false);
-                if br.clicked() {
+                let r = ui.interact(bb, ui.scope_id().with("open-recycle-bin"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                paint_focus_ring(ui, bb, 8.0, &r);
+                a11y::button(&r, WinTool::RecycleBin.label(), true, None);
+                if r.clicked() {
                     c.tool = Some(WinTool::RecycleBin);
                 }
                 right_edge = bb.min.x;
@@ -2182,14 +2184,14 @@ impl MopperApp {
             p.galley(Pos2::new(x, rect.min.y + 4.0), p.layout_job(job), FOAM);
             let sub = format!("{} free of {}", amount(d.info.free), amount(d.info.total));
             p.text(Pos2::new(x, rect.min.y + 32.0), Align2::LEFT_CENTER, sub.clone(), FontId::proportional(13.0), MIST);
+            paint_focus_ring(ui, rect, 6.0, &resp);
             a11y::toggle_button(&resp, &format!("{} {}, {sub}", d.letter(), label), false);
-            paint_focus_ring(ui, &resp, rect, 6.0, false);
             if d.status == DriveStatus::NotScanned {
                 let r = Rect::from_min_size(Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0), Vec2::new(48.0, 24.0));
                 let b = ui.interact(r, ui.scope_id().with(("scan", i)), Sense::click());
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, "Scan", FontId::proportional(13.0), SHALLOWS);
+                paint_focus_ring(ui, r, 4.0, &b);
                 a11y::button(&b, &format!("Scan {}", d.letter()), true, None);
-                paint_focus_ring(ui, &b, r, 4.0, false);
                 if b.clicked() {
                     c.scan_drive = Some(i);
                     continue;
@@ -2309,8 +2311,8 @@ impl MopperApp {
             let w = rect.width() - 16.0 - SIZE_COL - 40.0;
             p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &format!("{names} · from your history on this PC"), 13.0, MIST, w, false), MIST);
             disclosure(p, rect, open);
+            paint_focus_ring(ui, rect, 8.0, &resp);
             a11y::disclosure(&resp, &format!("What grew{since}, {names}"), open);
-            paint_focus_ring(ui, &resp, rect, 8.0, false);
             if resp.clicked() {
                 c.history_open = true;
             }
@@ -2421,8 +2423,8 @@ impl MopperApp {
                 RichText::new(sort.label()).size(13.0).color(MIST)
             };
             let r = ui.add(egui::Label::new(text).sense(Sense::click()));
+            paint_focus_ring(ui, r.rect.expand(2.0), 4.0, &r);
             a11y::toggle_button(&r, sort.label(), active);
-            paint_focus_ring(ui, &r, r.rect.expand(2.0), 4.0, false);
             if r.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -2537,8 +2539,8 @@ impl MopperApp {
                 }
             }
             disclosure(p, rect, open);
+            paint_focus_ring(ui, rect, 8.0, &resp);
             a11y::disclosure(&resp, &format!("Installed apps{count}"), open);
-            paint_focus_ring(ui, &resp, rect, 8.0, false);
             if resp.clicked() {
                 c.apps_open = true;
             }
@@ -2660,6 +2662,9 @@ impl MopperApp {
                 let uy = lr.max.y.min(hit.max.y - 1.0);
                 p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
             }
+            if enabled {
+                paint_focus_ring(ui, hit, 4.0, &resp);
+            }
             let desc = if enabled {
                 None
             } else if busy {
@@ -2673,9 +2678,6 @@ impl MopperApp {
                 resp.on_hover_text(desc.unwrap())
             };
             a11y::button(&resp, &format!("{action_label} {}", r.app.name), enabled, desc);
-            if enabled {
-                paint_focus_ring(ui, &resp, hit, 4.0, false);
-            }
             if enabled && resp.clicked() {
                 c.uninstall_ask = Some(k);
             }
@@ -2953,8 +2955,8 @@ impl MopperApp {
             p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), trunc(p, &preview, 13.0, MIST, w, false), MIST);
             size_text(p, rect, &amount(measured), FOAM);
             disclosure(p, rect, self.managed_open);
+            paint_focus_ring(ui, rect, 8.0, &resp);
             a11y::disclosure(&resp, &format!("Windows-managed storage on {letter}, {}", amount(measured)), self.managed_open);
-            paint_focus_ring(ui, &resp, rect, 8.0, false);
             if resp.clicked() {
                 c.managed = true;
             }
@@ -2992,7 +2994,7 @@ impl MopperApp {
                     let uy = lr.max.y.min(hit.max.y - 1.0);
                     p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
                 }
-                paint_focus_ring(ui, &r, hit, 4.0, false);
+                paint_focus_ring(ui, hit, 4.0, &r);
                 let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
                 size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
                 if r.clicked() {
@@ -3045,14 +3047,14 @@ impl MopperApp {
             let state = if rec_on == 0 { 0 } else if rec_on == rec_total { 2 } else { 1 };
             let b = Rect::from_center_size(Pos2::new(rect.min.x + 29.0, rect.center().y), Vec2::splat(18.0));
             checkbox(p, b, state);
-            let r = ui.interact(b.expand(6.0), ui.scope_id().with(("gbox", g as usize)), if rec_total > 0 { Sense::click() } else { Sense::hover() });
+            let r = ui.interact(b.expand(6.0), ui.scope_id().with(("gbox", g as usize)), Sense::click());
+            paint_focus_ring(ui, b.expand(3.0), 4.0, &r);
             let toggled = match state {
                 2 => a11y::Toggled::True,
                 1 => a11y::Toggled::Mixed,
                 _ => a11y::Toggled::False,
             };
             a11y::checkbox(&r, "Select verified caches & temporary files", toggled, rec_total > 0);
-            paint_focus_ring(ui, &r, b.expand(3.0), 6.0, false);
             if r.clicked() && rec_total > 0 {
                 c.group_box = Some(g);
             }
@@ -3157,17 +3159,16 @@ impl MopperApp {
         size_text(p, rect, &size, FOAM);
         disclosure(p, rect, open);
         let resp = if cut { resp.on_hover_text(&f.title) } else { resp };
+        paint_focus_ring(ui, rect, 0.0, &resp);
         a11y::disclosure(&resp, &format!("{}, {line}, {size}", f.title), open);
         let cb = ui.interact(b.expand(8.0), ui.scope_id().with(("cb", i)), if can { Sense::click() } else { Sense::hover() });
         if can {
+            paint_focus_ring(ui, b.expand(3.0), 4.0, &cb);
             let toggled = if self.checked[i] { a11y::Toggled::True } else { a11y::Toggled::False };
             a11y::checkbox(&cb, &format!("Select {}", f.title), toggled, true);
         }
-        paint_focus_ring(ui, &resp, rect, 0.0, false);
-        paint_focus_ring(ui, &cb, b.expand(3.0), 6.0, false);
-        if can && cb.clicked() {
-            c.toggle_check = Some(i);
-        } else if can && resp.has_focus() && ui.ctx().input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+        if can && (cb.clicked() || (resp.has_focus()
+            && ui.ctx().input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::Space)))) {
             c.toggle_check = Some(i);
         } else if resp.clicked() {
             c.toggle_open = Some(i);
@@ -3706,9 +3707,9 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
     p.galley(Pos2::new(name_x, rect.center().y - ng.size().y / 2.0), ng, font_color);
     let resp = if cut { resp.on_hover_text(name) } else { resp };
     if can_open {
+        paint_focus_ring(ui, rect, 6.0, &resp);
         a11y::disclosure(&resp, &format!("{name}, {size}"), open);
     }
-    paint_focus_ring(ui, &resp, rect, 6.0, false);
     resp.clicked()
 }
 
@@ -3812,15 +3813,71 @@ fn small(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MIST)).wrap());
 }
 
-/// Draws a 2 px Water focus ring without changing widget size, and scrolls
-/// the widget into view when keyboard focus lands on it.
-fn paint_focus_ring(ui: &Ui, resp: &egui::Response, rect: Rect, rounding: f32, on_water: bool) {
+fn keyboard_focus_id() -> egui::Id {
+    egui::Id::NULL.with("mopper_keyboard_focus")
+}
+
+fn last_focused_id() -> egui::Id {
+    egui::Id::NULL.with("mopper_last_focused")
+}
+
+fn last_pointer_pass_id() -> egui::Id {
+    egui::Id::NULL.with("mopper_last_pointer_pass")
+}
+
+/// Tracks whether the user is currently navigating with the keyboard (or an
+/// assistive tool that moves focus programmatically) versus a pointer.
+fn update_keyboard_focus_mode(ctx: &egui::Context) {
+    let (pointer_pressed, nav_key_pressed) = ctx.input(|i| {
+        let pointer = i.pointer.primary_pressed();
+        let nav = i.key_pressed(egui::Key::Tab)
+            || i.key_pressed(egui::Key::ArrowUp)
+            || i.key_pressed(egui::Key::ArrowDown)
+            || i.key_pressed(egui::Key::ArrowLeft)
+            || i.key_pressed(egui::Key::ArrowRight)
+            || i.key_pressed(egui::Key::Enter)
+            || i.key_pressed(egui::Key::Space);
+        (pointer, nav)
+    });
+    let pass = ctx.cumulative_pass_nr();
+    let focused = ctx.memory(|m| m.focused());
+    let (prev_focused, last_pointer_pass) = ctx.data_mut(|d| {
+        let prev = d.get_temp::<Option<egui::Id>>(last_focused_id()).flatten();
+        d.insert_temp(last_focused_id(), focused);
+        let lp = d.get_temp::<u64>(last_pointer_pass_id());
+        if pointer_pressed {
+            d.insert_temp(last_pointer_pass_id(), pass);
+        }
+        (prev, lp)
+    });
+    let recent_pointer = pointer_pressed || last_pointer_pass.is_some_and(|lp| pass <= lp.saturating_add(1));
+    let focus_changed_without_pointer = !recent_pointer && focused.is_some() && focused != prev_focused;
+
+    if nav_key_pressed || focus_changed_without_pointer {
+        ctx.data_mut(|d| d.insert_temp(keyboard_focus_id(), true));
+    } else if pointer_pressed {
+        ctx.data_mut(|d| d.insert_temp(keyboard_focus_id(), false));
+    }
+}
+
+fn keyboard_focus_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(keyboard_focus_id()).unwrap_or(false))
+}
+
+/// Paints a 2 px high-contrast keyboard-only focus ring outside `rect`
+/// (WCAG 2.2 SC 2.4.7 / 1.4.11 / 2.4.13, Technique G195) and scrolls newly
+/// focused controls into view inside their `ScrollArea`.
+fn paint_focus_ring(ui: &Ui, rect: Rect, radius: f32, resp: &egui::Response) {
+    if !keyboard_focus_active(ui.ctx()) {
+        return;
+    }
     if resp.gained_focus() {
         resp.scroll_to_me(None);
+        ui.scroll_to_rect(rect.expand(2.0), None);
     }
     if resp.has_focus() {
-        let color = if on_water { FOAM } else { SHALLOWS };
-        ui.painter().rect_stroke(rect, rounding, Stroke::new(2.0, color), egui::StrokeKind::Inside);
+        let clip = ui.clip_rect().expand(2.0);
+        ui.painter().with_clip_rect(clip).rect_stroke(rect, radius, Stroke::new(2.0, SHALLOWS), egui::StrokeKind::Outside);
     }
 }
 
@@ -3838,8 +3895,13 @@ fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
     }
     p.galley(b.center() - g.size() / 2.0, g, MIST);
     a11y::button(&r, text, enabled, None);
-    paint_focus_ring(ui, &r, b, 8.0, filled && enabled);
-    enabled && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    if enabled {
+        let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+        paint_focus_ring(ui, b, 8.0, &r);
+        r.clicked()
+    } else {
+        false
+    }
 }
 
 fn bullet(ui: &mut Ui, text: &str) {
@@ -3914,7 +3976,7 @@ fn link_color_response(ui: &mut Ui, text: &str, size: f32, color: Color32) -> eg
         let uy = (text_pos.y + text_size.y).min(rect.max.y - 1.0);
         p.line_segment([Pos2::new(text_pos.x, uy), Pos2::new(text_pos.x + text_size.x, uy)], Stroke::new(1.0, color));
     }
-    paint_focus_ring(ui, &resp, rect, 4.0, false);
+    paint_focus_ring(ui, rect, 4.0, &resp);
     resp
 }
 
@@ -3927,8 +3989,8 @@ fn chip(ui: &mut Ui, text: &str, on: bool) -> bool {
     }
     p.rect_stroke(r, r.height() / 2.0, Stroke::new(if on { 1.5 } else { 1.0 }, if on { SHALLOWS } else { OUTLINE }), egui::StrokeKind::Inside);
     p.galley(r.center() - g.size() / 2.0, g, FOAM);
+    paint_focus_ring(ui, r, r.height() / 2.0, &resp);
     a11y::toggle_button(&resp, text, on);
-    paint_focus_ring(ui, &resp, r, r.height() / 2.0, false);
     resp.clicked()
 }
 
@@ -5597,8 +5659,12 @@ mod tests {
         }
     }
 
-    fn run_frame(ctx: &egui::Context, events: Vec<egui::Event>, draw: impl FnMut(&mut Ui)) -> egui::FullOutput {
-        let mut out = ctx.run_ui(raw_input(events), draw);
+    fn run_keyboard_frame(ctx: &egui::Context, events: Vec<egui::Event>, draw: impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let mut draw = draw;
+        let mut out = ctx.run_ui(raw_input(events), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            draw(ui);
+        });
         out.textures_delta.clear();
         out
     }
@@ -5653,33 +5719,33 @@ mod tests {
         };
 
         // No focus initially: no focus ring strokes.
-        let out0 = run_frame(&ctx, vec![], draw_controls);
+        let out0 = run_keyboard_frame(&ctx, vec![], draw_controls);
         assert!(focus_strokes(&out0.shapes).is_empty(), "unfocused frame must paint no focus rings");
 
-        // Tab 1: Primary (WATER-filled) gets FOAM 2 px focus ring.
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
-        let out1 = run_frame(&ctx, vec![], draw_controls);
+        // Tab 1: Primary (WATER-filled) gets 44 px button height.
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
+        let out1 = run_keyboard_frame(&ctx, vec![], draw_controls);
         let s1 = focus_strokes(&out1.shapes);
         assert_eq!(s1.len(), 1, "expected 1 focus ring on Primary: {s1:?}");
-        assert_eq!(s1[0].1, Stroke::new(2.0, FOAM));
+        assert_eq!(s1[0].1, Stroke::new(2.0, SHALLOWS));
 
         // Tab 2: skips Disabled button, lands on Secondary (dark surface -> SHALLOWS).
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
-        let out2 = run_frame(&ctx, vec![], draw_controls);
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
+        let out2 = run_keyboard_frame(&ctx, vec![], draw_controls);
         let s2 = focus_strokes(&out2.shapes);
         assert_eq!(s2.len(), 1, "expected 1 focus ring on Secondary: {s2:?}");
         assert_eq!(s2[0].1, Stroke::new(2.0, SHALLOWS));
 
         // Tab 3: skips non-openable folder_row, lands on Action link (SHALLOWS).
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
-        let out3 = run_frame(&ctx, vec![], draw_controls);
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
+        let out3 = run_keyboard_frame(&ctx, vec![], draw_controls);
         let s3 = focus_strokes(&out3.shapes);
         assert_eq!(s3.len(), 1, "expected 1 focus ring on Action link: {s3:?}");
         assert_eq!(s3[0].1, Stroke::new(2.0, SHALLOWS));
 
         // Tab 4: lands on chip (SHALLOWS).
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
-        let out4 = run_frame(&ctx, vec![], draw_controls);
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Tab)], draw_controls);
+        let out4 = run_keyboard_frame(&ctx, vec![], draw_controls);
         let s4 = focus_strokes(&out4.shapes);
         assert_eq!(s4.len(), 1, "expected 1 focus ring on chip: {s4:?}");
         assert_eq!(s4[0].1, Stroke::new(2.0, SHALLOWS));
@@ -5692,13 +5758,13 @@ mod tests {
         setup_style(&ctx);
 
         // Initial frame so widgets register with egui's focus memory.
-        let _ = run_frame(&ctx, vec![], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![], |ui| app.draw(ui));
 
         // Tab until the wide finding row has focus (SHALLOWS ring wider than 400 px).
         let mut found_row = false;
         for _ in 0..16 {
-            let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], |ui| app.draw(ui));
-            let out = run_frame(&ctx, vec![], |ui| app.draw(ui));
+            let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Tab)], |ui| app.draw(ui));
+            let out = run_keyboard_frame(&ctx, vec![], |ui| app.draw(ui));
             if focus_strokes(&out.shapes).iter().any(|(r, s)| s.color == SHALLOWS && r.width() > 400.0) {
                 found_row = true;
                 break;
@@ -5708,20 +5774,20 @@ mod tests {
         assert!(app.checked[0] && app.open_row.is_none());
 
         // Space toggles selection without opening the row.
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Space)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Space)], |ui| app.draw(ui));
         assert!(!app.checked[0], "Space on a focused selectable row must untick it");
         assert!(app.open_row.is_none(), "Space on a focused selectable row must not open it");
 
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Space)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Space)], |ui| app.draw(ui));
         assert!(app.checked[0], "Space again must tick it back");
         assert!(app.open_row.is_none());
 
         // Enter toggles row expansion without changing selection.
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
         assert_eq!(app.open_row, Some(0), "Enter on a focused row must open it");
         assert!(app.checked[0], "Enter must not change selection");
 
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
         assert_eq!(app.open_row, None, "Enter again must collapse the row");
         assert!(app.checked[0]);
     }
@@ -5734,13 +5800,13 @@ mod tests {
 
         // Blocked during an active scan.
         app.scans_running = 1;
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
         assert!(!app.restarting && commands_rx.try_recv().is_err());
 
         // Blocked during cleanup confirmation.
         app.scans_running = 0;
         app.clean_state = CleanState::Confirm;
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
         assert!(!app.restarting && commands_rx.try_recv().is_err());
 
         // Blocked during an active uninstall.
@@ -5749,13 +5815,13 @@ mod tests {
             app: InstalledApp { name: "Zzq".into(), removable: true, ..Default::default() },
             stage: Stage::Waiting { checked: Instant::now(), gone: None },
         });
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
         assert!(!app.restarting && commands_rx.try_recv().is_err());
 
         // Allowed when idle: triggers rescan.
         app.uninstall = None;
         assert!(app.can_scan_again());
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::F5)], |ui| app.draw(ui));
         assert!(app.restarting);
         assert!(matches!(commands_rx.try_recv(), Ok(Command::Rescan)));
     }
@@ -5765,32 +5831,32 @@ mod tests {
         let (mut app, _rx) = keyboard_test_app();
         let ctx = egui::Context::default();
         setup_style(&ctx);
-        let _ = run_frame(&ctx, vec![], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![], |ui| app.draw(ui));
 
-        // Tab to the WATER-filled Clean button (identified by its FOAM 2 px focus ring).
+        // Tab to the WATER-filled Clean button (identified by its 44 px button height).
         let mut found_clean = false;
         for _ in 0..12 {
-            let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], |ui| app.draw(ui));
-            let out = run_frame(&ctx, vec![], |ui| app.draw(ui));
-            if focus_strokes(&out.shapes).iter().any(|(_, s)| *s == Stroke::new(2.0, FOAM)) {
+            let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Tab)], |ui| app.draw(ui));
+            let out = run_keyboard_frame(&ctx, vec![], |ui| app.draw(ui));
+            if focus_strokes(&out.shapes).iter().any(|(r, s)| r.height() == 44.0 && s.color == SHALLOWS) {
                 found_clean = true;
                 break;
             }
         }
-        assert!(found_clean, "Tab must reach Clean with a FOAM focus ring");
+        assert!(found_clean, "Tab must reach Clean with a visible focus ring");
 
         // First Enter enters CleanState::Confirm and moves focus to Cancel.
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
         assert!(matches!(app.clean_state, CleanState::Confirm));
 
         // Confirmation frame paints SHALLOWS focus ring on Cancel (not FOAM on Clean).
-        let confirm_out = run_frame(&ctx, vec![], |ui| app.draw(ui));
+        let confirm_out = run_keyboard_frame(&ctx, vec![], |ui| app.draw(ui));
         let confirm_rings = focus_strokes(&confirm_out.shapes);
         assert_eq!(confirm_rings.len(), 1, "Cancel must hold focus: {confirm_rings:?}");
         assert_eq!(confirm_rings[0].1, Stroke::new(2.0, SHALLOWS));
 
         // Immediate second Enter hits Cancel rather than confirming deletion.
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Enter)], |ui| app.draw(ui));
         assert!(matches!(app.clean_state, CleanState::Idle), "double-tap Enter must cancel, never start cleaning");
 
         // Verify Escape priority order: Confirm -> non-busy uninstall -> open_row -> directions -> open_folder.
@@ -5803,23 +5869,23 @@ mod tests {
         app.directions = Some("powercfg /h off");
         app.open_folder = vec!["Users".into()];
 
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
         assert!(matches!(app.clean_state, CleanState::Idle));
         assert!(app.uninstall.is_some() && app.open_row == Some(0) && app.directions.is_some() && !app.open_folder.is_empty());
 
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
         assert!(app.uninstall.is_none());
         assert!(app.open_row == Some(0) && app.directions.is_some() && !app.open_folder.is_empty());
 
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
         assert!(app.open_row.is_none());
         assert!(app.directions.is_some() && !app.open_folder.is_empty());
 
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
         assert!(app.directions.is_none());
         assert!(!app.open_folder.is_empty());
 
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
         assert!(app.open_folder.is_empty());
 
         // Busy uninstall must not be dismissed by Escape.
@@ -5827,7 +5893,7 @@ mod tests {
             app: InstalledApp { name: "Zzq".into(), removable: true, ..Default::default() },
             stage: Stage::Waiting { checked: Instant::now(), gone: None },
         });
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
         assert!(app.uninstall.is_some(), "Escape must not dismiss a busy uninstall");
     }
 
@@ -5838,9 +5904,9 @@ mod tests {
         setup_style(&ctx);
         // Settle initial egui ScrollArea layout.
         for _ in 0..4 {
-            let _ = run_frame(&ctx, vec![], |ui| app.draw(ui));
+            let _ = run_keyboard_frame(&ctx, vec![], |ui| app.draw(ui));
         }
-        let out = run_frame(&ctx, vec![], |ui| app.draw(ui));
+        let out = run_keyboard_frame(&ctx, vec![], |ui| app.draw(ui));
         assert!(
             out.viewport_output.values().all(|v| v.repaint_delay == Duration::MAX),
             "idle frame must not schedule repaints: {:?}",
@@ -5848,11 +5914,11 @@ mod tests {
         );
 
         // Moving keyboard focus with Tab settles back to zero idle repaints.
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], |ui| app.draw(ui));
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Tab)], |ui| app.draw(ui));
         for _ in 0..3 {
-            let _ = run_frame(&ctx, vec![], |ui| app.draw(ui));
+            let _ = run_keyboard_frame(&ctx, vec![], |ui| app.draw(ui));
         }
-        let out_focused = run_frame(&ctx, vec![], |ui| app.draw(ui));
+        let out_focused = run_keyboard_frame(&ctx, vec![], |ui| app.draw(ui));
         assert!(
             out_focused.viewport_output.values().all(|v| v.repaint_delay == Duration::MAX),
             "focused idle frame must not schedule repaints: {:?}",
@@ -6605,6 +6671,376 @@ mod tests {
             assert_eq!(color, FOAM.gamma_multiply(0.75));
             assert!(contrast_ratio(color, WATER) >= 3.0);
         }
+    }
+
+    /// Collect all 2 px SHALLOWS outside focus rings as `(clip_rect, rect, corner_radius)`.
+    fn focus_rings(out: &egui::FullOutput) -> Vec<(Rect, Rect, CornerRadius)> {
+        fn collect(clip: Rect, s: &egui::Shape, out: &mut Vec<(Rect, Rect, CornerRadius)>) {
+            match s {
+                egui::Shape::Rect(r)
+                    if r.stroke.color == SHALLOWS
+                        && (r.stroke.width - 2.0).abs() < 0.01
+                        && r.stroke_kind == egui::StrokeKind::Outside =>
+                {
+                    out.push((clip, r.rect, r.corner_radius));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|c| collect(clip, c, out)),
+                _ => {}
+            }
+        }
+        let mut rings = Vec::new();
+        for c in &out.shapes {
+            collect(c.clip_rect, &c.shape, &mut rings);
+        }
+        rings
+    }
+
+    fn tab_input(size: Vec2) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn pointer_click_input(size: Vec2, pos: Pos2) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn idle_input(size: Vec2) -> egui::RawInput {
+        egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() }
+    }
+
+    fn run_frame(ctx: &egui::Context, input: egui::RawInput, draw: impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let mut out = ctx.run_ui(input, draw);
+        out.textures_delta.clear();
+        out
+    }
+
+    /// The SHALLOWS focus ring meets WCAG 2.2 SC 1.4.11 (>= 3.0:1) against
+    /// every Water surface and filled button color.
+    #[test]
+    fn focus_ring_color_meets_wcag_non_text_contrast() {
+        for (name, bg) in [("WATER", WATER), ("ABYSS", ABYSS), ("DEEP", DEEP), ("CURRENT", CURRENT)] {
+            let ratio = contrast_ratio(SHALLOWS, bg);
+            assert!(ratio >= 3.0, "SHALLOWS focus ring on {name} contrast {ratio:.2}:1 is below 3.0:1");
+        }
+    }
+
+    /// Pressing Tab activates keyboard focus mode and paints a 2 px SHALLOWS
+    /// focus ring; a pointer click clears keyboard focus mode and suppresses
+    /// the ring until the next keyboard navigation event; programmatic focus
+    /// changes without a pointer press also enable keyboard focus mode.
+    #[test]
+    fn focus_ring_tracks_keyboard_pointer_and_programmatic_modality() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(600.0, 200.0);
+        let draw_controls = |ui: &mut Ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            ui.horizontal(|ui| {
+                button(ui, "Clean now", true, true);
+                button(ui, "Disabled", true, false);
+                link(ui, "Show in Explorer", 13.0);
+                chip(ui, "C: 100 GB free", true);
+            });
+        };
+
+        // Frame 1: initial draw has no keyboard focus mode and no focus ring.
+        let out = run_frame(&ctx, idle_input(size), draw_controls);
+        assert!(!keyboard_focus_active(&ctx));
+        assert!(focus_rings(&out).is_empty(), "no focus ring before keyboard navigation");
+
+        // Frame 2: Tab activates keyboard focus mode and paints a SHALLOWS ring.
+        let out = run_frame(&ctx, tab_input(size), draw_controls);
+        assert!(keyboard_focus_active(&ctx));
+        let rings = focus_rings(&out);
+        assert_eq!(rings.len(), 1, "Tab should paint exactly one focus ring");
+        assert_eq!(rings[0].2, CornerRadius::same(8), "filled button ring should match 8 px radius");
+
+        // Frame 3: idle frame preserves keyboard focus mode and the ring.
+        let out = run_frame(&ctx, idle_input(size), draw_controls);
+        assert!(keyboard_focus_active(&ctx));
+        assert_eq!(focus_rings(&out).len(), 1);
+
+        // Frame 4: pointer click clears keyboard focus mode and suppresses the ring.
+        let out = run_frame(&ctx, pointer_click_input(size, Pos2::new(10.0, 10.0)), draw_controls);
+        assert!(!keyboard_focus_active(&ctx));
+        assert!(focus_rings(&out).is_empty(), "pointer click should suppress focus ring");
+
+        // Frame 5: another Tab turns keyboard focus mode back on and skips the
+        // disabled button (Sense::hover()), moving focus to the link.
+        let out = run_frame(&ctx, tab_input(size), draw_controls);
+        assert!(keyboard_focus_active(&ctx));
+        let rings = focus_rings(&out);
+        assert_eq!(rings.len(), 1, "Tab after pointer click should restore focus ring");
+        assert_eq!(rings[0].2, CornerRadius::same(4), "disabled button should be skipped; link gets 4 px radius ring");
+
+        // Frame 6: clear with pointer, then advance an idle frame and move
+        // focus programmatically (simulating voice/switch assistive tech).
+        let _ = run_frame(&ctx, pointer_click_input(size, Pos2::new(10.0, 10.0)), draw_controls);
+        assert!(!keyboard_focus_active(&ctx));
+        let _ = run_frame(&ctx, idle_input(size), draw_controls);
+        let first_id = {
+            let mut id = None;
+            let _ = run_frame(&ctx, idle_input(size), |ui| {
+                update_keyboard_focus_mode(ui.ctx());
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(80.0, 32.0), Sense::click());
+                paint_focus_ring(ui, r, 6.0, &resp);
+                id = Some(resp.id);
+            });
+            id.unwrap()
+        };
+        ctx.memory_mut(|m| m.request_focus(first_id));
+        let out = run_frame(&ctx, idle_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(80.0, 32.0), Sense::click());
+            paint_focus_ring(ui, r, 6.0, &resp);
+        });
+        assert!(keyboard_focus_active(&ctx), "programmatic focus change without pointer should enable keyboard focus mode");
+        assert_eq!(focus_rings(&out).len(), 1);
+    }
+
+    /// Disabled controls (`Sense::hover()`) never take focus or paint a focus
+    /// ring, while nested interactive controls (`row()` vs checkbox, and
+    /// `other_drives()` card vs Scan link) paint distinct focus bounds.
+    #[test]
+    fn focus_ring_skips_disabled_controls_and_distinguishes_nested_bounds() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![
+            test_drive(std::path::Path::new(r"C:\")),
+            Drive {
+                root: PathBuf::from(r"D:\"),
+                label: "Data".into(),
+                kind: DriveKind::Internal,
+                total: 1 << 30,
+                free: 512 << 20,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            },
+        ]))
+        .unwrap();
+        app.drain_events();
+        let make_finding = |title: &str, rule: Option<&'static str>, path: &str| Finding {
+            group: Group::CachesTemp,
+            title: title.into(),
+            app: "Test".into(),
+            paths: vec![PathBuf::from(path)],
+            bytes: 200 * 1024 * 1024,
+            files: 10,
+            newest: 0,
+            confidence: Confidence::Verified,
+            action: Action::DeleteNow,
+            consequence: "Rebuilt when needed.".into(),
+            evidence: vec![],
+            personal: vec![],
+            inside: vec![],
+            preselect: true,
+            rebuilt: true,
+            rule,
+            scope: Scope::default(),
+            seen: vec![],
+            measured_at: 0,
+            unreadable: 0,
+            exclude: vec![],
+            denied: vec![],
+            left_by: None,
+        };
+        let held_rule = crate::rules::RULES.iter().find(|r| !r.hold.is_empty()).map(|r| r.id);
+        let selectable = make_finding("Selectable cache", None, r"C:\cache");
+        let non_selectable = make_finding("Non-selectable item", held_rule, r"C:\held");
+        assert!(selectable.selectable());
+        assert!(!non_selectable.selectable());
+        app.findings = vec![selectable, non_selectable];
+        app.checked = vec![false, false];
+        app.outcome = vec![None, None];
+
+        // 1. Disabled Clean button in dock() (nothing checked -> Sense::hover())
+        //    must not receive focus or paint a focus ring on Tab.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(900.0, 80.0);
+        let _ = run_frame(&ctx, idle_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.dock(ui, &mut Clicks::default());
+        });
+        let out = run_frame(&ctx, tab_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.dock(ui, &mut Clicks::default());
+        });
+        assert!(focus_rings(&out).is_empty(), "disabled dock Clean button must not paint a focus ring");
+
+        // 2. Nested controls in row(): row rect vs checkbox b.expand(3.0) (24x24).
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(800.0, 200.0);
+        let _ = run_frame(&ctx, idle_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.row(ui, 0, &mut Clicks::default(), false);
+        });
+        let out_row = run_frame(&ctx, tab_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.row(ui, 0, &mut Clicks::default(), false);
+        });
+        let row_rings = focus_rings(&out_row);
+        assert_eq!(row_rings.len(), 1);
+        assert!(row_rings[0].1.width() > 200.0, "first Tab focuses the wide finding row rect: {:?}", row_rings[0].1);
+
+        let out_cb = run_frame(&ctx, tab_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.row(ui, 0, &mut Clicks::default(), false);
+        });
+        let cb_rings = focus_rings(&out_cb);
+        assert_eq!(cb_rings.len(), 1);
+        assert!((cb_rings[0].1.width() - 24.0).abs() < 0.5 && (cb_rings[0].1.height() - 24.0).abs() < 0.5, "second Tab focuses the 24x24 checkbox ring: {:?}", cb_rings[0].1);
+        assert_ne!(row_rings[0].1, cb_rings[0].1);
+
+        // 2b. Non-selectable finding row (index 1) has Sense::hover() for its
+        //     checkbox, so Tab 1 focuses the row, Tab 2 has no second focusable
+        //     widget (wraps out of focus instead of focusing a checkbox), and
+        //     Tab 3 wraps back to the row.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_frame(&ctx, idle_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.row(ui, 1, &mut Clicks::default(), false);
+        });
+        let tab1 = focus_rings(&run_frame(&ctx, tab_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.row(ui, 1, &mut Clicks::default(), false);
+        }));
+        assert_eq!(tab1.len(), 1);
+        assert!(tab1[0].1.width() > 200.0, "Tab 1 focuses the wide row rect: {:?}", tab1[0].1);
+        let tab2 = focus_rings(&run_frame(&ctx, tab_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.row(ui, 1, &mut Clicks::default(), false);
+        }));
+        assert!(tab2.is_empty(), "non-selectable row must not have a focusable checkbox: {tab2:?}");
+        let tab3 = focus_rings(&run_frame(&ctx, tab_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.row(ui, 1, &mut Clicks::default(), false);
+        }));
+        assert_eq!(tab3.len(), 1);
+        assert!(tab3[0].1.width() > 200.0, "Tab 3 wraps back to the wide row rect: {:?}", tab3[0].1);
+
+        // 3. Nested controls in other_drives(): card rect vs 48x24 Scan link.
+        app.drives[1].status = DriveStatus::NotScanned;
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(300.0, 120.0);
+        let _ = run_frame(&ctx, idle_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.other_drives(ui, &mut Clicks::default());
+        });
+        let out_card = run_frame(&ctx, tab_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.other_drives(ui, &mut Clicks::default());
+        });
+        let card_rings = focus_rings(&out_card);
+        assert_eq!(card_rings.len(), 1);
+        assert!(card_rings[0].1.width() > 200.0 && (card_rings[0].1.height() - 44.0).abs() < 0.5);
+
+        let out_scan = run_frame(&ctx, tab_input(size), |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            app.other_drives(ui, &mut Clicks::default());
+        });
+        let scan_rings = focus_rings(&out_scan);
+        assert_eq!(scan_rings.len(), 1);
+        assert!((scan_rings[0].1.width() - 48.0).abs() < 0.5 && (scan_rings[0].1.height() - 24.0).abs() < 0.5);
+        assert_ne!(card_rings[0].1, scan_rings[0].1);
+    }
+
+    /// Tabbing through `left_column` and `checklist` keeps the focused item
+    /// visible inside its `ScrollArea` without clipping the 2 px focus ring.
+    #[test]
+    fn tabbing_in_scroll_areas_keeps_focus_ring_unclipped() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut d = test_drive(std::path::Path::new(r"C:\"));
+        d.free = 200 << 20;
+        tx.send(ScanEvent::Drives(vec![d])).unwrap();
+        app.drain_events();
+        app.auto_done = true;
+        app.apps_loaded = true;
+        for idx in 0..16 {
+            app.findings.push(Finding {
+                group: Group::CachesTemp,
+                title: format!("Cache item {idx}"),
+                app: "Test".into(),
+                paths: vec![PathBuf::from(format!(r"C:\cache_{idx}"))],
+                bytes: 200 * 1024 * 1024,
+                files: 5,
+                newest: 0,
+                confidence: Confidence::Verified,
+                action: Action::DeleteNow,
+                consequence: "Rebuilt when needed.".into(),
+                evidence: vec![],
+                personal: vec![],
+                inside: vec![],
+                preselect: true,
+                rebuilt: true,
+                rule: None,
+                scope: Scope::default(),
+                seen: vec![],
+                measured_at: 0,
+                unreadable: 0,
+                exclude: vec![],
+                denied: vec![],
+                left_by: None,
+            });
+            app.checked.push(true);
+            app.outcome.push(None);
+        }
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        // Wide enough for the two-column layout, short enough to force scrolling.
+        let size = Vec2::new(1280.0, 420.0);
+        let _ = run_frame(&ctx, idle_input(size), |ui| app.draw(ui));
+
+        let mut saw_ring = 0usize;
+        for _ in 0..20 {
+            let _ = run_frame(&ctx, tab_input(size), |ui| app.draw(ui));
+            // Run one settle frame so scroll_to_rect takes effect.
+            let settled = run_frame(&ctx, idle_input(size), |ui| app.draw(ui));
+            let rings = focus_rings(&settled);
+            if let Some((clip, rect, _)) = rings.first() {
+                saw_ring += 1;
+                let outer = rect.expand(2.0);
+                assert!(
+                    clip.min.x <= outer.min.x + 0.5
+                        && clip.max.x >= outer.max.x - 0.5
+                        && clip.min.y <= outer.min.y + 0.5
+                        && clip.max.y >= outer.max.y - 0.5,
+                    "2 px focus ring {outer:?} was clipped by {clip:?}"
+                );
+            }
+        }
+        assert!(saw_ring >= 10, "expected focus rings while tabbing through scrollable UI, saw {saw_ring}");
     }
 
     fn dir_node(name: &str, bytes: u64, children: Vec<DirNode>) -> DirNode {
