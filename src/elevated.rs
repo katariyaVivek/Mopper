@@ -154,7 +154,7 @@ fn read_jobs(r: &mut impl Read) -> io::Result<Vec<Job>> {
         }
         let mut raw = vec![0u8; len * 2];
         r.read_exact(&mut raw)?;
-        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
         let path = path_from_units(&units)?;
         if !path.is_absolute() {
             return Err(bad("relative path"));
