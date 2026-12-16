@@ -54,6 +54,8 @@ const INSPECT_CHILDREN_SHOWN: usize = 12;
 /// looks for what it left, or how long an app must stay listed after its
 /// uninstaller process exits before Mopper stops blocking.
 const SETTLE: Duration = Duration::from_secs(3);
+/// How long a clicked copy link shows "Copied" before returning to its label.
+const COPIED_FOR: Duration = Duration::from_secs(2);
 /// How long Mopper waits for an uninstaller before showing a reminder to
 /// click *Stop waiting* if it was cancelled or closed.
 const WAIT_REMINDER: Duration = Duration::from_secs(120);
@@ -134,7 +136,7 @@ struct Managed {
 #[derive(Clone, Copy, PartialEq)]
 enum ManagedAction {
     Tool(WinTool),
-    Directions(&'static str),
+    Directions { text: &'static str, command: &'static str },
 }
 
 /// Clicks collected while drawing, applied afterwards.
@@ -160,6 +162,8 @@ struct Clicks {
     clean: Option<CleanClick>,
     retry_clean: Option<usize>,
     scan_again: bool,
+    /// Clipboard copy request: (target key, text to copy).
+    copy: Option<(String, String)>,
     retry: bool,
     history_on: bool,
     history_forget: bool,
@@ -539,6 +543,8 @@ pub struct MopperApp {
     picker: Option<std::thread::JoinHandle<Option<PathBuf>>>,
     /// How to pick a folder: `platform::pick_folder`; tests swap it.
     pick_fn: fn() -> Option<PathBuf>,
+    /// Brief "Copied" confirmation on the last clicked copy link: (key, when).
+    copied: Option<(String, Instant)>,
 }
 
 /// Wakes the window, for the scanner thread.
@@ -623,6 +629,7 @@ impl MopperApp {
             inspected: None,
             picker: None,
             pick_fn: platform::pick_folder,
+            copied: None,
         }
     }
 
@@ -795,6 +802,10 @@ impl MopperApp {
         self.scans_running == 0 && !self.restarting && matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() && !self.uninstall_busy()
     }
 
+    fn is_copied(&self, key: &str) -> bool {
+        self.copied.as_ref().is_some_and(|(k, at)| k == key && at.elapsed() < COPIED_FOR)
+    }
+
     /// The folders *Retry as administrator* measures (decision 20): every
     /// folder Windows refused outright, on the scanned drives and in rows
     /// Mopper never cleans. A row Mopper cleans keeps the size it can clean:
@@ -948,6 +959,7 @@ impl MopperApp {
         self.last_clean = None;
         self.unlisted.clear();
         self.retry_note = None;
+        self.copied = None;
         self.history.changes.clear();
         self.history.kept_keys.clear();
         self.history.recorded_once = false;
@@ -1776,7 +1788,10 @@ impl MopperApp {
                 name: "Hibernation file",
                 consequence: "Turning hibernation off removes it. Hibernate and Fast Startup stop working.",
                 bytes: Some(b),
-                action: ManagedAction::Directions("Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo."),
+                action: ManagedAction::Directions {
+                    text: "Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo.",
+                    command: "powercfg /h off",
+                },
             });
         }
         if let Some(b) = root_file("pagefile.sys") {
@@ -1832,6 +1847,14 @@ impl MopperApp {
         }
         if let Some(after) = self.poll_inspect() {
             ui.ctx().request_repaint_after(after);
+        }
+        if let Some((_, at)) = &self.copied {
+            let elapsed = at.elapsed();
+            if elapsed >= COPIED_FOR {
+                self.copied = None;
+            } else {
+                ui.ctx().request_repaint_after(COPIED_FOR.saturating_sub(elapsed));
+            }
         }
         // Repaint only while a drive is being walked (for the file counter);
         // otherwise only scan events and input wake the window.
@@ -1908,12 +1931,17 @@ impl MopperApp {
                 c.inspect_close = true;
             }
         }
-        self.apply(c);
+        self.apply_with_ctx(c, Some(ui.ctx()));
     }
 }
 
 impl MopperApp {
+    #[cfg(test)]
     fn apply(&mut self, c: Clicks) {
+        self.apply_with_ctx(c, None);
+    }
+
+    fn apply_with_ctx(&mut self, c: Clicks, ctx: Option<&egui::Context>) {
         // The question names an amount; any change to what it covers withdraws it.
         let selection_changed =
             c.toggle_check.is_some() || c.group_box.is_some() || c.personal.is_some() || c.drive.is_some_and(|d| d != self.drive_sel);
@@ -2018,6 +2046,13 @@ impl MopperApp {
         }
         if c.scan_again {
             self.scan_again();
+        }
+        if let Some((key, text)) = c.copy {
+            if let Some(ctx) = ctx {
+                ctx.copy_text(text);
+                ctx.request_repaint_after(COPIED_FOR);
+            }
+            self.copied = Some((key, Instant::now()));
         }
         if c.retry {
             self.start_retry();
@@ -4005,7 +4040,7 @@ impl MopperApp {
                 hline(ui);
                 let (label, act) = match m.action {
                     ManagedAction::Tool(t) => (t.label(), m.action),
-                    ManagedAction::Directions(_) => ("How to turn off", m.action),
+                    ManagedAction::Directions { .. } => ("How to turn off", m.action),
                 };
                 let width = ui.available_width();
                 let lg = ui.painter().layout_no_wrap(label.into(), FontId::proportional(13.0), SHALLOWS);
@@ -4022,14 +4057,24 @@ impl MopperApp {
                 if act_resp.clicked() {
                     match act {
                         ManagedAction::Tool(t) => c.tool = Some(t),
-                        ManagedAction::Directions(d) => c.directions = Some(d),
+                        ManagedAction::Directions { text, .. } => c.directions = Some(text),
                     }
                 }
-                if let ManagedAction::Directions(d) = m.action {
-                    if self.directions == Some(d) {
+                if let ManagedAction::Directions { text, command } = m.action {
+                    if self.directions == Some(text) {
+                        let key = format!("cmd:{command}");
+                        let copied = self.is_copied(&key);
+                        let copy_label = if copied { "Copied" } else { "Copy command" };
+                        let copy_color = if copied { SAFE } else { SHALLOWS };
                         ui.horizontal(|ui| {
                             ui.add_space(28.0);
-                            ui.add(egui::Label::new(RichText::new(d).size(13.0).color(FOAM)).wrap());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(FOAM)).selectable(true));
+                                if link_color(ui, copy_label, 13.0, copy_color) {
+                                    c.copy = Some((key, command.to_string()));
+                                }
+                            });
                         });
                         ui.add_space(8.0);
                     }
@@ -4245,8 +4290,12 @@ impl MopperApp {
                     if let Some(h) = self.history_line(i) {
                         bullet(ui, &h);
                     }
-                    for path in f.paths.iter().take(3) {
-                        bullet(ui, &path.display().to_string());
+                    for (idx, path) in f.paths.iter().take(3).enumerate() {
+                        let text = path.display().to_string();
+                        let key = format!("path:{i}:{idx}");
+                        if path_copy_row(ui, &text, self.is_copied(&key)) {
+                            c.copy = Some((key, text));
+                        }
                     }
                     if f.paths.len() > 3 {
                         bullet(ui, &format!("and {} more folders", f.paths.len() - 3));
@@ -5148,6 +5197,30 @@ fn bullet(ui: &mut Ui, text: &str) {
         ui.label(RichText::new("·").size(13.0).color(MIST));
         ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MIST)).wrap());
     });
+}
+
+fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
+    let label = if copied { "Copied" } else { "Copy" };
+    let color = if copied { SAFE } else { SHALLOWS };
+    let mut clicked = false;
+    Frame::new().fill(ABYSS).stroke(Stroke::new(1.0, SHORE)).corner_radius(4.0).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let copy_w = ui.painter().layout_no_wrap("Copied".into(), FontId::proportional(12.0), color).size().x + 4.0;
+            let text_w = (ui.available_width() - copy_w - 8.0).max(40.0);
+            ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(text_w);
+                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(MIST)).wrap().selectable(true));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if link_color(ui, label, 12.0, color) {
+                    clicked = true;
+                }
+            });
+        });
+    });
+    clicked
 }
 
 /// Returns the allocated hit-box size for a text link, enforcing at least
@@ -7940,6 +8013,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    fn click_at(ctx: &egui::Context, size: Vec2, pos: Pos2, draw: &mut impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let mut press = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(press.clone(), |ui| draw(ui));
+        out.textures_delta.clear();
+        press.events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ];
+        let mut out = ctx.run_ui(press, |ui| draw(ui));
+        out.textures_delta.clear();
+        out
+    }
+
     fn key_event(key: egui::Key) -> egui::Event {
         egui::Event::Key {
             key,
@@ -7966,6 +8059,62 @@ mod tests {
         });
         out.textures_delta.clear();
         out
+    }
+
+    #[test]
+    fn copying_finding_path_and_hibernation_command_emits_copy_text() {
+        let path1 = PathBuf::from(r"C:\Users\Alex\AppData\Local\Google\Chrome\User Data\Default\Cache");
+        let path2 = PathBuf::from(r"C:\Users\Alex\AppData\Local\Google\Chrome\User Data\Default\Code Cache");
+        let mut f = crate::clean::tests::finding_for(vec![path1.clone(), path2.clone()], "thumbnails");
+        f.bytes = 256 << 20;
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.drives[0].root_files.push(("hiberfil.sys".into(), 12 << 30));
+        app.open_row = Some(0);
+        app.managed_open = true;
+        app.directions = Some("Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo.");
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(1280.0, 1200.0);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+
+        // Initial layout frame to locate the Copy and Copy command links.
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let texts = placed(&out);
+        let copy_links: Vec<&Placed> = texts.iter().filter(|p| p.text == "Copy").collect();
+        assert_eq!(copy_links.len(), 2, "expected two Copy links for the two paths");
+        let cmd_link = texts.iter().find(|p| p.text == "Copy command").expect("expected Copy command link");
+        let first_copy_center = copy_links[0].rect.center();
+        let cmd_center = cmd_link.rect.center();
+
+        // Click the first path's Copy link and verify OutputCommand::CopyText.
+        let out = click_at(&ctx, size, first_copy_center, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(t) if t == &path1.display().to_string())),
+            "expected CopyText for first path, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_path = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_path.textures_delta.clear();
+        let after_texts: Vec<String> = placed(&after_path).into_iter().map(|p| p.text).collect();
+        assert!(after_texts.iter().any(|t| t == "Copied"), "{after_texts:?}");
+        assert!(after_texts.iter().any(|t| t == "Copy"), "second path should still show Copy: {after_texts:?}");
+
+        // Click Copy command and verify OutputCommand::CopyText("powercfg /h off").
+        let out = click_at(&ctx, size, cmd_center, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(t) if t == "powercfg /h off")),
+            "expected CopyText for powercfg /h off, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_cmd = ctx.run_ui(input, |ui| app.draw(ui));
+        after_cmd.textures_delta.clear();
+        let after_cmd_texts: Vec<String> = placed(&after_cmd).into_iter().map(|p| p.text).collect();
+        assert!(after_cmd_texts.iter().any(|t| t == "Copied"), "{after_cmd_texts:?}");
+        assert!(!after_cmd_texts.iter().any(|t| t == "Copy command"), "{after_cmd_texts:?}");
     }
 
     fn focus_strokes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, Stroke)> {
