@@ -16,8 +16,11 @@ use crate::platform::{self, is_within, AppSource, InstalledApp, KnownDirs, WinTo
 use crate::scanner::{Command, Scan};
 use crate::uninstall;
 use eframe::egui::{
-    self, text::LayoutJob, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily,
-    FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, TextFormat, Ui, Vec2,
+    self,
+    epaint::text::VariationCoords,
+    text::{ByteIndex, LayoutJob, LayoutSection},
+    Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak,
+    Frame, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, TextFormat, Ui, Vec2,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -54,6 +57,10 @@ const SMALL_ROW: u64 = 100 * 1024 * 1024;
 
 fn semi() -> FontFamily {
     FontFamily::Name("semi".into())
+}
+
+fn display() -> FontFamily {
+    FontFamily::Name("display".into())
 }
 
 // --------------------------------------------------------------- state --
@@ -132,6 +139,8 @@ struct Clicks {
     tool: Option<WinTool>,
     explorer: Option<PathBuf>,
     folder: Option<Vec<String>>,
+    largest_all: bool,
+    folder_children_all: Option<Vec<String>>,
     drive: Option<usize>,
     scan_drive: Option<usize>,
     kept: bool,
@@ -328,6 +337,8 @@ pub struct MopperApp {
     /// Everything else in `personal` is kept (decision 13).
     include_personal: std::collections::HashSet<(usize, usize)>,
     open_folder: Vec<String>,
+    largest_all: bool,
+    folder_children_all: std::collections::HashSet<Vec<String>>,
     /// Cached explanations for the active `open_folder` chain (up to depth 3).
     folder_explanations: std::collections::HashMap<PathBuf, knowledge::Explanation>,
     /// `apps_loaded` value when `folder_explanations` was last populated.
@@ -417,6 +428,8 @@ impl MopperApp {
             open_kept: false,
             include_personal: Default::default(),
             open_folder: vec![],
+            largest_all: false,
+            folder_children_all: Default::default(),
             folder_explanations: std::collections::HashMap::new(),
             folder_explanations_apps_loaded: false,
             managed_open: false,
@@ -603,6 +616,8 @@ impl MopperApp {
         self.open_kept = false;
         self.include_personal.clear();
         self.open_folder.clear();
+        self.largest_all = false;
+        self.folder_children_all.clear();
         self.show_more = [false, false];
         self.outcome.clear();
         self.last_clean = None;
@@ -1453,10 +1468,20 @@ impl MopperApp {
             // Clicking the open folder closes it; clicking another opens that one.
             self.open_folder = if self.open_folder == p { p[..p.len() - 1].to_vec() } else { p };
         }
+        if c.largest_all {
+            self.largest_all = !self.largest_all;
+        }
+        if let Some(p) = c.folder_children_all {
+            if !self.folder_children_all.remove(&p) {
+                self.folder_children_all.insert(p);
+            }
+        }
         if let Some(d) = c.drive {
             if d != self.drive_sel {
                 self.drive_sel = d;
                 self.open_folder.clear();
+                self.largest_all = false;
+                self.folder_children_all.clear();
                 self.open_row = None;
             }
         }
@@ -1553,10 +1578,15 @@ impl MopperApp {
         p.galley(Pos2::new(pill.min.x + 10.0, y - g.size().y / 2.0), g, MIST);
         let status_text = self.status_line();
         let status_phase = self.status_phase();
-        let sg = p.layout_no_wrap(status_text.clone(), FontId::proportional(13.0), MIST);
-        let status_x = pill.min.x - 12.0 - sg.size().x;
-        let status_rect = Rect::from_min_size(Pos2::new(status_x, y - sg.size().y / 2.0), sg.size());
-        p.galley(status_rect.min, sg, MIST);
+        let status_rect = paint_tabular(
+            p,
+            Pos2::new(pill.min.x - 12.0, y),
+            Align2::RIGHT_CENTER,
+            &status_text,
+            FontId::proportional(13.0),
+            MIST,
+        );
+        let status_x = status_rect.min.x;
         let status_resp = ui.interact(status_rect, ui.scope_id().with("status-live"), Sense::hover());
         a11y::live_status_throttled(&status_resp, status_phase, &status_text, if status_phase == 1 { 3.0 } else { 0.0 });
         if self.can_scan_again() {
@@ -1858,7 +1888,7 @@ impl MopperApp {
         };
         let now = sel.can_now;
         ui.spacing_mut().item_spacing.y = 0.0;
-        ui.label(RichText::new(format!("{} free", amount(d.info.free))).size(28.0).family(semi()).color(FOAM));
+        ui.label(RichText::new(format!("{} free", amount(d.info.free))).size(28.0).family(display()).color(FOAM));
         let after = if now > 0 { format!("about {} after cleaning", amount(d.info.free + now)) } else { " ".into() };
         ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
         ui.add_space(14.0);
@@ -1954,23 +1984,40 @@ impl MopperApp {
         let mut items: Vec<(String, u64, bool, u32)> = d.tree.children.iter().map(|n| (n.name.clone(), n.bytes, true, n.unreadable)).collect();
         items.extend(d.root_files.iter().filter(|f| f.1 >= 1 << 30).map(|f| (f.0.clone(), f.1, false, 0)));
         items.sort_by(|a, b| b.1.cmp(&a.1));
-        items.truncate(5);
         if items.is_empty() {
             ui.label(RichText::new(if d.info.kind == DriveKind::Internal { "Measuring…" } else { "Not scanned" }).size(13.0).color(MIST));
             return;
         }
-        for (name, bytes, is_dir, unreadable) in items {
+        const ROOT_LIMIT: usize = 5;
+        let visible = if self.largest_all { items.len() } else { items.len().min(ROOT_LIMIT) };
+        for (name, bytes, is_dir, unreadable) in &items[..visible] {
             let path = vec![name.clone()];
-            let open = is_dir && self.open_folder.first() == Some(&name);
-            if folder_row(ui, &name, bytes, unreadable > 0, is_dir, open, 0) && is_dir {
+            let open = *is_dir && self.open_folder.first() == Some(name);
+            if folder_row(ui, name, *bytes, *unreadable > 0, *is_dir, open, 0) && *is_dir {
                 c.folder = Some(path.clone());
             }
-            if unreadable > 0 {
-                small_note(ui, &format!("{unreadable} folder{} couldn't be read", if unreadable == 1 { "" } else { "s" }), 22.0);
+            if *unreadable > 0 {
+                small_note(ui, &format!("{unreadable} folder{} couldn't be read", if *unreadable == 1 { "" } else { "s" }), 22.0);
             }
             if open {
                 self.folder_detail(ui, d, &path, c, 1);
             }
+        }
+        if items.len() > ROOT_LIMIT {
+            let text = if self.largest_all {
+                "Show fewer".to_string()
+            } else {
+                let hidden = &items[ROOT_LIMIT..];
+                let hidden_bytes: u64 = hidden.iter().map(|item| item.1).sum();
+                format!("Show {} more · {}", hidden.len(), amount(hidden_bytes))
+            };
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                if link(ui, &text, 12.0) {
+                    c.largest_all = true;
+                }
+            });
         }
         self.retry_block(ui, c);
     }
@@ -2055,16 +2102,36 @@ impl MopperApp {
         if ex.verdict == knowledge::Verdict::Personal {
             small_note(ui, "Your own files. Mopper never selects these.", indent);
         }
-        for child in node.children.iter().take(6) {
+        const SUBFOLDER_LIMIT: usize = 6;
+        let show_all = self.folder_children_all.contains(path);
+        let visible = if show_all { node.children.len() } else { node.children.len().min(SUBFOLDER_LIMIT) };
+        let can_open = depth < 3;
+        for child in &node.children[..visible] {
             let mut p = path.to_vec();
             p.push(child.name.clone());
-            let open = self.open_folder.starts_with(&p);
-            if folder_row(ui, &child.name, child.bytes, child.unreadable > 0, true, open, depth) && depth < 3 {
+            let open = can_open && self.open_folder.starts_with(&p);
+            if folder_row(ui, &child.name, child.bytes, child.unreadable > 0, can_open, open, depth) && can_open {
                 c.folder = Some(p.clone());
             }
-            if open && depth < 3 {
+            if open {
                 self.folder_detail(ui, d, &p, c, depth + 1);
             }
+        }
+        if node.children.len() > SUBFOLDER_LIMIT {
+            let text = if show_all {
+                "Show fewer".to_string()
+            } else {
+                let hidden = &node.children[SUBFOLDER_LIMIT..];
+                let hidden_bytes: u64 = hidden.iter().map(|ch| ch.bytes).sum();
+                format!("Show {} more · {}", hidden.len(), amount(hidden_bytes))
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                if link(ui, &text, 12.0) {
+                    c.folder_children_all = Some(path.to_vec());
+                }
+            });
+            ui.add_space(2.0);
         }
         if node.other_bytes > 0 {
             folder_row(ui, "Files and small folders", node.other_bytes, false, false, false, depth);
@@ -2130,7 +2197,7 @@ impl MopperApp {
             ui.add_space(8.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(format!("{} free", amount(d.info.free))).size(28.0).family(semi()).color(FOAM));
+                ui.label(RichText::new(format!("{} free", amount(d.info.free))).size(28.0).family(display()).color(FOAM));
                 let after = if now > 0 { format!("about {} after cleaning · {}", amount(d.info.free + now), d.letter()) } else { d.letter() };
                 ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
             });
@@ -3476,12 +3543,77 @@ fn receipt_line(ui: &mut Ui, k: &str, v: &str, strong: bool) {
     let p = ui.painter();
     p.text(Pos2::new(r.min.x, r.center().y), Align2::LEFT_CENTER, k, FontId::proportional(13.0), MIST);
     let font = if strong { FontId::new(13.0, semi()) } else { FontId::proportional(13.0) };
-    p.text(Pos2::new(r.max.x, r.center().y), Align2::RIGHT_CENTER, v, font, FOAM);
+    paint_tabular(p, Pos2::new(r.max.x, r.center().y), Align2::RIGHT_CENTER, v, font, FOAM);
+}
+
+/// Paints `text` with each ASCII digit (`0`–`9`) centered in a fixed advance
+/// cell equal to the widest digit in `font`, keeping punctuation, spaces, and
+/// units at their native widths.
+fn paint_tabular(
+    p: &egui::Painter,
+    pos: Pos2,
+    anchor: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        return p.text(pos, anchor, text, font, color);
+    }
+    let fmt = TextFormat { font_id: font, color, ..Default::default() };
+    let widths: [f32; 10] = std::array::from_fn(|i| {
+        let ch = (b'0' + i as u8) as char;
+        let mut digit_job = LayoutJob::single_section(ch.to_string(), fmt.clone());
+        digit_job.round_output_to_gui = false;
+        p.layout_job(digit_job).size().x
+    });
+    let cell_w = widths.iter().copied().fold(0.0f32, f32::max);
+
+    let mut job = LayoutJob { round_output_to_gui: false, ..Default::default() };
+    let mut pending_pad = 0.0f32;
+    let mut run_start: Option<usize> = None;
+
+    let push_section = |job: &mut LayoutJob, slice: &str, leading_space: f32| {
+        let start = job.text.len();
+        job.text.push_str(slice);
+        let end = job.text.len();
+        job.sections.push(LayoutSection {
+            leading_space,
+            ..LayoutSection::new(ByteIndex(start)..ByteIndex(end), fmt.clone())
+        });
+    };
+
+    for (idx, ch) in text.char_indices() {
+        if ch.is_ascii_digit() {
+            if let Some(start) = run_start.take() {
+                push_section(&mut job, &text[start..idx], pending_pad);
+                pending_pad = 0.0;
+            }
+            let d = (ch as u8 - b'0') as usize;
+            let extra = (cell_w - widths[d]).max(0.0);
+            let left = extra * 0.5;
+            let right = extra - left;
+            push_section(&mut job, &text[idx..idx + 1], pending_pad + left);
+            pending_pad = right;
+        } else if run_start.is_none() {
+            run_start = Some(idx);
+        }
+    }
+    if let Some(start) = run_start {
+        push_section(&mut job, &text[start..], pending_pad);
+    } else if pending_pad > 0.0 {
+        push_section(&mut job, "", pending_pad);
+    }
+
+    let galley = p.layout_job(job);
+    let rect = anchor.anchor_size(pos, galley.size());
+    p.galley(rect.min, galley, color);
+    rect
 }
 
 /// Size, right-aligned on the fixed size column: never truncated, never moved.
 fn size_text(p: &egui::Painter, row: Rect, text: &str, color: Color32) {
-    p.text(Pos2::new(row.max.x - 40.0, row.center().y), Align2::RIGHT_CENTER, text, FontId::new(15.0, semi()), color);
+    paint_tabular(p, Pos2::new(row.max.x - 40.0, row.center().y), Align2::RIGHT_CENTER, text, FontId::new(15.0, semi()), color);
 }
 
 fn disclosure(p: &egui::Painter, row: Rect, open: bool) {
@@ -3544,14 +3676,13 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
     }
     let size = format!("{}{}", if partial { "≥\u{a0}" } else { "" }, amount(bytes));
     let fs = if depth == 0 { 13.0 } else { 12.0 };
-    let sg = p.layout_no_wrap(size.clone(), FontId::proportional(fs), MIST);
+    let size_rect = paint_tabular(p, Pos2::new(rect.max.x - 6.0, rect.center().y), Align2::RIGHT_CENTER, &size, FontId::proportional(fs), MIST);
     let name_x = x + 16.0;
-    let name_w = rect.max.x - 6.0 - sg.size().x - 8.0 - name_x;
+    let name_w = size_rect.min.x - 8.0 - name_x;
     let font_color = if depth == 0 { FOAM } else { FOAM.gamma_multiply(0.92) };
     let ng = trunc(p, name, fs, font_color, name_w.max(20.0), open && depth == 0);
     let cut = ng.elided;
     p.galley(Pos2::new(name_x, rect.center().y - ng.size().y / 2.0), ng, font_color);
-    p.galley(Pos2::new(rect.max.x - 6.0 - sg.size().x, rect.center().y - sg.size().y / 2.0), sg, MIST);
     let resp = if cut { resp.on_hover_text(name) } else { resp };
     if can_open {
         paint_focus_ring(ui, rect, 6.0, &resp);
@@ -3608,7 +3739,6 @@ fn add_measured(tree: &mut DirNode, root: &std::path::Path, path: &std::path::Pa
     fn go(node: &mut DirNode, parts: &[String], m: &elevated::Measured) {
         node.bytes += m.bytes;
         node.files += m.files;
-        node.cloud_bytes += m.cloud_bytes;
         node.newest = node.newest.max(m.newest);
         node.unreadable = (node.unreadable + m.unreadable).saturating_sub(1);
         let Some((first, rest)) = parts.split_first() else {
@@ -3625,7 +3755,6 @@ fn add_measured(tree: &mut DirNode, root: &std::path::Path, path: &std::path::Pa
                 name: first.clone(),
                 bytes: m.bytes,
                 files: m.files,
-                cloud_bytes: m.cloud_bytes,
                 newest: m.newest,
                 other_bytes: m.bytes,
                 unreadable: m.unreadable,
@@ -3845,7 +3974,7 @@ fn chip(ui: &mut Ui, text: &str, on: bool) -> bool {
 
 fn two_tone(a: &str, b: &str, size_a: f32, size_b: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
-    job.append(a, 0.0, TextFormat { font_id: FontId::proportional(size_a), color: FOAM, ..Default::default() });
+    job.append(a, 0.0, TextFormat { font_id: FontId::new(size_a, semi()), color: FOAM, ..Default::default() });
     job.append(b, 0.0, TextFormat { font_id: FontId::proportional(size_b), color: MIST, ..Default::default() });
     job
 }
@@ -3878,13 +4007,37 @@ fn kind_name(k: DriveKind) -> &'static str {
     }
 }
 
-fn setup_style(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::Dark);
-    // Windows' own UI font when available: native look, no bundled font.
+/// Builds font definitions preferring Windows 11's variable `SegUIVar.ttf`
+/// (regular text, semibold text, semibold display), falling back to legacy
+/// `segoeui.ttf` / `seguisb.ttf`, and finally egui's defaults.
+fn build_fonts(fonts_dir: Option<&Path>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    let fonts_dir = std::env::var_os("SystemRoot").map(|w| PathBuf::from(w).join("Fonts"));
+    let mut prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+
+    if let Some(bytes) = fonts_dir.and_then(|dir| std::fs::read(dir.join("SegUIVar.ttf")).ok()) {
+        let base = FontData::from_owned(bytes);
+        let with_axes = |wght: f32, opsz: f32| {
+            Arc::new(base.clone().tweak(FontTweak {
+                coords: VariationCoords::new([(b"wght", wght), (b"opsz", opsz)]),
+                ..Default::default()
+            }))
+        };
+        fonts.font_data.insert("segoe-var-reg".into(), with_axes(400.0, 10.5));
+        fonts.font_data.insert("segoe-var-semi".into(), with_axes(600.0, 10.5));
+        fonts.font_data.insert("segoe-var-display".into(), with_axes(600.0, 36.0));
+        let mut semi_list = prop.clone();
+        let mut display_list = prop.clone();
+        prop.insert(0, "segoe-var-reg".into());
+        semi_list.insert(0, "segoe-var-semi".into());
+        display_list.insert(0, "segoe-var-display".into());
+        fonts.families.insert(FontFamily::Proportional, prop);
+        fonts.families.insert(semi(), semi_list);
+        fonts.families.insert(display(), display_list);
+        return fonts;
+    }
+
     let mut load = |file: &str, key: &str| -> bool {
-        let Some(dir) = &fonts_dir else { return false };
+        let Some(dir) = fonts_dir else { return false };
         match std::fs::read(dir.join(file)) {
             Ok(bytes) => {
                 fonts.font_data.insert(key.into(), Arc::new(FontData::from_owned(bytes)));
@@ -3895,7 +4048,6 @@ fn setup_style(ctx: &egui::Context) {
     };
     let regular = load("segoeui.ttf", "segoe");
     let semibold = load("seguisb.ttf", "segoe-semi");
-    let mut prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if regular {
         prop.insert(0, "segoe".into());
     }
@@ -3903,9 +4055,18 @@ fn setup_style(ctx: &egui::Context) {
     if semibold {
         semi_list.insert(0, "segoe-semi".into());
     }
+    let display_list = semi_list.clone();
     fonts.families.insert(FontFamily::Proportional, prop);
     fonts.families.insert(semi(), semi_list);
-    ctx.set_fonts(fonts);
+    fonts.families.insert(display(), display_list);
+    fonts
+}
+
+fn setup_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    // Windows' own UI font when available: native look, no bundled font.
+    let fonts_dir = std::env::var_os("SystemRoot").map(|w| PathBuf::from(w).join("Fonts"));
+    ctx.set_fonts(build_fonts(fonts_dir.as_deref()));
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = Vec2::new(8.0, 4.0);
         s.spacing.scroll = egui::style::ScrollStyle::solid();
@@ -4600,7 +4761,7 @@ mod tests {
             job: elevated::Job { path: pf_dir.join("Alpha Tool").join("Locked"), older_than: 0 },
             targets: vec![RetryTarget::Drive(0)],
         }];
-        let measured = vec![elevated::Measured { bytes: 4 * GB, cloud_bytes: 0, files: 10, newest: 0, unreadable: 0, listed: true }];
+        let measured = vec![elevated::Measured { bytes: 4 * GB, files: 10, newest: 0, unreadable: 0, listed: true }];
         app.apply_retry(&jobs, &measured);
         assert!(app.apps_sizes_updated);
         assert_eq!(app.apps_view[1].size, Some((4 * GB + 50 * MB_, false)));
@@ -5033,7 +5194,7 @@ mod tests {
     // ------------------------------------------------ retry as administrator --
 
     fn measured(bytes: u64, files: u64, unreadable: u32) -> elevated::Measured {
-        elevated::Measured { bytes, files, cloud_bytes: 0, newest: 1, unreadable, listed: true }
+        elevated::Measured { bytes, files, newest: 1, unreadable, listed: true }
     }
 
     /// A folder even an administrator couldn't list.
@@ -5456,6 +5617,179 @@ mod tests {
         events_tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
         assert!(app.can_scan_again());
+    }
+
+    #[test]
+    fn fonts_prefer_segoe_ui_variable_with_optical_axes() {
+        let dir = std::env::temp_dir().join(format!("mopper-fonts-var-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SegUIVar.ttf"), b"var-font-bytes").unwrap();
+        std::fs::write(dir.join("segoeui.ttf"), b"legacy-regular").unwrap();
+        std::fs::write(dir.join("seguisb.ttf"), b"legacy-semi").unwrap();
+
+        let defs = build_fonts(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(defs.families[&FontFamily::Proportional][0], "segoe-var-reg");
+        assert_eq!(defs.families[&semi()][0], "segoe-var-semi");
+        assert_eq!(defs.families[&display()][0], "segoe-var-display");
+        assert!(!defs.font_data.contains_key("segoe"));
+        assert!(!defs.font_data.contains_key("segoe-semi"));
+
+        let reg = &defs.font_data["segoe-var-reg"];
+        let sem = &defs.font_data["segoe-var-semi"];
+        let disp = &defs.font_data["segoe-var-display"];
+        // Single file read shared across all three faces via FontData::font Arc.
+        assert!(Arc::ptr_eq(&reg.font, &sem.font));
+        assert!(Arc::ptr_eq(&reg.font, &disp.font));
+        assert_eq!(reg.tweak.coords, VariationCoords::new([(b"wght", 400.0), (b"opsz", 10.5)]));
+        assert_eq!(sem.tweak.coords, VariationCoords::new([(b"wght", 600.0), (b"opsz", 10.5)]));
+        assert_eq!(disp.tweak.coords, VariationCoords::new([(b"wght", 600.0), (b"opsz", 36.0)]));
+    }
+
+    #[test]
+    fn fonts_fall_back_to_legacy_segoe_and_egui_defaults() {
+        let dir = std::env::temp_dir().join(format!("mopper-fonts-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Empty dir -> egui defaults on all three families.
+        let empty_defs = build_fonts(Some(&dir));
+        let default_prop = FontDefinitions::default().families[&FontFamily::Proportional].clone();
+        assert_eq!(empty_defs.families[&FontFamily::Proportional], default_prop);
+        assert_eq!(empty_defs.families[&semi()], default_prop);
+        assert_eq!(empty_defs.families[&display()], default_prop);
+
+        // None -> egui defaults on all three families.
+        let none_defs = build_fonts(None);
+        assert_eq!(none_defs.families[&FontFamily::Proportional], default_prop);
+        assert_eq!(none_defs.families[&semi()], default_prop);
+        assert_eq!(none_defs.families[&display()], default_prop);
+
+        // Windows 10 (no SegUIVar.ttf, legacy segoeui.ttf + seguisb.ttf present).
+        std::fs::write(dir.join("segoeui.ttf"), b"legacy-regular").unwrap();
+        std::fs::write(dir.join("seguisb.ttf"), b"legacy-semi").unwrap();
+        let win10 = build_fonts(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(win10.families[&FontFamily::Proportional][0], "segoe");
+        assert_eq!(win10.families[&semi()][0], "segoe-semi");
+        assert_eq!(win10.families[&semi()][1], "segoe");
+        assert_eq!(win10.families[&display()][0], "segoe-semi");
+        assert!(!win10.font_data.contains_key("segoe-var-reg"));
+    }
+
+    #[test]
+    fn two_tone_uses_semibold_primary_and_regular_secondary() {
+        let job = two_tone("What grew", " · since Nov 27", 15.0, 13.0);
+        assert_eq!(job.sections.len(), 2);
+        assert_eq!(job.sections[0].format.font_id, FontId::new(15.0, semi()));
+        assert_eq!(job.sections[1].format.font_id, FontId::proportional(13.0));
+    }
+
+    #[test]
+    fn paint_tabular_keeps_constant_width_for_equal_length_digits() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0))),
+            ..Default::default()
+        };
+        let mut rects = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            let p = ui.painter();
+            let anchor = Pos2::new(400.0, 50.0);
+            let font15 = FontId::new(15.0, semi());
+            let font13 = FontId::proportional(13.0);
+            for s in ["11.1 GB", "88.8 GB", "00.0 GB", "47.9 GB"] {
+                rects.push(paint_tabular(p, anchor, Align2::RIGHT_CENTER, s, font15.clone(), FOAM));
+            }
+            for s in ["111,111 files · 11 s", "888,888 files · 88 s", "938,255 files · 62 s"] {
+                rects.push(paint_tabular(p, anchor, Align2::RIGHT_CENTER, s, font13.clone(), MIST));
+            }
+            for s in ["≥\u{a0}11.1 GB", "≥\u{a0}88.8 GB"] {
+                rects.push(paint_tabular(p, anchor, Align2::RIGHT_CENTER, s, font13.clone(), MIST));
+            }
+            for s in ["111", "888"] {
+                rects.push(paint_tabular(p, anchor, Align2::RIGHT_CENTER, s, font13.clone(), MIST));
+            }
+        });
+        out.textures_delta.clear();
+
+        let assert_same = |slice: &[Rect], label: &str| {
+            let first = slice[0];
+            for (i, r) in slice.iter().enumerate().skip(1) {
+                assert!(
+                    (r.width() - first.width()).abs() < 1e-3,
+                    "{label}[{i}] width {} != {}",
+                    r.width(),
+                    first.width()
+                );
+                assert!(
+                    (r.min.x - first.min.x).abs() < 1e-3,
+                    "{label}[{i}] min.x {} != {}",
+                    r.min.x,
+                    first.min.x
+                );
+            }
+        };
+        assert_same(&rects[0..4], "size_text");
+        assert_same(&rects[4..7], "status_line");
+        assert_same(&rects[7..9], "partial_folder_size");
+        assert_same(&rects[9..11], "trailing_digits");
+
+        // Verify decimal point and unit glyphs share exact x-positions across stacked sizes.
+        let mut shapes_by_text: Vec<Vec<(char, f32)>> = Vec::new();
+        for c in &out.shapes {
+            if let egui::Shape::Text(t) = &c.shape {
+                let text = t.galley.text();
+                if text == "11.1 GB" || text == "88.8 GB" {
+                    let glyphs = t.galley.rows[0]
+                        .glyphs
+                        .iter()
+                        .map(|g| (g.chr, t.pos.x + g.pos.x))
+                        .collect();
+                    shapes_by_text.push(glyphs);
+                }
+            }
+        }
+        assert_eq!(shapes_by_text.len(), 2);
+        let glyph_x = |glyphs: &[(char, f32)], ch: char| {
+            glyphs.iter().find(|(c, _)| *c == ch).unwrap().1
+        };
+        assert!((glyph_x(&shapes_by_text[0], '.') - glyph_x(&shapes_by_text[1], '.')).abs() < 1e-3);
+        assert!((glyph_x(&shapes_by_text[0], 'G') - glyph_x(&shapes_by_text[1], 'G')).abs() < 1e-3);
+        assert!((glyph_x(&shapes_by_text[0], 'B') - glyph_x(&shapes_by_text[1], 'B')).abs() < 1e-3);
+
+        // Verify Scan again does not shift horizontally in header() as counter digits change.
+        let scan_again_x = |files: u64, secs: f32| {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.scans_running = 0;
+            app.drives.push(DriveState {
+                info: test_drive(Path::new("C:\\")),
+                tree: DirNode { files, ..Default::default() },
+                root_files: vec![],
+                status: DriveStatus::Done(secs),
+                denied: vec![],
+            });
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 48.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.header(ui, &mut Clicks::default()));
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Scan again" => Some(t.pos.x),
+                    _ => None,
+                })
+                .expect("Scan again link painted")
+        };
+        assert!((scan_again_x(111_111, 11.0) - scan_again_x(888_888, 88.0)).abs() < 1e-3);
     }
 
     /// Like `painted`, but at a specific viewport width.
@@ -6400,6 +6734,203 @@ mod tests {
             }
         }
         assert!(saw_ring >= 10, "expected focus rings while tabbing through scrollable UI, saw {saw_ring}");
+    }
+
+    fn dir_node(name: &str, bytes: u64, children: Vec<DirNode>) -> DirNode {
+        DirNode { name: name.into(), bytes, children, ..Default::default() }
+    }
+
+    fn app_with_tree(tree: DirNode) -> MopperApp {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.drives.push(DriveState {
+            info: test_drive(std::path::Path::new(r"C:\")),
+            tree,
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        });
+        app
+    }
+
+    #[test]
+    fn depth_three_folder_rows_have_no_disclosure_triangle_and_ignore_clicks() {
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node(
+                "Users",
+                150 << 30,
+                vec![dir_node(
+                    "alex",
+                    140 << 30,
+                    vec![dir_node(
+                        "AppData",
+                        56 << 30,
+                        vec![
+                            dir_node("Local", 42 << 30, vec![dir_node("Temp", 10 << 30, vec![])]),
+                            dir_node("Roaming", 11 << 30, vec![]),
+                            dir_node("LocalLow", 2 << 30, vec![]),
+                        ],
+                    )],
+                )],
+            )],
+        );
+        let mut app = app_with_tree(tree);
+        app.open_folder = vec!["Users".into(), "alex".into(), "AppData".into()];
+
+        let texts = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(texts.iter().any(|t| t == "Local"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Roaming"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "LocalLow"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Temp"), "depth-4 child should never expand: {texts:?}");
+
+        let shapes = painted_shapes(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        let triangles = shapes
+            .iter()
+            .filter(|s| matches!(s, egui::Shape::Mesh(_)) || matches!(s, egui::Shape::Path(_)))
+            .count();
+        // `egui::Shape::convex_polygon` is a `Shape::Path` with 3 points and MIST fill.
+        let disclosure_triangles = shapes
+            .iter()
+            .filter(|s| matches!(s, egui::Shape::Path(p) if p.points.len() == 3 && p.fill == MIST))
+            .count();
+        assert_eq!(
+            disclosure_triangles, 3,
+            "only Users, alex, and AppData should paint disclosure triangles (total mesh/path={triangles})"
+        );
+
+        // Even if a user clicks on the depth-3 Local row, it must not emit a folder click.
+        let mut local_rect = None;
+        for shape in &shapes {
+            if let egui::Shape::Text(t) = shape {
+                if t.galley.text() == "Local" {
+                    local_rect = Some(Rect::from_min_size(t.pos, t.galley.size()));
+                }
+            }
+        }
+        let pos = local_rect.expect("Local text rect").center();
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut clicks = Clicks::default();
+        let press = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(press, |ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut clicks);
+        });
+        out.textures_delta.clear();
+        let release = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(release, |ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut clicks);
+        });
+        out.textures_delta.clear();
+        assert!(clicks.folder.is_none(), "clicking depth-3 row must not trigger folder click");
+    }
+
+    #[test]
+    fn largest_root_and_subfolder_show_more_links_toggle_and_reset() {
+        let subfolders: Vec<DirNode> = (1..=10).map(|i| dir_node(&format!("Sub{i}"), (11 - i) << 30, vec![])).collect();
+        let roots: Vec<DirNode> = vec![
+            dir_node("Users", 100 << 30, subfolders),
+            dir_node("Windows", 80 << 30, vec![]),
+            dir_node("Program Files", 60 << 30, vec![]),
+            dir_node("ProgramData", 40 << 30, vec![]),
+            dir_node("Games", 20 << 30, vec![]),
+            dir_node("Extra1", 3 << 30, vec![]),
+            dir_node("Extra2", 2 << 30, vec![]),
+            dir_node("Extra3", 1 << 30, vec![]),
+        ];
+        let mut app = app_with_tree(dir_node(r"C:\", 306 << 30, roots));
+        app.drives.push(DriveState {
+            info: test_drive(std::path::Path::new(r"D:\")),
+            tree: dir_node(r"D:\", 0, vec![]),
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        });
+
+        // Root list starts truncated at 5 with "Show 3 more · 6.00 GB".
+        let collapsed = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(collapsed.iter().any(|t| t == "Games"), "{collapsed:?}");
+        assert!(!collapsed.iter().any(|t| t == "Extra1"), "{collapsed:?}");
+        assert!(collapsed.iter().any(|t| t == "Show 3 more · 6.00 GB"), "{collapsed:?}");
+
+        // Toggling largest_all reveals all 8 root entries and switches link to "Show fewer".
+        app.apply(Clicks { largest_all: true, ..Default::default() });
+        let expanded = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(expanded.iter().any(|t| t == "Extra1"), "{expanded:?}");
+        assert!(expanded.iter().any(|t| t == "Extra3"), "{expanded:?}");
+        assert!(expanded.iter().any(|t| t == "Show fewer"), "{expanded:?}");
+
+        // Open Users: subfolder list starts truncated at 6 with "Show 4 more · 10.0 GB" (4+3+2+1 GiB).
+        app.open_folder = vec!["Users".into()];
+        let sub_collapsed = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(sub_collapsed.iter().any(|t| t == "Sub6"), "{sub_collapsed:?}");
+        assert!(!sub_collapsed.iter().any(|t| t == "Sub7"), "{sub_collapsed:?}");
+        assert!(sub_collapsed.iter().any(|t| t == "Show 4 more · 10.0 GB"), "{sub_collapsed:?}");
+
+        // Toggling folder_children_all for Users reveals Sub7..Sub10 and shows "Show fewer".
+        app.apply(Clicks { folder_children_all: Some(vec!["Users".into()]), ..Default::default() });
+        let sub_expanded = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(sub_expanded.iter().any(|t| t == "Sub10"), "{sub_expanded:?}");
+        assert_eq!(sub_expanded.iter().filter(|t| t.as_str() == "Show fewer").count(), 2, "{sub_expanded:?}");
+
+        // If a drive scan drops counts to <= 5 / <= 6 while expanded, hide the toggle links automatically.
+        app.drives[0].tree.children[0].children.truncate(6);
+        app.drives[0].tree.children.truncate(5);
+        let shrunk = painted(|ui| {
+            ui.set_width(198.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(!shrunk.iter().any(|t| t == "Show fewer" || t.contains(" more · ")), "{shrunk:?}");
+
+        // Switching drives resets largest_all and folder_children_all.
+        assert!(app.largest_all);
+        assert!(!app.folder_children_all.is_empty());
+        app.apply(Clicks { drive: Some(1), ..Default::default() });
+        assert!(!app.largest_all);
+        assert!(app.folder_children_all.is_empty());
+        assert!(app.open_folder.is_empty());
+
+        // scan_again also resets both expansion states.
+        app.largest_all = true;
+        app.folder_children_all.insert(vec!["Users".into()]);
+        app.apply(Clicks { scan_again: true, ..Default::default() });
+        assert!(!app.largest_all);
+        assert!(app.folder_children_all.is_empty());
     }
 
     fn a11y_tree_at(ctx: &egui::Context, time: f64, draw: impl FnMut(&mut Ui)) -> egui::accesskit::TreeUpdate {
