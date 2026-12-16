@@ -594,7 +594,7 @@ impl MopperApp {
                     self.checked.push(f.default_selected());
                     self.outcome.push(None);
                     self.order[f.group as usize].push(self.findings.len());
-                    self.findings.push(f);
+                    self.findings.push(*f);
                 }
                 ScanEvent::InstalledApps(a) => {
                     self.apps = a;
@@ -615,7 +615,7 @@ impl MopperApp {
                         d.tree.files += node.files;
                         d.tree.unreadable += node.unreadable;
                         d.tree.children.push(node);
-                        d.tree.children.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                        d.tree.children.sort_by_key(|a| std::cmp::Reverse(a.bytes));
                     }
                 }
                 ScanEvent::RecycleBin { drive, bytes } => {
@@ -1710,7 +1710,7 @@ impl MopperApp {
         ui.add_space(4.0);
         let mut items: Vec<(String, u64, bool, u32)> = d.tree.children.iter().map(|n| (n.name.clone(), n.bytes, true, n.unreadable)).collect();
         items.extend(d.root_files.iter().filter(|f| f.1 >= 1 << 30).map(|f| (f.0.clone(), f.1, false, 0)));
-        items.sort_by(|a, b| b.1.cmp(&a.1));
+        items.sort_by_key(|a| std::cmp::Reverse(a.1));
         items.truncate(5);
         if items.is_empty() {
             ui.label(RichText::new(if d.info.kind == DriveKind::Internal { "Measuring…" } else { "Not scanned" }).size(13.0).color(MIST));
@@ -3072,7 +3072,7 @@ fn add_measured(tree: &mut DirNode, root: &std::path::Path, path: &std::path::Pa
         } else {
             node.other_bytes += m.bytes;
         }
-        node.children.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        node.children.sort_by_key(|a| std::cmp::Reverse(a.bytes));
     }
     go(tree, &parts, m);
 }
@@ -3614,7 +3614,7 @@ mod tests {
         f.bytes = 10;
         let (mut app, tx) = bare_app(dirs);
         tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
-        tx.send(ScanEvent::Finding(f)).unwrap();
+        tx.send(ScanEvent::Finding(Box::new(f))).unwrap();
         app.drain_events();
         let ticked_at_start = app.checked[0];
         app.apply(Clicks { toggle_check: Some(0), ..Default::default() });
@@ -4330,7 +4330,7 @@ mod tests {
         let mut d_usb = test_drive(&d);
         d_usb.kind = DriveKind::Removable;
         events_tx.send(ScanEvent::Drives(vec![test_drive(&c), d_usb])).unwrap();
-        events_tx.send(ScanEvent::Finding(row(&c, 100))).unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(row(&c, 100)))).unwrap();
         assert!(!app.can_scan_again(), "before the first scan ends");
         events_tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
@@ -4341,7 +4341,7 @@ mod tests {
         assert!(!app.can_scan_again() && !header.iter().any(|t| t == "Scan again"), "{header:?}");
         app.apply(Clicks { scan_again: true, ..Default::default() });
         assert!(!app.restarting, "a click while a scan runs does nothing");
-        events_tx.send(ScanEvent::Finding(row(&d, 200))).unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(row(&d, 200)))).unwrap();
         events_tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
         app.clean_state = CleanState::Confirm;
@@ -4349,7 +4349,7 @@ mod tests {
         app.clean_state = CleanState::Idle;
         app.apply(Clicks { scan_again: true, ..Default::default() });
         // Sent by the last scan after the click, before the scanner saw it.
-        events_tx.send(ScanEvent::Finding(row(&c, 999))).unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(row(&c, 999)))).unwrap();
         events_tx.send(ScanEvent::Done).unwrap();
         // The new scan: the USB drive is now the only one, and waits again.
         events_tx.send(ScanEvent::Restarted).unwrap();
@@ -4359,7 +4359,7 @@ mod tests {
             u
         }]))
         .unwrap();
-        events_tx.send(ScanEvent::Finding(row(&c, 300))).unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(row(&c, 300)))).unwrap();
         app.drain_events();
         let sent: Vec<String> = commands_rx.try_iter().map(|c| match c {
             Command::ScanDrive(i) => format!("ScanDrive({i})"),

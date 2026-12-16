@@ -1301,6 +1301,26 @@ pub fn open_tool(tool: WinTool) {
     }
 }
 
+/// Path components as strings, splitting on both `\` and `/` so Windows paths
+/// behave the same when tests run on Linux.
+pub fn comps(p: &Path) -> Vec<String> {
+    p.to_string_lossy()
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Components of `child` below `parent` (empty if not inside it).
+pub fn rel_comps(child: &Path, parent: &Path) -> Vec<String> {
+    if !is_within(child, parent) {
+        return vec![];
+    }
+    let c = comps(child);
+    let n = comps(parent).len();
+    c.get(n..).map(<[String]>::to_vec).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1426,7 +1446,8 @@ mod tests {
     #[test]
     fn classifies_fixed_drives() {
         use DriveKind::*;
-        let cases: [(&str, Option<i32>, Option<bool>, bool, DriveKind); 24] = [
+        type Case = (&'static str, Option<i32>, Option<bool>, bool, DriveKind);
+        let cases: [Case; 24] = [
             ("bus unknown, system drive", None, None, true, Internal),
             ("bus unknown, other drive", None, None, false, Removable),
             ("bus unknown, other drive, hot-plug said no", None, Some(false), false, Removable),
@@ -1499,24 +1520,4 @@ mod tests {
             assert_eq!((d.bus, d.hotplug), (b, hp), "the drive list keeps what Windows said");
         }
     }
-}
-
-/// Path components as strings, splitting on both `\` and `/` so Windows paths
-/// behave the same when tests run on Linux.
-pub fn comps(p: &Path) -> Vec<String> {
-    p.to_string_lossy()
-        .split(['\\', '/'])
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// Components of `child` below `parent` (empty if not inside it).
-pub fn rel_comps(child: &Path, parent: &Path) -> Vec<String> {
-    if !is_within(child, parent) {
-        return vec![];
-    }
-    let c = comps(child);
-    let n = comps(parent).len();
-    c.get(n..).map(<[String]>::to_vec).unwrap_or_default()
 }

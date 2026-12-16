@@ -100,7 +100,7 @@ impl Walker<'_> {
         self.counters.files.fetch_add(files, Relaxed);
         self.counters.dirs.fetch_add(1, Relaxed);
         self.counters.bytes.fetch_add(node.bytes, Relaxed);
-        big.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        big.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         big.truncate(BIG_FILES);
         node.big_files = big;
 
@@ -122,7 +122,7 @@ impl Walker<'_> {
                 node.other_bytes += c.bytes;
             }
         }
-        node.children.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes));
+        node.children.sort_unstable_by_key(|a| std::cmp::Reverse(a.bytes));
         node
     }
 }

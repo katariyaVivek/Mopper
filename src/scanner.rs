@@ -295,7 +295,7 @@ pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
         s.bytes += here;
         s.per_path.push(here);
     }
-    s.inside.sort_by(|a, b| b.1.cmp(&a.1));
+    s.inside.sort_by_key(|a| std::cmp::Reverse(a.1));
     s.inside.truncate(6);
     s
 }
@@ -326,7 +326,7 @@ pub(crate) fn measure_paths(paths: &[PathBuf], scope: Scope, cancel: &std::sync:
     } else {
         nodes.iter().map(|n| (n.name.clone(), n.bytes)).collect()
     };
-    inside.sort_by(|a, b| b.1.cmp(&a.1));
+    inside.sort_by_key(|a| std::cmp::Reverse(a.1));
     Sized {
         bytes: nodes.iter().map(|n| n.bytes).sum(),
         files: nodes.iter().map(|n| n.files).sum(),
@@ -390,7 +390,7 @@ fn caches(cx: &Ctx) -> Claimed {
                 amount(s.too_new)
             ));
         }
-        cx.send(ScanEvent::Finding(Finding {
+        cx.send(ScanEvent::Finding(Box::new(Finding {
             group: Group::CachesTemp,
             title: k.title,
             app: k.app,
@@ -414,7 +414,7 @@ fn caches(cx: &Ctx) -> Claimed {
             exclude: vec![],
             denied: s.denied,
             left_by: None,
-        }));
+        })));
     };
 
     // Rules without patterns only authorise cleanup of findings made below.
@@ -484,7 +484,7 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
             return;
         }
         if let Some(f) = leftover_finding(c, &apps, &listed, &cx.dirs, &cx.cancel, MB) {
-            cx.send(ScanEvent::Finding(f));
+            cx.send(ScanEvent::Finding(Box::new(f)));
         }
     });
 }
@@ -547,7 +547,7 @@ pub(crate) fn leftover_finding(
     if tree.other_bytes > 0 {
         inside_names.push(("Files".into(), tree.other_bytes));
     }
-    inside_names.sort_by(|a, b| b.1.cmp(&a.1));
+    inside_names.sort_by_key(|a| std::cmp::Reverse(a.1));
     inside_names.truncate(6);
     Some(Finding {
         group: Group::Leftovers,
@@ -614,7 +614,7 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
             files.push((e.name, e.size));
         }
     });
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by_key(|a| std::cmp::Reverse(a.1));
     pr.counters.bytes.fetch_add(root_bytes, Relaxed);
     cx.send(ScanEvent::DriveRootFiles { drive: i, files, bytes: root_bytes });
 
