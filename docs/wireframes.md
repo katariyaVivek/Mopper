@@ -82,7 +82,7 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   Google Chrome is running. Open to try again.") and the opened row's
   *Nothing was cleaned* receipt includes an inline *Try again* button
   (disabled while another clean or administrator retry is active) so the
-  user can close the program and retry that single row in place.
+  user can close the program and review and confirm that single row in the dock.
 - **What grew** (decision 19; only with history on, and only when something
   on the selected drive grew by 100 MB or more since an earlier day). A
   collapsed card above Windows-managed storage, built like it: "What grew ·

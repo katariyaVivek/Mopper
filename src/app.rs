@@ -371,6 +371,7 @@ pub struct MopperApp {
     /// What cleaning did, per finding (same index as `findings`).
     outcome: Vec<Option<Result<Receipt, CleanError>>>,
     clean_state: CleanState,
+    retry_only: Option<usize>,
     last_clean: Option<Cleaned>,
     /// Known folders on no listed drive, which Mopper never reads.
     unlisted: Vec<(&'static str, PathBuf)>,
@@ -459,6 +460,7 @@ impl MopperApp {
             details_open: false,
             outcome: vec![],
             clean_state: CleanState::Idle,
+            retry_only: None,
             last_clean: None,
             unlisted: vec![],
             scans_running: 1,
@@ -774,7 +776,7 @@ impl MopperApp {
     fn selection(&self) -> Sel {
         let mut s = Sel::default();
         for (i, f) in self.findings.iter().enumerate() {
-            if !self.checked[i] || !f.selectable() || self.finding_drive_of(i) != self.drive_sel {
+            if !self.in_clean_selection(i) || !f.selectable() || self.finding_drive_of(i) != self.drive_sel {
                 continue;
             }
             let (all, can) = match f.action {
@@ -813,9 +815,16 @@ impl MopperApp {
     }
 
     /// Ticked findings on the selected drive that this build can clean.
+    fn in_clean_selection(&self, i: usize) -> bool {
+        if let (CleanState::Confirm, Some(row)) = (&self.clean_state, self.retry_only) {
+            return row == i;
+        }
+        self.checked[i]
+    }
+
     fn cleanable_selection(&self) -> Vec<usize> {
         (0..self.findings.len())
-            .filter(|&i| self.checked[i] && self.findings[i].cleanable() && self.finding_drive_of(i) == self.drive_sel)
+            .filter(|&i| self.in_clean_selection(i) && self.findings[i].cleanable() && self.finding_drive_of(i) == self.drive_sel)
             .collect()
     }
 
@@ -1440,6 +1449,9 @@ impl MopperApp {
         if selection_changed {
             self.last_clean = None;
         }
+        if !matches!(self.clean_state, CleanState::Confirm) {
+            self.retry_only = None;
+        }
         match c.clean {
             Some(CleanClick::Ask) if matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() => self.clean_state = CleanState::Confirm,
             Some(CleanClick::Cancel) if matches!(self.clean_state, CleanState::Confirm) => self.clean_state = CleanState::Idle,
@@ -1448,7 +1460,12 @@ impl MopperApp {
         }
         if let Some(i) = c.retry_clean {
             if matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() && self.findings.get(i).is_some_and(Finding::cleanable) {
-                self.start_cleaning_these(vec![i]);
+                if !selection_changed && self.finding_drive_of(i) == self.drive_sel
+                    && matches!(self.outcome.get(i), Some(Some(Err(why))) if why.can_retry_inline())
+                {
+                    self.retry_only = Some(i);
+                    self.clean_state = CleanState::Confirm;
+                }
             }
         }
         if let Some(i) = c.toggle_check {
@@ -5787,6 +5804,10 @@ mod tests {
 
         // Clicking Try again while Chrome is still running refuses again and keeps the row open.
         app.apply(Clicks { retry_clean: Some(0), ..Default::default() });
+        assert!(matches!(app.clean_state, CleanState::Confirm));
+        assert_eq!(app.cleanable_selection(), vec![0]);
+        assert!(chrome_cache.join("data_0").exists());
+        app.apply(Clicks { clean: Some(CleanClick::Confirm), ..Default::default() });
         let start = Instant::now();
         while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
             assert!(matches!(app.clean_state, CleanState::Running(..)), "inline retry didn't start");
@@ -5807,6 +5828,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         app.apply(Clicks { retry_clean: Some(0), ..Default::default() });
+        assert!(matches!(app.clean_state, CleanState::Confirm));
+        assert_eq!(app.cleanable_selection(), vec![0]);
+        assert!(chrome_cache.join("data_0").exists());
+        app.apply(Clicks { clean: Some(CleanClick::Confirm), ..Default::default() });
         let start = Instant::now();
         while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
             assert!(matches!(app.clean_state, CleanState::Running(..)), "inline retry didn't start after closing app");
