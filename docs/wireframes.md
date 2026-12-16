@@ -88,8 +88,15 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   app · uninstalled in Settings" (13 px Mist), the link *Uninstall* (or
   *Open Installed apps*) beside the size column, and the install folder's
   size ("≥" with unreadable folders; "not measured" in Mist, explained
-  once below the list). The largest 12, then *Show all 42* / *Show fewer*.
-  Rows are listed when the card opens and never move. While an uninstall
+  once below the list). Directly below the card header, a compact inline
+  toolbar holds a single-line search input ("Filter by name or
+  publisher", with an inline *Clear* link and a `N of M apps` match
+  summary when filtering) and right-aligned sort links (*Largest*,
+  *Name A-Z*, *Name Z-A*). When not filtering, the largest 12 show, then
+  *Show all 42* / *Show fewer*; filtering shows all matches (or `No apps
+  match "…"` with *Clear search*) while keeping any active uninstall
+  row and its panel visible. Rows are listed when the card opens and
+  never move on their own. While an uninstall
   is under way the other links are Mist and say why on hover.
   Under the app's row, in place, on Abyss, 28 px in: the question (15 px
   Foam), what happens next (13 px Mist), and two 40 px buttons, filled
