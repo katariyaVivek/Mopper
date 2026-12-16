@@ -10,6 +10,7 @@ mod history;
 mod knowledge;
 mod leftovers;
 mod model;
+mod motion;
 mod pace;
 mod platform;
 mod report;

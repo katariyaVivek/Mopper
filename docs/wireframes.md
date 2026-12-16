@@ -38,10 +38,19 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 
 ## Parts
 
-- **Tank.** One continuous fill = Windows' measured occupancy. Solid Foam
-  line = now; dashed Shallows line = after the current selection. Four ticks
-  on the left edge. A change under 1 px is not drawn; the amount is printed.
-  The level animates once (300 ms) when it changes; nothing animates at idle.
+- **Tank.** One continuous fill = Windows' measured occupancy, shaded with a
+  vertical Water-to-Deep depth gradient (mini tanks use the same vertical
+  shading). Solid Foam line = now; dashed Shallows line = after the current
+  selection, with a translucent Shallows reclaimable zone between them. Four
+  ticks on the left edge. A change under 1 px is not drawn; the amount is
+  printed. Level changes and projection fades ease with cubic ease-out
+  (clearing all selections fades the reclaimable zone and dashed line out
+  smoothly); disclosures animate chevron rotation and clipped reveal height
+  over ~180 ms; active scans, cleans, administrator retries, and uninstall
+  waits show a subtle Shallows progress sweep on the tank surface and
+  header/dock edge. When Windows client-area animations are off
+  (`SPI_GETCLIENTAREAANIMATION`), transitions snap in one frame and active
+  states show a calm static hairline. Nothing animates at idle.
 - **Largest on C:** independent folder figures by file size (not
   occupancy), expanding in place one level at a time (Users → profiles).
   Lower bounds show "≥" with the number of unreadable folders. When Windows
