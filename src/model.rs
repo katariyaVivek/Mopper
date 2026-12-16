@@ -222,6 +222,8 @@ pub enum ScanEvent {
     /// path). Mopper never reads them; the window says so.
     Unlisted(Vec<(&'static str, std::path::PathBuf)>),
     Done,
+    /// The active scan pass stopped early at the user's request.
+    Stopped,
     /// *Scan again* has started: everything sent before this belongs to the
     /// previous scan.
     Restarted,
