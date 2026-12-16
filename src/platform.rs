@@ -1549,6 +1549,22 @@ mod win {
         }
     }
 
+    /// True when Windows client-area animations are disabled in Accessibility
+    /// settings (`SPI_GETCLIENTAREAANIMATION` returns FALSE).
+    pub fn reduced_motion() -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+        let mut enabled: i32 = 1;
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32).cast(),
+                0,
+            )
+        };
+        ok != 0 && enabled == 0
+    }
+
     /// Inspect a single path's kind without following junctions or symlinks.
     /// Cloud reparse points (OneDrive) are not treated as links, matching `walk.rs`.
     pub fn inspect_path_kind(path: &Path) -> PathKind {
@@ -1647,7 +1663,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{Recycler, UninstallProcess, drives, free_space, harden_process_search_paths, input_idle_ms, inspect_path_kind, installed_apps, is_elevated, local_date, low_memory_priority, pick_folder, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
+pub use win::{Recycler, UninstallProcess, drives, free_space, harden_process_search_paths, input_idle_ms, inspect_path_kind, installed_apps, is_elevated, local_date, low_memory_priority, pick_folder, reduced_motion, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
 #[cfg(windows)]
 pub(crate) use win::{ComSta, own_window, wide};
 
@@ -1676,6 +1692,12 @@ pub fn drives() -> Vec<Drive> {
 #[cfg(not(windows))]
 pub fn recycle_bin(_root: &Path) -> u64 {
     0
+}
+
+#[cfg(not(windows))]
+pub fn reduced_motion() -> bool {
+    std::env::var("MOPPER_REDUCED_MOTION")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 #[cfg(not(windows))]

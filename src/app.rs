@@ -12,6 +12,7 @@ use crate::elevated;
 use crate::history;
 use crate::knowledge;
 use crate::model::*;
+use crate::motion::{self, Motion};
 use crate::platform::{self, is_within, AppSource, InstalledApp, KnownDirs, WinTool};
 use crate::scanner::{Command, Scan};
 use crate::uninstall;
@@ -21,7 +22,8 @@ use eframe::egui::{
     epaint::text::VariationCoords,
     text::{ByteIndex, LayoutJob, LayoutSection},
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak,
-    Frame, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, TextFormat, Ui, Vec2,
+    Frame, Id, Margin, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, TextFormat, Ui,
+    UiBuilder, Vec2,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -602,6 +604,9 @@ pub struct MopperApp {
     uninstall: Option<UninstallJob>,
     /// How Mopper reaches Windows to uninstall; tests swap it.
     os: uninstall::Os,
+    /// True when OS client-area animations are disabled (Windows
+    /// `SPI_GETCLIENTAREAANIMATION` == FALSE). Checked at startup and on focus.
+    reduced_motion: bool,
     /// On-demand folder inspector card (read-only, unlimited depth).
     inspected: Option<InspectedFolder>,
     /// Non-blocking native folder picker thread (`mopper-pick`).
@@ -694,6 +699,7 @@ impl MopperApp {
             apps_sizes_updated: false,
             uninstall: None,
             os: uninstall::WINDOWS,
+            reduced_motion: platform::reduced_motion(),
             copied: None,
             inspected: None,
             picker: None,
@@ -863,6 +869,28 @@ impl MopperApp {
         } else {
             None
         }
+    }
+
+    fn motion(&self) -> Motion {
+        Motion::new(self.reduced_motion)
+    }
+
+    /// True while a scan, clean, administrator retry, or uninstall wait is active.
+    fn is_active(&self) -> bool {
+        self.scans_running > 0
+            || self.restarting
+            || self.scan.progress.drive.load(Relaxed) != usize::MAX
+            || matches!(self.clean_state, CleanState::Running { .. })
+            || self.retry.is_some()
+            || self.uninstall_busy()
+    }
+
+    /// Active progress cue opacity (`0.0..=1.0`) and normalized sweep phase.
+    fn active_sweep(&self, ctx: &egui::Context) -> (f32, f32) {
+        let m = self.motion();
+        let alpha = motion::animate_bool(ctx, Id::unique("mopper_active_sweep"), self.is_active(), m.projection_fade());
+        let phase = motion::sweep_phase(ctx, motion::SWEEP_CYCLE_S);
+        (alpha, phase)
     }
 
     /// Why *Scan again* is currently unavailable, if anything blocks it.
@@ -2093,6 +2121,10 @@ impl MopperApp {
     /// One frame of the window. Separate from `ui` so tests can draw it
     /// without eframe.
     fn draw(&mut self, ui: &mut Ui) {
+        if ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
+            self.reduced_motion = platform::reduced_motion();
+            self.motion().apply_to_ctx(ui.ctx());
+        }
         update_keyboard_focus_mode(ui.ctx());
         self.drain_events();
         if let CleanState::Running { handle, .. } = &self.clean_state {
@@ -2130,6 +2162,10 @@ impl MopperApp {
         // otherwise only scan events and input wake the window.
         if self.scan.progress.drive.load(Relaxed) != usize::MAX {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        let (sweep_alpha, _) = self.active_sweep(ui.ctx());
+        if sweep_alpha > 0.001 && self.motion().sweep_enabled() {
+            ui.ctx().request_repaint();
         }
         if self.drive_sel >= self.drives.len() {
             self.drive_sel = 0;
@@ -2605,6 +2641,14 @@ impl MopperApp {
             } else {
                 "This build deletes only File Explorer's thumbnail and icon cache, and only after you confirm. Everything else is read-only."
             });
+        let (sweep_alpha, sweep_phase) = self.active_sweep(ui.ctx());
+        if sweep_alpha > 0.001 {
+            let edge = Rect::from_min_max(
+                Pos2::new(rect.min.x - 16.0, rect.max.y - 2.0),
+                Pos2::new(rect.max.x + 16.0, rect.max.y),
+            );
+            paint_progress_edge(ui.painter(), edge, sweep_phase, sweep_alpha, self.reduced_motion);
+        }
     }
 
     fn status_phase(&self) -> u8 {
@@ -2944,6 +2988,20 @@ impl MopperApp {
                 p.galley(Pos2::new(right_edge - 16.0 - ng.size().x, y - ng.size().y / 2.0), ng, MIST);
             }
         }
+        let dock_alpha = motion::animate_bool(
+            ui.ctx(),
+            Id::unique("mopper_dock_sweep"),
+            running,
+            self.motion().projection_fade(),
+        );
+        if dock_alpha > 0.001 {
+            let edge = Rect::from_min_max(
+                Pos2::new(rect.min.x - 16.0, rect.min.y),
+                Pos2::new(rect.max.x + 16.0, rect.min.y + 2.0),
+            );
+            let phase = motion::sweep_phase(ui.ctx(), motion::SWEEP_CYCLE_S);
+            paint_progress_edge(&p, edge, phase, dock_alpha, self.reduced_motion);
+        }
     }
 
     // ------------------------------------------------------- left column --
@@ -3017,8 +3075,9 @@ impl MopperApp {
         small_wrapped(ui, why, 0.0);
     }
 
-    /// The tank: Windows' measured occupancy (solid) and the level after the
-    /// current selection (dashed). Animates once when the level changes.
+    /// The tank: Windows' measured occupancy (layered depth gradient) and the
+    /// level after the current selection (translucent reclaimable zone + dashed
+    /// projection line). Both ease with cubic ease-out and settle to idle.
     fn tank(&self, ui: &mut Ui, d: &DriveState, now: u64, size: Vec2) -> Rect {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter();
@@ -3026,17 +3085,62 @@ impl MopperApp {
         let total = d.info.total.max(1) as f32;
         let used = d.info.total.saturating_sub(d.info.free) as f32;
         let ctx = ui.ctx();
+        let m = self.motion();
+        let base_id = ui.scope_id().with(("tank", self.drive_sel));
         let target = inner.height() * used / total;
-        let water_h = ctx.animate_value_with_time(ui.scope_id().with(("level", self.drive_sel)), target, 0.3);
+        let water_h = motion::animate_f32(ctx, base_id.with("level"), target, m.tank_level());
         p.rect_filled(inner, 4.0, DEEP);
-        let top = inner.max.y - water_h;
-        p.rect_filled(Rect::from_min_max(Pos2::new(inner.min.x, top), inner.max), CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, WATER);
+        let top = (inner.max.y - water_h).clamp(inner.min.y, inner.max.y);
+        let water_rect = Rect::from_min_max(Pos2::new(inner.min.x, top), inner.max);
+        if water_rect.height() > 0.5 {
+            paint_vgradient_3(
+                p,
+                water_rect,
+                WATER,
+                blend(WATER, CURRENT, 0.55),
+                blend(CURRENT, DEEP, 0.72),
+                0.42,
+            );
+        }
+
+        let raw_proj = inner.height() * now as f32 / total;
+        let has_proj = raw_proj >= 1.0;
+        let proj_alpha = motion::animate_bool(ctx, base_id.with("proj_vis"), has_proj, m.projection_fade());
+        let proj_last_id = base_id.with("proj_last");
+        let proj_target = if has_proj {
+            ctx.data_mut(|data| data.insert_temp(proj_last_id, raw_proj));
+            raw_proj
+        } else {
+            ctx.data(|data| data.get_temp::<f32>(proj_last_id)).unwrap_or(0.0)
+        };
+        let proj_h = motion::animate_f32(ctx, base_id.with("proj_h"), proj_target, m.tank_level());
+        if proj_alpha > 0.001 && proj_h >= 0.5 {
+            let y = (top + proj_h).clamp(top, inner.max.y);
+            let zone = Rect::from_min_max(Pos2::new(inner.min.x, top), Pos2::new(inner.max.x, y));
+            if zone.height() > 0.5 {
+                paint_vgradient(
+                    p,
+                    zone,
+                    SHALLOWS.gamma_multiply(0.28 * proj_alpha),
+                    SHALLOWS.gamma_multiply(0.14 * proj_alpha),
+                );
+            }
+            p.extend(Shape::dashed_line(
+                &[Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)],
+                Stroke::new(2.0, SHALLOWS.gamma_multiply(proj_alpha)),
+                6.0,
+                4.0,
+            ));
+        }
+
         p.line_segment([Pos2::new(inner.min.x, top + 1.0), Pos2::new(inner.max.x, top + 1.0)], Stroke::new(2.0, FOAM));
-        let proj = inner.height() * now as f32 / total;
-        if proj >= 1.0 {
-            let target = top + proj;
-            let y = ctx.animate_value_with_time(ui.scope_id().with(("proj", self.drive_sel)), target, 0.3);
-            p.extend(Shape::dashed_line(&[Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)], Stroke::new(2.0, SHALLOWS), 6.0, 4.0));
+        let (sweep_alpha, sweep_phase) = self.active_sweep(ctx);
+        if sweep_alpha > 0.001 {
+            let surf = Rect::from_min_max(
+                Pos2::new(inner.min.x, top),
+                Pos2::new(inner.max.x, (top + 2.5).min(inner.max.y)),
+            );
+            paint_progress_edge(p, surf, sweep_phase, sweep_alpha, self.reduced_motion);
         }
         for k in 1..=4 {
             let y = inner.max.y - inner.height() * k as f32 / 5.0;
@@ -3088,19 +3192,24 @@ impl MopperApp {
             };
             ui.label(RichText::new(empty).size(13.0).color(MIST));
         } else {
+            let m = self.motion();
             const ROOT_LIMIT: usize = 5;
             let visible = if self.largest_all { items.len() } else { items.len().min(ROOT_LIMIT) };
             for (name, bytes, is_dir, unreadable) in &items[..visible] {
                 let path = vec![name.clone()];
                 let open = *is_dir && self.open_folder.first() == Some(name);
-                if folder_row(ui, name, *bytes, *unreadable > 0, *is_dir, open, 0) && *is_dir {
+                let disc_id = Id::unique(("folder_disc", self.drive_sel, &path));
+                let chev_t = if *is_dir { motion::animate_bool(ui.ctx(), disc_id.with("chev"), open, m.chevron()) } else { 0.0 };
+                if folder_row(ui, name, *bytes, *unreadable > 0, *is_dir, open, chev_t, 0) && *is_dir {
                     c.folder = Some(path.clone());
                 }
                 if *unreadable > 0 {
                     small_note(ui, &format!("{unreadable} folder{} couldn't be read", if *unreadable == 1 { "" } else { "s" }), 22.0);
                 }
-                if open {
-                    self.folder_detail(ui, d, &path, c, 1);
+                if *is_dir {
+                    reveal(ui, disc_id, open, m.disclosure(), |ui| {
+                        self.folder_detail(ui, d, &path, c, 1);
+                    });
                 }
             }
             if items.len() > ROOT_LIMIT {
@@ -3262,6 +3371,7 @@ impl MopperApp {
         if ex.verdict == knowledge::Verdict::Personal {
             small_note(ui, "Your own files. Mopper never selects these.", indent);
         }
+        let m = self.motion();
         const SUBFOLDER_LIMIT: usize = 6;
         let show_all = self.folder_children_all.contains(path);
         let visible = if show_all { node.children.len() } else { node.children.len().min(SUBFOLDER_LIMIT) };
@@ -3270,11 +3380,15 @@ impl MopperApp {
             let mut p = path.to_vec();
             p.push(child.name.clone());
             let open = can_open && self.open_folder.starts_with(&p);
-            if folder_row(ui, &child.name, child.bytes, child.unreadable > 0, can_open, open, depth) && can_open {
+            let disc_id = Id::unique(("folder_disc", self.drive_sel, &p));
+            let chev_t = if can_open { motion::animate_bool(ui.ctx(), disc_id.with("chev"), open, m.chevron()) } else { 0.0 };
+            if folder_row(ui, &child.name, child.bytes, child.unreadable > 0, can_open, open, chev_t, depth) && can_open {
                 c.folder = Some(p.clone());
             }
-            if open {
-                self.folder_detail(ui, d, &p, c, depth + 1);
+            if can_open {
+                reveal(ui, disc_id, open, m.disclosure(), |ui| {
+                    self.folder_detail(ui, d, &p, c, depth + 1);
+                });
             }
         }
         if node.children.len() > SUBFOLDER_LIMIT {
@@ -3294,7 +3408,7 @@ impl MopperApp {
             ui.add_space(2.0);
         }
         if node.other_bytes > 0 {
-            folder_row(ui, "Files and small folders", node.other_bytes, false, false, false, depth);
+            folder_row(ui, "Files and small folders", node.other_bytes, false, false, false, 0.0, depth);
         }
         ui.horizontal(|ui| {
             ui.add_space(indent);
@@ -3861,7 +3975,7 @@ impl MopperApp {
         };
         let subtitle = format!("{names} · from your history on this PC");
         let a11y_label = format!("What grew{since}, {names}");
-        if collapsible_card(ui, self.history.open, "What grew", &since, &subtitle, None, &a11y_label, |ui| {
+        if collapsible_card(ui, self.motion(), self.history.open, "What grew", &since, &subtitle, None, &a11y_label, |ui| {
             for r in rows {
                 hline(ui);
                 let width = ui.available_width();
@@ -4074,7 +4188,7 @@ impl MopperApp {
         }).flatten();
         let line = "Uninstall one with its own uninstaller, then clean what it leaves behind";
         let a11y_label = format!("Installed apps{count}");
-        if collapsible_card(ui, open, "Installed apps", &count, line, size.as_deref(), &a11y_label, |ui| {
+        if collapsible_card(ui, self.motion(), open, "Installed apps", &count, line, size.as_deref(), &a11y_label, |ui| {
             let visible = self.visible_apps();
             hline(ui);
             self.apps_toolbar(ui, &visible, c);
@@ -4556,7 +4670,7 @@ impl MopperApp {
         };
         let total = amount(measured);
         let a11y_label = format!("{title}, {total}");
-        if collapsible_card(ui, self.managed_open, &title, " · measured", &preview, Some(&total), &a11y_label, |ui| {
+        if collapsible_card(ui, self.motion(), self.managed_open, &title, " · measured", &preview, Some(&total), &a11y_label, |ui| {
             for m in items {
                 hline(ui);
                 let (label, act) = match m.action {
@@ -4714,14 +4828,17 @@ impl MopperApp {
         let line = row_line(f, self.outcome[i].as_ref(), self.kept_label(i).as_deref());
         // A lower bound when part of it couldn't be read (decision 20).
         let size = if f.unreadable > 0 { format!("≥\u{a0}{}", amount(self.reclaimable(i))) } else { amount(self.reclaimable(i)) };
-        match finding_row(ui, i, &f.title, &line, &size, f.selectable(), self.checked[i], open, narrow, self.scroll_to_row == Some(i)) {
+        let m = self.motion();
+        let disc_id = Id::unique(("row_disc", i));
+        let chev_t = motion::animate_bool(ui.ctx(), disc_id.with("chev"), open, m.chevron());
+        match finding_row(ui, i, &f.title, &line, &size, f.selectable(), self.checked[i], open, narrow, self.scroll_to_row == Some(i), chev_t) {
             FindingRowAction::ToggleCheck => c.toggle_check = Some(i),
             FindingRowAction::ToggleOpen => c.toggle_open = Some(i),
             FindingRowAction::None => {}
         }
-        if open {
+        reveal(ui, disc_id, open, m.disclosure(), |ui| {
             self.opened(ui, i, c);
-        }
+        });
     }
 
     /// The opened row: consequence, evidence, kept data and a receipt whose
@@ -5282,13 +5399,138 @@ fn size_text(p: &egui::Painter, row: Rect, text: &str, color: Color32) {
     paint_tabular(p, Pos2::new(row.max.x - 40.0, row.center().y), Align2::RIGHT_CENTER, text, FontId::new(15.0, semi()), color);
 }
 
-fn disclosure(p: &egui::Painter, row: Rect, open: bool) {
-    let c = Pos2::new(row.max.x - 22.0, row.center().y);
-    let pts = if open {
-        vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(4.0, -2.0), c + Vec2::new(0.0, 3.0)]
-    } else {
-        vec![c + Vec2::new(-2.0, -4.0), c + Vec2::new(3.0, 0.0), c + Vec2::new(-2.0, 4.0)]
+fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgba_unmultiplied(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()), lerp(a.a(), b.a()))
+}
+
+fn paint_vgradient(p: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(Shape::mesh(mesh));
+}
+
+fn paint_vgradient_3(p: &egui::Painter, rect: Rect, top: Color32, mid: Color32, bottom: Color32, mid_frac: f32) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let my = rect.min.y + rect.height() * mid_frac.clamp(0.0, 1.0);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(Pos2::new(rect.right(), my), mid);
+    mesh.colored_vertex(Pos2::new(rect.left(), my), mid);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    mesh.add_triangle(3, 2, 4);
+    mesh.add_triangle(3, 4, 5);
+    p.add(Shape::mesh(mesh));
+}
+
+/// Subtle `SHALLOWS` progress sweep along a horizontal edge while an operation
+/// is active, or a calm static hairline when OS reduced motion is active.
+fn paint_progress_edge(p: &egui::Painter, edge: Rect, phase: f32, alpha: f32, reduced: bool) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.001 || edge.width() <= 0.0 || edge.height() <= 0.0 {
+        return;
+    }
+    if reduced {
+        p.rect_filled(edge, 0.0, SHALLOWS.gamma_multiply(0.55 * alpha));
+        return;
+    }
+    p.rect_filled(edge, 0.0, SHALLOWS.gamma_multiply(0.14 * alpha));
+    let w = (edge.width() * 0.34).max(28.0);
+    let center_x = (edge.min.x - w * 0.5) + (edge.width() + w) * phase.clamp(0.0, 1.0);
+    let left_x = (center_x - w * 0.5).clamp(edge.min.x, edge.max.x);
+    let mid_x = center_x.clamp(edge.min.x, edge.max.x);
+    let right_x = (center_x + w * 0.5).clamp(edge.min.x, edge.max.x);
+    let edge_color = |x: f32| -> Color32 {
+        let dist = ((x - center_x).abs() / (w * 0.5)).clamp(0.0, 1.0);
+        let intensity = (1.0 - dist) * (1.0 - dist);
+        SHALLOWS.gamma_multiply(0.92 * alpha * intensity)
     };
+    let mut mesh = Mesh::default();
+    let cl = edge_color(left_x);
+    let cm = edge_color(mid_x);
+    let cr = edge_color(right_x);
+    if mid_x > left_x {
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(Pos2::new(left_x, edge.min.y), cl);
+        mesh.colored_vertex(Pos2::new(mid_x, edge.min.y), cm);
+        mesh.colored_vertex(Pos2::new(mid_x, edge.max.y), cm);
+        mesh.colored_vertex(Pos2::new(left_x, edge.max.y), cl);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+    if right_x > mid_x {
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(Pos2::new(mid_x, edge.min.y), cm);
+        mesh.colored_vertex(Pos2::new(right_x, edge.min.y), cr);
+        mesh.colored_vertex(Pos2::new(right_x, edge.max.y), cr);
+        mesh.colored_vertex(Pos2::new(mid_x, edge.max.y), cm);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+    if !mesh.indices.is_empty() {
+        p.add(Shape::mesh(mesh));
+    }
+}
+
+/// Clipped vertical reveal helper using cubic ease-out openness (`0.0..=1.0`).
+fn reveal(ui: &mut Ui, id: Id, open: bool, duration: f32, add_body: impl FnOnce(&mut Ui)) {
+    let openness = motion::animate_bool(ui.ctx(), id.with("open"), open, duration);
+    if openness <= 0.0 {
+        return;
+    }
+    let h_id = id.with("height");
+    if openness >= 1.0 {
+        let resp = ui.scope_builder(UiBuilder::new(), add_body);
+        ui.ctx().data_mut(|d| d.insert_temp(h_id, resp.response.rect.height()));
+        return;
+    }
+    let prev_h: Option<f32> = ui.ctx().data(|d| d.get_temp(h_id));
+    let avail_w = ui.available_width();
+    let clipped_h = prev_h.map_or(0.0, |h| (h * openness).max(0.0));
+    let (alloc_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, clipped_h), Sense::hover());
+    let child_max_h = prev_h.unwrap_or(10_000.0).max(clipped_h).max(1.0);
+    let mut child_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_size(alloc_rect.min, Vec2::new(avail_w, child_max_h)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let clip = if prev_h.is_some() {
+        ui.clip_rect().intersect(alloc_rect)
+    } else {
+        Rect::NOTHING
+    };
+    child_ui.set_clip_rect(clip);
+    add_body(&mut child_ui);
+    let measured_h = child_ui.min_rect().height();
+    child_ui.ctx().data_mut(|d| d.insert_temp(h_id, measured_h));
+}
+
+fn disclosure_rotated(p: &egui::Painter, c: Pos2, openness: f32, scale: f32) {
+    let angle = openness.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
+    let (sin, cos) = angle.sin_cos();
+    let base = [(-2.0f32, -4.0f32), (3.0, 0.0), (-2.0, 4.0)];
+    let pts = base
+        .into_iter()
+        .map(|(x, y)| {
+            let (sx, sy) = (x * scale, y * scale);
+            c + Vec2::new(sx * cos - sy * sin, sx * sin + sy * cos)
+        })
+        .collect();
     p.add(Shape::convex_polygon(pts, MIST, Stroke::NONE));
 }
 
@@ -5298,6 +5540,11 @@ fn dock_clean_id() -> egui::Id {
 
 fn uninstall_link_id(k: usize) -> egui::Id {
     egui::Id::NULL.with(("mopper-uninstall", k))
+}
+
+fn disclosure(p: &egui::Painter, row: Rect, openness: f32) {
+    let c = Pos2::new(row.max.x - 22.0, row.center().y);
+    disclosure_rotated(p, c, openness, 1.0);
 }
 
 /// 0 = empty, 1 = some, 2 = all. Neutral colours: selection is not confidence.
@@ -5357,13 +5604,14 @@ fn check_box(ui: &mut Ui, rect: Rect, id: egui::Id, state: u8, enabled: bool, la
 /// Shared accessible disclosure card header (What grew, Windows-managed storage, Installed apps).
 fn disclosure_header(
     ui: &mut Ui,
+    m: Motion,
     title: &str,
     suffix: &str,
     subtitle: &str,
     size: Option<&str>,
     open: bool,
     acc_label: &str,
-) -> bool {
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
     let p = ui.painter();
     paint_card_header(ui, rect, open, &resp, ControlState::of(ui, &resp, true));
@@ -5373,9 +5621,9 @@ fn disclosure_header(
     if let Some(s) = size {
         size_text(p, rect, s, FOAM);
     }
-    disclosure(p, rect, open);
+    disclosure(p, rect, motion::animate_bool(ui.ctx(), resp.id.with("chev"), open, m.chevron()));
     a11y::disclosure(&resp, acc_label, open);
-    resp.clicked()
+    resp
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5398,6 +5646,7 @@ fn finding_row(
     open: bool,
     narrow: bool,
     scroll_here: bool,
+    openness: f32,
 ) -> FindingRowAction {
     // Lay out the consequence first: the row grows to fit it (decision 8),
     // it is never cut off.
@@ -5430,7 +5679,7 @@ fn finding_row(
         p.galley(Pos2::new(rect.min.x + cons_dx, rect.center().y - g.size().y / 2.0), g, MIST);
     }
     size_text(p, rect, size, FOAM);
-    disclosure(p, rect, open);
+    disclosure(p, rect, openness);
     a11y::disclosure(&row_resp, &format!("{title}, {consequence}, {size}"), open);
     let row_resp = if cut { row_resp.on_hover_text(title) } else { row_resp };
 
@@ -5494,9 +5743,20 @@ fn drive_row(ui: &mut Ui, idx: usize, d: &DriveState) -> DriveRowAction {
 }
 
 fn mini_tank(p: &egui::Painter, r: Rect, d: &DriveState) {
-    let frac = 1.0 - d.info.free as f32 / d.info.total.max(1) as f32;
+    let frac = (1.0 - d.info.free as f32 / d.info.total.max(1) as f32).clamp(0.0, 1.0);
     let inner = r.shrink(2.0);
-    p.rect_filled(Rect::from_min_max(Pos2::new(inner.min.x, inner.max.y - inner.height() * frac), inner.max), 2.0, WATER);
+    p.rect_filled(inner, 2.0, DEEP);
+    let fill_h = inner.height() * frac;
+    if fill_h > 0.5 {
+        let fill = Rect::from_min_max(Pos2::new(inner.min.x, inner.max.y - fill_h), inner.max);
+        paint_vgradient(p, fill, WATER, blend(CURRENT, DEEP, 0.75));
+        if fill_h > 2.0 {
+            p.line_segment(
+                [Pos2::new(inner.min.x, fill.min.y + 0.5), Pos2::new(inner.max.x, fill.min.y + 0.5)],
+                Stroke::new(1.0, SHALLOWS.gamma_multiply(0.65)),
+            );
+        }
+    }
     p.rect_stroke(r, 3.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
 }
 
@@ -5561,7 +5821,7 @@ fn drop_overlay(ctx: &egui::Context) {
 }
 
 /// One line of the largest-folders list. Returns true when clicked.
-fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool, open: bool, depth: usize) -> bool {
+fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool, open: bool, openness: f32, depth: usize) -> bool {
     let h = if depth == 0 { 30.0 } else { 24.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), if can_open { Sense::click() } else { Sense::hover() });
     let state = ControlState::of(ui, &resp, can_open);
@@ -5570,12 +5830,7 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
     let x = rect.min.x + 6.0 + 10.0 * depth as f32;
     if can_open {
         let c = Pos2::new(x + 4.0, rect.center().y);
-        let pts = if open {
-            vec![c + Vec2::new(-3.5, -2.0), c + Vec2::new(3.5, -2.0), c + Vec2::new(0.0, 2.5)]
-        } else {
-            vec![c + Vec2::new(-1.5, -3.5), c + Vec2::new(2.5, 0.0), c + Vec2::new(-1.5, 3.5)]
-        };
-        p.add(Shape::convex_polygon(pts, MIST, Stroke::NONE));
+        disclosure_rotated(p, c, openness, 0.85);
     }
     let size = format!("{}{}", if partial { "≥\u{a0}" } else { "" }, amount(bytes));
     let fs = if depth == 0 { 13.0 } else { 12.0 };
@@ -5853,14 +6108,13 @@ fn paint_row_bg(ui: &Ui, rect: Rect, rounding: f32, open: bool, enabled: bool, r
     }
 }
 
-fn collapsible_card(ui: &mut Ui, open: bool, title: &str, muted: &str, sub: &str, size: Option<&str>, a11y_label: &str, body: impl FnOnce(&mut Ui)) -> bool {
+fn collapsible_card(ui: &mut Ui, m: Motion, open: bool, title: &str, muted: &str, sub: &str, size: Option<&str>, a11y_label: &str, body: impl FnOnce(&mut Ui)) -> bool {
     let mut clicked = false;
     Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        clicked = disclosure_header(ui, title, muted, sub, size, open, a11y_label);
-        if open {
-            body(ui);
-        }
+        let header = disclosure_header(ui, m, title, muted, sub, size, open, a11y_label);
+        clicked = header.clicked();
+        reveal(ui, header.id, open, m.disclosure(), body);
     });
     clicked
 }
@@ -6178,6 +6432,7 @@ fn setup_style(ctx: &egui::Context) {
         s.visuals.widgets.hovered.bg_fill = MIST;
         s.visuals.widgets.active.bg_fill = MIST;
     });
+    Motion::new(platform::reduced_motion()).apply_to_ctx(ctx);
 }
 
 #[cfg(test)]
@@ -8560,6 +8815,17 @@ mod tests {
         assert!(app.can_scan_again());
     }
 
+    fn run_timed_frame(ctx: &egui::Context, time: f64, draw: impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, draw);
+        out.textures_delta.clear();
+        out
+    }
+
     fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape]) -> Vec<&'a Shape> {
         fn walk<'a>(s: &'a Shape, out: &mut Vec<&'a Shape>) {
             match s {
@@ -8902,6 +9168,214 @@ mod tests {
         out
     }
 
+    fn count_meshes(shapes: &[egui::epaint::ClippedShape]) -> usize {
+        fn walk(s: &Shape, n: &mut usize) {
+            match s {
+                Shape::Mesh(_) => *n += 1,
+                Shape::Vec(v) => v.iter().for_each(|c| walk(c, n)),
+                _ => {}
+            }
+        }
+        let mut n = 0;
+        for cs in shapes {
+            walk(&cs.shape, &mut n);
+        }
+        n
+    }
+
+    #[test]
+    fn tank_and_mini_tank_render_layered_meshes_and_fade_projection_out() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = false;
+        let drive = Drive {
+            root: PathBuf::from(r"C:\"),
+            label: "Windows".into(),
+            kind: DriveKind::Internal,
+            total: 150 << 30,
+            free: 23 << 30,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        app.drives.push(DriveState { info: drive, tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(1.0), denied: vec![] });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        // Warm up egui's initial frames.
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+        // Frame with positive selection -> emits water depth gradient mesh + reclaimable zone mesh (2 meshes).
+        let out_sel = run_timed_frame(&ctx, 1.0, |ui| {
+            let d = &app.drives[0];
+            app.tank(ui, d, 10 << 30, Vec2::new(88.0, 320.0));
+        });
+        assert_eq!(count_meshes(&out_sel.shapes), 2, "water gradient + reclaimable zone meshes");
+
+        // Clear selection at t=1.0 -> projection fades out smoothly instead of snapping off in one frame.
+        let _ = run_timed_frame(&ctx, 1.0, |ui| {
+            let d = &app.drives[0];
+            app.tank(ui, d, 0, Vec2::new(88.0, 320.0));
+        });
+        let out_mid = run_timed_frame(&ctx, 1.0 + (motion::PROJECTION_FADE_S as f64) * 0.4, |ui| {
+            let d = &app.drives[0];
+            app.tank(ui, d, 0, Vec2::new(88.0, 320.0));
+        });
+        assert_eq!(count_meshes(&out_mid.shapes), 2, "reclaimable zone still fading out mid-transition");
+        assert!(out_mid.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+
+        // After fade duration -> only the water depth gradient mesh remains and repaints stop.
+        let _ = run_timed_frame(&ctx, 1.0 + (motion::PROJECTION_FADE_S as f64) + 0.2, |ui| {
+            let d = &app.drives[0];
+            app.tank(ui, d, 0, Vec2::new(88.0, 320.0));
+        });
+        let out_idle = run_timed_frame(&ctx, 1.0 + (motion::PROJECTION_FADE_S as f64) + 0.3, |ui| {
+            let d = &app.drives[0];
+            app.tank(ui, d, 0, Vec2::new(88.0, 320.0));
+        });
+        assert_eq!(count_meshes(&out_idle.shapes), 1, "only water depth gradient mesh after fade completes");
+        assert_eq!(out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::MAX);
+
+        // Mini tank also uses a vertex-colored gradient mesh.
+        let out_mini = run_timed_frame(&ctx, 2.0, |ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 26.0), Sense::hover());
+            mini_tank(ui.painter(), r, &app.drives[0]);
+        });
+        assert_eq!(count_meshes(&out_mini.shapes), 1, "mini_tank vertical gradient mesh");
+    }
+
+    #[test]
+    fn disclosures_animate_chevron_and_reveal_height_then_stop_repainting() {
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Cache")], "thumbnails");
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.reduced_motion = false;
+        app.show_more = [true, true];
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+        // Closed state establishes baseline height.
+        let mut h_closed = 0.0;
+        let _ = run_timed_frame(&ctx, 1.0, |ui| {
+            let start = ui.cursor().top();
+            app.row(ui, 0, &mut Clicks::default(), false);
+            h_closed = ui.cursor().top() - start;
+        });
+
+        // Open row -> animates height over ~180 ms.
+        app.open_row = Some(0);
+        let mut h_t0 = 0.0;
+        let _ = run_timed_frame(&ctx, 1.016, |ui| {
+            let start = ui.cursor().top();
+            app.row(ui, 0, &mut Clicks::default(), false);
+            h_t0 = ui.cursor().top() - start;
+        });
+        let mut h_mid = 0.0;
+        let out_mid = run_timed_frame(&ctx, 1.016 + (motion::DISCLOSURE_S as f64) * 0.35, |ui| {
+            let start = ui.cursor().top();
+            app.row(ui, 0, &mut Clicks::default(), false);
+            h_mid = ui.cursor().top() - start;
+        });
+        assert!(out_mid.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+
+        // Settle past 180 ms -> full height reached and repaints stop.
+        let mut h_open = 0.0;
+        let _ = run_timed_frame(&ctx, 1.016 + (motion::DISCLOSURE_S as f64) + 0.1, |ui| {
+            let start = ui.cursor().top();
+            app.row(ui, 0, &mut Clicks::default(), false);
+            h_open = ui.cursor().top() - start;
+        });
+        let out_idle = run_timed_frame(&ctx, 1.016 + (motion::DISCLOSURE_S as f64) + 0.2, |ui| {
+            app.row(ui, 0, &mut Clicks::default(), false);
+        });
+        assert!(h_open > h_closed + 40.0, "opened row should grow taller: closed={h_closed}, open={h_open}");
+        assert!(h_mid > h_closed && h_mid < h_open, "mid-transition height should be intermediate: closed={h_closed}, t0={h_t0}, mid={h_mid}, open={h_open}");
+        assert_eq!(out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::MAX);
+    }
+
+    #[test]
+    fn active_states_render_progress_sweep_and_settle_to_zero_idle_repaints() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = false;
+        app.drives.push(DriveState { info: test_drive(Path::new(r"C:\")), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.5), denied: vec![] });
+
+        // Active during scan.
+        app.scans_running = 1;
+        assert!(app.is_active());
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+        let out_active = run_timed_frame(&ctx, 1.0, |ui| {
+            app.header(ui, &mut Clicks::default());
+        });
+        assert!(count_meshes(&out_active.shapes) >= 1, "active header should paint SHALLOWS sweep mesh");
+
+        // Uninstall waiting is also active.
+        app.scans_running = 0;
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp { name: "TestApp".into(), ..Default::default() },
+            stage: Stage::Waiting { checked: Instant::now(), gone: None, process: None, started: Instant::now(), exited: None },
+        });
+        assert!(app.is_active());
+
+        // Return to idle -> sweep fades out and draw() stops requesting repaints.
+        app.uninstall = None;
+        assert!(!app.is_active());
+        let _ = run_timed_frame(&ctx, 1.1, |ui| app.draw(ui));
+        let _ = run_timed_frame(&ctx, 1.6, |ui| app.draw(ui));
+        let out_idle = run_timed_frame(&ctx, 2.0, |ui| app.draw(ui));
+        assert_eq!(out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::MAX, "zero repaints at idle");
+    }
+
+    #[test]
+    fn reduced_motion_snaps_transitions_and_renders_static_hairline() {
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Cache")], "thumbnails");
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.reduced_motion = true;
+        app.show_more = [true, true];
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        app.motion().apply_to_ctx(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+        // Opening a row completes in one frame with no repaint requested.
+        let mut h_closed = 0.0;
+        let _ = run_timed_frame(&ctx, 1.0, |ui| {
+            let start = ui.cursor().top();
+            app.row(ui, 0, &mut Clicks::default(), false);
+            h_closed = ui.cursor().top() - start;
+        });
+        app.open_row = Some(0);
+        let mut h_open_one_frame = 0.0;
+        let out_open = run_timed_frame(&ctx, 1.016, |ui| {
+            let start = ui.cursor().top();
+            app.row(ui, 0, &mut Clicks::default(), false);
+            h_open_one_frame = ui.cursor().top() - start;
+        });
+        assert!(h_open_one_frame > h_closed + 40.0, "reduced motion opens in one frame");
+        assert_eq!(out_open.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::MAX);
+
+        // Active scan under reduced motion paints a static hairline (no moving sweep Mesh) and no 0ns repaint.
+        app.scans_running = 1;
+        let out_hdr = run_timed_frame(&ctx, 1.032, |ui| {
+            app.header(ui, &mut Clicks::default());
+        });
+        assert_eq!(count_meshes(&out_hdr.shapes), 0, "reduced motion uses static hairline, not moving sweep mesh");
+        assert_eq!(out_hdr.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::MAX);
+    }
+
     fn tab_events() -> Vec<egui::Event> {
         vec![egui::Event::Key {
             key: egui::Key::Tab,
@@ -9103,12 +9577,12 @@ mod tests {
             setup_style(&ctx);
             let mut rect = Rect::NOTHING;
             let _ = run_frame_events(&ctx, size, vec![], |ui| {
-                folder_row(ui, "Users", 1024, false, true, false, 0);
+                folder_row(ui, "Users", 1024, false, true, false, 0.0, 0);
                 rect = ui.min_rect();
             });
             let pos = rect.center();
             let hovered = run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
-                folder_row(ui, "Users", 1024, false, true, false, 0);
+                folder_row(ui, "Users", 1024, false, true, false, 0.0, 0);
             });
             assert!(has_rect_fill(&hovered.shapes, CURRENT));
             assert_eq!(hovered.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
@@ -9121,13 +9595,13 @@ mod tests {
                     egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
                 ],
                 |ui| {
-                    folder_row(ui, "Users", 1024, false, true, false, 0);
+                    folder_row(ui, "Users", 1024, false, true, false, 0.0, 0);
                 },
             );
             assert!(has_rect_fill(&pressed.shapes, DEEP));
 
             let focused = run_frame_events(&ctx, size, tab_events(), |ui| {
-                folder_row(ui, "Users", 1024, false, true, false, 0);
+                folder_row(ui, "Users", 1024, false, true, false, 0.0, 0);
             });
             assert!(has_focus_ring(&focused.shapes));
 
@@ -9136,11 +9610,11 @@ mod tests {
             setup_style(&nctx);
             let mut nrect = Rect::NOTHING;
             let _ = run_frame_events(&nctx, size, vec![], |ui| {
-                folder_row(ui, "Files", 512, false, false, false, 1);
+                folder_row(ui, "Files", 512, false, false, false, 0.0, 1);
                 nrect = ui.min_rect();
             });
             let nhovered = run_frame_events(&nctx, size, vec![egui::Event::PointerMoved(nrect.center())], |ui| {
-                folder_row(ui, "Files", 512, false, false, false, 1);
+                folder_row(ui, "Files", 512, false, false, false, 0.0, 1);
             });
             assert_eq!(nhovered.platform_output.cursor_icon, egui::CursorIcon::Default);
             assert!(!has_rect_fill(&nhovered.shapes, CURRENT));
@@ -9254,6 +9728,7 @@ mod tests {
         });
         app.drives[0].info.recycle_bin = 500 * 1024 * 1024;
         app.auto_done = true;
+        app.scans_running = 0; // The fixture starts with one pending scan. Exercise genuine idle state.
         app.apps_loaded = true;
         app.scan.progress.drive.store(usize::MAX, Relaxed);
 
@@ -9382,7 +9857,7 @@ mod tests {
             button(ui, "Primary", true, true);
             button(ui, "Disabled", true, false);
             button(ui, "Secondary", false, true);
-            folder_row(ui, "Locked folder", 1024, false, false, false, 0);
+            folder_row(ui, "Locked folder", 1024, false, false, false, 0.0, 0);
             link(ui, "Action link", 13.0);
             chip(ui, "C: 10 GB", true);
         };
@@ -11906,7 +12381,7 @@ mod tests {
 
         // Expandable folder_row disclosure.
         let folder_tree = a11y_tree(|ui| {
-            folder_row(ui, "Users", 40 << 30, false, true, true, 0);
+            folder_row(ui, "Users", 40 << 30, false, true, true, 1.0, 0);
         });
         let f_row = find_a11y(&folder_tree, |n| n.role() == a11y::Role::DisclosureTriangle && n.label().is_some_and(|l| l.starts_with("Users,")));
         assert_eq!(f_row.is_expanded(), Some(true));
