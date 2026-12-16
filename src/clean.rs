@@ -35,9 +35,12 @@
 //!    IFileOperation). Before Windows removes an item it says whether it can
 //!    recycle it; if it can't (too big for the Bin, or the Bin is turned off
 //!    for that drive), Mopper stops that item, so nothing meant for the Bin is
-//!    ever deleted for good. A folder is recycled whole only after Mopper has
-//!    read all of it, found nothing changed since the scan and no cloud-only
-//!    files, and found it no bigger than measured;
+//!    ever deleted for good. Hard-linked files are left in place, and every
+//!    item is re-verified inside `PreDeleteItem` right before deletion so
+//!    swapped or modified targets are aborted. A folder is recycled whole only
+//!    after Mopper has read all of it, found nothing changed since the scan
+//!    and no links, hard links or cloud-only files, and found it no bigger
+//!    than measured;
 //! 8. a leftover's personal data and any cache inside it that has its own
 //!    row are left in place: Mopper recycles everything around them;
 //! 9. anything Windows won't delete or recycle (in use, permissions,
@@ -55,11 +58,13 @@
 
 use crate::leftovers;
 use crate::model::{unix_secs, Action, Finding, Group};
-use crate::platform::{self, is_within, norm, KnownDirs};
+#[cfg(windows)]
+use crate::platform::{final_path, long_path};
+use crate::platform::{self, check_chain, is_reparse, is_within, norm, pin, ChainError, Held, KnownDirs, PinError};
 use crate::rules::{self, Rule};
 use crate::walk::list_dir;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Files or folders that went one way, with exact totals. Names are kept for
@@ -247,6 +252,8 @@ thread_local! {
     static FAIL_LISTING_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Tests only: reading this file's details fails.
     static FAIL_DETAILS_OF: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Tests only: treat a file with this name as cloud-only (OneDrive).
+    static CLOUD_OF: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Tests only: listing the running programs fails.
     static FAIL_PROCESS_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests only: called at "before pin" (folder, ""), "listed" and "opened"
@@ -267,6 +274,17 @@ fn hook(stage: &str, dir: &Path, name: &str) {
 #[cfg(not(test))]
 #[inline(always)]
 fn hook(_: &str, _: &Path, _: &str) {}
+
+#[cfg(test)]
+fn is_test_cloud(e: &crate::walk::Entry<'_>) -> bool {
+    e.with_name(|name| CLOUD_OF.with(|c| c.borrow().as_deref() == Some(name)))
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn is_test_cloud(_: &crate::walk::Entry<'_>) -> bool {
+    false
+}
 
 fn running_processes() -> std::io::Result<Vec<platform::Proc>> {
     #[cfg(test)]
@@ -331,7 +349,7 @@ pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mute
     drop(pins);
     let mut r = run.r;
     for t in [&mut r.in_use, &mut r.denied, &mut r.changed, &mut r.no_bin] {
-        t.names.sort_by(|a, b| b.1.cmp(&a.1));
+        t.names.sort_by_key(|a| std::cmp::Reverse(a.1));
     }
     r.free_after = platform::free_space(drive_root);
     Ok(r)
@@ -618,7 +636,7 @@ impl Run<'_> {
             }
             if e.is_dir {
                 subdirs.push(e.name_to_string());
-            } else if e.cloud {
+            } else if e.cloud || is_test_cloud(&e) {
                 cloud += e.size;
             } else {
                 files.push((e.name_to_string(), e.size, e.mtime, e.ctime));
@@ -636,6 +654,11 @@ impl Run<'_> {
     // ------------------------------------------------------------ recycle --
 
     fn recycle(&mut self) {
+        // Start COM / the shell Recycler before validating the first item so
+        // initialization doesn't sit inside the check-to-use gap.
+        if self.recycler.is_none() {
+            self.recycler = Some(platform::Recycler::new().map_err(|e| e.to_string()));
+        }
         let f = self.f;
         if f.rule == Some("leftover") {
             let root = f.paths[0].clone();
@@ -708,7 +731,7 @@ impl Run<'_> {
             let shown = join(rel, &s);
             let whole = !self.busy.iter().any(|b| is_within(b, &p)) && {
                 let m = measure(&p);
-                m.files > 0 && m.unreadable == 0 && !m.cloud && m.links == 0 && m.newest_m != 0 && rules::covers(&[], self.cutoff, "", m.newest_m, m.newest_c)
+                m.files > 0 && m.unreadable == 0 && !m.cloud && m.links == 0 && m.hard_links == 0 && m.newest_m != 0 && rules::covers(&[], self.cutoff, "", m.newest_m, m.newest_c)
             };
             if whole {
                 self.recycle_unit(&p, shown, true, depth + 1);
@@ -735,52 +758,62 @@ impl Run<'_> {
     fn recycle_unit(&mut self, path: &Path, shown: String, is_dir: bool, depth: u32) {
         let (bytes, files) = if is_dir {
             let m = measure(path);
-            if m.links > 0 || m.unreadable > 0 {
-                // Not as one item: Mopper goes inside and leaves the links
-                // (what happens to a link in the Bin, and when the Bin is
-                // emptied, isn't left to chance) and whatever it can't read
-                // (it can't be sure that's only what the scan measured).
-                let rel = if depth == 0 { "" } else { shown.as_str() };
-                self.recycle_around(path, rel, &[], depth.max(1));
-                return;
-            }
-            if m.cloud {
-                self.r.problems.push(format!("{shown} was left: it holds files that are only in the cloud (OneDrive). Recycling them would delete them from OneDrive too."));
-                return;
-            }
             // An empty folder has no times to check; it holds nothing new.
-            if (m.files > 0 && !self.unchanged(m.newest_m, m.newest_c)) || m.bytes > self.budget {
-                self.r.changed.add_many(shown, m.bytes, m.files);
+            let changed = (m.files > 0 && !self.unchanged(m.newest_m, m.newest_c)) || m.bytes > self.budget;
+            if m.links > 0 || m.hard_links > 0 || m.unreadable > 0 || m.cloud || changed {
+                // Not as one item: Mopper goes inside and checks each item on
+                // its own (decision 25), leaving links, unreadable items,
+                // cloud-only files, and anything changed or over budget.
+                let rel = if depth == 0 { "" } else { shown.as_str() };
+                if self.cutoff > 0 {
+                    self.recycle_tree(path, rel, depth.max(1));
+                } else {
+                    self.recycle_around(path, rel, &[], depth.max(1));
+                }
                 return;
             }
             (m.bytes, m.files)
         } else {
-            let meta = match fs::symlink_metadata(path) {
-                Ok(m) => m,
+            let d = match inspect_file_no_follow(path) {
+                Ok(d) => d,
                 Err(e) => {
                     self.r.problems.push(format!("{shown} was left: Mopper couldn't read its details ({e})."));
                     return;
                 }
             };
-            if !meta.file_type().is_file() || is_reparse(&meta) || is_cloud(&meta) {
-                self.r.changed.add(shown, meta.len());
+            if d.is_dir || d.is_reparse || d.is_cloud {
+                self.r.changed.add(shown, d.size);
                 return;
             }
-            let (mtime, ctime) = (unix_secs(meta.modified()), unix_secs(meta.created()));
-            if !rules::covers(&[], self.cutoff, &shown, mtime, ctime) {
+            if d.links > 1 {
+                self.r.problems.push(format!(
+                    "{shown} was left: it also has another name elsewhere on the drive (a hard link), so recycling it here wouldn't free space."
+                ));
+                return;
+            }
+            if !rules::covers(&[], self.cutoff, &shown, d.mtime, d.ctime) {
                 return; // too new for the age limit: the scan didn't count it either
             }
-            if !self.unchanged(mtime, ctime) || meta.len() > self.budget {
-                self.r.changed.add(shown, meta.len());
+            if !self.unchanged(d.mtime, d.ctime) || d.size > self.budget {
+                self.r.changed.add(shown, d.size);
                 return;
             }
-            (meta.len(), 1)
+            (d.size, 1)
         };
         let parent = path.parent().unwrap_or(path).to_path_buf();
         hook("before recycle", &parent, &shown);
+        // Each item must still match the size charged to its receipt. The rest
+        // of the confirmed budget belongs to subsequent items.
+        let limits = Limits { max: bytes, cutoff: self.cutoff, before: self.f.measured_at };
+        let expected_long = long_path_or_self(path);
+        let expected_norm = norm(&expected_long);
+        let check_name = shown.clone();
+        let validator = move |item_path: &Path| -> platform::RecycleCheck {
+            validate_recycle_item(item_path, &expected_long, &expected_norm, &check_name, is_dir, files, limits)
+        };
         let recycler = self.recycler.get_or_insert_with(|| platform::Recycler::new().map_err(|e| e.to_string()));
         let outcome = match recycler {
-            Ok(r) => r.recycle(path),
+            Ok(r) => r.recycle(path, validator),
             Err(e) => platform::Recycled::Failed(std::io::Error::other(format!("Windows' Recycle Bin didn't start: {e}"))),
         };
         // What Windows reported is checked against the disk: an item is
@@ -801,6 +834,14 @@ impl Run<'_> {
                 self.deleted(shown, bytes, files);
             }
             platform::Recycled::NoBin => self.r.no_bin.add_many(shown, bytes, files),
+            platform::Recycled::Changed(n) => self.r.changed.add_many(shown, n, if is_dir { files } else { 1 }),
+            platform::Recycled::Linked => self.r.problems.push(format!(
+                "{shown} was left: it also has another name elsewhere on the drive (a hard link), so recycling it here wouldn't free space."
+            )),
+            platform::Recycled::Cloud if is_dir => self.r.problems.push(format!(
+                "{shown} was left: it holds files that are only in the cloud (OneDrive). Recycling them would delete them from OneDrive too."
+            )),
+            platform::Recycled::Cloud => self.r.changed.add(shown, bytes),
             platform::Recycled::Failed(err) => self.failed(shown, bytes, files, err),
         }
     }
@@ -822,6 +863,8 @@ struct Measured {
     unreadable: u32,
     /// Junctions and symbolic links inside.
     links: u32,
+    /// Files with more than one name (hard links) inside.
+    hard_links: u32,
 }
 
 /// Reads all of `dir`, without following links (a link inside moves with
@@ -839,7 +882,14 @@ fn measure(dir: &Path) -> Measured {
                 stack.push(e.join_to(&d));
                 return;
             }
-            m.cloud |= e.cloud;
+            m.cloud |= e.cloud || is_test_cloud(&e);
+            if !e.cloud {
+                match hard_link_count(&e.join_to(&d)) {
+                    Ok(n) if n > 1 => m.hard_links += 1,
+                    Ok(_) => {}
+                    Err(_) => m.unreadable += 1,
+                }
+            }
             m.files += 1;
             m.bytes += e.size;
             m.newest_m = m.newest_m.max(e.mtime);
@@ -852,16 +902,172 @@ fn measure(dir: &Path) -> Measured {
     m
 }
 
+/// Metadata read without following links, with the handle closed immediately.
+struct FileDetails {
+    is_dir: bool,
+    is_reparse: bool,
+    is_cloud: bool,
+    size: u64,
+    mtime: u64,
+    ctime: u64,
+    links: u32,
+    final_path: Option<PathBuf>,
+}
+
+/// Opens `path` without following links (using `FILE_READ_ATTRIBUTES` and full
+/// sharing so we never collide with `IFileOperation` or other readers), reads
+/// its file info and final path, and closes the handle before returning.
 #[cfg(windows)]
-fn is_cloud(m: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    // RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE
-    m.file_attributes() & (0x40_0000 | 0x4_0000 | 0x1000) != 0
+fn inspect_file_no_follow(path: &Path) -> std::io::Result<FileDetails> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let h = file.as_raw_handle();
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(h as _, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let attr = info.dwFileAttributes;
+    let is_dir = attr & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let is_reparse = attr & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let is_cloud = attr & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE) != 0;
+    let size = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
+    let unix = |t: windows_sys::Win32::Foundation::FILETIME| {
+        crate::walk::filetime_to_unix(((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64)
+    };
+    let (mtime, ctime) = (unix(info.ftLastWriteTime), unix(info.ftCreationTime));
+    let real = final_path(h);
+    drop(file);
+    Ok(FileDetails { is_dir, is_reparse, is_cloud, size, mtime, ctime, links: info.nNumberOfLinks, final_path: real })
 }
 
 #[cfg(not(windows))]
-fn is_cloud(_: &fs::Metadata) -> bool {
-    false
+fn inspect_file_no_follow(path: &Path) -> std::io::Result<FileDetails> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path)?;
+    let reparse = is_reparse(&m);
+    let real = if reparse { None } else { fs::canonicalize(path).ok() };
+    Ok(FileDetails {
+        is_dir: m.file_type().is_dir(),
+        is_reparse: reparse,
+        is_cloud: false,
+        size: m.len(),
+        mtime: unix_secs(m.modified()),
+        ctime: unix_secs(m.created()),
+        links: m.nlink().min(u32::MAX as u64) as u32,
+        final_path: real,
+    })
+}
+
+fn hard_link_count(path: &Path) -> std::io::Result<u32> {
+    Ok(inspect_file_no_follow(path)?.links)
+}
+
+#[cfg(windows)]
+fn long_path_or_self(p: &Path) -> PathBuf {
+    long_path(p)
+}
+
+#[cfg(not(windows))]
+fn long_path_or_self(p: &Path) -> PathBuf {
+    p.to_path_buf()
+}
+
+/// Re-verifies an item immediately before it is moved to the Recycle Bin
+/// (inside `IFileOperationProgressSink::PreDeleteItem` on Windows). All
+/// validation handles are closed before returning so `IFileOperation` never
+/// hits a sharing violation.
+fn validate_recycle_item(
+    item_path: &Path,
+    expected_long: &Path,
+    expected_norm: &str,
+    shown_name: &str,
+    is_dir: bool,
+    expected_files: u64,
+    limits: Limits,
+) -> platform::RecycleCheck {
+    use platform::RecycleCheck;
+    let d = match inspect_file_no_follow(item_path) {
+        Ok(d) => d,
+        Err(e) => return RecycleCheck::Failed(e),
+    };
+    let item_norm = norm(&long_path_or_self(item_path));
+    if !is_dir {
+        if d.is_cloud {
+            return RecycleCheck::Cloud;
+        }
+        if d.is_dir || d.is_reparse {
+            return RecycleCheck::Changed(d.size);
+        }
+        if d.links > 1 {
+            return RecycleCheck::Linked;
+        }
+        match d.final_path {
+            Some(real) if norm(&real) == expected_norm => {}
+            _ => return RecycleCheck::Failed(std::io::Error::other("it moved while Mopper was checking it")),
+        }
+        if d.size != limits.max || !limits.allow(shown_name, d.size, d.mtime, d.ctime) {
+            return RecycleCheck::Changed(d.size);
+        }
+        return RecycleCheck::Allow;
+    }
+
+    // Whole-folder recycle: either the folder itself or a child visited
+    // recursively by `IFileOperation`.
+    if item_norm == expected_norm {
+        if !d.is_dir || d.is_reparse {
+            return RecycleCheck::Changed(d.size);
+        }
+        match d.final_path {
+            Some(real) if norm(&real) == expected_norm => {}
+            _ => return RecycleCheck::Failed(std::io::Error::other("it moved while Mopper was checking it")),
+        }
+        let m = measure(item_path);
+        if m.hard_links > 0 {
+            return RecycleCheck::Linked;
+        }
+        if m.links > 0 || m.unreadable > 0 {
+            return RecycleCheck::Changed(m.bytes);
+        }
+        if m.cloud {
+            return RecycleCheck::Cloud;
+        }
+        if (m.files > 0 && !limits.allow("", m.bytes, m.newest_m, m.newest_c)) || m.bytes != limits.max || m.files != expected_files {
+            return RecycleCheck::Changed(m.bytes);
+        }
+        RecycleCheck::Allow
+    } else {
+        if d.is_reparse {
+            return RecycleCheck::Changed(d.size);
+        }
+        match d.final_path {
+            Some(real) if norm(&real) == item_norm && is_within(&real, expected_long) => {}
+            _ => return RecycleCheck::Failed(std::io::Error::other("it moved while Mopper was checking it")),
+        }
+        if d.is_dir {
+            return RecycleCheck::Allow;
+        }
+        if d.is_cloud {
+            return RecycleCheck::Cloud;
+        }
+        if d.links > 1 {
+            return RecycleCheck::Linked;
+        }
+        if !limits.allow("", d.size, d.mtime, d.ctime) {
+            return RecycleCheck::Changed(d.size);
+        }
+        RecycleCheck::Allow
+    }
 }
 
 /// What a file deleted for good must still be, checked through the handle
@@ -985,127 +1191,14 @@ fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
     }
 }
 
-/// A folder in its own right, not a junction or symbolic link.
-#[cfg(not(windows))]
-fn real_folder(p: &Path) -> bool {
-    fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir() && !is_reparse(&m))
-}
-
 /// `p` is written with plain names only (no `.` or `..`), and every folder on
 /// the way to it, from the drive down, is a real folder and not a link. This
 /// includes %LOCALAPPDATA% itself: if it is redirected, Mopper refuses.
 fn chain(p: &Path) -> Result<(), Refused> {
-    let mut cur = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::Prefix(_) | Component::RootDir => cur.push(c.as_os_str()),
-            Component::Normal(n) => {
-                cur.push(n);
-                match fs::symlink_metadata(&cur) {
-                    Ok(m) if is_reparse(&m) => return Err(Refused::Linked(p.to_path_buf())),
-                    Ok(m) if m.file_type().is_dir() => {}
-                    _ => return Err(Refused::FolderChanged(p.to_path_buf())),
-                }
-            }
-            Component::CurDir | Component::ParentDir => return Err(Refused::FolderChanged(p.to_path_buf())),
-        }
-    }
-    Ok(())
-}
-
-/// Opens the folder without following links and without letting anyone
-/// delete or rename it while the handle is open, then asks Windows where the
-/// open folder really is. `None` if it isn't exactly `dir`.
-/// An open folder handle (Windows); nothing on other systems.
-#[cfg(windows)]
-type Held = fs::File;
-#[cfg(not(windows))]
-type Held = ();
-
-#[cfg(windows)]
-fn pin(dir: &Path) -> Result<Held, PinError> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::AsRawHandle;
-    const FILE_LIST_DIRECTORY: u32 = 0x1;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const FILE_SHARE_READ: u32 = 0x1;
-    const FILE_SHARE_WRITE: u32 = 0x2;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    let h = fs::OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(dir)
-        .map_err(PinError::Open)?;
-    let m = h.metadata().map_err(PinError::Open)?;
-    if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(PinError::Moved);
-    }
-    let real = final_path(h.as_raw_handle()).ok_or(PinError::Moved)?;
-    if norm(&real) == norm(&long_path(dir)) { Ok(h) } else { Err(PinError::Moved) }
-}
-
-/// Development fallback (Linux): the folder resolves to itself, with no link
-/// anywhere on the way. Nothing is held open.
-#[cfg(not(windows))]
-fn pin(dir: &Path) -> Result<Held, PinError> {
-    let real = fs::canonicalize(dir).map_err(PinError::Open)?;
-    if real_folder(dir) && norm(&real) == norm(dir) { Ok(()) } else { Err(PinError::Moved) }
-}
-
-/// Why a folder couldn't be held.
-#[derive(Debug)]
-enum PinError {
-    /// Windows wouldn't open it (missing, or access refused).
-    Open(std::io::Error),
-    /// It isn't where, or what, it was: moved, replaced, or a link.
-    Moved,
-}
-
-/// Where an open handle really is, every junction and link resolved.
-#[cfg(windows)]
-fn final_path(h: std::os::windows::io::RawHandle) -> Option<PathBuf> {
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-    let mut buf = vec![0u16; 1024];
-    // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS = 0.
-    let n = unsafe { GetFinalPathNameByHandleW(h as _, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
-    if n == 0 || n >= buf.len() {
-        return None;
-    }
-    let s = String::from_utf16_lossy(&buf[..n]);
-    let s = match s.strip_prefix(r"\\?\UNC\") {
-        Some(rest) => format!(r"\\{rest}"),
-        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
-    };
-    Some(PathBuf::from(s))
-}
-
-/// `p` with any 8.3 short names (e.g. RUNNER~1) written out in full.
-#[cfg(windows)]
-fn long_path(p: &Path) -> PathBuf {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
-    let w = platform::wide(p);
-    let mut buf = vec![0u16; 1024];
-    let n = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n == 0 || n >= buf.len() {
-        return p.to_path_buf();
-    }
-    PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
-}
-
-#[cfg(windows)]
-fn is_reparse(m: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse(m: &fs::Metadata) -> bool {
-    m.file_type().is_symlink()
+    check_chain(p).map_err(|e| match e {
+        ChainError::Linked => Refused::Linked(p.to_path_buf()),
+        _ => Refused::FolderChanged(p.to_path_buf()),
+    })
 }
 
 /// Open in another program, or locked: sharing violation (32) or lock
@@ -1317,6 +1410,7 @@ pub(crate) mod tests {
         HOOK.with(|h| *h.borrow_mut() = None);
         FAIL_LISTING_AT.with(|c| c.set(None));
         FAIL_DETAILS_OF.with(|c| *c.borrow_mut() = None);
+        CLOUD_OF.with(|c| *c.borrow_mut() = None);
         FAIL_PROCESS_LIST.with(|c| c.set(false));
     }
 
@@ -1859,6 +1953,41 @@ pub(crate) mod tests {
         (base, dirs, roaming)
     }
 
+    #[test]
+    fn recycle_respects_total_budget_when_first_file_grows() {
+        let (base, dirs, roaming) = leftover_setup("budget-recheck");
+        let lo = roaming.join("QzxBudgetCheck");
+        write(&lo.join("target.bin"), 50);
+        write(&lo.join("Other/next.bin"), 600);
+        write(&lo.join("Saves/slot.sav"), 10);
+        settle();
+        let saves = crate::model::PersonalData {
+            label: "Saved progress".into(), path: lo.join("Saves"), bytes: 10,
+        };
+        let f = leftover(&lo, vec![saves]);
+        assert_eq!(f.reclaimable(), 650);
+        settle();
+        let mut once = false;
+        set_hook(move |stage, parent, shown| {
+            if stage == "before recycle" && shown == "target.bin" && !once {
+                once = true;
+                let p = parent.join(shown);
+                let old = fs::metadata(&p).unwrap().modified().unwrap();
+                let h = fs::OpenOptions::new().write(true).open(p).unwrap();
+                h.set_len(500).unwrap();
+                h.set_modified(old).unwrap();
+            }
+        });
+        let receipt = clean(&f, &dirs, &base).unwrap();
+        clear_faults();
+        assert_eq!(fs::metadata(lo.join("target.bin")).unwrap().len(), 500);
+        assert!(!lo.join("Other/next.bin").exists());
+        assert!(lo.join("Saves/slot.sav").exists());
+        assert_eq!(receipt.recycled.bytes, 600);
+        assert_eq!(receipt.changed.bytes, 500);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     /// A leftover finding for `folder` as the scan makes one, measured now.
     pub(crate) fn leftover(folder: &Path, personal: Vec<crate::model::PersonalData>) -> Finding {
         let mut f = finding(vec![folder.to_path_buf()], "leftover");
@@ -2037,6 +2166,132 @@ pub(crate) mod tests {
         assert_eq!((r.recycled.count, r.recycled.bytes), (1, 10));
         assert_eq!(after, vec![("deep/".into(), 0), ("deep/shared@".into(), 0)]);
         assert_eq!(tree(&outside), vec![("mine.txt".into(), 5)]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_with_a_changed_file_recycles_the_rest() {
+        let (base, dirs, roaming) = leftover_setup("lo-changed");
+        let lo = roaming.join("Qzxvwkja");
+        write(&lo.join("ok.bin"), 100);
+        write(&lo.join("sub").join("old.bin"), 60);
+        write(&lo.join("clean_sub").join("x.bin"), 40);
+        settle();
+        let f = leftover(&lo, vec![]);
+        write(&lo.join("sub").join("new.bin"), 50); // arrives after the scan
+        let r = clean(&f, &dirs, &base).unwrap();
+        let after = tree(&lo);
+        eprintln!("LEFTOVER CHANGED: recycled {:?}; changed {:?}; problems {:?}; after {after:?}", r.recycled, r.changed, r.problems);
+        assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (3, 3, 200));
+        assert_eq!(r.changed.names, vec![(sep("sub/new.bin"), 50)]);
+        assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(after, vec![("sub/".into(), 0), ("sub/new.bin".into(), 50)]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_with_an_over_budget_file_recycles_within_budget() {
+        let (base, dirs, roaming) = leftover_setup("lo-budget");
+        let lo = roaming.join("Qzxvwkjb");
+        write(&lo.join("a.bin"), 100);
+        write(&lo.join("b.bin"), 100);
+        settle();
+        let f = leftover(&lo, vec![]);
+        // Rewritten in place, bigger than the whole measured budget, with its
+        // old change time put back so only the budget check catches it.
+        let a = lo.join("a.bin");
+        let old = fs::metadata(&a).unwrap().modified().unwrap();
+        let h = fs::OpenOptions::new().write(true).open(&a).unwrap();
+        h.set_len(250).unwrap();
+        h.set_modified(old).unwrap();
+        drop(h);
+        let r = clean(&f, &dirs, &base).unwrap();
+        let after = tree(&lo);
+        eprintln!("LEFTOVER BUDGET: showed {} B; recycled {:?}; changed {:?}; problems {:?}; after {after:?}", f.bytes, r.recycled, r.changed, r.problems);
+        assert!(r.recycled.bytes <= f.bytes, "recycled {} B, showed {} B", r.recycled.bytes, f.bytes);
+        assert_eq!(r.recycled.names, vec![("b.bin".to_string(), 100)]);
+        assert_eq!(r.changed.names, vec![("a.bin".to_string(), 250)]);
+        assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(after, vec![("a.bin".into(), 250)]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_with_a_cloud_only_file_recycles_local_files() {
+        let (base, dirs, roaming) = leftover_setup("lo-cloud");
+        let lo = roaming.join("Qzxvwkjc");
+        write(&lo.join("ok.bin"), 100);
+        write(&lo.join("sub").join("local.bin"), 60);
+        write(&lo.join("sub").join("cloud.bin"), 50);
+        write(&lo.join("clean_sub").join("x.bin"), 40);
+        settle();
+        let f = leftover(&lo, vec![]);
+        CLOUD_OF.with(|c| *c.borrow_mut() = Some("cloud.bin".into()));
+        let r = clean(&f, &dirs, &base).unwrap();
+        clear_faults();
+        let after = tree(&lo);
+        eprintln!("LEFTOVER CLOUD: recycled {:?}; changed {:?}; problems {:?}; after {after:?}", r.recycled, r.changed, r.problems);
+        assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (3, 3, 200));
+        assert!(r.changed.is_empty());
+        assert_eq!(r.problems, vec!["sub holds files that are only in the cloud (OneDrive); Mopper left them.".to_string()]);
+        assert_eq!(after, vec![("sub/".into(), 0), ("sub/cloud.bin".into(), 50)]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn an_age_limited_temp_subfolder_over_budget_falls_back_to_recycle_tree() {
+        let (base, mut dirs, _) = leftover_setup("temp-budget");
+        let temp = base.join("Temp");
+        dirs.temp = Some(temp.clone());
+        write(&temp.join("olddir").join("small.tmp"), 100);
+        write(&temp.join("olddir").join("big.tmp"), 100);
+        fs::create_dir_all(temp.join("olddir").join("empty")).unwrap();
+        make_old(&temp.join("olddir").join("small.tmp"));
+        make_old(&temp.join("olddir").join("big.tmp"));
+        let ages_settable = cfg!(windows) || !birth_known(&temp.join("olddir").join("small.tmp"));
+        settle();
+        let mut f = finding(vec![temp.clone()], "user-temp");
+        if ages_settable {
+            scan(&mut f);
+        } else {
+            f.measured_at = now_unix();
+            f.bytes = 200;
+            f.files = 2;
+        }
+        // Grow big.tmp past the measured budget while keeping its old mtime so
+        // recycle_tree considers olddir eligible whole and recycle_unit must
+        // fall back to recycle_tree on budget overflow.
+        let big = temp.join("olddir").join("big.tmp");
+        let old = fs::metadata(&big).unwrap().modified().unwrap();
+        let h = fs::OpenOptions::new().write(true).open(&big).unwrap();
+        h.set_len(250).unwrap();
+        h.set_modified(old).unwrap();
+        drop(h);
+        let r = if ages_settable {
+            clean(&f, &dirs, &base).unwrap()
+        } else {
+            let log = Mutex::new(Log::default());
+            let mut run = Run {
+                f: &f,
+                r: Receipt { measured: f.bytes, ..Default::default() },
+                budget: f.reclaimable(),
+                cutoff: f.measured_at,
+                log: &log,
+                at: temp.clone(),
+                busy: Vec::new(),
+                recycler: None,
+            };
+            run.recycle();
+            run.r
+        };
+        let after = tree(&temp);
+        eprintln!("TEMP BUDGET: ages_settable={ages_settable}; recycled {:?}; changed {:?}; problems {:?}; after {after:?}", r.recycled, r.changed, r.problems);
+        assert!(r.recycled.bytes <= f.bytes, "recycled {} B, showed {} B", r.recycled.bytes, f.bytes);
+        assert_eq!(r.recycled.names, vec![(sep("olddir/small.tmp"), 100)]);
+        assert_eq!(r.changed.names, vec![(sep("olddir/big.tmp"), 250)]);
+        assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        // The empty subfolder stays because fallback used recycle_tree, not recycle_around.
+        assert_eq!(after, vec![("olddir/".into(), 0), ("olddir/big.tmp".into(), 250), ("olddir/empty/".into(), 0)]);
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -2232,6 +2487,173 @@ pub(crate) mod tests {
         assert_eq!(r.recycled.names, vec![("free.bin".to_string(), 20)]);
         assert_eq!(r.in_use.names, vec![("held.bin".to_string(), 10)], "{}", rel_text(&format!("{r:?}")));
         assert!(lo.join("held.bin").exists() && !lo.join("free.bin").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_holding_only_a_hard_link_is_not_recycled() {
+        let (base, dirs, roaming) = leftover_setup("lo-hardlink-only");
+        let lo = roaming.join("Qzxvwkjh");
+        fs::create_dir_all(&lo).unwrap();
+        let outside = base.join("precious.bin");
+        fs::write(&outside, vec![9u8; 64]).unwrap();
+        fs::hard_link(&outside, lo.join("linked.bin")).unwrap();
+        settle();
+        let f = leftover(&lo, vec![]);
+        let r = clean(&f, &dirs, &base).unwrap();
+        eprintln!("RECYCLE HARDLINK ONLY: recycled {:?}; problems {:?}; after {:?}", r.recycled, r.problems, tree(&lo));
+        assert_eq!(r.recycled.files, 0, "hard-linked file must not be recycled");
+        assert!(r.deleted.is_empty());
+        assert_eq!(r.problems.len(), 1);
+        assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
+        assert!(lo.join("linked.bin").exists());
+        assert_eq!(fs::read(&outside).unwrap(), vec![9u8; 64]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_hard_linked_file_in_a_leftover_is_left_and_siblings_are_recycled() {
+        let (base, dirs, roaming) = leftover_setup("lo-hardlink-mix");
+        let lo = roaming.join("Qzxvwkji");
+        write(&lo.join("normal.bin"), 40);
+        let outside = base.join("precious.bin");
+        fs::write(&outside, vec![5u8; 64]).unwrap();
+        fs::hard_link(&outside, lo.join("linked.bin")).unwrap();
+        settle();
+        let f = leftover(&lo, vec![]);
+        let r = clean(&f, &dirs, &base).unwrap();
+        let after = tree(&lo);
+        eprintln!("RECYCLE HARDLINK MIX: recycled {:?}; problems {:?}; after {after:?}", r.recycled, r.problems);
+        assert_eq!((r.recycled.files, r.recycled.bytes), (1, 40));
+        assert_eq!(r.problems.len(), 1);
+        assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
+        assert_eq!(after, vec![("linked.bin".to_string(), 64)]);
+        assert_eq!(fs::read(&outside).unwrap(), vec![5u8; 64]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Helper for TOCTOU tests on single-file recycle: creates a leftover with
+    /// `Saves` (so individual files are recycled) and `target.bin` (50 B),
+    /// then invokes `swap` at the `"before recycle"` hook for `target.bin`.
+    fn swap_before_recycle(tag: &str, swap: impl Fn(&Path, &Path) -> String + 'static) -> (Receipt, PathBuf, PathBuf, PathBuf) {
+        let (base, dirs, roaming) = leftover_setup(tag);
+        let lo = roaming.join(format!("Qzxv{tag}"));
+        write(&lo.join("target.bin"), 50);
+        write(&lo.join("Saves").join("slot.sav"), 10);
+        let outside = base.join("precious.bin");
+        fs::write(&outside, vec![7u8; 40]).unwrap();
+        settle();
+        let saves = crate::model::PersonalData { label: "Saved progress".into(), path: lo.join("Saves"), bytes: 10 };
+        let f = leftover(&lo, vec![saves]);
+        settle();
+        let mut once = false;
+        let out = outside.clone();
+        set_hook(move |stage, parent, shown| {
+            if stage == "before recycle" && shown == "target.bin" && !once {
+                once = true;
+                let what = swap(&parent.join("target.bin"), &out);
+                eprintln!("SWAP BEFORE RECYCLE {shown}: {what}");
+            }
+        });
+        let r = clean(&f, &dirs, &base).unwrap();
+        clear_faults();
+        (r, base, lo, outside)
+    }
+
+    #[test]
+    fn a_recycled_file_swapped_for_a_bigger_file_before_recycle_is_left() {
+        let (r, base, lo, _) = swap_before_recycle("rbig", |p, _| {
+            let old = fs::metadata(p).unwrap().modified().unwrap();
+            let h = fs::OpenOptions::new().write(true).open(p).unwrap();
+            h.set_len(500).unwrap();
+            h.set_modified(old).unwrap();
+            "rewritten at 500 B (measured 50 B)".into()
+        });
+        eprintln!("RECYCLE SWAP BIGGER: recycled {:?}; changed {:?}; problems {:?}", r.recycled, r.changed, r.problems);
+        assert_eq!(r.recycled.files, 0);
+        assert_eq!(r.changed.names, vec![("target.bin".to_string(), 500)]);
+        assert_eq!(fs::metadata(lo.join("target.bin")).unwrap().len(), 500);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_recycled_file_swapped_for_a_newer_file_before_recycle_is_left() {
+        let (r, base, lo, _) = swap_before_recycle("rnew", |p, _| {
+            fs::write(p, vec![3u8; 50]).unwrap();
+            "replaced with a newer 50 B file".into()
+        });
+        eprintln!("RECYCLE SWAP NEWER: recycled {:?}; changed {:?}; problems {:?}", r.recycled, r.changed, r.problems);
+        assert_eq!(r.recycled.files, 0);
+        assert_eq!(r.changed.names, vec![("target.bin".to_string(), 50)]);
+        assert_eq!(fs::read(lo.join("target.bin")).unwrap(), vec![3u8; 50]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_recycled_file_swapped_for_a_symlink_before_recycle_is_left() {
+        let (r, base, lo, outside) = swap_before_recycle("rsym", |p, out| {
+            fs::remove_file(p).unwrap();
+            #[cfg(unix)]
+            let made = std::os::unix::fs::symlink(out, p);
+            #[cfg(windows)]
+            let made = std::os::windows::fs::symlink_file(out, p);
+            match made {
+                Ok(()) => "replaced by a symbolic link to precious.bin".into(),
+                Err(e) => format!("couldn't make a symbolic link here ({e})"),
+            }
+        });
+        let link = fs::symlink_metadata(lo.join("target.bin")).is_ok();
+        eprintln!("RECYCLE SWAP SYMLINK: recycled {:?}; changed {:?}; problems {:?}; link still there: {link}", r.recycled, r.changed, r.problems);
+        assert_eq!(r.recycled.files, 0);
+        assert_eq!(fs::read(&outside).unwrap(), vec![7u8; 40]);
+        #[cfg(unix)]
+        assert!(link);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_recycled_file_swapped_for_a_hard_link_before_recycle_is_left() {
+        let (r, base, lo, outside) = swap_before_recycle("rhlink", |p, out| {
+            fs::remove_file(p).unwrap();
+            fs::hard_link(out, p).unwrap();
+            "replaced by a hard link to precious.bin".into()
+        });
+        eprintln!("RECYCLE SWAP HARDLINK: recycled {:?}; problems {:?}", r.recycled, r.problems);
+        assert_eq!(r.recycled.files, 0);
+        assert_eq!(r.problems.len(), 1);
+        assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
+        assert!(lo.join("target.bin").exists());
+        assert_eq!(fs::read(&outside).unwrap(), vec![7u8; 40]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_whole_folder_modified_before_recycle_is_left() {
+        let (base, dirs, roaming) = leftover_setup("rdir-swap");
+        let lo = roaming.join("Qzxvwkjm");
+        write(&lo.join("a.bin"), 30);
+        let outside = base.join("precious.bin");
+        fs::write(&outside, vec![8u8; 40]).unwrap();
+        settle();
+        let f = leftover(&lo, vec![]);
+        let lo_clone = lo.clone();
+        let out_clone = outside.clone();
+        let mut once = false;
+        set_hook(move |stage, _, shown| {
+            if stage == "before recycle" && shown == "Qzxvwkjm" && !once {
+                once = true;
+                fs::hard_link(&out_clone, lo_clone.join("sneaky.bin")).unwrap();
+            }
+        });
+        let r = clean(&f, &dirs, &base).unwrap();
+        clear_faults();
+        eprintln!("RECYCLE DIR SWAP: recycled {:?}; problems {:?}; still there: {}", r.recycled, r.problems, lo.exists());
+        assert_eq!(r.recycled.files, 0);
+        assert_eq!(r.problems.len(), 1);
+        assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
+        assert!(lo.join("a.bin").exists());
+        assert!(lo.join("sneaky.bin").exists());
+        assert_eq!(fs::read(&outside).unwrap(), vec![8u8; 40]);
         fs::remove_dir_all(&base).unwrap();
     }
 }
