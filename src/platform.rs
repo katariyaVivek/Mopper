@@ -75,7 +75,7 @@ pub fn expand_vars(s: &str) -> String {
 
 /// An uninstall command line split into the program and its arguments: a
 /// quoted program; else, for an unquoted command split on ASCII whitespace
-/// (spaces and tabs), the longest prefix with an explicit file extension that
+/// (spaces and tabs), the unique prefix with an explicit file extension that
 /// is a file on disk (so a planted `C:\Program.exe` or `My.exe` cannot shadow
 /// a deeper `.exe`, `.bat`, `.cmd`, `.com`, `.msi`, or `.msc` uninstaller).
 /// When no such file exists, a line that names an `.exe` still falls back to
@@ -115,11 +115,14 @@ fn split_command_with(cmd: &str, is_file: impl Fn(&str) -> bool) -> (String, Str
         name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && !ext.bytes().any(|b| b.is_ascii_whitespace()))
     };
     let ends_with_exe = |p: &str| p.len() >= 4 && p.as_bytes()[p.len() - 4..].eq_ignore_ascii_case(b".exe");
-    for &end in ends.iter().rev() {
+    // A filename argument can itself complete a different existing path.
+    // Do not guess which program the registry intended to launch.
+    let mut candidates = ends.iter().copied().filter(|&end| {
         let prog = &cmd[..end];
-        if has_ext(prog) && is_file(prog) {
-            return split(end);
-        }
+        has_ext(prog) && is_file(prog)
+    });
+    if let Some(end) = candidates.next() {
+        return if candidates.next().is_some() { Default::default() } else { split(end) };
     }
     if let Some(&first_exe) = ends.iter().find(|&&end| ends_with_exe(&cmd[..end])) {
         return split(first_exe);
@@ -901,6 +904,9 @@ mod win {
         use windows_sys::Win32::UI::Shell::*;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         let (raw_file, params) = split_command(cmd);
+        if raw_file.is_empty() {
+            return Err(NotStarted::Failed("The uninstall command is empty or ambiguous. Use Windows Settings to uninstall this app.".into()));
+        }
         let file = resolve_uninstaller_exe_with(
             &raw_file,
             system_dir().ok().as_deref(),
@@ -1545,8 +1551,8 @@ mod tests {
         let cases: [(&str, &str, &str); 18] = [
             (r#""C:\Program Files\Foo\unins000.exe" /SILENT"#, r"C:\Program Files\Foo\unins000.exe", "/SILENT"),
             (r"C:\Program Files\Foo\unins000.exe /x", r"C:\Program Files\Foo\unins000.exe", "/x"),
-            // Deeper real uninstaller wins even when a shorter prefix .exe is planted.
-            (r"C:\Program Files\My.exe Tools\unins.exe /u", r"C:\Program Files\My.exe Tools\unins.exe", "/u"),
+            // Two existing explicit executable paths are ambiguous.
+            (r"C:\Program Files\My.exe Tools\unins.exe /u", "", ""),
             // Gone: Windows would run C:\Program.exe here. Mopper names the gone one.
             (r"C:\Program Files\Bar\uninstall.exe", r"C:\Program Files\Bar\uninstall.exe", ""),
             // Unquoted .bat / .cmd with spaces: planted C:\Program.exe and My.exe must not hijack it.
@@ -1573,6 +1579,7 @@ mod tests {
             assert_eq!(split_command_with(cmd, is_file), (prog.to_string(), args.to_string()), "{cmd}");
         }
 
+        assert_eq!(split_command_with(r"C:\Tool.exe data.msi", |_| true), (String::new(), String::new()));
         // End-to-end filesystem check with split_command against planted prefix .exe.
         let dir = std::env::temp_dir().join(format!("mopper-split-cmd-test-{}", std::process::id()));
         let app_dir = dir.join("My App");
