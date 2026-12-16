@@ -117,6 +117,90 @@ fn split_command_with(cmd: &str, is_file: impl Fn(&str) -> bool) -> (String, Str
     split(1)
 }
 
+/// Which OS system directory holds a built-in Windows binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SystemRoot {
+    /// `%SystemRoot%` from `GetWindowsDirectoryW` (e.g. `C:\Windows`).
+    Windows,
+    /// System32 from `GetSystemDirectoryW` (e.g. `C:\Windows\System32`).
+    System32,
+}
+
+fn join_win_path(dir: &str, name: &str) -> String {
+    let trimmed = dir.trim_end_matches(['\\', '/']);
+    format!("{trimmed}\\{name}")
+}
+
+/// True for a Windows drive-rooted path (`C:\...`, `C:/...`) or UNC /
+/// extended-length path (`\\...`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_absolute_windows_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || p.starts_with(r"\\")
+}
+
+/// True for a bare executable filename with no directory separator or drive
+/// qualifier (e.g. `MsiExec.exe`, `rundll32.exe`, `MsiExec`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_bare_filename(p: &str) -> bool {
+    !p.is_empty() && p != "." && p != ".." && !p.contains(['\\', '/', ':'])
+}
+
+/// Resolves a built-in Windows binary under the OS-reported Windows or
+/// System32 directory, failing closed if that directory is unavailable.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_system_binary_with(root: SystemRoot, name: &str, windows_dir: Option<&str>, system_dir: Option<&str>) -> Result<String, String> {
+    let dir = match root {
+        SystemRoot::Windows => windows_dir.filter(|s| !s.is_empty()).ok_or_else(|| "Windows didn't say where it is installed".to_string())?,
+        SystemRoot::System32 => system_dir.filter(|s| !s.is_empty()).ok_or_else(|| "Windows didn't say where its System32 folder is".to_string())?,
+    };
+    Ok(join_win_path(dir, name))
+}
+
+/// Qualifies the program name returned by [`split_command`] before passing it
+/// to `ShellExecuteExW`. Absolute paths pass through unchanged; bare filenames
+/// (like `MsiExec.exe` or `rundll32.exe`) are resolved strictly under
+/// `system_dir` or `windows_dir`, never the application or current working
+/// directory. Any other relative path or missing bare binary fails closed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_uninstaller_exe_with(
+    file: &str,
+    system_dir: Option<&str>,
+    windows_dir: Option<&str>,
+    is_file: impl Fn(&str) -> bool,
+) -> Result<String, String> {
+    let file = file.trim();
+    if file.is_empty() {
+        return Err("Windows has no uninstaller for it".into());
+    }
+    if is_absolute_windows_path(file) {
+        return Ok(file.to_string());
+    }
+    if !is_bare_filename(file) {
+        return Err(format!("the uninstaller Windows lists for it isn't an absolute path ({file})"));
+    }
+    let sys = system_dir.filter(|s| !s.is_empty());
+    let win = windows_dir.filter(|s| !s.is_empty());
+    if sys.is_none() && win.is_none() {
+        return Err("Windows didn't say where its system folders are".into());
+    }
+    let has_ext = Path::new(file).extension().is_some();
+    for dir in [sys, win].into_iter().flatten() {
+        let candidate = join_win_path(dir, file);
+        if is_file(&candidate) {
+            return Ok(candidate);
+        }
+        if !has_ext {
+            let candidate_exe = join_win_path(dir, &format!("{file}.exe"));
+            if is_file(&candidate_exe) {
+                return Ok(candidate_exe);
+            }
+        }
+    }
+    Err(format!("the uninstaller Windows lists for it isn't in Windows' system folders ({file})"))
+}
+
 /// A Windows Installer product code, `{8-4-4-4-12}` hex digits.
 // Used on Windows; the Linux stand-ins need only part of it.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -288,7 +372,6 @@ pub fn is_within(child: &Path, parent: &Path) -> bool {
 // ------------------------------------------------- drive classification --
 
 /// Storage bus types Windows reports (`STORAGE_BUS_TYPE`, ntddstor.h).
-#[cfg_attr(not(windows), allow(dead_code))]
 pub mod bus {
     pub const UNKNOWN: i32 = 0;
     pub const SCSI: i32 = 1;
@@ -385,6 +468,62 @@ mod win {
 
     fn wide(s: &str) -> Vec<u16> {
         std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn query_win_dir(f: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<String> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buf = vec![0u16; 260];
+        let mut n = unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n >= buf.len() {
+            buf.resize(n + 1, 0);
+            n = unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if n == 0 || n >= buf.len() {
+                return None;
+            }
+        }
+        let os = std::ffi::OsString::from_wide(&buf[..n]);
+        let s = os.to_string_lossy().into_owned();
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// The Windows directory reported by `GetWindowsDirectoryW` (e.g. `C:\Windows`).
+    pub(super) fn windows_dir() -> Result<String, String> {
+        use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+        query_win_dir(GetWindowsDirectoryW).ok_or_else(|| "Windows didn't say where it is installed".to_string())
+    }
+
+    /// The System32 directory reported by `GetSystemDirectoryW` (e.g. `C:\Windows\System32`).
+    pub(super) fn system_dir() -> Result<String, String> {
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        query_win_dir(GetSystemDirectoryW).ok_or_else(|| "Windows didn't say where its System32 folder is".to_string())
+    }
+
+    /// Resolves a built-in Windows binary strictly under the OS-reported
+    /// Windows or System32 directory.
+    pub(super) fn resolve_system_binary(root: SystemRoot, name: &str) -> Result<PathBuf, String> {
+        let path = match root {
+            SystemRoot::Windows => resolve_system_binary_with(root, name, windows_dir().ok().as_deref(), None)?,
+            SystemRoot::System32 => resolve_system_binary_with(root, name, None, system_dir().ok().as_deref())?,
+        };
+        Ok(PathBuf::from(path))
+    }
+
+    /// Defense in depth at startup: enable permanent safe process search mode
+    /// and remove the current working directory from the DLL search order.
+    pub fn harden_process_search_paths() {
+        use windows_sys::Win32::Storage::FileSystem::SetSearchPathMode;
+        use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
+        use windows_sys::Win32::System::WindowsProgramming::{
+            BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE, BASE_SEARCH_PATH_PERMANENT,
+        };
+        let empty = [0u16];
+        unsafe {
+            SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
+            SetDllDirectoryW(empty.as_ptr());
+        }
     }
 
     /// The drive's bus type and whether Windows says the device can be
@@ -680,8 +819,8 @@ mod win {
         }
         let code = e.key.rsplit('\\').next().unwrap_or("");
         if k.get_value::<u32, _>("WindowsInstaller").unwrap_or(0) == 1 && is_product_code(code) {
-            let windir = std::env::var("SystemRoot").or_else(|_| std::env::var("windir")).map_err(|_| "Windows didn't say where it is installed".to_string())?;
-            return Ok(format!("\"{windir}\\System32\\msiexec.exe\" /x {code}"));
+            let msiexec = resolve_system_binary(SystemRoot::System32, "msiexec.exe")?;
+            return Ok(format!("\"{}\" /x {code}", msiexec.display()));
         }
         let s: String = k.get_value("UninstallString").unwrap_or_default();
         let s = expand_vars(s.trim());
@@ -698,7 +837,14 @@ mod win {
         use windows_sys::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
         use windows_sys::Win32::UI::Shell::*;
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL};
-        let (file, params) = split_command(cmd);
+        let (raw_file, params) = split_command(cmd);
+        let file = resolve_uninstaller_exe_with(
+            &raw_file,
+            system_dir().ok().as_deref(),
+            windows_dir().ok().as_deref(),
+            |p| Path::new(p).is_file(),
+        )
+        .map_err(NotStarted::Failed)?;
         let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
         let (file_w, params_w) = (wide(&file), wide(&params));
         // ShellExecuteExW may hand the work to shell extensions, which need
@@ -1058,9 +1204,16 @@ mod win {
 
     pub fn show_in_explorer(path: &Path) {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{}\"", path.display()))
-            .spawn();
+        match resolve_system_binary(SystemRoot::Windows, "explorer.exe") {
+            Ok(explorer) => {
+                let _ = std::process::Command::new(explorer)
+                    .raw_arg(format!("/select,\"{}\"", path.display()))
+                    .spawn();
+            }
+            Err(e) => {
+                eprintln!("Could not open File Explorer: {e}");
+            }
+        }
     }
 
     /// True when Windows client-area animations are disabled in Accessibility
@@ -1081,7 +1234,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{Recycler, drives, free_space, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, reduced_motion, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
+pub use win::{Recycler, drives, free_space, harden_process_search_paths, input_idle_ms, installed_apps, is_elevated, local_date, low_memory_priority, reduced_motion, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
 
 // ------------------------------------------------------------ elsewhere --
 
@@ -1282,6 +1435,9 @@ pub fn show_in_explorer(path: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
 }
 
+#[cfg(not(windows))]
+pub fn harden_process_search_paths() {}
+
 /// Windows tools Mopper may open when you click them (decision 18). Opening a
 /// tool changes nothing; the person decides what to do inside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1309,21 +1465,36 @@ impl WinTool {
     }
 }
 
+fn tool_spec(tool: WinTool) -> (SystemRoot, &'static str, Option<&'static str>) {
+    match tool {
+        WinTool::StorageSettings => (SystemRoot::Windows, "explorer.exe", Some("ms-settings:storagesense")),
+        WinTool::RecycleBin => (SystemRoot::Windows, "explorer.exe", Some("shell:RecycleBinFolder")),
+        WinTool::SystemProtection => (SystemRoot::System32, "SystemPropertiesProtection.exe", None),
+        WinTool::PerformanceOptions => (SystemRoot::System32, "SystemPropertiesPerformance.exe", None),
+        WinTool::InstalledApps => (SystemRoot::Windows, "explorer.exe", Some("ms-settings:appsfeatures")),
+    }
+}
+
 pub fn open_tool(tool: WinTool) {
-    let (program, arg) = match tool {
-        WinTool::StorageSettings => ("explorer.exe", Some("ms-settings:storagesense")),
-        WinTool::RecycleBin => ("explorer.exe", Some("shell:RecycleBinFolder")),
-        WinTool::SystemProtection => ("SystemPropertiesProtection.exe", None),
-        WinTool::PerformanceOptions => ("SystemPropertiesPerformance.exe", None),
-        WinTool::InstalledApps => ("explorer.exe", Some("ms-settings:appsfeatures")),
-    };
-    if cfg!(windows) {
-        let mut c = std::process::Command::new(program);
-        if let Some(a) = arg {
-            c.arg(a);
+    let (root, program, arg) = tool_spec(tool);
+    #[cfg(windows)]
+    {
+        match win::resolve_system_binary(root, program) {
+            Ok(exe) => {
+                let mut c = std::process::Command::new(exe);
+                if let Some(a) = arg {
+                    c.arg(a);
+                }
+                let _ = c.spawn();
+            }
+            Err(e) => {
+                eprintln!("Could not open {}: {e}", tool.label());
+            }
         }
-        let _ = c.spawn();
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
         eprintln!("Would open {program} {}", arg.unwrap_or(""));
     }
 }
@@ -1358,6 +1529,125 @@ mod tests {
         for (cmd, prog, args) in cases {
             assert_eq!(split_command_with(cmd, is_file), (prog.to_string(), args.to_string()), "{cmd}");
         }
+    }
+
+    #[test]
+    fn resolves_bare_uninstaller_names_in_system_dirs() {
+        let existing = [
+            r"C:\Windows\System32\MsiExec.exe",
+            r"C:\Windows\System32\rundll32.exe",
+            r"C:\Windows\explorer.exe",
+            // Planted files in CWD / Downloads must never be returned.
+            "MsiExec.exe",
+            "rundll32.exe",
+            "planted.exe",
+        ];
+        let is_file = |p: &str| existing.iter().any(|f| f.eq_ignore_ascii_case(p));
+        let sys = Some(r"C:\Windows\System32");
+        let win = Some(r"C:\Windows");
+
+        assert_eq!(
+            resolve_uninstaller_exe_with("MsiExec.exe", sys, win, is_file),
+            Ok(r"C:\Windows\System32\MsiExec.exe".to_string())
+        );
+        assert_eq!(
+            resolve_uninstaller_exe_with("MsiExec", sys, win, is_file),
+            Ok(r"C:\Windows\System32\MsiExec.exe".to_string())
+        );
+        assert_eq!(
+            resolve_uninstaller_exe_with("rundll32.exe", sys, win, is_file),
+            Ok(r"C:\Windows\System32\rundll32.exe".to_string())
+        );
+        assert_eq!(
+            resolve_uninstaller_exe_with("rundll32", sys, win, is_file),
+            Ok(r"C:\Windows\System32\rundll32.exe".to_string())
+        );
+        assert_eq!(
+            resolve_uninstaller_exe_with("explorer.exe", sys, win, is_file),
+            Ok(r"C:\Windows\explorer.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_bare_and_relative_uninstaller_paths() {
+        let existing = [
+            r"C:\Windows\System32\MsiExec.exe",
+            "planted.exe",
+            r".\planted.exe",
+            r"..\planted.exe",
+            r"sub\planted.exe",
+            r"C:planted.exe",
+        ];
+        let is_file = |p: &str| existing.iter().any(|f| f.eq_ignore_ascii_case(p));
+        let sys = Some(r"C:\Windows\System32");
+        let win = Some(r"C:\Windows");
+
+        for bad in ["planted.exe", "unknown.exe", "unknown", "", "   ", ".", "..", r".\planted.exe", r"..\planted.exe", r"sub\planted.exe", "sub/planted.exe", r"C:planted.exe", r"\Windows\System32\MsiExec.exe"] {
+            assert!(
+                resolve_uninstaller_exe_with(bad, sys, win, is_file).is_err(),
+                "expected {bad:?} to fail closed"
+            );
+        }
+        // Missing OS directories must also fail closed for bare names.
+        assert!(resolve_uninstaller_exe_with("MsiExec.exe", None, None, is_file).is_err());
+    }
+
+    #[test]
+    fn preserves_absolute_uninstaller_paths() {
+        let is_file = |_: &str| false;
+        let sys = Some(r"C:\Windows\System32");
+        let win = Some(r"C:\Windows");
+        for abs in [
+            r"C:\Program Files\Foo\unins000.exe",
+            r"D:/Apps/Bar/uninstall.exe",
+            r"\\server\share\unins.exe",
+            r"\\?\C:\Program Files\Foo\unins000.exe",
+        ] {
+            assert_eq!(resolve_uninstaller_exe_with(abs, sys, win, is_file), Ok(abs.to_string()));
+        }
+    }
+
+    #[test]
+    fn resolves_win_tools_to_expected_system_dirs() {
+        let win = Some(r"C:\Windows");
+        let sys = Some(r"C:\Windows\System32");
+        let cases = [
+            (WinTool::StorageSettings, r"C:\Windows\explorer.exe", Some("ms-settings:storagesense")),
+            (WinTool::RecycleBin, r"C:\Windows\explorer.exe", Some("shell:RecycleBinFolder")),
+            (WinTool::SystemProtection, r"C:\Windows\System32\SystemPropertiesProtection.exe", None),
+            (WinTool::PerformanceOptions, r"C:\Windows\System32\SystemPropertiesPerformance.exe", None),
+            (WinTool::InstalledApps, r"C:\Windows\explorer.exe", Some("ms-settings:appsfeatures")),
+        ];
+        for (tool, expected_exe, expected_arg) in cases {
+            let (root, program, arg) = tool_spec(tool);
+            assert_eq!(resolve_system_binary_with(root, program, win, sys), Ok(expected_exe.to_string()));
+            assert_eq!(arg, expected_arg);
+            // Fails closed when the required OS directory is missing.
+            assert!(resolve_system_binary_with(root, program, None, None).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_real_windows_system_binaries() {
+        let win_dir = win::windows_dir().expect("GetWindowsDirectoryW");
+        let sys_dir = win::system_dir().expect("GetSystemDirectoryW");
+        assert!(Path::new(&win_dir).is_absolute());
+        assert!(Path::new(&sys_dir).is_absolute());
+
+        let explorer = win::resolve_system_binary(SystemRoot::Windows, "explorer.exe").unwrap();
+        assert!(explorer.is_file(), "expected explorer.exe at {}", explorer.display());
+
+        let msi = resolve_uninstaller_exe_with("MsiExec.exe", Some(&sys_dir), Some(&win_dir), |p| Path::new(p).is_file()).unwrap();
+        assert!(msi.to_lowercase().ends_with(r"\system32\msiexec.exe"));
+        assert!(Path::new(&msi).is_file());
+
+        let rundll = resolve_uninstaller_exe_with("rundll32.exe", Some(&sys_dir), Some(&win_dir), |p| Path::new(p).is_file()).unwrap();
+        assert!(rundll.to_lowercase().ends_with(r"\system32\rundll32.exe"));
+        assert!(Path::new(&rundll).is_file());
+
+        // Unknown bare name fails closed even if called against real OS dirs.
+        assert!(resolve_uninstaller_exe_with("mopper_nonexistent_planted_binary.exe", Some(&sys_dir), Some(&win_dir), |p| Path::new(p).is_file()).is_err());
     }
 
     #[test]
