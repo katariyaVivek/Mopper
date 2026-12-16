@@ -5385,16 +5385,23 @@ fn mini_tank(p: &egui::Painter, r: Rect, d: &DriveState) {
 /// first so sizes never truncate or clip.
 fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
     let h = if is_dir { 34.0 } else { 30.0 };
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), h),
-        if is_dir { Sense::click() } else { Sense::hover() },
-    );
+    let width = ui.available_width();
+    let name_w = (width - 4.0 - SIZE_COL - 12.0 - 24.0).max(40.0);
+    let color = if is_dir { FOAM } else { MIST };
+    let ng = trunc(ui.painter(), name, 13.0, color, name_w, false);
+    let cut = ng.elided;
+    let sense = if is_dir {
+        Sense::click()
+    } else if cut {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), sense);
+    let state = ControlState::of(ui, &resp, is_dir);
+    paint_row_bg(ui, rect, 4.0, false, is_dir, &resp, state);
     let p = ui.painter();
-    if is_dir && resp.hovered() {
-        p.rect_filled(rect, 4.0, CURRENT);
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let name_x = if is_dir {
+    if is_dir {
         let c = Pos2::new(rect.min.x + 10.0, rect.center().y);
         let pts = vec![
             c + Vec2::new(-2.0, -4.0),
@@ -5402,18 +5409,17 @@ fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
             c + Vec2::new(-2.0, 4.0),
         ];
         p.add(Shape::convex_polygon(pts, MIST, Stroke::NONE));
-        rect.min.x + 24.0
-    } else {
-        rect.min.x + 24.0
-    };
+    }
+    let name_x = rect.min.x + 24.0;
     let size_right = rect.max.x - 4.0;
-    let name_w = (size_right - SIZE_COL - 12.0 - name_x).max(40.0);
-    let color = if is_dir { FOAM } else { MIST };
-    let ng = trunc(p, name, 13.0, color, name_w, false);
-    let cut = ng.elided;
     p.galley(Pos2::new(name_x, rect.center().y - ng.size().y / 2.0), ng, color);
     p.text(Pos2::new(size_right, rect.center().y), Align2::RIGHT_CENTER, size, FontId::proportional(13.0), color);
-    let resp = if cut { resp.on_hover_text(name) } else { resp };
+    if !is_dir && cut {
+        paint_focus_ring(ui, rect, 4.0, &resp);
+    }
+    if cut {
+        accessible_tooltip(&resp, name);
+    }
     is_dir && resp.clicked()
 }
 
