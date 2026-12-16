@@ -1724,7 +1724,10 @@ pub(crate) mod tests {
         assert!(!ex.join(&log.deleted.names[0].0).exists(), "the logged file is really gone");
         assert_eq!(after.len(), 2);
         assert_eq!(head, "Cleaning stopped partway");
-        assert_eq!(line.iter().map(|l| l.replace('\u{a0}', " ")).collect::<Vec<_>>(), vec!["Before it stopped: deleted 100 B. Scan again to see what's left".to_string()]);
+        assert_eq!(
+            line.iter().map(|l| l.replace('\u{a0}', " ")).collect::<Vec<_>>(),
+            vec!["Before it stopped: deleted 100 B".to_string(), "Scan again to see what's left".to_string()]
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
