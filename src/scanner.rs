@@ -307,7 +307,7 @@ pub(crate) fn measure_paths(paths: &[PathBuf], scope: Scope, cancel: &std::sync:
     }
     let scratch = Counters::default();
     let denied = Mutex::new(Vec::new());
-    let w = Walker { cancel, counters: &scratch, keep_min: MB, keep_big_files: true, max_depth: usize::MAX, older_than: scope.cutoff(), denied: Some(&denied) };
+    let w = Walker { cancel, counters: &scratch, keep_min: MB, max_depth: usize::MAX, older_than: scope.cutoff(), denied: Some(&denied) };
     let nodes: Vec<DirNode> = paths.par_iter().map(|p| w.walk(p, short_label(p))).collect();
     let mut inside: Vec<(String, u64)> = if nodes.len() == 1 {
         let n = &nodes[0];
@@ -511,7 +511,6 @@ pub(crate) fn leftover_finding(
         cancel,
         counters: &scratch,
         keep_min: 1,
-        keep_big_files: false,
         max_depth,
         older_than: 0,
         denied: Some(&denied),
@@ -634,7 +633,7 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) {
     cx.send(ScanEvent::DriveRootFiles { drive: i, files, bytes: root_bytes });
 
     let denied = Mutex::new(Vec::new());
-    let w = Walker { cancel: &cx.cancel, counters: &pr.counters, keep_min: MB, keep_big_files: true, max_depth: usize::MAX, older_than: 0, denied: Some(&denied) };
+    let w = Walker { cancel: &cx.cancel, counters: &pr.counters, keep_min: MB, max_depth: usize::MAX, older_than: 0, denied: Some(&denied) };
     dirs.par_iter().for_each(|name| {
         let node = w.walk(&d.root.join(name), name.clone());
         if !cx.cancelled() {
