@@ -82,6 +82,11 @@ pub fn reason() -> u8 {
     STATE.load(Relaxed)
 }
 
+#[cfg(test)]
+pub fn set_reason_for_test(r: u8) -> u8 {
+    STATE.swap(r, Relaxed)
+}
+
 /// Called by scanning threads before each folder.
 pub fn obey() {
     let want = STATE.load(Relaxed) != FAST;
