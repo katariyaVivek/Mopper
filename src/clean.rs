@@ -247,6 +247,8 @@ thread_local! {
     static FAIL_LISTING_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Tests only: reading this file's details fails.
     static FAIL_DETAILS_OF: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Tests only: treat a file with this name as cloud-only (OneDrive).
+    static CLOUD_OF: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Tests only: listing the running programs fails.
     static FAIL_PROCESS_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests only: called at "before pin" (folder, ""), "listed" and "opened"
@@ -267,6 +269,17 @@ fn hook(stage: &str, dir: &Path, name: &str) {
 #[cfg(not(test))]
 #[inline(always)]
 fn hook(_: &str, _: &Path, _: &str) {}
+
+#[cfg(test)]
+fn is_test_cloud(name: &str) -> bool {
+    CLOUD_OF.with(|c| c.borrow().as_deref() == Some(name))
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn is_test_cloud(_: &str) -> bool {
+    false
+}
 
 fn running_processes() -> std::io::Result<Vec<platform::Proc>> {
     #[cfg(test)]
@@ -602,7 +615,7 @@ impl Run<'_> {
             }
             if e.is_dir {
                 subdirs.push(e.name);
-            } else if e.cloud {
+            } else if e.cloud || is_test_cloud(&e.name) {
                 cloud += e.size;
             } else {
                 files.push((e.name, e.size, e.mtime, e.ctime));
@@ -719,22 +732,18 @@ impl Run<'_> {
     fn recycle_unit(&mut self, path: &Path, shown: String, is_dir: bool, depth: u32) {
         let (bytes, files) = if is_dir {
             let m = measure(path);
-            if m.links > 0 || m.unreadable > 0 {
-                // Not as one item: Mopper goes inside and leaves the links
-                // (what happens to a link in the Bin, and when the Bin is
-                // emptied, isn't left to chance) and whatever it can't read
-                // (it can't be sure that's only what the scan measured).
-                let rel = if depth == 0 { "" } else { shown.as_str() };
-                self.recycle_around(path, rel, &[], depth.max(1));
-                return;
-            }
-            if m.cloud {
-                self.r.problems.push(format!("{shown} was left: it holds files that are only in the cloud (OneDrive). Recycling them would delete them from OneDrive too."));
-                return;
-            }
             // An empty folder has no times to check; it holds nothing new.
-            if (m.files > 0 && !self.unchanged(m.newest_m, m.newest_c)) || m.bytes > self.budget {
-                self.r.changed.add_many(shown, m.bytes, m.files);
+            let changed = (m.files > 0 && !self.unchanged(m.newest_m, m.newest_c)) || m.bytes > self.budget;
+            if m.links > 0 || m.unreadable > 0 || m.cloud || changed {
+                // Not as one item: Mopper goes inside and checks each item on
+                // its own (decision 25), leaving links, unreadable items,
+                // cloud-only files, and anything changed or over budget.
+                let rel = if depth == 0 { "" } else { shown.as_str() };
+                if self.cutoff > 0 {
+                    self.recycle_tree(path, rel, depth.max(1));
+                } else {
+                    self.recycle_around(path, rel, &[], depth.max(1));
+                }
                 return;
             }
             (m.bytes, m.files)
@@ -827,7 +836,7 @@ fn measure(dir: &Path) -> Measured {
                 stack.push(d.join(&e.name));
                 return;
             }
-            m.cloud |= e.cloud;
+            m.cloud |= e.cloud || is_test_cloud(&e.name);
             m.files += 1;
             m.bytes += e.size;
             m.newest_m = m.newest_m.max(e.mtime);
@@ -1309,6 +1318,7 @@ pub(crate) mod tests {
         HOOK.with(|h| *h.borrow_mut() = None);
         FAIL_LISTING_AT.with(|c| c.set(None));
         FAIL_DETAILS_OF.with(|c| *c.borrow_mut() = None);
+        CLOUD_OF.with(|c| *c.borrow_mut() = None);
         FAIL_PROCESS_LIST.with(|c| c.set(false));
     }
 
@@ -2029,6 +2039,132 @@ pub(crate) mod tests {
         assert_eq!((r.recycled.count, r.recycled.bytes), (1, 10));
         assert_eq!(after, vec![("deep/".into(), 0), ("deep/shared@".into(), 0)]);
         assert_eq!(tree(&outside), vec![("mine.txt".into(), 5)]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_with_a_changed_file_recycles_the_rest() {
+        let (base, dirs, roaming) = leftover_setup("lo-changed");
+        let lo = roaming.join("Qzxvwkja");
+        write(&lo.join("ok.bin"), 100);
+        write(&lo.join("sub").join("old.bin"), 60);
+        write(&lo.join("clean_sub").join("x.bin"), 40);
+        settle();
+        let f = leftover(&lo, vec![]);
+        write(&lo.join("sub").join("new.bin"), 50); // arrives after the scan
+        let r = clean(&f, &dirs, &base).unwrap();
+        let after = tree(&lo);
+        eprintln!("LEFTOVER CHANGED: recycled {:?}; changed {:?}; problems {:?}; after {after:?}", r.recycled, r.changed, r.problems);
+        assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (3, 3, 200));
+        assert_eq!(r.changed.names, vec![(sep("sub/new.bin"), 50)]);
+        assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(after, vec![("sub/".into(), 0), ("sub/new.bin".into(), 50)]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_with_an_over_budget_file_recycles_within_budget() {
+        let (base, dirs, roaming) = leftover_setup("lo-budget");
+        let lo = roaming.join("Qzxvwkjb");
+        write(&lo.join("a.bin"), 100);
+        write(&lo.join("b.bin"), 100);
+        settle();
+        let f = leftover(&lo, vec![]);
+        // Rewritten in place, bigger than the whole measured budget, with its
+        // old change time put back so only the budget check catches it.
+        let a = lo.join("a.bin");
+        let old = fs::metadata(&a).unwrap().modified().unwrap();
+        let h = fs::OpenOptions::new().write(true).open(&a).unwrap();
+        h.set_len(250).unwrap();
+        h.set_modified(old).unwrap();
+        drop(h);
+        let r = clean(&f, &dirs, &base).unwrap();
+        let after = tree(&lo);
+        eprintln!("LEFTOVER BUDGET: showed {} B; recycled {:?}; changed {:?}; problems {:?}; after {after:?}", f.bytes, r.recycled, r.changed, r.problems);
+        assert!(r.recycled.bytes <= f.bytes, "recycled {} B, showed {} B", r.recycled.bytes, f.bytes);
+        assert_eq!(r.recycled.names, vec![("b.bin".to_string(), 100)]);
+        assert_eq!(r.changed.names, vec![("a.bin".to_string(), 250)]);
+        assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(after, vec![("a.bin".into(), 250)]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_with_a_cloud_only_file_recycles_local_files() {
+        let (base, dirs, roaming) = leftover_setup("lo-cloud");
+        let lo = roaming.join("Qzxvwkjc");
+        write(&lo.join("ok.bin"), 100);
+        write(&lo.join("sub").join("local.bin"), 60);
+        write(&lo.join("sub").join("cloud.bin"), 50);
+        write(&lo.join("clean_sub").join("x.bin"), 40);
+        settle();
+        let f = leftover(&lo, vec![]);
+        CLOUD_OF.with(|c| *c.borrow_mut() = Some("cloud.bin".into()));
+        let r = clean(&f, &dirs, &base).unwrap();
+        clear_faults();
+        let after = tree(&lo);
+        eprintln!("LEFTOVER CLOUD: recycled {:?}; changed {:?}; problems {:?}; after {after:?}", r.recycled, r.changed, r.problems);
+        assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (3, 3, 200));
+        assert!(r.changed.is_empty());
+        assert_eq!(r.problems, vec!["sub holds files that are only in the cloud (OneDrive); Mopper left them.".to_string()]);
+        assert_eq!(after, vec![("sub/".into(), 0), ("sub/cloud.bin".into(), 50)]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn an_age_limited_temp_subfolder_over_budget_falls_back_to_recycle_tree() {
+        let (base, mut dirs, _) = leftover_setup("temp-budget");
+        let temp = base.join("Temp");
+        dirs.temp = Some(temp.clone());
+        write(&temp.join("olddir").join("small.tmp"), 100);
+        write(&temp.join("olddir").join("big.tmp"), 100);
+        fs::create_dir_all(temp.join("olddir").join("empty")).unwrap();
+        make_old(&temp.join("olddir").join("small.tmp"));
+        make_old(&temp.join("olddir").join("big.tmp"));
+        let ages_settable = cfg!(windows) || !birth_known(&temp.join("olddir").join("small.tmp"));
+        settle();
+        let mut f = finding(vec![temp.clone()], "user-temp");
+        if ages_settable {
+            scan(&mut f);
+        } else {
+            f.measured_at = now_unix();
+            f.bytes = 200;
+            f.files = 2;
+        }
+        // Grow big.tmp past the measured budget while keeping its old mtime so
+        // recycle_tree considers olddir eligible whole and recycle_unit must
+        // fall back to recycle_tree on budget overflow.
+        let big = temp.join("olddir").join("big.tmp");
+        let old = fs::metadata(&big).unwrap().modified().unwrap();
+        let h = fs::OpenOptions::new().write(true).open(&big).unwrap();
+        h.set_len(250).unwrap();
+        h.set_modified(old).unwrap();
+        drop(h);
+        let r = if ages_settable {
+            clean(&f, &dirs, &base).unwrap()
+        } else {
+            let log = Mutex::new(Log::default());
+            let mut run = Run {
+                f: &f,
+                r: Receipt { measured: f.bytes, ..Default::default() },
+                budget: f.reclaimable(),
+                cutoff: f.measured_at,
+                log: &log,
+                at: temp.clone(),
+                busy: Vec::new(),
+                recycler: None,
+            };
+            run.recycle();
+            run.r
+        };
+        let after = tree(&temp);
+        eprintln!("TEMP BUDGET: ages_settable={ages_settable}; recycled {:?}; changed {:?}; problems {:?}; after {after:?}", r.recycled, r.changed, r.problems);
+        assert!(r.recycled.bytes <= f.bytes, "recycled {} B, showed {} B", r.recycled.bytes, f.bytes);
+        assert_eq!(r.recycled.names, vec![(sep("olddir/small.tmp"), 100)]);
+        assert_eq!(r.changed.names, vec![(sep("olddir/big.tmp"), 250)]);
+        assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        // The empty subfolder stays because fallback used recycle_tree, not recycle_around.
+        assert_eq!(after, vec![("olddir/".into(), 0), ("olddir/big.tmp".into(), 250), ("olddir/empty/".into(), 0)]);
         fs::remove_dir_all(&base).unwrap();
     }
 
