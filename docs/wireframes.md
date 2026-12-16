@@ -26,7 +26,7 @@ cannot recur.
 | Header | 48 | Mopper, *Scan again* (a link, once nothing is being scanned or cleaned), per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans only when you confirm* (*Cleans the thumbnail cache only* with decision 25 off) |
 | Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks, then *Not counted* (Caution) naming any known folder that is on no listed drive, e.g. AppData on a `\\server\share` path |
 | Checklist | 830 wide | *What grew* (with history), *Windows-managed storage* line, the two fixed groups, then *Installed apps* and *History* |
-| Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". It is enabled for what this build cleans (decisions 24 and 25): *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:" with *Scan again* beside the button. With recycling (decision 25): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest". Parts that don't fit are dropped whole; amounts are never cut. |
+| Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". It is enabled for what this build cleans (decisions 24 and 25): *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:" with *Scan again* beside the button. With recycling (decision 25): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest", with *Open Recycle Bin* (decision 18) beside *Scan again* when anything was recycled (omitted on narrow windows so amounts are never cut). Parts that don't fit are dropped whole; amounts are never cut. |
 
 Below about 1100 px wide the left column collapses into a strip above the
 list (small tank, free space, drive chips, *Drive details*, which opens the
@@ -70,7 +70,8 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   Deleted (files) · Recycled (files) · Kept · Left, in use / refused /
   changed / the Bin can't take it · The scan measured · C: free space, with
   a plain note for each kind of left file and, after recycling, that the
-  space comes back when the Bin is emptied. A cleaned row keeps its
+  space comes back when the Bin is emptied plus an *Open Recycle Bin* link
+  (decision 18). A cleaned row keeps its
   place (decision 12) and its line reads "Cleaned: 440 MB deleted…".
 - **What grew** (decision 19; only with history on, and only when something
   on the selected drive grew by 100 MB or more since an earlier day). A
@@ -100,7 +101,8 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   · size · what is kept), any folder kept because another app uses it, an
   install folder elsewhere with *Show in Explorer*, and *Recycle 361 MB* /
   *Keep them*. After recycling: "Moved 361 MB to the Recycle Bin." and
-  each folder's result; *Close*. The app's row then reads "Uninstalled" in
+  each folder's result; *Open Recycle Bin* (when anything was recycled)
+  beside *Close*. The app's row then reads "Uninstalled" in
   Mist, and the folders are also rows under *App leftovers*: "Left by
   {app}, which you uninstalled."
 - **History**, at the foot of the list, 16 px in: a 13 px title ("History ·
