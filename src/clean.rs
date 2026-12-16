@@ -331,7 +331,7 @@ pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mute
     drop(pins);
     let mut r = run.r;
     for t in [&mut r.in_use, &mut r.denied, &mut r.changed, &mut r.no_bin] {
-        t.names.sort_by(|a, b| b.1.cmp(&a.1));
+        t.names.sort_by_key(|a| std::cmp::Reverse(a.1));
     }
     r.free_after = platform::free_space(drive_root);
     Ok(r)
