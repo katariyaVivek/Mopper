@@ -39,6 +39,8 @@ const OUTLINE: Color32 = Color32::from_rgb(0x59, 0x7C, 0x98);
 const FOAM: Color32 = Color32::from_rgb(0xEA, 0xF3, 0xFA);
 const MIST: Color32 = Color32::from_rgb(0x93, 0xAE, 0xC4);
 const WATER: Color32 = Color32::from_rgb(0x0B, 0x70, 0xA4);
+const WATER_HOVER: Color32 = Color32::from_rgb(0x0F, 0x7E, 0xB8);
+const WATER_PRESSED: Color32 = Color32::from_rgb(0x08, 0x57, 0x80);
 const SHALLOWS: Color32 = Color32::from_rgb(0x8F, 0xD8, 0xFF);
 const SAFE: Color32 = Color32::from_rgb(0x3C, 0xCB, 0x9A);
 const CAUTION: Color32 = Color32::from_rgb(0xF2, 0xB4, 0x53);
@@ -81,6 +83,7 @@ enum DriveStatus {
     NotScanned,
     Queued,
     Scanning(Instant),
+    Stopped,
     Done(f32),
     Failed(String),
 }
@@ -108,7 +111,18 @@ enum RetryTarget {
     Finding(usize),
 }
 
-type RetryResult = Result<Vec<elevated::Measured>, elevated::Failure>;
+type RetryFn = fn(&[elevated::Job], &elevated::RetryCancel, &mut dyn FnMut(usize, elevated::Measured)) -> Result<usize, elevated::Failure>;
+
+/// An in-flight *Retry as administrator* streaming per-folder measurements.
+struct RetryState {
+    handle: std::thread::JoinHandle<Result<usize, elevated::Failure>>,
+    jobs: Vec<RetryJob>,
+    rx: std::sync::mpsc::Receiver<(usize, elevated::Measured)>,
+    results: Vec<Option<elevated::Measured>>,
+    done: usize,
+    cancel: elevated::RetryCancel,
+    cancelling: bool,
+}
 
 impl DriveState {
     fn letter(&self) -> String {
@@ -194,11 +208,13 @@ struct Clicks {
     personal: Option<(usize, usize)>,
     details: bool,
     clean: Option<CleanClick>,
+    stop_scan: bool,
     retry_clean: Option<usize>,
     scan_again: bool,
     /// Clipboard copy request: (target key, text to copy).
     copy: Option<(String, String)>,
     retry: bool,
+    retry_cancel: bool,
     history_on: bool,
     history_forget: bool,
     history_open: bool,
@@ -385,6 +401,7 @@ enum CleanClick {
     Ask,
     Confirm,
     Cancel,
+    Stop,
 }
 
 /// Cleaning happens in place, in the dock (decision 17): a first click asks,
@@ -392,10 +409,13 @@ enum CleanClick {
 enum CleanState {
     Idle,
     Confirm,
-    /// The cleaner thread, and for each finding it was given what it has
-    /// deleted and recycled so far (logged as it goes, so it is known even if
-    /// it stops partway).
-    Running(std::thread::JoinHandle<CleanResult>, Vec<(usize, CleanLog)>),
+    /// The cleaner thread, per-finding progress logs, and cooperative cancel flag.
+    Running {
+        handle: std::thread::JoinHandle<CleanResult>,
+        logs: Vec<(usize, CleanLog)>,
+        cancel: Arc<AtomicBool>,
+        stopping: bool,
+    },
 }
 
 /// What the cleaner has done so far for one finding, as it logs it.
@@ -426,6 +446,8 @@ struct CleanResult {
     outcomes: Vec<(usize, Result<Receipt, CleanError>)>,
     /// The drive's Recycle Bin, read again after something was recycled.
     bin: Option<u64>,
+    /// True if cleanup was cooperatively stopped by the user.
+    stopped: bool,
 }
 
 /// What is ticked on the selected drive, by disposition (decision 10):
@@ -539,6 +561,10 @@ pub struct MopperApp {
     /// Scans not yet finished: the first pass, then each drive the user
     /// opted in to. *Scan again* waits for none.
     scans_running: u32,
+    /// True after the user stopped a scan early (until a new scan finishes or restarts).
+    scan_stopped: bool,
+    /// True after the user clicked Stop on an active scan while waiting for it to halt.
+    stopping_scan: bool,
     /// *Scan again* was clicked and the scanner hasn't started over yet:
     /// what it sends until then belongs to the last scan and is dropped.
     restarting: bool,
@@ -548,12 +574,12 @@ pub struct MopperApp {
     /// *Retry as administrator* can help here (Windows, not already
     /// administrator).
     can_elevate: bool,
-    /// *Retry as administrator* in progress, and what it measures.
-    retry: Option<(std::thread::JoinHandle<RetryResult>, Vec<RetryJob>)>,
+    /// *Retry as administrator* in progress, streaming per-folder updates.
+    retry: Option<RetryState>,
     /// What the last retry did, in words.
     retry_note: Option<String>,
-    /// How to measure as administrator: `elevated::retry`; tests swap it.
-    retry_fn: fn(&[elevated::Job]) -> RetryResult,
+    /// How to measure as administrator: `elevated::retry_streaming_dyn`; tests swap it.
+    retry_fn: RetryFn,
     history: HistoryState,
     /// The time now and a time's calendar date on this PC; tests fix both.
     clock: fn() -> u64,
@@ -636,12 +662,14 @@ impl MopperApp {
             last_clean: None,
             unlisted: vec![],
             scans_running: 1,
+            scan_stopped: false,
+            stopping_scan: false,
             restarting: false,
             reselect: None,
             can_elevate: elevated::available(),
             retry: None,
             retry_note: None,
-            retry_fn: elevated::retry,
+            retry_fn: elevated::retry_streaming_dyn,
             history: HistoryState {
                 dir: history_dir,
                 state: history_state,
@@ -836,9 +864,47 @@ impl MopperApp {
         }
     }
 
-    /// Nothing is being scanned or cleaned, so a new scan can start.
+    /// Why *Scan again* is currently unavailable, if anything blocks it.
+    fn scan_again_blocker(&self) -> Option<&'static str> {
+        if self.restarting || self.scans_running > 0 {
+            Some("Available once the scan that's running finishes.")
+        } else if matches!(self.clean_state, CleanState::Running { .. }) {
+            Some("Available once the cleaning that's running finishes.")
+        } else if matches!(self.clean_state, CleanState::Confirm) {
+            Some("Cancel or confirm the pending cleanup first.")
+        } else if self.retry.is_some() {
+            Some("Available once measuring as administrator finishes.")
+        } else if self.uninstall_busy() {
+            Some("Available once the app being uninstalled is done.")
+        } else {
+            None
+        }
+    }
+
+    /// Why Clean or Recycle is currently blocked by another background operation.
+    fn clean_blocker(&self) -> Option<&'static str> {
+        if matches!(self.clean_state, CleanState::Running { .. }) {
+            Some("Available once the cleaning that's running finishes.")
+        } else if self.retry.is_some() {
+            Some("Available once measuring as administrator finishes.")
+        } else if self.uninstall_busy() {
+            Some("Available once the app being uninstalled is done.")
+        } else {
+            None
+        }
+    }
+
+    /// Nothing is being scanned, cleaned, retried or uninstalled, so a new scan can start.
     fn can_scan_again(&self) -> bool {
-        self.scans_running == 0 && !self.restarting && matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() && !self.uninstall_busy()
+        self.scan_again_blocker().is_none()
+    }
+
+    /// Cooperatively stop the active scan pass.
+    fn stop_scan(&mut self) {
+        if self.scans_running > 0 && !self.restarting && !self.stopping_scan {
+            self.stopping_scan = true;
+            self.scan.stop();
+        }
     }
 
     fn is_copied(&self, key: &str) -> bool {
@@ -882,37 +948,144 @@ impl MopperApp {
             return;
         }
         let jobs = self.retry_jobs();
+        let count = jobs.len();
         let list: Vec<elevated::Job> = jobs.iter().map(|j| j.job.clone()).collect();
         let measure = self.retry_fn;
+        let cancel = elevated::RetryCancel::new();
+        let cancel_worker = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
         let ctx = crate::UI_CTX.get().cloned();
         let spawned = std::thread::Builder::new().name("mopper-retry".into()).spawn(move || {
-            let r = measure(&list);
-            if let Some(c) = ctx {
+            let r = measure(&list, &cancel_worker, &mut |idx, m| {
+                let _ = tx.send((idx, m));
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            });
+            if let Some(c) = &ctx {
                 c.request_repaint();
             }
             r
         });
         match spawned {
-            Ok(h) => {
-                self.retry = Some((h, jobs));
+            Ok(handle) => {
+                self.retry = Some(RetryState {
+                    handle,
+                    jobs,
+                    rx,
+                    results: vec![None; count],
+                    done: 0,
+                    cancel,
+                    cancelling: false,
+                });
                 self.retry_note = None;
             }
             Err(e) => self.retry_note = Some(format!("Mopper couldn't start measuring ({e}). Sizes marked ≥ are still at least that.")),
         }
     }
 
+    fn drain_retry(&mut self) {
+        let Some(r) = &mut self.retry else { return };
+        while let Ok((idx, m)) = r.rx.try_recv() {
+            if let Some(slot) = r.results.get_mut(idx) {
+                if slot.is_none() {
+                    r.done += 1;
+                }
+                *slot = Some(m);
+            }
+        }
+    }
+
+    fn cancel_retry(&mut self) {
+        if let Some(r) = &mut self.retry {
+            r.cancel.cancel();
+            r.cancelling = true;
+        }
+    }
+
     fn finish_retry(&mut self) {
-        let Some((h, jobs)) = self.retry.take() else { return };
-        let result = h.join().unwrap_or_else(|_| Err(elevated::Failure::Failed("it stopped unexpectedly".into())));
-        let applied = matches!(&result, Ok(results) if results.len() == jobs.len());
+        self.drain_retry();
+        let Some(mut state) = self.retry.take() else { return };
+        let result = state.handle.join().unwrap_or_else(|_| Err(elevated::Failure::Failed("it stopped unexpectedly".into())));
+        while let Ok((idx, m)) = state.rx.try_recv() {
+            if let Some(slot) = state.results.get_mut(idx) {
+                if slot.is_none() {
+                    state.done += 1;
+                }
+                *slot = Some(m);
+            }
+        }
+        let total = state.jobs.len();
+        let applied = match &result {
+            Ok(n) => *n == total && state.results.iter().all(Option::is_some),
+            Err(elevated::Failure::Cancelled | elevated::Failure::TimedOut | elevated::Failure::Failed(_)) => state.done > 0,
+            Err(elevated::Failure::Declined) => false,
+        };
         self.retry_note = Some(match result {
-            Ok(results) if results.len() == jobs.len() => self.apply_retry(&jobs, &results),
+            Ok(completed) if completed == total && state.results.iter().all(Option::is_some) => {
+                let all: Vec<elevated::Measured> = state.results.into_iter().map(Option::unwrap).collect();
+                self.apply_retry(&state.jobs, &all)
+            }
             Ok(_) => "Mopper couldn't measure as administrator: the answer didn't match the question. Sizes marked ≥ are still at least that.".into(),
             Err(elevated::Failure::Declined) => "Windows didn't get permission, so nothing was measured. Sizes marked ≥ are still at least that.".into(),
-            Err(elevated::Failure::Failed(e)) => format!("Mopper couldn't measure as administrator: {e}. Sizes marked ≥ are still at least that."),
+            Err(elevated::Failure::Cancelled) => self.apply_retry_partial(&state.jobs, &state.results, "Cancelled measuring as administrator"),
+            Err(elevated::Failure::TimedOut) => self.apply_retry_partial(&state.jobs, &state.results, "Measuring as administrator timed out"),
+            Err(elevated::Failure::Failed(e)) => {
+                if state.done > 0 {
+                    let prefix = format!("Measuring as administrator stopped early ({e})");
+                    self.apply_retry_partial(&state.jobs, &state.results, &prefix)
+                } else {
+                    format!("Mopper couldn't measure as administrator: {e}. Sizes marked ≥ are still at least that.")
+                }
+            }
         });
         if applied {
             self.remember();
+        }
+    }
+
+    /// Applies any completed folder measurements from a cancelled or timed-out
+    /// retry, leaving unmeasured folders in `denied` so `≥` bounds stay accurate.
+    fn apply_retry_partial(&mut self, jobs: &[RetryJob], results: &[Option<elevated::Measured>], prefix: &str) -> String {
+        let on_drive = |j: &RetryJob| j.targets.iter().any(|t| matches!(t, RetryTarget::Drive(_)));
+        let drive_paths: std::collections::HashSet<&PathBuf> = jobs.iter().filter(|j| on_drive(j)).map(|j| &j.job.path).collect();
+        let (mut completed, mut read, mut added) = (0usize, 0u64, 0u64);
+        for (j, opt) in jobs.iter().zip(results) {
+            let Some(m) = opt else { continue };
+            completed += 1;
+            if on_drive(j) || !drive_paths.contains(&j.job.path) {
+                let got = m.listed || m.files > 0;
+                read += got as u64;
+                added += m.bytes;
+            }
+            for t in &j.targets {
+                match *t {
+                    RetryTarget::Drive(i) => {
+                        if let Some(d) = self.drives.get_mut(i) {
+                            add_measured(&mut d.tree, &d.info.root, &j.job.path, m);
+                            d.denied.retain(|p| *p != j.job.path);
+                        }
+                    }
+                    RetryTarget::Finding(i) => {
+                        if let Some(f) = self.findings.get_mut(i) {
+                            f.bytes += m.bytes;
+                            f.files += m.files;
+                            f.newest = f.newest.max(m.newest);
+                            f.unreadable = (f.unreadable + m.unreadable).saturating_sub(1);
+                            f.denied.retain(|p| *p != j.job.path);
+                        }
+                    }
+                }
+            }
+        }
+        if completed == 0 {
+            return format!("{prefix}. Sizes marked ≥ are still at least that.");
+        }
+        let of = format!("{completed} of {} {}", jobs.len(), if jobs.len() == 1 { "folder" } else { "folders" });
+        if read == 0 {
+            format!("{prefix} after {of}. Sizes marked ≥ are still at least that.")
+        } else {
+            format!("{prefix} after {of}: added {} from completed folders. Remaining sizes marked ≥ are still at least that.", amount(added))
         }
     }
 
@@ -1015,6 +1188,8 @@ impl MopperApp {
         self.apps_sizes_updated = false;
         self.uninstall = None;
         self.scans_running = 1;
+        self.scan_stopped = false;
+        self.stopping_scan = false;
         match self.scan.commands.send(Command::Rescan) {
             Ok(()) => self.restarting = true,
             // The scanner thread has stopped (it only does when Mopper
@@ -1103,8 +1278,24 @@ impl MopperApp {
                 ScanEvent::Done => {
                     self.auto_done = true;
                     self.scans_running = self.scans_running.saturating_sub(1);
+                    if self.scans_running == 0 {
+                        self.stopping_scan = false;
+                    }
                     self.phase = "Scan complete".into();
                     self.remember();
+                }
+                ScanEvent::Stopped => {
+                    self.scans_running = self.scans_running.saturating_sub(1);
+                    for d in &mut self.drives {
+                        if matches!(d.status, DriveStatus::Scanning(_) | DriveStatus::Queued) {
+                            d.status = DriveStatus::Stopped;
+                        }
+                    }
+                    self.scan_stopped = true;
+                    if self.scans_running == 0 {
+                        self.stopping_scan = false;
+                        self.phase = "Scan stopped".into();
+                    }
                 }
                 // Only expected while restarting, where it is handled above.
                 ScanEvent::Restarted => {}
@@ -1216,22 +1407,26 @@ impl MopperApp {
         let ctx = crate::UI_CTX.get().cloned();
         let logs: Vec<(usize, CleanLog)> = jobs.iter().map(|j| (j.0, CleanLog::default())).collect();
         let theirs: Vec<CleanLog> = logs.iter().map(|l| l.1.clone()).collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
         let spawned = std::thread::Builder::new().name("mopper-clean".into()).spawn(move || {
             let mut batch = clean::CleanBatch::new();
-            let outcomes: Vec<(usize, Result<Receipt, CleanError>)> = jobs
-                .into_iter()
-                .zip(theirs)
-                .map(|((i, f), log)| (i, batch.clean_logged(&f, &dirs, &root, &log).map_err(CleanError::Refused)))
-                .collect();
+            let mut outcomes: Vec<(usize, Result<Receipt, CleanError>)> = Vec::with_capacity(jobs.len());
+            for ((i, f), log) in jobs.into_iter().zip(theirs) {
+                if cancel_worker.load(Relaxed) {
+                    break;
+                }
+                outcomes.push((i, batch.clean_logged(&f, &dirs, &root, &log, &cancel_worker).map_err(CleanError::Refused)));
+            }
             let recycled = outcomes.iter().any(|(_, r)| r.as_ref().is_ok_and(|r| !r.recycled.is_empty()));
             let bin = recycled.then(|| platform::recycle_bin(&root));
             if let Some(c) = ctx {
                 c.request_repaint();
             }
-            CleanResult { outcomes, bin }
+            CleanResult { outcomes, bin, stopped: cancel_worker.load(Relaxed) }
         });
         match spawned {
-            Ok(handle) => self.clean_state = CleanState::Running(handle, logs),
+            Ok(handle) => self.clean_state = CleanState::Running { handle, logs, cancel, stopping: false },
             Err(e) => {
                 self.clean_state = CleanState::Idle;
                 let first_issue = logs.first().map(|&(i, _)| i);
@@ -1244,12 +1439,12 @@ impl MopperApp {
     }
 
     fn finish_cleaning(&mut self) {
-        let CleanState::Running(h, logs) = std::mem::replace(&mut self.clean_state, CleanState::Idle) else { return };
-        let Ok(result) = h.join() else {
+        let CleanState::Running { handle, logs, .. } = std::mem::replace(&mut self.clean_state, CleanState::Idle) else { return };
+        let Ok(result) = handle.join() else {
             self.after_stop(&logs);
             return;
         };
-        let mut sum = Cleaned { drive: self.drive_sel, ..Default::default() };
+        let mut sum = Cleaned { drive: self.drive_sel, stopped: result.stopped, ..Default::default() };
         let mut first_refused: Option<usize> = None;
         let mut first_problem: Option<usize> = None;
         let mut cleaned = Vec::new();
@@ -1270,6 +1465,9 @@ impl MopperApp {
                     sum.recycled += r.recycled.bytes;
                     sum.left += r.left().0;
                     sum.problems += r.problems.len();
+                    if r.stopped {
+                        sum.stopped = true;
+                    }
                     if (r.left().0 > 0 || !r.problems.is_empty()) && first_problem.is_none() {
                         first_problem = Some(i);
                     }
@@ -1337,14 +1535,14 @@ impl MopperApp {
     /// What the cleaner was given, and its drive: the dock's selection, or
     /// what an uninstalled app left.
     fn cleaning(&self) -> Option<(u64, usize)> {
-        let CleanState::Running(_, logs) = &self.clean_state else { return None };
+        let CleanState::Running { logs, .. } = &self.clean_state else { return None };
         let first = logs.first().map_or(self.drive_sel, |(i, _)| self.finding_drive_of(*i));
         Some((logs.iter().map(|(i, _)| self.reclaimable(*i)).sum(), first))
     }
 
     /// What the cleaner has logged so far, for the dock while it runs.
     fn progress(&self) -> (u64, u64) {
-        let CleanState::Running(_, logs) = &self.clean_state else { return (0, 0) };
+        let CleanState::Running { logs, .. } = &self.clean_state else { return (0, 0) };
         logs.iter().fold((0, 0), |(d, r), (_, l)| {
             let l = l.lock().unwrap_or_else(|p| p.into_inner());
             (d + l.deleted.bytes, r + l.recycled.bytes)
@@ -1359,7 +1557,7 @@ impl MopperApp {
     fn remember(&mut self) {
         if self.history.forget_pending { return; }
         let (Some(dir), history::Loaded::On(h)) = (&self.history.dir, &mut self.history.state) else { return };
-        if !self.auto_done {
+        if !self.auto_done || self.scan_stopped {
             return;
         }
         let now = (self.clock)();
@@ -1740,7 +1938,7 @@ impl MopperApp {
         // Caches with a row of their own stay with that row, as in a scan;
         // what is in them now is what cleaning the leftover leaves.
         let listed: Vec<(PathBuf, Option<u64>)> = self.findings.iter().filter(|f| f.group == Group::CachesTemp).flat_map(|f| f.paths.iter().map(|p| (p.clone(), None))).collect();
-        let (app, apps_now, cancel, ctx) = (app.clone(), self.os.apps, self.scan.cancel.clone(), crate::UI_CTX.get().cloned());
+        let (app, apps_now, cancel, ctx) = (app.clone(), self.os.apps, self.scan.shutdown.clone(), crate::UI_CTX.get().cloned());
         let name = app.name.clone();
         match std::thread::Builder::new().name("mopper-left".into()).spawn(move || {
             let now = apps_now(&dirs);
@@ -1803,7 +2001,7 @@ impl MopperApp {
     fn clean_left(&mut self) {
         let Some(UninstallJob { stage: Stage::Found { rows, .. }, .. }) = &self.uninstall else { return };
         let rows: Vec<usize> = rows.iter().copied().filter(|&i| self.outcome[i].is_none() && self.findings[i].cleanable()).collect();
-        if rows.is_empty() || self.retry.is_some() {
+        if rows.is_empty() || self.clean_blocker().is_some() {
             return;
         }
         if matches!(self.clean_state, CleanState::Confirm) {
@@ -1896,8 +2094,8 @@ impl MopperApp {
     fn draw(&mut self, ui: &mut Ui) {
         update_keyboard_focus_mode(ui.ctx());
         self.drain_events();
-        if let CleanState::Running(h, _) = &self.clean_state {
-            if h.is_finished() {
+        if let CleanState::Running { handle, .. } = &self.clean_state {
+            if handle.is_finished() {
                 self.finish_cleaning();
             } else {
                 // Often enough for the progress line; the thread also wakes
@@ -1905,8 +2103,9 @@ impl MopperApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
         }
-        if let Some((h, _)) = &self.retry {
-            if h.is_finished() {
+        if self.retry.is_some() {
+            self.drain_retry();
+            if self.retry.as_ref().is_some_and(|r| r.handle.is_finished()) {
                 self.finish_retry();
             } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -2027,9 +2226,15 @@ impl MopperApp {
             self.retry_only = None;
         }
         match c.clean {
-            Some(CleanClick::Ask) if matches!(self.clean_state, CleanState::Idle) && self.retry.is_none() => self.clean_state = CleanState::Confirm,
+            Some(CleanClick::Ask) if matches!(self.clean_state, CleanState::Idle) && self.clean_blocker().is_none() => self.clean_state = CleanState::Confirm,
             Some(CleanClick::Cancel) if matches!(self.clean_state, CleanState::Confirm) => self.clean_state = CleanState::Idle,
             Some(CleanClick::Confirm) if matches!(self.clean_state, CleanState::Confirm) && !selection_changed => self.start_cleaning(),
+            Some(CleanClick::Stop) => {
+                if let CleanState::Running { cancel, stopping, .. } = &mut self.clean_state {
+                    cancel.store(true, Relaxed);
+                    *stopping = true;
+                }
+            }
             _ => {}
         }
         if let Some(i) = c.retry_clean {
@@ -2131,11 +2336,15 @@ impl MopperApp {
                     s.root_files.clear();
                     s.denied.clear();
                     self.scans_running += 1;
+                    self.stopping_scan = false;
                 }
             }
         }
         if c.details {
             self.details_open = !self.details_open;
+        }
+        if c.stop_scan {
+            self.stop_scan();
         }
         if c.scan_again {
             self.scan_again();
@@ -2149,6 +2358,9 @@ impl MopperApp {
         }
         if c.retry {
             self.start_retry();
+        }
+        if c.retry_cancel {
+            self.cancel_retry();
         }
         if c.history_on {
             self.turn_history_on();
@@ -2265,21 +2477,13 @@ impl MopperApp {
         // Reserve a fixed slot for Scan again immediately to the right of Mopper whenever idle.
         let mut left_end = name.max.x;
         if self.can_scan_again() {
-            let lg = p.layout_no_wrap("Scan again".into(), FontId::proportional(13.0), SHALLOWS);
+            let lg = p.layout_no_wrap("Scan again".into(), FontId::proportional(13.0), Color32::PLACEHOLDER);
             let lr = Rect::from_min_size(Pos2::new(name.max.x + 25.0, y - lg.size().y / 2.0), lg.size());
             let hit = min_target_rect(lr, 4.0, rect);
             let r = ui.interact(hit, ui.scope_id().with("scan-again"), Sense::click());
+            let state = ControlState::of(ui, &r, true);
+            paint_link(ui, hit, lr, lg, SHALLOWS, true, &r, state);
             a11y::button(&r, "Scan again", true, None);
-            if r.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                p.rect_filled(hit, 4.0, SHALLOWS.gamma_multiply(0.10));
-            }
-            p.galley(lr.min, lg, SHALLOWS);
-            if r.hovered() {
-                let uy = (lr.max.y).min(hit.max.y - 1.0);
-                p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
-            }
-            paint_focus_ring(ui, hit, 4.0, &r);
             if r.clicked() {
                 c.scan_again = true;
             }
@@ -2292,13 +2496,35 @@ impl MopperApp {
         let pill = Rect::from_min_size(Pos2::new(rect.max.x - g.size().x - 20.0, y - 11.0), Vec2::new(g.size().x + 20.0, 22.0));
         p.rect_stroke(pill, 11.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
         p.galley(Pos2::new(pill.min.x + 10.0, y - g.size().y / 2.0), g, MIST);
+        let mut right_edge = pill.min.x - 14.0;
+        if self.scans_running > 0 && !self.restarting {
+            let stop_label = if self.stopping_scan { "Stopping" } else { "Stop" };
+            let stop_color = if self.stopping_scan { MIST } else { SHALLOWS };
+            let stop_g = p.layout_no_wrap(stop_label.into(), FontId::proportional(13.0), stop_color);
+            let stop_r = Rect::from_min_size(Pos2::new(right_edge - stop_g.size().x, y - stop_g.size().y / 2.0), stop_g.size());
+            if stop_r.min.x >= name.max.x + 24.0 {
+                p.galley(stop_r.min, stop_g, stop_color);
+                let stop_sense = if self.stopping_scan { Sense::hover() } else { Sense::click() };
+                let stop_hit = stop_r.expand(4.0);
+                let stop_resp = ui.interact(stop_hit, ui.scope_id().with("stop-scan"), stop_sense);
+                a11y::button(&stop_resp, stop_label, !self.stopping_scan, None);
+                if !self.stopping_scan {
+                    let stop_resp = stop_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    paint_focus_ring(ui, stop_hit, 4.0, &stop_resp);
+                    if stop_resp.clicked() {
+                        c.stop_scan = true;
+                    }
+                }
+                right_edge = stop_r.min.x - 10.0;
+            }
+        }
         // Status clauses fit whole inside the measured gap between left controls and the pill.
-        let status_room = (pill.min.x - 14.0 - (left_end + 25.0)).max(0.0);
+        let status_room = (right_edge - (left_end + 25.0)).max(0.0);
         let parts = self.status_parts();
         let full_status = parts.join(" · ");
         let status_phase = self.status_phase();
         if let Some(sg) = fit_parts_tabular(p, &parts, 13.0, MIST, status_room) {
-            let sr = Align2::RIGHT_CENTER.anchor_size(Pos2::new(pill.min.x - 14.0, y), sg.size());
+            let sr = Align2::RIGHT_CENTER.anchor_size(Pos2::new(right_edge, y), sg.size());
             let clipped = sg.text() != full_status;
             p.galley(sr.min, sg, MIST);
             let status_rect = if clipped { sr.expand(2.0) } else { sr };
@@ -2369,6 +2595,8 @@ impl MopperApp {
                 }
                 parts
             }
+            DriveStatus::Stopped if sel.tree.files > 0 => vec![format!("{} · {} files · stopped", sel.letter(), fmt_count(sel.tree.files))],
+            DriveStatus::Stopped => vec![format!("{} · stopped", sel.letter())],
             DriveStatus::NotScanned => vec![format!("{} not scanned", sel.letter())],
             DriveStatus::Queued => vec![format!("Scanning {}…", sel.letter())],
             DriveStatus::Failed(_) => vec![format!("{} couldn't be read", sel.letter())],
@@ -2389,8 +2617,10 @@ impl MopperApp {
         let free = self.drives.get(self.drive_sel).map(|d| d.info.free).unwrap_or(0);
         // What the button cleans, by disposition.
         let (now, rec) = (sel.can_now, sel.can_rec);
-        let running = matches!(self.clean_state, CleanState::Running(..));
+        let running = matches!(self.clean_state, CleanState::Running { .. });
+        let stopping = matches!(self.clean_state, CleanState::Running { stopping: true, .. });
         let confirm = matches!(self.clean_state, CleanState::Confirm);
+        let clean_block = self.clean_blocker();
 
         let label = if running {
             "Cleaning…".to_string()
@@ -2415,8 +2645,17 @@ impl MopperApp {
                 (n, r) => format!("Free {} now · Recycle {}", amount(n), amount(r)),
             }
         };
-        let enabled = !running && now + rec > 0 && self.retry.is_none();
-        let clean_desc = (!enabled && sel.later() > 0 && !running).then_some(LATER_BUILD);
+        let enabled = clean_block.is_none() && now + rec > 0;
+        let p = ui.painter().clone();
+        let clean_desc = if enabled {
+            None
+        } else if let Some(why) = clean_block {
+            Some(why)
+        } else if sel.later() > 0 {
+            Some(LATER_BUILD)
+        } else {
+            None
+        };
         let (b, r) = dock_button(ui, rect.max.x, y, 40.0, "clean", &label, true, enabled, clean_desc.is_some());
         if let Some(desc) = clean_desc {
             accessible_tooltip(&r, desc);
@@ -2430,6 +2669,23 @@ impl MopperApp {
             }
         }
         let mut right_edge = b.min.x;
+        if running {
+            let stop_label = if stopping { "Stopping" } else { "Stop" };
+            let sg = p.layout_no_wrap(stop_label.into(), FontId::proportional(15.0), if stopping { MIST } else { FOAM });
+            let sb = Rect::from_min_size(Pos2::new(b.min.x - 12.0 - sg.size().x - 32.0, y - 22.0), Vec2::new(sg.size().x + 32.0, 44.0));
+            p.rect_stroke(sb, 8.0, Stroke::new(1.0, if stopping { SHORE } else { OUTLINE }), egui::StrokeKind::Inside);
+            p.galley(sb.center() - sg.size() / 2.0, sg, MIST);
+            let sr = ui.interact(sb, ui.scope_id().with("stop-clean"), if stopping { Sense::hover() } else { Sense::click() });
+            a11y::button(&sr, stop_label, !stopping, None);
+            if !stopping {
+                let sr = sr.on_hover_cursor(egui::CursorIcon::PointingHand);
+                paint_focus_ring(ui, sb, 8.0, &sr);
+                if sr.clicked() {
+                    c.clean = Some(CleanClick::Stop);
+                }
+            }
+            right_edge = sb.min.x;
+        }
         if confirm {
             let (cb, cr) = dock_button(ui, right_edge - 12.0, y, 32.0, "cancel", "Cancel", false, true, false);
             a11y::button(&cr, "Cancel", true, None);
@@ -2443,8 +2699,8 @@ impl MopperApp {
         // After cleaning, the numbers on screen are what's left of the last
         // scan; Scan again measures afresh.
         if done.is_some() && !confirm {
-            let can = self.can_scan_again();
-            let scan_desc = (!can).then_some("Available once the scan that's running finishes.");
+            let scan_desc = self.scan_again_blocker();
+            let can = scan_desc.is_none();
             let (sb, sr) = dock_button(ui, right_edge - 12.0, y, 32.0, "scan-again", "Scan again", false, can, scan_desc.is_some());
             if let Some(desc) = scan_desc {
                 accessible_tooltip(&sr, desc);
@@ -2736,6 +2992,7 @@ impl MopperApp {
     fn largest(&self, ui: &mut Ui, d: &DriveState, c: &mut Clicks) {
         let letter = d.letter();
         let title = match &d.status {
+            DriveStatus::Stopped => format!("Largest on {letter} · stopped"),
             DriveStatus::Done(_) => format!("Largest on {letter} · file sizes"),
             DriveStatus::Queued | DriveStatus::Scanning(_) => format!("Largest on {letter} · so far"),
             DriveStatus::NotScanned | DriveStatus::Failed(_) => format!("Largest on {letter}"),
@@ -2759,7 +3016,7 @@ impl MopperApp {
                 }
                 return;
             }
-            DriveStatus::Queued | DriveStatus::Scanning(_) | DriveStatus::Done(_) => {}
+            DriveStatus::Stopped | DriveStatus::Queued | DriveStatus::Scanning(_) | DriveStatus::Done(_) => {}
         }
         let mut items: Vec<(String, u64, bool, u32)> = d.tree.children.iter().map(|n| (n.name.clone(), n.bytes, true, n.unreadable)).collect();
         items.extend(d.root_files.iter().filter(|f| f.1 >= 1 << 30).map(|f| (f.0.clone(), f.1, false, 0)));
@@ -2769,6 +3026,7 @@ impl MopperApp {
                 DriveStatus::Queued | DriveStatus::Scanning(_) => "Scanning…",
                 DriveStatus::Done(_) => "No large folders.",
                 DriveStatus::NotScanned | DriveStatus::Failed(_) => unreachable!(),
+                DriveStatus::Stopped => "Scan stopped",
             };
             ui.label(RichText::new(empty).size(13.0).color(MIST));
         } else {
@@ -2817,10 +3075,33 @@ impl MopperApp {
     /// Folders Windows didn't let Mopper read (decision 20): offer to
     /// measure just those as administrator, and say what came of it.
     fn retry_block(&self, ui: &mut Ui, c: &mut Clicks) {
-        if self.retry.is_some() {
+        if let Some(r) = &self.retry {
             ui.add_space(6.0);
-            let r = small_wrapped(ui, "Measuring as administrator…", 0.0);
-            a11y::live_status(&r, "Measuring as administrator…");
+            let total = r.jobs.len();
+            let unit = if total == 1 { "folder" } else { "folders" };
+            let status = format!("Measuring as administrator · {} of {} {unit}…", r.done, total);
+            let status_resp = small_wrapped(ui, &status, 0.0);
+            a11y::live_status(&status_resp, &status);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let cancel_label = if r.cancelling { "Cancelling…" } else { "Cancel" };
+                let cancel_w = ui.painter().layout_no_wrap(cancel_label.into(), FontId::proportional(12.0), SHALLOWS).size().x;
+                let bar_w = (ui.available_width() - cancel_w - 10.0).max(40.0);
+                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 6.0), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(bar_rect, 3.0, DEEP);
+                p.rect_stroke(bar_rect, 3.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
+                let frac = if total == 0 { 0.0 } else { (r.done as f32 / total as f32).clamp(0.0, 1.0) };
+                if frac > 0.0 {
+                    let fill_w = (bar_rect.width() * frac).max(4.0).min(bar_rect.width());
+                    p.rect_filled(Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())), 3.0, SHALLOWS);
+                }
+                if r.cancelling {
+                    ui.label(RichText::new(cancel_label).size(12.0).color(MIST));
+                } else if link(ui, cancel_label, 12.0) {
+                    c.retry_cancel = true;
+                }
+            });
         } else if self.can_retry() {
             ui.add_space(6.0);
             if link(ui, "Retry as administrator", 13.0) {
@@ -2982,10 +3263,20 @@ impl MopperApp {
                 continue;
             }
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
+            let scan_btn = if matches!(d.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) {
+                let r = Rect::from_min_size(Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0), Vec2::new(48.0, 24.0));
+                let b = ui.interact(r, ui.scope_id().with(("scan", i)), Sense::click());
+                let lbl = if matches!(d.status, DriveStatus::Failed(_)) { "Retry" } else { "Scan" };
+                let sg = ui.painter().layout_no_wrap(lbl.into(), FontId::proportional(13.0), Color32::PLACEHOLDER);
+                let lr = Rect::from_center_size(r.center(), sg.size());
+                let sstate = ControlState::of(ui, &b, true);
+                Some((b, r, lr, sg, sstate, lbl))
+            } else {
+                None
+            };
+            let row_state = ControlState::of(ui, &resp, true);
+            paint_row_bg(ui, rect, 6.0, false, true, &resp, row_state);
             let p = ui.painter();
-            if resp.hovered() {
-                p.rect_filled(rect, 6.0, CURRENT);
-            }
             let t = Rect::from_min_size(Pos2::new(rect.min.x + 4.0, rect.center().y - 13.0), Vec2::new(18.0, 26.0));
             mini_tank(p, t, d);
             let x = t.max.x + 12.0;
@@ -2994,14 +3285,9 @@ impl MopperApp {
             p.galley(Pos2::new(x, rect.min.y + 4.0), p.layout_job(job), FOAM);
             let sub = format!("{} free of {}", amount(d.info.free), amount(d.info.total));
             p.text(Pos2::new(x, rect.min.y + 32.0), Align2::LEFT_CENTER, sub.clone(), FontId::proportional(13.0), MIST);
-            paint_focus_ring(ui, rect, 6.0, &resp);
             a11y::toggle_button(&resp, &format!("{} {}, {sub}", d.letter(), label), false);
-            if matches!(d.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) {
-                let r = Rect::from_min_size(Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0), Vec2::new(48.0, 24.0));
-                let b = ui.interact(r, ui.scope_id().with(("scan", i)), Sense::click());
-                let lbl = if matches!(d.status, DriveStatus::Failed(_)) { "Retry" } else { "Scan" };
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, lbl, FontId::proportional(13.0), SHALLOWS);
-                paint_focus_ring(ui, r, 4.0, &b);
+            if let Some((b, sr, lr, sg, sstate, lbl)) = scan_btn {
+                paint_link(ui, sr, lr, sg, SHALLOWS, true, &b, sstate);
                 a11y::button(&b, &format!("{lbl} {}", d.letter()), true, None);
                 if b.clicked() {
                     c.scan_drive = Some(i);
@@ -3844,7 +4130,7 @@ impl MopperApp {
         } else {
             Some("Uninstall")
         };
-        let lg = action.map(|a| p.layout_no_wrap(a.into(), FontId::proportional(13.0), if ready && !busy { SHALLOWS } else { MIST }));
+        let lg = action.map(|a| p.layout_no_wrap(a.into(), FontId::proportional(13.0), Color32::PLACEHOLDER));
         let link_w = lg.as_ref().map_or(0.0, |g| g.size().x + 16.0);
         let title_w = 230.0f32.min(row_mid_width(width, 28.0, link_w).max(80.0));
         let tg = trunc(p, &r.app.name, 15.0, if r.gone { MIST } else { FOAM }, title_w, false);
@@ -4010,8 +4296,9 @@ impl MopperApp {
         let found: u64 = rows.iter().map(|&i| self.findings[i].bytes).sum();
         let waiting: Vec<usize> = rows.iter().copied().filter(|&i| self.outcome[i].is_none()).collect();
         let to_clean: Vec<usize> = waiting.iter().copied().filter(|&i| self.findings[i].cleanable()).collect();
-        let running = matches!(self.clean_state, CleanState::Running(..));
-        let mine_running = running && matches!(&self.clean_state, CleanState::Running(_, logs) if logs.iter().any(|(i, _)| rows.contains(i)));
+        let running = matches!(self.clean_state, CleanState::Running { .. });
+        let stopping = matches!(self.clean_state, CleanState::Running { stopping: true, .. });
+        let mine_running = matches!(&self.clean_state, CleanState::Running { logs, .. } if logs.iter().any(|(i, _)| rows.contains(i)));
         if rows.is_empty() {
             say(ui, &format!("{name} is uninstalled. Mopper found nothing it left in AppData, ProgramData or Program Files."));
         } else if waiting.len() == rows.len() && !mine_running {
@@ -4019,9 +4306,16 @@ impl MopperApp {
             say(ui, &format!("{name} is uninstalled. It left {} in {folders}.", amount(found)));
         } else if mine_running {
             let (d, r) = self.progress();
-            let msg = format!("Recycling what {name} left… {} so far.", amount(d + r));
-            let resp = ui.add(egui::Label::new(RichText::new(&msg).size(15.0).color(FOAM)).wrap());
-            a11y::live_status_throttled(&resp, 1, &msg, 2.0);
+            ui.horizontal(|ui| {
+                let msg = format!("Recycling what {name} left… {} so far.", amount(d + r));
+                let resp = ui.add(egui::Label::new(RichText::new(&msg).size(15.0).color(FOAM)).wrap());
+                a11y::live_status_throttled(&resp, 1, &msg, 2.0);
+                ui.add_space(12.0);
+                let stop_label = if stopping { "Stopping" } else { "Stop" };
+                if button(ui, stop_label, false, !stopping) {
+                    c.clean = Some(CleanClick::Stop);
+                }
+            });
         } else {
             say(ui, &format!("{name} is uninstalled. {}", self.left_result(rows)));
         }
@@ -4091,7 +4385,8 @@ impl MopperApp {
                 "Send them to the Recycle Bin? You can restore them from there. Anything that looks like your own files stays where it is. They're also listed under App leftovers."
             });
             ui.add_space(4.0);
-            let can = !running && self.retry.is_none();
+            let block = self.clean_blocker();
+            let can = block.is_none();
             ui.horizontal(|ui| {
                 if button(ui, &format!("Recycle {}", amount(total)), true, can) {
                     c.uninstall_clean = true;
@@ -4101,8 +4396,8 @@ impl MopperApp {
                     c.uninstall_close = true;
                 }
             });
-            if running {
-                small(ui, "Available once the cleaning that's running finishes.");
+            if let Some(why) = block {
+                small(ui, why);
             }
         } else if !waiting.is_empty() && to_clean.is_empty() {
             small(ui, &format!("{LATER_SHORT}: they're listed under App leftovers, and Mopper leaves them where they are."));
@@ -4267,7 +4562,7 @@ impl MopperApp {
                     ManagedAction::Directions { .. } => ("How to turn off", m.action),
                 };
                 let width = ui.available_width();
-                let lg = ui.painter().layout_no_wrap(label.into(), FontId::proportional(13.0), SHALLOWS);
+                let lg = ui.painter().layout_no_wrap(label.into(), FontId::proportional(13.0), Color32::PLACEHOLDER);
                 let cons_w = row_mid_width(width, 200.0, lg.size().x + 16.0).max(ROW_MID_MIN_W);
                 let cg = wrap_mist(ui, m.consequence.into(), cons_w);
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(width, (cg.size().y + 20.0).max(48.0)), Sense::hover());
@@ -4339,16 +4634,17 @@ impl MopperApp {
         if g == Group::CachesTemp {
             let state = if rec_on == 0 { 0 } else if rec_on == rec_total { 2 } else { 1 };
             let b = Rect::from_center_size(Pos2::new(rect.min.x + 29.0, rect.center().y), Vec2::splat(18.0));
-            checkbox(p, b, state);
-            let r = ui.interact(b.expand(6.0), ui.scope_id().with(("gbox", g as usize)), Sense::click());
-            paint_focus_ring(ui, b.expand(3.0), 4.0, &r);
+            let enabled = rec_total > 0;
+            let r = ui.interact(b.expand(6.0), ui.scope_id().with(("gbox", g as usize)), if enabled { Sense::click() } else { Sense::hover() });
+            let ctrl = ControlState::of(ui, &r, enabled);
+            checkbox(ui, b, state, enabled, &r, ctrl);
             let toggled = match state {
                 2 => a11y::Toggled::True,
                 1 => a11y::Toggled::Mixed,
                 _ => a11y::Toggled::False,
             };
-            a11y::checkbox(&r, "Select verified caches & temporary files", toggled, rec_total > 0);
-            if r.clicked() && rec_total > 0 {
+            a11y::checkbox(&r, "Select verified caches & temporary files", toggled, enabled);
+            if enabled && r.clicked() {
                 c.group_box = Some(g);
             }
         }
@@ -4367,8 +4663,8 @@ impl MopperApp {
                 Some((letter, DriveStatus::Queued | DriveStatus::Scanning(_))) => format!("Scanning {letter}…"),
                 Some((letter, DriveStatus::Failed(_))) => format!("Couldn't read {letter}."),
                 _ => match g {
-                    Group::CachesTemp if !self.auto_done => "Looking…".into(),
-                    Group::Leftovers if !self.apps_loaded => "Checked after caches, once the installed-app list is read.".into(),
+                    Group::CachesTemp if !self.auto_done && !self.scan_stopped => "Looking…".into(),
+                    Group::Leftovers if !self.apps_loaded && !self.scan_stopped => "Checked after caches, once the installed-app list is read.".into(),
                     _ => "Nothing found here.".into(),
                 },
             };
@@ -4412,7 +4708,7 @@ impl MopperApp {
                 }
             });
         }
-        if g == Group::CachesTemp && !self.auto_done {
+        if g == Group::CachesTemp && !self.auto_done && !self.scan_stopped {
             hline(ui);
             note_row(ui, "Still looking…");
         }
@@ -4434,17 +4730,16 @@ impl MopperApp {
         if self.scroll_to_row == Some(i) {
             ui.scroll_to_rect(rect, Some(egui::Align::Center));
         }
-        let p = ui.painter();
-        if open {
-            p.rect_filled(rect, 0.0, CURRENT);
-        } else if resp.hovered() {
-            p.rect_filled(rect, 0.0, DEEP);
-        }
         let b = Rect::from_center_size(Pos2::new(rect.min.x + 29.0, rect.center().y), Vec2::splat(18.0));
         let can = f.selectable();
+        let cb = ui.interact(b.expand(8.0), ui.scope_id().with(("cb", i)), if can { Sense::click() } else { Sense::hover() });
+        let row_state = ControlState::of(ui, &resp, true);
+        let cb_state = ControlState::of(ui, &cb, can);
+        paint_row_bg(ui, rect, 0.0, open, true, &resp, row_state);
         if can {
-            checkbox(p, b, if self.checked[i] { 2 } else { 0 });
+            checkbox(ui, b, if self.checked[i] { 2 } else { 0 }, true, &cb, cb_state);
         }
+        let p = ui.painter();
         let tg = trunc(p, &f.title, 15.0, FOAM, title_w, false);
         let cut = tg.elided;
         p.galley(Pos2::new(rect.min.x + 50.0, rect.center().y - tg.size().y / 2.0), tg, FOAM);
@@ -4455,14 +4750,11 @@ impl MopperApp {
         let size = if f.unreadable > 0 { format!("≥\u{a0}{}", amount(self.reclaimable(i))) } else { amount(self.reclaimable(i)) };
         size_text(p, rect, &size, FOAM);
         disclosure(p, rect, open);
-        paint_focus_ring(ui, rect, 0.0, &resp);
         if cut {
             accessible_tooltip(&resp, &f.title);
         }
         a11y::disclosure(&resp, &format!("{}, {line}, {size}", f.title), open);
-        let cb = ui.interact(b.expand(8.0), ui.scope_id().with(("cb", i)), if can { Sense::click() } else { Sense::hover() });
         if can {
-            paint_focus_ring(ui, b.expand(3.0), 4.0, &cb);
             let toggled = if self.checked[i] { a11y::Toggled::True } else { a11y::Toggled::False };
             a11y::checkbox(&cb, &format!("Select {}", f.title), toggled, true);
         }
@@ -5046,23 +5338,39 @@ fn disclosure(p: &egui::Painter, row: Rect, open: bool) {
 }
 
 /// 0 = empty, 1 = some, 2 = all. Neutral colours: selection is not confidence.
-fn checkbox(p: &egui::Painter, r: Rect, state: u8) {
+fn checkbox(ui: &Ui, r: Rect, state: u8, enabled: bool, resp: &egui::Response, ctrl: ControlState) {
+    let p = ui.painter();
     match state {
         2 => {
-            p.rect_filled(r, 4.0, FOAM);
+            let fill = if ctrl.pressed { MIST } else { FOAM };
+            p.rect_filled(r, 4.0, fill);
+            if ctrl.hovered && !ctrl.pressed {
+                p.rect_stroke(r, 4.0, Stroke::new(2.0, SHALLOWS), egui::StrokeKind::Outside);
+            }
             let s = Stroke::new(2.0, ABYSS);
             let c = r.center();
             p.line_segment([c + Vec2::new(-4.5, 0.0), c + Vec2::new(-1.5, 3.5)], s);
             p.line_segment([c + Vec2::new(-1.5, 3.5), c + Vec2::new(4.5, -3.5)], s);
         }
         1 => {
-            p.rect_filled(r, 4.0, SHORE);
-            p.rect_stroke(r, 4.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
+            let fill = if ctrl.pressed { ABYSS } else if ctrl.hovered { CURRENT } else { SHORE };
+            let border = if ctrl.hovered && !ctrl.pressed { SHALLOWS } else { OUTLINE };
+            p.rect_filled(r, 4.0, fill);
+            p.rect_stroke(r, 4.0, Stroke::new(2.0, border), egui::StrokeKind::Inside);
             p.line_segment([r.center() + Vec2::new(-4.0, 0.0), r.center() + Vec2::new(4.0, 0.0)], Stroke::new(2.0, FOAM));
         }
         _ => {
-            p.rect_stroke(r, 4.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
+            if ctrl.pressed {
+                p.rect_filled(r, 4.0, ABYSS);
+            } else if ctrl.hovered {
+                p.rect_filled(r, 4.0, CURRENT);
+            }
+            let border = if ctrl.hovered && !ctrl.pressed { SHALLOWS } else { OUTLINE };
+            p.rect_stroke(r, 4.0, Stroke::new(2.0, border), egui::StrokeKind::Inside);
         }
+    }
+    if enabled {
+        paint_focus_ring(ui, r.expand(3.0), 4.0, resp);
     }
 }
 
@@ -5158,12 +5466,9 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), sense);
+    let state = ControlState::of(ui, &resp, can_open);
+    paint_row_bg(ui, rect, 6.0, open && depth == 0, can_open, &resp, state);
     let p = ui.painter();
-    if open && depth == 0 {
-        p.rect_filled(rect, 6.0, CURRENT);
-    } else if resp.hovered() && can_open {
-        p.rect_filled(rect, 6.0, DEEP);
-    }
     let x = rect.min.x + x_off;
     if can_open {
         let c = Pos2::new(x + 4.0, rect.center().y);
@@ -5177,7 +5482,7 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
     p.galley(Pos2::new(rect.min.x + name_x_off, rect.center().y - ng.size().y / 2.0), ng, font_color);
     let size_rect = Align2::RIGHT_CENTER.anchor_size(Pos2::new(rect.max.x - 6.0, rect.center().y), sg.size());
     p.galley(size_rect.min, sg, MIST);
-    if can_open || cut {
+    if !can_open && cut {
         paint_focus_ring(ui, rect, 6.0, &resp);
     }
     if cut {
@@ -5369,6 +5674,27 @@ fn small(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MIST)).wrap());
 }
 
+/// Shared interaction state read from `egui::Response` before painting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ControlState {
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+}
+
+impl ControlState {
+    fn of(ui: &Ui, resp: &egui::Response, enabled: bool) -> Self {
+        if !enabled {
+            return Self::default();
+        }
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        Self { hovered, pressed: resp.is_pointer_button_down_on(), focused: resp.has_focus() && keyboard_focus_active(ui.ctx()) }
+    }
+}
+
 fn keyboard_focus_id() -> egui::Id {
     egui::Id::NULL.with("mopper_keyboard_focus")
 }
@@ -5423,17 +5749,88 @@ fn keyboard_focus_active(ctx: &egui::Context) -> bool {
 /// Paints a 2 px high-contrast keyboard-only focus ring outside `rect`
 /// (WCAG 2.2 SC 2.4.7 / 1.4.11 / 2.4.13, Technique G195) and scrolls newly
 /// focused controls into view inside their `ScrollArea`.
-fn paint_focus_ring(ui: &Ui, rect: Rect, radius: f32, resp: &egui::Response) {
+fn paint_focus_ring(ui: &Ui, rect: Rect, rounding: impl Into<CornerRadius>, resp: &egui::Response) {
     if !keyboard_focus_active(ui.ctx()) {
         return;
     }
     if resp.gained_focus() {
-        resp.scroll_to_me(None);
-        ui.scroll_to_rect(rect.expand(2.0), None);
+        ui.scroll_to_rect_animation(rect.expand(2.0), None, egui::style::ScrollAnimation::none());
     }
     if resp.has_focus() {
         let clip = ui.clip_rect().expand(2.0);
-        ui.painter().with_clip_rect(clip).rect_stroke(rect, radius, Stroke::new(2.0, SHALLOWS), egui::StrokeKind::Outside);
+        ui.painter().with_clip_rect(clip).rect_stroke(rect, rounding, Stroke::new(2.0, SHALLOWS), egui::StrokeKind::Outside);
+    }
+}
+
+fn paint_button(ui: &Ui, rect: Rect, galley: Arc<egui::Galley>, filled: bool, enabled: bool, resp: &egui::Response, state: ControlState) {
+    let p = ui.painter();
+    if !enabled {
+        p.rect_stroke(rect, 8.0, Stroke::new(1.0, SHORE), egui::StrokeKind::Inside);
+        p.galley(rect.center() - galley.size() / 2.0, galley, MIST);
+        return;
+    }
+    if filled {
+        let fill = if state.pressed { WATER_PRESSED } else if state.hovered { WATER_HOVER } else { WATER };
+        p.rect_filled(rect, 8.0, fill);
+    } else {
+        if state.pressed {
+            p.rect_filled(rect, 8.0, ABYSS);
+        } else if state.hovered {
+            p.rect_filled(rect, 8.0, CURRENT);
+        }
+        p.rect_stroke(rect, 8.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
+    }
+    p.galley(rect.center() - galley.size() / 2.0, galley, FOAM);
+    paint_focus_ring(ui, rect, 8.0, resp);
+}
+
+fn paint_link(ui: &Ui, hit_rect: Rect, text_rect: Rect, galley: Arc<egui::Galley>, color: Color32, enabled: bool, resp: &egui::Response, state: ControlState) {
+    let p = ui.painter();
+    if !enabled {
+        p.galley(text_rect.min, galley, MIST);
+        return;
+    }
+    if state.hovered || state.pressed {
+        p.rect_filled(hit_rect, 4.0, color.gamma_multiply(0.10));
+    }
+    let fg = if state.pressed { color.gamma_multiply(0.75) } else { color };
+    p.galley(text_rect.min, galley, fg);
+    if state.hovered || state.pressed {
+        let y = text_rect.max.y.min(hit_rect.max.y - 1.0);
+        p.line_segment([Pos2::new(text_rect.min.x, y), Pos2::new(text_rect.max.x, y)], Stroke::new(1.0, fg));
+    }
+    paint_focus_ring(ui, hit_rect, 4.0, resp);
+}
+
+fn paint_card_header(ui: &Ui, rect: Rect, open: bool, resp: &egui::Response, state: ControlState) {
+    let p = ui.painter();
+    let cr = if open { CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 } } else { CornerRadius::same(8) };
+    if state.pressed {
+        p.rect_filled(rect, cr, ABYSS);
+        p.rect_stroke(rect, cr, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
+    } else if state.hovered {
+        if !open {
+            p.rect_filled(rect, cr, CURRENT);
+        }
+        p.rect_stroke(rect, cr, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
+    }
+    paint_focus_ring(ui, rect, cr, resp);
+}
+
+fn paint_row_bg(ui: &Ui, rect: Rect, rounding: f32, open: bool, enabled: bool, resp: &egui::Response, state: ControlState) {
+    let p = ui.painter();
+    if state.pressed {
+        p.rect_filled(rect, rounding, DEEP);
+    } else if open {
+        p.rect_filled(rect, rounding, CURRENT);
+        if state.hovered {
+            p.rect_stroke(rect, rounding, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
+        }
+    } else if state.hovered {
+        p.rect_filled(rect, rounding, CURRENT);
+    }
+    if enabled {
+        paint_focus_ring(ui, rect, rounding, resp);
     }
 }
 
@@ -5442,6 +5839,8 @@ fn collapsible_card(ui: &mut Ui, open: bool, title: &str, muted: &str, sub: &str
     Frame::new().fill(if open { CURRENT } else { DEEP }).stroke(Stroke::new(1.0, SHORE)).corner_radius(8.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
+        let state = ControlState::of(ui, &resp, true);
+        paint_card_header(ui, rect, open, &resp, state);
         let p = ui.painter();
         p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0), p.layout_job(two_tone(title, muted, 15.0, 13.0)), FOAM);
         let w = rect.width() - 16.0 - SIZE_COL - 40.0;
@@ -5450,7 +5849,6 @@ fn collapsible_card(ui: &mut Ui, open: bool, title: &str, muted: &str, sub: &str
             size_text(p, rect, s, FOAM);
         }
         disclosure(p, rect, open);
-        paint_focus_ring(ui, rect, 8.0, &resp);
         a11y::disclosure(&resp, a11y_label, open);
         clicked = resp.clicked();
         if open {
@@ -5488,17 +5886,9 @@ fn row_action_link(
         Sense::hover()
     };
     let resp = ui.interact(hit, ui.scope_id().with(id), sense);
-    let p = ui.painter();
-    if enabled && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(hit, 4.0, SHALLOWS.gamma_multiply(0.10));
-    }
-    p.galley(lr.min, galley, SHALLOWS);
-    if enabled && resp.hovered() {
-        let uy = lr.max.y.min(hit.max.y - 1.0);
-        p.line_segment([Pos2::new(lr.min.x, uy), Pos2::new(lr.max.x, uy)], Stroke::new(1.0, SHALLOWS));
-    }
-    if enabled || focusable_when_disabled {
+    let state = ControlState::of(ui, &resp, enabled);
+    paint_link(ui, hit, lr, galley, SHALLOWS, enabled, &resp, state);
+    if !enabled && focusable_when_disabled {
         paint_focus_ring(ui, hit, 4.0, &resp);
     }
     resp
@@ -5513,7 +5903,7 @@ fn draw_button(
     place: impl FnOnce(&mut Ui, Vec2, Sense) -> (Rect, egui::Response),
 ) -> (Rect, egui::Response) {
     let font = if filled { FontId::new(15.0, semi()) } else { FontId::proportional(15.0) };
-    let g = ui.painter().layout_no_wrap(text.into(), font, if enabled { FOAM } else { MIST });
+    let g = ui.painter().layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
     let sense = if enabled {
         Sense::click()
     } else if focusable_when_disabled {
@@ -5522,15 +5912,9 @@ fn draw_button(
         Sense::hover()
     };
     let (b, r) = place(ui, g.size(), sense);
-    let p = ui.painter();
-    if filled && enabled {
-        p.rect_filled(b, 8.0, WATER);
-    } else {
-        p.rect_stroke(b, 8.0, Stroke::new(1.0, if enabled { OUTLINE } else { SHORE }), egui::StrokeKind::Inside);
-    }
-    p.galley(b.center() - g.size() / 2.0, g, MIST);
-    let r = if enabled { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
-    if enabled || focusable_when_disabled {
+    let state = ControlState::of(ui, &r, enabled);
+    paint_button(ui, b, g, filled, enabled, &r, state);
+    if !enabled && focusable_when_disabled {
         paint_focus_ring(ui, b, 8.0, &r);
     }
     (b, r)
@@ -5659,7 +6043,7 @@ fn link_color(ui: &mut Ui, text: &str, size: f32, color: Color32) -> bool {
 }
 
 fn link_color_response(ui: &mut Ui, text: &str, size: f32, color: Color32) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(text.into(), FontId::proportional(size), color);
+    let galley = ui.painter().layout_no_wrap(text.into(), FontId::proportional(size), Color32::PLACEHOLDER);
     let text_size = galley.size();
     let (rect, resp) = ui.allocate_exact_size(link_hit_size(text_size), Sense::click());
     a11y::link(&resp, text);
@@ -5668,32 +6052,28 @@ fn link_color_response(ui: &mut Ui, text: &str, size: f32, color: Color32) -> eg
     } else {
         rect.min.x
     };
-    let text_pos = Pos2::new(text_x, rect.center().y - text_size.y / 2.0);
-    let p = ui.painter();
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        p.rect_filled(rect, 4.0, color.gamma_multiply(0.10));
-    }
-    p.galley(text_pos, galley, color);
-    if resp.hovered() {
-        let uy = (text_pos.y + text_size.y).min(rect.max.y - 1.0);
-        p.line_segment([Pos2::new(text_pos.x, uy), Pos2::new(text_pos.x + text_size.x, uy)], Stroke::new(1.0, color));
-    }
-    paint_focus_ring(ui, rect, 4.0, &resp);
+    let text_rect = Rect::from_min_size(Pos2::new(text_x, rect.center().y - text_size.y / 2.0), text_size);
+    let state = ControlState::of(ui, &resp, true);
+    paint_link(ui, rect, text_rect, galley, color, true, &resp, state);
     resp
 }
 
 fn chip(ui: &mut Ui, text: &str, on: bool) -> bool {
     let g = ui.painter().layout_no_wrap(text.into(), FontId::proportional(13.0), if on { FOAM } else { MIST });
     let (r, resp) = ui.allocate_exact_size(g.size() + Vec2::new(24.0, 12.0), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let state = ControlState::of(ui, &resp, true);
     let p = ui.painter();
-    if on {
-        p.rect_filled(r, r.height() / 2.0, CURRENT);
+    let rad = r.height() / 2.0;
+    if state.pressed {
+        p.rect_filled(r, rad, ABYSS);
+    } else if on || state.hovered {
+        p.rect_filled(r, rad, CURRENT);
     }
-    p.rect_stroke(r, r.height() / 2.0, Stroke::new(if on { 1.5 } else { 1.0 }, if on { SHALLOWS } else { OUTLINE }), egui::StrokeKind::Inside);
+    let border = if on || state.hovered { SHALLOWS } else { OUTLINE };
+    let border_width = if on { 1.5 } else { 1.0 };
+    p.rect_stroke(r, rad, Stroke::new(border_width, border), egui::StrokeKind::Inside);
     p.galley(r.center() - g.size() / 2.0, g, FOAM);
-    paint_focus_ring(ui, r, r.height() / 2.0, &resp);
+    paint_focus_ring(ui, r, rad, &resp);
     a11y::toggle_button(&resp, text, on);
     resp.clicked()
 }
@@ -5834,7 +6214,7 @@ mod tests {
     fn bare_app(dirs: KnownDirs) -> (MopperApp, std::sync::mpsc::Sender<ScanEvent>) {
         let (events_tx, events) = std::sync::mpsc::channel();
         let (commands, _commands_rx) = std::sync::mpsc::channel();
-        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), shutdown: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
         (MopperApp::with(scan, dirs), events_tx)
     }
 
@@ -5918,7 +6298,7 @@ mod tests {
         stop_after(&ex, 1);
         app.start_cleaning();
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
             assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -5958,8 +6338,8 @@ mod tests {
         app.apply(Clicks { clean: Some(CleanClick::Ask), ..Default::default() });
         app.apply(Clicks { clean: Some(CleanClick::Confirm), ..Default::default() });
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
-            assert!(matches!(app.clean_state, CleanState::Running(..)), "cleaning didn't start");
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running { .. }), "cleaning didn't start");
             assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -6120,8 +6500,8 @@ mod tests {
 
         app.apply(Clicks { uninstall_clean: true, ..Default::default() });
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
-            assert!(matches!(app.clean_state, CleanState::Running(..)), "cleaning didn't start");
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running { .. }), "cleaning didn't start");
             assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -6893,12 +7273,12 @@ mod tests {
         keep_alive.push(tx);
         let h = std::thread::spawn(move || {
             let _ = rx.recv();
-            CleanResult { outcomes: vec![], bin: None }
+            CleanResult { outcomes: vec![], bin: None, stopped: false }
         });
         let mut log = clean::Log::default();
         log.deleted.add_many("Cache".into(), 99 * GB + 900 * MB_, 12_345);
         log.recycled.add_many("OldApp".into(), 999 * GB, 54_321);
-        a.clean_state = CleanState::Running(h, vec![(1, Arc::new(Mutex::new(log)))]);
+        a.clean_state = CleanState::Running { handle: h, logs: vec![(1, Arc::new(Mutex::new(log)))], cancel: Arc::new(AtomicBool::new(false)), stopping: false };
         v.push(("cleaning running", a));
         let mut a = showcase();
         a.last_clean = Some(Cleaned { drive: 0, deleted: 99 * GB + 900 * MB_, recycled: 999 * GB, left: 12_345, problems: 12, refused: 3, first_issue: Some(2), stopped: false });
@@ -7002,6 +7382,32 @@ mod tests {
         a.outcome[5] = Some(Ok(busy_receipt()));
         a.outcome[6] = Some(Err(CleanError::Refused(crate::clean::Refused::RunningInside("zzq.exe".into()))));
         v.push(("uninstall recycled", a));
+        let mut a = showcase();
+        a.scans_running = 1;
+        a.auto_done = false;
+        a.drives[0].status = DriveStatus::Scanning(Instant::now());
+        a.phase = "Scanning C:".into();
+        v.push(("scanning with stop", a));
+        let mut a = showcase();
+        a.clean_state = CleanState::Running {
+            handle: std::thread::spawn(|| CleanResult { outcomes: Vec::new(), bin: None, stopped: false }),
+            logs: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        v.push(("cleaning with stop", a));
+        let mut a = showcase();
+        let (_rtx, rrx) = std::sync::mpsc::channel();
+        a.retry = Some(RetryState {
+            handle: std::thread::spawn(|| Ok(2)),
+            rx: rrx,
+            jobs: Vec::new(),
+            results: vec![None; 5],
+            done: 2,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        v.push(("retrying as administrator", a));
         v
     }
 
@@ -7426,8 +7832,8 @@ mod tests {
             l.deleted.bytes = 99 * GB + 900 * MB_;
             l.recycled.bytes = 999 * GB;
         }
-        let handle = std::thread::spawn(|| CleanResult { outcomes: vec![], bin: None });
-        running.clean_state = CleanState::Running(handle, vec![(0, log)]);
+        let handle = std::thread::spawn(|| CleanResult { outcomes: vec![], bin: None, stopped: false });
+        running.clean_state = CleanState::Running { handle, logs: vec![(0, log)], cancel: Arc::new(AtomicBool::new(false)), stopping: false };
 
         let mut post_clean = showcase();
         post_clean.checked.iter_mut().zip(&post_clean.findings).for_each(|(c, f)| *c = f.selectable());
@@ -7473,7 +7879,7 @@ mod tests {
                     assert!(!a.rect.shrink(0.5).intersects(b.rect.shrink(0.5)), "{name}: dock lines overlap: {:?} and {:?}", a.text, b.text);
                 }
             }
-            if let CleanState::Running(h, _) = app.clean_state {
+            if let CleanState::Running { handle: h, .. } = app.clean_state {
                 let _ = h.join();
             }
         }
@@ -7620,29 +8026,34 @@ mod tests {
 
     /// As on a real PC: System Volume Information is SYSTEM's alone, so an
     /// administrator is refused it too.
-    fn fake_allowed(jobs: &[elevated::Job]) -> RetryResult {
-        Ok(jobs
-            .iter()
-            .map(|j| match j.path.file_name().and_then(|n| n.to_str()) {
+    fn fake_allowed(jobs: &[elevated::Job], _cancel: &elevated::RetryCancel, on_one: &mut dyn FnMut(usize, elevated::Measured)) -> Result<usize, elevated::Failure> {
+        for (i, j) in jobs.iter().enumerate() {
+            let m = match j.path.file_name().and_then(|n| n.to_str()) {
                 Some("System Volume Information") => refused(),
                 Some("Recovery") => measured(12 * GB, 40, 0),
                 _ => measured(2 * GB, 7, 1),
-            })
-            .collect())
+            };
+            on_one(i, m);
+        }
+        Ok(jobs.len())
     }
 
-    fn fake_all_refused(jobs: &[elevated::Job]) -> RetryResult {
-        Ok(jobs.iter().map(|_| refused()).collect())
+    fn fake_all_refused(jobs: &[elevated::Job], _cancel: &elevated::RetryCancel, on_one: &mut dyn FnMut(usize, elevated::Measured)) -> Result<usize, elevated::Failure> {
+        for i in 0..jobs.len() {
+            on_one(i, refused());
+        }
+        Ok(jobs.len())
     }
 
-    fn fake_declined(_: &[elevated::Job]) -> RetryResult {
+    fn fake_declined(_: &[elevated::Job], _: &elevated::RetryCancel, _: &mut dyn FnMut(usize, elevated::Measured)) -> Result<usize, elevated::Failure> {
         Err(elevated::Failure::Declined)
     }
 
     fn finish(app: &mut MopperApp) {
         let start = Instant::now();
-        while app.retry.as_ref().is_some_and(|(h, _)| !h.is_finished()) {
+        while app.retry.as_ref().is_some_and(|r| !r.handle.is_finished()) {
             assert!(start.elapsed() < Duration::from_secs(10), "retry never finished");
+            app.drain_retry();
             std::thread::sleep(Duration::from_millis(5));
         }
         app.finish_retry();
@@ -7732,7 +8143,7 @@ mod tests {
         eprintln!("RETRY UI: while measuring {during:?}");
         eprintln!("RETRY UI: after {after:?}");
         eprintln!("RETRY UI: drive {} B, {} unreadable; never-cleaned row {} B, {} unreadable; cleaned row {} B, {} unreadable", t.bytes, t.unreadable, wt.bytes, wt.unreadable, ut.bytes, ut.unreadable);
-        assert!(during.iter().any(|t| t == "Measuring as administrator…") && no_rescan && no_clean_ask, "{during:?}");
+        assert!(during.iter().any(|t| t.starts_with("Measuring as administrator · ")) && during.iter().any(|t| t == "Cancel") && no_rescan && no_clean_ask, "{during:?}");
         assert_eq!((t.bytes, t.unreadable), (24 * GB, 2));
         assert_eq!(t.child("Recovery").map(|s| (s.bytes, s.denied)), Some((12 * GB, false)));
         assert_eq!(t.child("System Volume Information").map(|s| (s.bytes, s.denied)), Some((0, true)));
@@ -7918,17 +8329,15 @@ mod tests {
         assert!(before_ui.contains("Retry as administrator"), "{before_ui}");
 
         // Retry as administrator resolves ProgramData and Windows/Temp completely.
-        fn fake_resolve(jobs: &[elevated::Job]) -> RetryResult {
-            Ok(jobs
-                .iter()
-                .map(|j| {
-                    if j.path.to_string_lossy().contains("ProgramData") {
-                        measured(2 * GB, 5, 0)
-                    } else {
-                        measured(1 * GB, 3, 0)
-                    }
-                })
-                .collect())
+        fn fake_resolve(jobs: &[elevated::Job], _: &elevated::RetryCancel, on_one: &mut dyn FnMut(usize, elevated::Measured)) -> Result<usize, elevated::Failure> {
+            for (i, j) in jobs.iter().enumerate() {
+                on_one(i, if j.path.to_string_lossy().contains("ProgramData") {
+                    measured(2 * GB, 5, 0)
+                } else {
+                    measured(GB, 3, 0)
+                });
+            }
+            Ok(jobs.len())
         }
         app.retry_fn = fake_resolve;
         app.apply(Clicks { retry: true, ..Default::default() });
@@ -8067,7 +8476,7 @@ mod tests {
         app.checked[i] = true;
         app.start_cleaning();
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
             assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -8100,7 +8509,7 @@ mod tests {
     fn scan_again_drops_the_last_scans_events_and_keeps_the_drive() {
         let (events_tx, events) = std::sync::mpsc::channel();
         let (commands, commands_rx) = std::sync::mpsc::channel();
-        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), shutdown: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
         let mut app = MopperApp::with(scan, KnownDirs::default());
         let (c, d) = (PathBuf::from(r"C:\"), PathBuf::from(r"D:\"));
         let row = |p: &std::path::Path, bytes| {
@@ -8145,6 +8554,7 @@ mod tests {
         let sent: Vec<String> = commands_rx.try_iter().map(|c| match c {
             Command::ScanDrive(i) => format!("ScanDrive({i})"),
             Command::Rescan => "Rescan".into(),
+            Command::Stop => "Stop".into(),
         }).collect();
         let sizes: Vec<u64> = app.findings.iter().map(|f| f.bytes).collect();
         eprintln!("RESCAN EVENTS: commands {sent:?}; rows after {sizes:?}; drive {} of {}; still scanning {}", app.drive_sel, app.drives.len(), app.scans_running);
@@ -8156,6 +8566,46 @@ mod tests {
         events_tx.send(ScanEvent::Done).unwrap();
         app.drain_events();
         assert!(app.can_scan_again());
+    }
+
+    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape]) -> Vec<&'a Shape> {
+        fn walk<'a>(s: &'a Shape, out: &mut Vec<&'a Shape>) {
+            match s {
+                Shape::Vec(v) => v.iter().for_each(|x| walk(x, out)),
+                other => out.push(other),
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn has_focus_ring(shapes: &[egui::epaint::ClippedShape]) -> bool {
+        collect_shapes(shapes).into_iter().any(|s| matches!(s, Shape::Rect(r) if r.stroke.color == SHALLOWS && (r.stroke.width - 2.0).abs() < 0.01 && r.stroke_kind == egui::StrokeKind::Outside))
+    }
+
+    fn has_rect_fill(shapes: &[egui::epaint::ClippedShape], color: Color32) -> bool {
+        collect_shapes(shapes).into_iter().any(|s| matches!(s, Shape::Rect(r) if r.fill == color))
+    }
+
+    fn has_rect_stroke(shapes: &[egui::epaint::ClippedShape], color: Color32) -> bool {
+        collect_shapes(shapes).into_iter().any(|s| matches!(s, Shape::Rect(r) if r.stroke.color == color && r.stroke.width > 0.0))
+    }
+
+    fn has_line_color(shapes: &[egui::epaint::ClippedShape], color: Color32) -> bool {
+        collect_shapes(shapes).into_iter().any(|s| matches!(s, Shape::LineSegment { stroke, .. } if stroke.color == color))
+    }
+
+    fn run_frame_events(ctx: &egui::Context, size: Vec2, events: Vec<egui::Event>, mut draw: impl FnMut(&mut Ui)) -> egui::FullOutput {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            update_keyboard_focus_mode(ui.ctx());
+            draw(ui);
+        });
+        out.textures_delta.clear();
+        out
     }
 
     fn wait_inspect(app: &mut MopperApp) {
@@ -8453,6 +8903,386 @@ mod tests {
         out
     }
 
+    fn tab_events() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    fn enter_events() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn control_primitives_show_hover_press_focus_and_respect_disabled() {
+        let size = Vec2::new(600.0, 200.0);
+
+        // 1. Filled enabled button: rest WATER, hover WATER_HOVER + PointingHand, press WATER_PRESSED, focus SHALLOWS ring.
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut rect = Rect::NOTHING;
+            let rest = run_frame_events(&ctx, size, vec![], |ui| {
+                button(ui, "Clean now", true, true);
+                rect = ui.min_rect();
+            });
+            assert!(has_rect_fill(&rest.shapes, WATER));
+            assert!(!has_focus_ring(&rest.shapes));
+            assert_eq!(rest.platform_output.cursor_icon, egui::CursorIcon::Default);
+
+            let pos = rect.center();
+            let hovered = run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
+                button(ui, "Clean now", true, true);
+            });
+            assert!(has_rect_fill(&hovered.shapes, WATER_HOVER));
+            assert_eq!(hovered.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                ],
+                |ui| {
+                    button(ui, "Clean now", true, true);
+                },
+            );
+            assert!(has_rect_fill(&pressed.shapes, WATER_PRESSED));
+
+            // Focus via Tab, then activate via Enter.
+            let _ = run_frame_events(&ctx, size, vec![egui::Event::PointerGone], |ui| {
+                button(ui, "Clean now", true, true);
+            });
+            let focused = run_frame_events(&ctx, size, tab_events(), |ui| {
+                button(ui, "Clean now", true, true);
+            });
+            assert!(has_focus_ring(&focused.shapes));
+            let mut activated = false;
+            let _ = run_frame_events(&ctx, size, enter_events(), |ui| {
+                activated = button(ui, "Clean now", true, true);
+            });
+            assert!(activated, "Enter activates focused button");
+        }
+
+        // 2. Outlined enabled button & disabled button.
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut rect = Rect::NOTHING;
+            let _ = run_frame_events(&ctx, size, vec![], |ui| {
+                button(ui, "Cancel", false, true);
+                rect = ui.min_rect();
+            });
+            let pos = rect.center();
+            let hovered = run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
+                button(ui, "Cancel", false, true);
+            });
+            assert!(has_rect_fill(&hovered.shapes, CURRENT));
+            assert_eq!(hovered.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                ],
+                |ui| {
+                    button(ui, "Cancel", false, true);
+                },
+            );
+            assert!(has_rect_fill(&pressed.shapes, ABYSS));
+
+            // Disabled button: no hover fill, no PointingHand, no focus ring.
+            let dctx = egui::Context::default();
+            setup_style(&dctx);
+            let mut drect = Rect::NOTHING;
+            let _ = run_frame_events(&dctx, size, vec![], |ui| {
+                button(ui, "Nothing selected", true, false);
+                drect = ui.min_rect();
+            });
+            let dpos = drect.center();
+            let dhovered = run_frame_events(&dctx, size, vec![egui::Event::PointerMoved(dpos)], |ui| {
+                button(ui, "Nothing selected", true, false);
+            });
+            assert_eq!(dhovered.platform_output.cursor_icon, egui::CursorIcon::Default);
+            assert!(!has_rect_fill(&dhovered.shapes, WATER_HOVER));
+            assert!(!has_rect_fill(&dhovered.shapes, CURRENT));
+            assert!(has_rect_stroke(&dhovered.shapes, SHORE));
+            let dfocused = run_frame_events(&dctx, size, tab_events(), |ui| {
+                button(ui, "Nothing selected", true, false);
+            });
+            assert!(!has_focus_ring(&dfocused.shapes));
+        }
+
+        // 3. Text link: underline on hover, dimmed underline on press, focus ring on Tab.
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut rect = Rect::NOTHING;
+            let rest = run_frame_events(&ctx, size, vec![], |ui| {
+                link(ui, "Drive details", 13.0);
+                rect = ui.min_rect();
+            });
+            assert!(!has_line_color(&rest.shapes, SHALLOWS));
+
+            let pos = rect.center();
+            let hovered = run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
+                link(ui, "Drive details", 13.0);
+            });
+            assert!(has_line_color(&hovered.shapes, SHALLOWS));
+            assert_eq!(hovered.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                ],
+                |ui| {
+                    link(ui, "Drive details", 13.0);
+                },
+            );
+            assert!(has_line_color(&pressed.shapes, SHALLOWS.gamma_multiply(0.75)));
+
+            let focused = run_frame_events(&ctx, size, tab_events(), |ui| {
+                link(ui, "Drive details", 13.0);
+            });
+            assert!(has_focus_ring(&focused.shapes));
+        }
+
+        // 4. Chip: CURRENT hover, ABYSS press, focus ring, PointingHand.
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut rect = Rect::NOTHING;
+            let _ = run_frame_events(&ctx, size, vec![], |ui| {
+                chip(ui, "C: 22 GB free", true);
+                rect = ui.min_rect();
+            });
+            let pos = rect.center();
+            let hovered = run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
+                chip(ui, "C: 22 GB free", true);
+            });
+            assert!(has_rect_fill(&hovered.shapes, CURRENT));
+            assert_eq!(hovered.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                ],
+                |ui| {
+                    chip(ui, "C: 22 GB free", true);
+                },
+            );
+            assert!(has_rect_fill(&pressed.shapes, ABYSS));
+
+            let focused = run_frame_events(&ctx, size, tab_events(), |ui| {
+                chip(ui, "C: 22 GB free", true);
+            });
+            assert!(has_focus_ring(&focused.shapes));
+        }
+
+        // 5. Folder row: interactive when can_open, static when !can_open.
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut rect = Rect::NOTHING;
+            let _ = run_frame_events(&ctx, size, vec![], |ui| {
+                folder_row(ui, "Users", 1024, false, true, false, 0);
+                rect = ui.min_rect();
+            });
+            let pos = rect.center();
+            let hovered = run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
+                folder_row(ui, "Users", 1024, false, true, false, 0);
+            });
+            assert!(has_rect_fill(&hovered.shapes, CURRENT));
+            assert_eq!(hovered.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                ],
+                |ui| {
+                    folder_row(ui, "Users", 1024, false, true, false, 0);
+                },
+            );
+            assert!(has_rect_fill(&pressed.shapes, DEEP));
+
+            let focused = run_frame_events(&ctx, size, tab_events(), |ui| {
+                folder_row(ui, "Users", 1024, false, true, false, 0);
+            });
+            assert!(has_focus_ring(&focused.shapes));
+
+            // Non-openable folder row has no hover/cursor/focus.
+            let nctx = egui::Context::default();
+            setup_style(&nctx);
+            let mut nrect = Rect::NOTHING;
+            let _ = run_frame_events(&nctx, size, vec![], |ui| {
+                folder_row(ui, "Files", 512, false, false, false, 1);
+                nrect = ui.min_rect();
+            });
+            let nhovered = run_frame_events(&nctx, size, vec![egui::Event::PointerMoved(nrect.center())], |ui| {
+                folder_row(ui, "Files", 512, false, false, false, 1);
+            });
+            assert_eq!(nhovered.platform_output.cursor_icon, egui::CursorIcon::Default);
+            assert!(!has_rect_fill(&nhovered.shapes, CURRENT));
+        }
+        // 6. Collapsible card header (closed and open) & checkbox states.
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut rect = Rect::NOTHING;
+            let _ = run_frame_events(&ctx, size, vec![], |ui| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(300.0, 50.0), Sense::click());
+                let state = ControlState::of(ui, &resp, true);
+                paint_card_header(ui, r, false, &resp, state);
+                rect = r;
+            });
+            let pos = rect.center();
+            let hovered_closed = run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(300.0, 50.0), Sense::click());
+                let state = ControlState::of(ui, &resp, true);
+                paint_card_header(ui, r, false, &resp, state);
+            });
+            assert!(has_rect_fill(&hovered_closed.shapes, CURRENT));
+            assert!(has_rect_stroke(&hovered_closed.shapes, OUTLINE));
+            assert_eq!(hovered_closed.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+
+            let hovered_open = run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(300.0, 50.0), Sense::click());
+                let state = ControlState::of(ui, &resp, true);
+                paint_card_header(ui, r, true, &resp, state);
+            });
+            assert!(has_rect_stroke(&hovered_open.shapes, OUTLINE));
+
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                ],
+                |ui| {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(300.0, 50.0), Sense::click());
+                    let state = ControlState::of(ui, &resp, true);
+                    paint_card_header(ui, r, false, &resp, state);
+                },
+            );
+            assert!(has_rect_fill(&pressed.shapes, ABYSS));
+
+            let focused = run_frame_events(&ctx, size, tab_events(), |ui| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(300.0, 50.0), Sense::click());
+                let state = ControlState::of(ui, &resp, true);
+                paint_card_header(ui, r, false, &resp, state);
+            });
+            assert!(has_focus_ring(&focused.shapes));
+        }
+
+        // 7. Checkbox: hover highlights border in SHALLOWS, press shifts fill, focus paints ring.
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut rect = Rect::NOTHING;
+            let _ = run_frame_events(&ctx, size, vec![], |ui| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                let state = ControlState::of(ui, &resp, true);
+                checkbox(ui, r, 2, true, &resp, state);
+                rect = r;
+            });
+            let pos = rect.center();
+            let hovered = run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                let state = ControlState::of(ui, &resp, true);
+                checkbox(ui, r, 2, true, &resp, state);
+            });
+            assert!(has_rect_stroke(&hovered.shapes, SHALLOWS));
+            assert_eq!(hovered.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                ],
+                |ui| {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                    let state = ControlState::of(ui, &resp, true);
+                    checkbox(ui, r, 2, true, &resp, state);
+                },
+            );
+            assert!(has_rect_fill(&pressed.shapes, MIST));
+
+            let focused = run_frame_events(&ctx, size, tab_events(), |ui| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                let state = ControlState::of(ui, &resp, true);
+                checkbox(ui, r, 0, true, &resp, state);
+            });
+            assert!(has_focus_ring(&focused.shapes));
+        }
+    }
+
+    #[test]
+    fn full_screen_tab_traversal_shows_focus_ring_in_wide_and_narrow_layouts() {
+        let mut f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Cache")], "thumbnails");
+        f.bytes = 250 * 1024 * 1024;
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.drives.push(DriveState {
+            info: test_drive(std::path::Path::new(r"D:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::NotScanned,
+            denied: vec![],
+        });
+        app.drives[0].info.recycle_bin = 500 * 1024 * 1024;
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+
+        for size in [Vec2::new(1280.0, 900.0), Vec2::new(900.0, 900.0)] {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            // Warm up egui's initial sizing pass, then verify idle frame schedules no continuous repaint.
+            for _ in 0..3 {
+                let _ = run_frame_events(&ctx, size, vec![], |ui| app.draw(ui));
+            }
+            let idle = run_frame_events(&ctx, size, vec![], |ui| app.draw(ui));
+            assert!(!has_focus_ring(&idle.shapes));
+            let delay = idle.viewport_output.values().next().map(|v| v.repaint_delay).unwrap_or(Duration::MAX);
+            assert_eq!(delay, Duration::MAX, "idle frame must not schedule continuous repaints");
+
+            // Tabbing across the screen highlights multiple distinct controls with the SHALLOWS focus ring.
+            let mut focused_ids = std::collections::HashSet::new();
+            for step in 0..12 {
+                let out = run_frame_events(&ctx, size, tab_events(), |ui| app.draw(ui));
+                if let Some(id) = ctx.memory(|m| m.focused()) {
+                    assert!(has_focus_ring(&out.shapes), "Tab step {step} (focused={id:?}) must paint a SHALLOWS focus ring at {size:?}");
+                    focused_ids.insert(id);
+                }
+            }
+            assert!(focused_ids.len() >= 5, "expected Tab to visit >=5 controls at {size:?}, got {}", focused_ids.len());
+        }
+    }
+
     #[test]
     fn copying_finding_path_and_hibernation_command_emits_copy_text() {
         let path1 = PathBuf::from(r"C:\Users\Alex\AppData\Local\Google\Chrome\User Data\Default\Cache");
@@ -8530,7 +9360,7 @@ mod tests {
         let (commands, commands_rx) = std::sync::mpsc::channel();
         let progress = Arc::new(Progress::default());
         progress.drive.store(usize::MAX, Relaxed);
-        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress };
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), shutdown: Arc::new(AtomicBool::new(false)), progress };
         let mut app = MopperApp::with(scan, KnownDirs::default());
         let root = PathBuf::from(r"C:\");
         app.drives.push(DriveState { info: test_drive(&root), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.5), denied: vec![] });
@@ -8884,8 +9714,8 @@ mod tests {
         assert!(chrome_cache.join("data_0").exists());
         app.apply(Clicks { clean: Some(CleanClick::Confirm), ..Default::default() });
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
-            assert!(matches!(app.clean_state, CleanState::Running(..)), "inline retry didn't start");
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running { .. }), "inline retry didn't start");
             assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -8908,8 +9738,8 @@ mod tests {
         assert!(chrome_cache.join("data_0").exists());
         app.apply(Clicks { clean: Some(CleanClick::Confirm), ..Default::default() });
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running(h, _) if h.is_finished()) {
-            assert!(matches!(app.clean_state, CleanState::Running(..)), "inline retry didn't start after closing app");
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
+            assert!(matches!(app.clean_state, CleanState::Running { .. }), "inline retry didn't start after closing app");
             assert!(start.elapsed() < Duration::from_secs(30), "cleaner never finished");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -10420,6 +11250,7 @@ mod tests {
                 denied: vec![],
                 left_by: None,
             });
+            app.order[Group::CachesTemp as usize].push(idx);
             app.checked.push(true);
             app.outcome.push(None);
         }
@@ -10433,7 +11264,9 @@ mod tests {
         let mut saw_ring = 0usize;
         for _ in 0..20 {
             let _ = run_frame(&ctx, tab_input(size), |ui| app.draw(ui));
-            // Run one settle frame so scroll_to_rect takes effect.
+            // Frame 1 after Tab fires `gained_focus()` -> `scroll_to_rect`;
+            // Frame 2 renders at the updated ScrollArea offset.
+            let _ = run_frame(&ctx, idle_input(size), |ui| app.draw(ui));
             let settled = run_frame(&ctx, idle_input(size), |ui| app.draw(ui));
             let rings = focus_rings(&settled);
             if let Some((clip, rect, _)) = rings.first() {
@@ -10762,6 +11595,9 @@ mod tests {
                 (shapes, clicks)
             };
             run(vec![]);
+            // During a scan, Stop precedes the safety pill in reading order.
+            let (stop, clicks) = run(vec![tooltip_key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
+            assert!(shapes_have_focus_ring(&stop) && !clicks.stop_scan);
             let (shapes, _) = run(vec![tooltip_key_event(egui::Key::Tab, egui::Modifiers::NONE)]);
             assert!(shapes_have_focus_ring(&shapes), "header pill should show SHALLOWS focus ring");
             assert!(
@@ -11213,6 +12049,268 @@ mod tests {
     }
 
     #[test]
+    fn stopping_a_scan_marks_drives_stopped_skips_history_and_allows_rescan() {
+        let (base, mut dirs, ex) = setup("ui-stop-scan");
+        dirs.userprofile = Some(base.join("me"));
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scan = Scan {
+            events,
+            commands,
+            cancel: cancel.clone(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        events_tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(crate::clean::tests::finding_for(vec![ex.clone()], "thumbnails")))).unwrap();
+        app.drain_events();
+
+        // While scanning: header shows Stop, Scan again is blocked with a clear reason.
+        let header_scanning = painted(|ui| app.header(ui, &mut Clicks::default()));
+        assert!(header_scanning.iter().any(|t| t == "Stop"), "{header_scanning:?}");
+        assert!(!app.can_scan_again());
+        assert_eq!(app.scan_again_blocker(), Some("Available once the scan that's running finishes."));
+
+        // Clicking Stop sets cancel, sends Command::Stop, and shows Stopping…
+        app.apply(Clicks { stop_scan: true, ..Default::default() });
+        assert!(app.stopping_scan);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::Stop)));
+        let header_stopping = painted(|ui| app.header(ui, &mut Clicks::default()));
+        assert!(header_stopping.iter().any(|t| t == "Stopping"), "{header_stopping:?}");
+
+        // Scanner emits ScanEvent::Stopped: drive becomes Stopped, history is not written, Scan again is enabled.
+        events_tx.send(ScanEvent::Stopped).unwrap();
+        app.drain_events();
+        assert_eq!(app.scans_running, 0);
+        assert!(app.scan_stopped);
+        assert!(!app.stopping_scan);
+        assert!(matches!(app.drives[0].status, DriveStatus::Stopped));
+        assert!(app.can_scan_again());
+        let header_stopped = painted(|ui| app.header(ui, &mut Clicks::default()));
+        assert!(header_stopped.iter().any(|t| t.ends_with(" · stopped")), "{header_stopped:?}");
+        assert!(header_stopped.iter().any(|t| t == "Scan again"), "{header_stopped:?}");
+
+        // Opt-in history must never record a stopped/incomplete scan.
+        app.history.state = history::Loaded::On(history::History::new(1_765_000_000));
+        app.remember();
+        assert!(!app.history.recorded_once && app.history.kept_keys.is_empty());
+        assert!(!mopper.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stopping_a_cleanup_batch_cancels_between_findings_and_leaves_remaining_untouched() {
+        let (base, dirs, ex) = setup("ui-stop-clean");
+        let f0_dir = ex.clone();
+        fs_write(&f0_dir.join("thumbcache_16.db"), 100);
+        let f1_dir = dirs.local_appdata.clone().unwrap().join("Temp");
+        std::fs::create_dir_all(&f1_dir).unwrap();
+        let f1_file = f1_dir.join("old.tmp");
+        fs_write(&f1_file, 200);
+
+        let f0 = scanned(vec![f0_dir.clone()]);
+        let mut f1 = crate::clean::tests::finding_for(vec![f1_dir.clone()], "thumbnails");
+        f1.bytes = 200;
+        f1.files = 1;
+
+        let (mut app, _tx) = bare_app(dirs);
+        app.drives.push(DriveState { info: test_drive(&base), tree: DirNode::default(), root_files: vec![], status: DriveStatus::Done(0.0), denied: vec![] });
+        for (idx, f) in [f0, f1].into_iter().enumerate() {
+            app.order[f.group as usize].push(idx);
+            app.checked.push(true);
+            app.outcome.push(None);
+            app.findings.push(f);
+        }
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        // Test dock Stop -> Stopping transition using a gated running state.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let cancel_clone = cancel_flag.clone();
+        app.clean_state = CleanState::Running {
+            handle: std::thread::spawn(move || {
+                let _ = rx.recv();
+                let mut r = Receipt::stopped_partway(100, clean::Log::default());
+                r.problems.push("You stopped cleaning. Above is what Mopper logged before it stopped.".into());
+                CleanResult {
+                    outcomes: vec![(0, Ok(r))],
+                    bin: None,
+                    stopped: cancel_clone.load(Ordering::Relaxed),
+                }
+            }),
+            logs: Vec::new(),
+            cancel: cancel_flag.clone(),
+            stopping: false,
+        };
+
+        let dock_running = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        assert!(dock_running.iter().any(|t| t == "Stop"), "{dock_running:?}");
+
+        app.apply(Clicks { clean: Some(CleanClick::Stop), ..Default::default() });
+        assert!(cancel_flag.load(Ordering::Relaxed));
+        let dock_stopping = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        assert!(dock_stopping.iter().any(|t| t == "Stopping"), "{dock_stopping:?}");
+
+        let _ = tx.send(());
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished()) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.finish_cleaning();
+
+        // Finding 0 recorded a stopped partial receipt; finding 1 was never started and stays checked & intact on disk.
+        assert!(app.last_clean.as_ref().is_some_and(|c| c.stopped));
+        assert!(matches!(app.outcome[0], Some(Ok(ref r)) if r.stopped));
+        assert!(app.outcome[1].is_none(), "unstarted finding must remain untouched");
+        assert!(app.checked[1], "unstarted finding stays checked");
+        assert!(f1_file.exists(), "unstarted finding's files remain on disk");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn streaming_retry_shows_live_progress_and_applies_partial_results_on_cancel() {
+        use std::sync::Mutex;
+        static GATE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+        static SENT_ONE: AtomicBool = AtomicBool::new(false);
+
+        fn fake_streaming_cancel(
+            jobs: &[elevated::Job],
+            cancel: &elevated::RetryCancel,
+            on_one: &mut dyn FnMut(usize, elevated::Measured),
+        ) -> Result<usize, elevated::Failure> {
+            // Measure Recovery (index 1) first or index 0 (System Volume Information -> refused) and index 1 (Recovery -> 12 GB).
+            for (i, j) in jobs.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(elevated::Failure::Cancelled);
+                }
+                if j.path.file_name().and_then(|n| n.to_str()) == Some("Recovery") {
+                    on_one(i, measured(12 * GB, 40, 0));
+                    SENT_ONE.store(true, Ordering::SeqCst);
+                    if let Some(rx) = GATE.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(elevated::Failure::Cancelled);
+                    }
+                }
+            }
+            Ok(jobs.len())
+        }
+
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        *GATE.lock().unwrap() = Some(gate_rx);
+        SENT_ONE.store(false, Ordering::SeqCst);
+
+        let (mut app, _root) = retry_app();
+        app.retry_fn = fake_streaming_cancel;
+        app.apply(Clicks { retry: true, ..Default::default() });
+
+        let start = Instant::now();
+        while !SENT_ONE.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.drain_retry();
+
+        let during = painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default()));
+        assert!(during.iter().any(|t| t == "Measuring as administrator · 1 of 4 folders…"), "{during:?}");
+        assert!(during.iter().any(|t| t == "Cancel"), "{during:?}");
+
+        // Cancel mid-retry.
+        app.apply(Clicks { retry_cancel: true, ..Default::default() });
+        assert!(app.retry.as_ref().is_some_and(|r| r.cancelling && r.cancel.is_cancelled()));
+        let cancelling = painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default()));
+        assert!(cancelling.iter().any(|t| t == "Cancelling…"), "{cancelling:?}");
+
+        let _ = gate_tx.send(());
+        finish(&mut app);
+
+        // Recovery (12 GB) was applied, while unmeasured folders stay denied so user can retry them later.
+        assert_eq!(app.drives[0].tree.child("Recovery").map(|c| (c.bytes, c.denied)), Some((12 * GB, false)));
+        assert_eq!(app.drives[0].tree.child("System Volume Information").map(|c| c.denied), Some(true));
+        assert!(app.can_retry(), "unmeasured folders remain retryable after cancel");
+        let note = app.retry_note.as_deref().map(sp).unwrap_or_default();
+        assert!(note.contains("Cancelled measuring as administrator") && note.contains("12.0 GB"), "{note:?}");
+
+        // TimedOut failure note is also clear and non-destructive.
+        fn fake_timed_out(
+            _: &[elevated::Job],
+            _: &elevated::RetryCancel,
+            _: &mut dyn FnMut(usize, elevated::Measured),
+        ) -> Result<usize, elevated::Failure> {
+            Err(elevated::Failure::TimedOut)
+        }
+        app.retry_fn = fake_timed_out;
+        app.apply(Clicks { retry: true, ..Default::default() });
+        finish(&mut app);
+        let timeout_note = app.retry_note.as_deref().unwrap_or_default();
+        assert!(timeout_note.contains("timed out"), "{timeout_note:?}");
+    }
+
+    #[test]
+    fn lockout_explanations_match_active_operations() {
+        let mut app = showcase();
+        assert_eq!(app.scan_again_blocker(), None);
+        assert_eq!(app.clean_blocker(), None);
+
+        // Scan running
+        app.scans_running = 1;
+        assert_eq!(app.scan_again_blocker(), Some("Available once the scan that's running finishes."));
+        assert_eq!(app.clean_blocker(), None);
+        app.scans_running = 0;
+
+        // Cleaning confirming
+        app.clean_state = CleanState::Confirm;
+        assert_eq!(app.scan_again_blocker(), Some("Cancel or confirm the pending cleanup first."));
+        app.clean_state = CleanState::Idle;
+
+        // Retry as administrator active
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.retry = Some(RetryState {
+            handle: std::thread::spawn(|| Ok(0)),
+            rx,
+            jobs: Vec::new(),
+            results: vec![None; 3],
+            done: 1,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        assert_eq!(app.scan_again_blocker(), Some("Available once measuring as administrator finishes."));
+        assert_eq!(app.clean_blocker(), Some("Available once measuring as administrator finishes."));
+
+        // Uninstall Found panel shows inline lockout note while retry is active.
+        let mut u = uninstall_showcase(Stage::Found { rows: vec![5], shared: vec![], elsewhere: None });
+        let (_tx2, rx2) = std::sync::mpsc::channel();
+        u.retry = Some(RetryState {
+            handle: std::thread::spawn(|| Ok(0)),
+            rx: rx2,
+            jobs: Vec::new(),
+            results: vec![None; 3],
+            done: 1,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        let panel = painted(|ui| u.apps_block(ui, &mut Clicks::default()));
+        assert!(panel.iter().any(|t| t == "Available once measuring as administrator finishes."), "{panel:?}");
+        app.retry = None;
+
+        // Uninstall waiting
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp { name: "Zzq".into(), removable: true, ..Default::default() },
+            stage: Stage::Waiting { checked: Instant::now(), gone: None, process: None, started: Instant::now(), exited: None },
+        });
+        assert_eq!(app.scan_again_blocker(), Some("Available once the app being uninstalled is done."));
+        assert_eq!(app.clean_blocker(), Some("Available once the app being uninstalled is done."));
+    }
+
+    #[test]
     fn folder_detail_renders_badge_full_consequence_and_evidence_read_only() {
         let root = PathBuf::from("/c");
         let dirs = KnownDirs {
@@ -11284,7 +12382,7 @@ mod tests {
     fn unscanned_drive_shows_in_place_scan_prompt_and_transitions_through_scan() {
         let (events_tx, events) = std::sync::mpsc::channel();
         let (commands, commands_rx) = std::sync::mpsc::channel();
-        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), shutdown: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
         let mut app = MopperApp::with(scan, KnownDirs::default());
         let mut usb = test_drive(std::path::Path::new(r"E:\"));
         usb.kind = DriveKind::Removable;
@@ -11368,7 +12466,7 @@ mod tests {
     fn failed_drive_shows_error_state_and_retries_cleanly() {
         let (events_tx, events) = std::sync::mpsc::channel();
         let (commands, commands_rx) = std::sync::mpsc::channel();
-        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
+        let scan = Scan { events, commands, cancel: Arc::new(AtomicBool::new(false)), shutdown: Arc::new(AtomicBool::new(false)), progress: Arc::new(Progress::default()) };
         let mut app = MopperApp::with(scan, KnownDirs::default());
         let mut usb = test_drive(std::path::Path::new(r"E:\"));
         usb.kind = DriveKind::Removable;

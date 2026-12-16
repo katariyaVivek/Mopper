@@ -85,7 +85,7 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
                 ));
             }
             ScanEvent::Unlisted(u) => unlisted = u,
-            ScanEvent::Done => break,
+            ScanEvent::Done | ScanEvent::Stopped => break,
             _ => {}
         }
     }
