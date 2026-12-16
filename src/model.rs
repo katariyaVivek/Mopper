@@ -158,15 +158,11 @@ pub struct DirNode {
     pub name: String,
     pub bytes: u64,
     pub files: u64,
-    /// Bytes of cloud-only placeholders (e.g. OneDrive files not on this PC).
-    pub cloud_bytes: u64,
     /// Newest modification time inside, as Unix seconds.
     pub newest: u64,
     pub children: Vec<DirNode>,
     /// Bytes in files directly here and in folded small subfolders.
     pub other_bytes: u64,
-    /// Largest files directly in this folder.
-    pub big_files: Vec<(String, u64)>,
     /// This folder itself could not be fully listed.
     pub denied: bool,
     /// Folders in this subtree (this one included) that could not be fully

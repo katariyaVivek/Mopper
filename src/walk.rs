@@ -49,8 +49,6 @@ pub struct Walker<'a> {
     pub denied: Option<&'a std::sync::Mutex<Vec<PathBuf>>>,
 }
 
-const BIG_FILES: usize = 5;
-
 impl Walker<'_> {
     pub fn walk(&self, path: &Path, name: String) -> DirNode {
         let mut node = DirNode { name, ..Default::default() };
@@ -59,7 +57,6 @@ impl Walker<'_> {
         }
         let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
         let mut files = 0u64;
-        let mut big: Vec<(String, u64)> = Vec::new();
         let mut seen = 0u64;
         let res = list_dir(path, &mut |e: Entry| {
             seen += 1;
@@ -79,14 +76,10 @@ impl Walker<'_> {
             files += 1;
             node.newest = node.newest.max(e.mtime);
             if e.cloud {
-                node.cloud_bytes += e.size;
                 return;
             }
             node.bytes += e.size;
             node.other_bytes += e.size;
-            if e.size >= self.keep_min {
-                big.push((e.name, e.size));
-            }
         });
         if let Err(e) = res {
             node.denied = true;
@@ -100,9 +93,6 @@ impl Walker<'_> {
         self.counters.files.fetch_add(files, Relaxed);
         self.counters.dirs.fetch_add(1, Relaxed);
         self.counters.bytes.fetch_add(node.bytes, Relaxed);
-        big.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        big.truncate(BIG_FILES);
-        node.big_files = big;
 
         let children: Vec<DirNode> = if subdirs.len() > 1 {
             subdirs.into_par_iter().map(|(p, n)| self.walk(&p, n)).collect()
@@ -112,7 +102,6 @@ impl Walker<'_> {
         for c in children {
             node.bytes += c.bytes;
             node.files += c.files;
-            node.cloud_bytes += c.cloud_bytes;
             node.newest = node.newest.max(c.newest);
             // Kept even when the child is folded away, so totals can say "at least".
             node.unreadable += c.unreadable;
@@ -283,7 +272,7 @@ mod tests {
         assert_eq!(n.children.len(), 1, "small folder folded away");
         assert_eq!(n.children[0].name, "big");
         assert_eq!(n.other_bytes, 7);
-        assert_eq!(n.children[0].child("inner").unwrap().big_files[0].1, 200_000);
+        assert_eq!(n.children[0].child("inner").unwrap().bytes, 200_000);
         assert_eq!(counters.files.load(Relaxed), 4);
         fs::remove_dir_all(&dir).unwrap();
     }

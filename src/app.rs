@@ -3045,7 +3045,6 @@ fn add_measured(tree: &mut DirNode, root: &std::path::Path, path: &std::path::Pa
     fn go(node: &mut DirNode, parts: &[String], m: &elevated::Measured) {
         node.bytes += m.bytes;
         node.files += m.files;
-        node.cloud_bytes += m.cloud_bytes;
         node.newest = node.newest.max(m.newest);
         node.unreadable = (node.unreadable + m.unreadable).saturating_sub(1);
         let Some((first, rest)) = parts.split_first() else {
@@ -3062,7 +3061,6 @@ fn add_measured(tree: &mut DirNode, root: &std::path::Path, path: &std::path::Pa
                 name: first.clone(),
                 bytes: m.bytes,
                 files: m.files,
-                cloud_bytes: m.cloud_bytes,
                 newest: m.newest,
                 other_bytes: m.bytes,
                 unreadable: m.unreadable,
@@ -3969,7 +3967,7 @@ mod tests {
     // ------------------------------------------------ retry as administrator --
 
     fn measured(bytes: u64, files: u64, unreadable: u32) -> elevated::Measured {
-        elevated::Measured { bytes, files, cloud_bytes: 0, newest: 1, unreadable, listed: true }
+        elevated::Measured { bytes, files, newest: 1, unreadable, listed: true }
     }
 
     /// A folder even an administrator couldn't list.

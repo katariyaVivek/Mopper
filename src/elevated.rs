@@ -32,7 +32,6 @@ pub struct Job {
 pub struct Measured {
     pub bytes: u64,
     pub files: u64,
-    pub cloud_bytes: u64,
     pub newest: u64,
     /// Folders that even an administrator couldn't list: the folder
     /// itself, when `listed` is false, and any inside it.
@@ -54,12 +53,12 @@ pub enum Failure {
 
 /// Prefix of every pipe name; the helper connects to nothing else.
 pub const PIPE_PREFIX: &str = r"\\.\pipe\mopper-retry-";
-const MAGIC: &[u8; 8] = b"MOPRTRY1";
+const MAGIC: &[u8; 8] = b"MOPRTRY2";
 /// Far more than a real PC has; a bigger list is refused as malformed.
 const MAX_JOBS: usize = 100_000;
 /// Windows' longest path, in UTF-16 units.
 const MAX_PATH_UNITS: usize = 32_767;
-const RESULT_LEN: usize = 8 * 4 + 4 + 1;
+const RESULT_LEN: usize = 8 * 3 + 4 + 1;
 
 fn path_units(p: &std::path::Path) -> Vec<u16> {
     #[cfg(windows)]
@@ -156,7 +155,7 @@ pub fn write_results(w: &mut impl Write, results: &[Measured]) -> io::Result<()>
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&(results.len() as u32).to_le_bytes());
     for m in results {
-        for v in [m.bytes, m.files, m.cloud_bytes, m.newest] {
+        for v in [m.bytes, m.files, m.newest] {
             buf.extend_from_slice(&v.to_le_bytes());
         }
         buf.extend_from_slice(&m.unreadable.to_le_bytes());
@@ -178,7 +177,7 @@ pub fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
     }
     (0..n)
         .map(|_| {
-            let (bytes, files, cloud_bytes, newest, unreadable) = (read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u32(r)?);
+            let (bytes, files, newest, unreadable) = (read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u32(r)?);
             let mut flag = [0u8; 1];
             r.read_exact(&mut flag)?;
             let listed = match flag[0] {
@@ -186,7 +185,7 @@ pub fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
                 1 => true,
                 _ => return Err(bad("answer flag")),
             };
-            Ok(Measured { bytes, files, cloud_bytes, newest, unreadable, listed })
+            Ok(Measured { bytes, files, newest, unreadable, listed })
         })
         .collect()
 }
@@ -202,7 +201,7 @@ pub fn measure(jobs: &[Job]) -> Vec<Measured> {
             let n = w.walk(&j.path, String::new());
             // The walk marks the folder itself `denied` only when it couldn't
             // list it at all.
-            Measured { bytes: n.bytes, files: n.files, cloud_bytes: n.cloud_bytes, newest: n.newest, unreadable: n.unreadable, listed: !n.denied }
+            Measured { bytes: n.bytes, files: n.files, newest: n.newest, unreadable: n.unreadable, listed: !n.denied }
         })
         .collect()
 }
@@ -595,14 +594,22 @@ pub(crate) mod tests {
         let mut buf = Vec::new();
         write_jobs(&mut buf, &jobs).unwrap();
         assert_eq!(read_jobs(&mut buf.as_slice()).unwrap(), jobs);
-        let results = vec![Measured { bytes: u64::MAX, files: 3, cloud_bytes: 4, newest: 5, unreadable: 6, listed: true }, Measured::default()];
+        let results = vec![Measured { bytes: u64::MAX, files: 3, newest: 5, unreadable: 6, listed: true }, Measured::default()];
         let mut out = Vec::new();
         write_results(&mut out, &results).unwrap();
+        assert_eq!(RESULT_LEN, 29);
+        assert_eq!(out.len(), 12 + results.len() * RESULT_LEN);
         assert_eq!(read_results(&mut out.as_slice(), 2).unwrap(), results);
         // Malformed: wrong count, cut short, wrong header, relative path,
         // absurd sizes.
         assert!(read_results(&mut out.as_slice(), 3).is_err());
         assert!(read_results(&mut &out[..out.len() - 1], 2).is_err());
+        let mut old_hdr = out.clone();
+        old_hdr[..8].copy_from_slice(b"MOPRTRY1");
+        assert!(read_results(&mut old_hdr.as_slice(), 2).is_err());
+        let mut old_jobs = buf.clone();
+        old_jobs[..8].copy_from_slice(b"MOPRTRY1");
+        assert!(read_jobs(&mut old_jobs.as_slice()).is_err());
         let mut odd = out.clone();
         *odd.last_mut().unwrap() = 2;
         assert!(read_results(&mut odd.as_slice(), 2).is_err(), "a flag is 0 or 1");
