@@ -4058,40 +4058,29 @@ impl MopperApp {
             egui::StrokeKind::Inside,
         );
         p.galley(Pos2::new(pill.min.x + 10.0, y - g.size().y / 2.0), g, MIST);
+        // Measure right-side Stop geometry before status layout, then register
+        // interactions left-to-right (scan-again -> status-live -> stop-scan -> ro).
         let mut right_edge = pill.min.x - 14.0;
-        if self.scans_running > 0 && !self.restarting {
-            let stop_label = if self.stopping_scan {
-                "Stopping"
-            } else {
-                "Stop"
-            };
-            let stop_color = if self.stopping_scan { MIST } else { SHALLOWS };
-            let stop_g =
-                p.layout_no_wrap(stop_label.into(), FontId::proportional(13.0), stop_color);
-            let stop_r = Rect::from_min_size(
-                Pos2::new(right_edge - stop_g.size().x, y - stop_g.size().y / 2.0),
-                stop_g.size(),
-            );
-            if stop_r.min.x >= name.max.x + 24.0 {
-                p.galley(stop_r.min, stop_g, stop_color);
-                let stop_sense = if self.stopping_scan {
-                    Sense::hover()
+        let stop_scan = (self.scans_running > 0 && !self.restarting)
+            .then(|| {
+                let stop_label = if self.stopping_scan {
+                    "Stopping"
                 } else {
-                    Sense::click()
+                    "Stop"
                 };
-                let stop_hit = stop_r.expand(4.0);
-                let stop_resp = ui.interact(stop_hit, ui.scope_id().with("stop-scan"), stop_sense);
-                a11y::button(&stop_resp, stop_label, !self.stopping_scan, None);
-                if !self.stopping_scan {
-                    let stop_resp = stop_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    paint_focus_ring(ui, stop_hit, 4.0, &stop_resp);
-                    if stop_resp.clicked() {
-                        c.stop_scan = true;
-                    }
-                }
-                right_edge = stop_r.min.x - 10.0;
-            }
-        }
+                let stop_color = if self.stopping_scan { MIST } else { SHALLOWS };
+                let stop_g =
+                    p.layout_no_wrap(stop_label.into(), FontId::proportional(13.0), stop_color);
+                let stop_r = Rect::from_min_size(
+                    Pos2::new(right_edge - stop_g.size().x, y - stop_g.size().y / 2.0),
+                    stop_g.size(),
+                );
+                (stop_r.min.x >= name.max.x + 24.0).then(|| {
+                    right_edge = stop_r.min.x - 10.0;
+                    (stop_label, stop_color, stop_g, stop_r)
+                })
+            })
+            .flatten();
         // Status clauses fit whole inside the measured gap between left controls and the pill.
         let status_room = (right_edge - (left_end + 25.0)).max(0.0);
         let parts = self.status_parts();
@@ -4133,6 +4122,24 @@ impl MopperApp {
                 &full_status,
                 if status_phase == 1 { 3.0 } else { 0.0 },
             );
+        }
+        if let Some((stop_label, stop_color, stop_g, stop_r)) = stop_scan {
+            p.galley(stop_r.min, stop_g, stop_color);
+            let stop_sense = if self.stopping_scan {
+                Sense::hover()
+            } else {
+                Sense::click()
+            };
+            let stop_hit = stop_r.expand(4.0);
+            let stop_resp = ui.interact(stop_hit, ui.scope_id().with("stop-scan"), stop_sense);
+            a11y::button(&stop_resp, stop_label, !self.stopping_scan, None);
+            if !self.stopping_scan {
+                let stop_resp = stop_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                paint_focus_ring(ui, stop_hit, 4.0, &stop_resp);
+                if stop_resp.clicked() {
+                    c.stop_scan = true;
+                }
+            }
         }
         let pill_resp = ui.interact(
             pill,
@@ -4316,7 +4323,10 @@ impl MopperApp {
         );
         let mut right_edge = b.min.x;
 
-        if running {
+        // Compute right-side button rects right-to-left without calling ui.interact,
+        // then paint and register interactions strictly left-to-right
+        // (dock-status -> dock-recovery -> Stop / Scan again / Cancel -> Clean).
+        let stop_clean = running.then(|| {
             let stop_label = if stopping { "Stopping" } else { "Stop" };
             let sg = p.layout_no_wrap(
                 stop_label.into(),
@@ -4327,34 +4337,9 @@ impl MopperApp {
                 Pos2::new(b.min.x - 12.0 - sg.size().x - 32.0, y - 22.0),
                 Vec2::new(sg.size().x + 32.0, 44.0),
             );
-            p.rect_stroke(
-                sb,
-                8.0,
-                Stroke::new(1.0, if stopping { SHORE } else { OUTLINE }),
-                egui::StrokeKind::Inside,
-            );
-            p.galley(sb.center() - sg.size() / 2.0, sg, MIST);
-            let sr = ui.interact(
-                sb,
-                ui.scope_id().with("stop-clean"),
-                if stopping {
-                    Sense::hover()
-                } else {
-                    Sense::click()
-                },
-            );
-            a11y::button(&sr, stop_label, !stopping, None);
-            if !stopping {
-                let sr = sr.on_hover_cursor(egui::CursorIcon::PointingHand);
-                paint_focus_ring(ui, sb, 8.0, &sr);
-                if sr.clicked() {
-                    c.clean = Some(CleanClick::Stop);
-                }
-            }
             right_edge = sb.min.x;
-        }
-        // Compute secondary button rects right-to-left, then interact left-to-right
-        // so Tab traverses dock buttons in visual reading order (Cancel / Scan again -> Clean).
+            (stop_label, sg, sb)
+        });
         let cancel_rect = confirm.then(|| {
             let cg = p.layout_no_wrap("Cancel".into(), FontId::proportional(15.0), FOAM);
             let cb = Rect::from_min_size(
@@ -4495,61 +4480,6 @@ impl MopperApp {
             primary = p.layout(primary.text().to_string(), primary_font, FOAM, room);
         }
         let sec_color = if caution { CAUTION } else { MIST };
-        if let Some((sb, can)) = scan_rect {
-            let scan_desc = self.scan_again_blocker();
-            let r = button_in_rect(
-                ui,
-                sb,
-                ui.scope_id().with("scan-again"),
-                "Scan again",
-                false,
-                can,
-                scan_desc,
-            );
-            if can {
-                if r.clicked() {
-                    c.scan_again = true;
-                }
-            } else {
-                accessible_tooltip(&r, scan_desc.unwrap());
-            }
-        }
-        if let Some(cb) = cancel_rect {
-            if button_in_rect(
-                ui,
-                cb,
-                ui.scope_id().with("cancel"),
-                "Cancel",
-                false,
-                true,
-                None,
-            )
-            .clicked()
-            {
-                c.clean = Some(CleanClick::Cancel);
-            }
-        }
-        let clean_desc =
-            clean_block.or_else(|| (!enabled && sel.later() > 0).then_some(LATER_BUILD));
-        let r = button_in_rect(ui, b, dock_clean_id(), &label, enabled, enabled, clean_desc);
-        if let Some(desc) = clean_desc {
-            accessible_tooltip(&r, desc);
-        }
-        if enabled && r.clicked() {
-            c.clean = Some(if confirm {
-                CleanClick::Confirm
-            } else {
-                CleanClick::Ask
-            });
-            if !confirm {
-                // Move focus to Cancel so a double-tap cannot confirm deletion by mistake.
-                ui.ctx()
-                    .memory_mut(|m| m.request_focus(ui.scope_id().with("cancel")));
-            }
-        }
-        // Everything left of the buttons must fit beside them: lower-priority
-        // parts are dropped whole, never cut, so no amount is ever hidden.
-        let room = (right_edge - 16.0 - rect.min.x).max(0.0);
         let mut kept_actions: Vec<(RecoveryAction, Arc<egui::Galley>)> = Vec::new();
         let mut actions_w = 0.0f32;
         if let Some(l) = done.filter(|_| !confirm) {
@@ -4662,6 +4592,84 @@ impl MopperApp {
                     action.trigger(c);
                 }
                 ax = lr.max.x;
+            }
+        }
+        if let Some((stop_label, sg, sb)) = stop_clean {
+            p.rect_stroke(
+                sb,
+                8.0,
+                Stroke::new(1.0, if stopping { SHORE } else { OUTLINE }),
+                egui::StrokeKind::Inside,
+            );
+            p.galley(sb.center() - sg.size() / 2.0, sg, MIST);
+            let sr = ui.interact(
+                sb,
+                ui.scope_id().with("stop-clean"),
+                if stopping {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                },
+            );
+            a11y::button(&sr, stop_label, !stopping, None);
+            if !stopping {
+                let sr = sr.on_hover_cursor(egui::CursorIcon::PointingHand);
+                paint_focus_ring(ui, sb, 8.0, &sr);
+                if sr.clicked() {
+                    c.clean = Some(CleanClick::Stop);
+                }
+            }
+        }
+        if let Some((sb, can)) = scan_rect {
+            let scan_desc = self.scan_again_blocker();
+            let r = button_in_rect(
+                ui,
+                sb,
+                ui.scope_id().with("scan-again"),
+                "Scan again",
+                false,
+                can,
+                scan_desc,
+            );
+            if can {
+                if r.clicked() {
+                    c.scan_again = true;
+                }
+            } else {
+                accessible_tooltip(&r, scan_desc.unwrap());
+            }
+        }
+        if let Some(cb) = cancel_rect {
+            if button_in_rect(
+                ui,
+                cb,
+                ui.scope_id().with("cancel"),
+                "Cancel",
+                false,
+                true,
+                None,
+            )
+            .clicked()
+            {
+                c.clean = Some(CleanClick::Cancel);
+            }
+        }
+        let clean_desc =
+            clean_block.or_else(|| (!enabled && sel.later() > 0).then_some(LATER_BUILD));
+        let r = button_in_rect(ui, b, dock_clean_id(), &label, enabled, enabled, clean_desc);
+        if let Some(desc) = clean_desc {
+            accessible_tooltip(&r, desc);
+        }
+        if enabled && r.clicked() {
+            c.clean = Some(if confirm {
+                CleanClick::Confirm
+            } else {
+                CleanClick::Ask
+            });
+            if !confirm {
+                // Move focus to Cancel so a double-tap cannot confirm deletion by mistake.
+                ui.ctx()
+                    .memory_mut(|m| m.request_focus(ui.scope_id().with("cancel")));
             }
         }
 
@@ -23063,6 +23071,246 @@ mod tests {
         assert!(
             matches!(app.clean_state, CleanState::Confirm),
             "Enter on focused dock clean button should open confirmation"
+        );
+    }
+
+    #[test]
+    fn header_focus_order_is_left_to_right_during_clipped_scan() {
+        let root_c = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root_c),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Scanning(Instant::now()),
+            denied: vec![],
+        });
+        app.scans_running = 1;
+        // Add a second status clause so the header status clips at 700 px while Stop still fits.
+        app.pace_reason = || crate::pace::DISK;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let run_header = |width: f32, input: egui::RawInput, app: &MopperApp| {
+            let mut input = input;
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 48.0)));
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Panel::top("hdr")
+                    .exact_size(48.0)
+                    .frame(
+                        Frame::new()
+                            .fill(ABYSS)
+                            .inner_margin(Margin::symmetric(16, 0)),
+                    )
+                    .show(ui, |ui| app.header(ui, &mut Clicks::default()));
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Initial frame to register focusable header widgets.
+        let _ = run_header(700.0, frame_input(), &app);
+
+        let mut visited: Vec<(egui::accesskit::Role, String)> = Vec::new();
+        for _ in 0..8 {
+            let out = run_header(
+                700.0,
+                key_input(egui::Key::Tab, egui::Modifiers::NONE),
+                &app,
+            );
+            let focused_id = ctx.memory(|m| m.focused());
+            if let (Some(fid), Some(update)) =
+                (focused_id, out.platform_output.accesskit_update.as_ref())
+            {
+                let ak_id = fid.accesskit_id();
+                if let Some((_, node)) = update.nodes.iter().find(|(id, _)| *id == ak_id) {
+                    let entry = (node.role(), sp(node.label().unwrap_or("")));
+                    if visited.first() == Some(&entry) {
+                        break;
+                    }
+                    visited.push(entry);
+                }
+            }
+        }
+
+        let i_status = visited
+            .iter()
+            .position(|(r, l)| *r == egui::accesskit::Role::Status && l.contains("Scanning C:"))
+            .unwrap_or_else(|| panic!("expected clipped status-live in visited: {visited:?}"));
+        let i_stop = visited
+            .iter()
+            .position(|(r, l)| *r == egui::accesskit::Role::Button && l == "Stop")
+            .unwrap_or_else(|| panic!("expected Stop button in visited: {visited:?}"));
+        let i_ro = visited
+            .iter()
+            .position(|(r, l)| *r != egui::accesskit::Role::Status && l.is_empty())
+            .unwrap_or_else(|| panic!("expected confirmation pill in visited: {visited:?}"));
+        assert!(
+            i_status < i_stop && i_stop < i_ro,
+            "Tab order in header should be status-live -> Stop -> pill: {visited:?}"
+        );
+
+        // When unclipped (wide viewport), status-live stays hover-only and adds no Tab stop.
+        let ctx_wide = egui::Context::default();
+        ctx_wide.enable_accesskit();
+        setup_style(&ctx_wide);
+        let run_wide = |input: egui::RawInput| {
+            let mut input = input;
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 48.0)));
+            let mut out = ctx_wide.run_ui(input, |ui| {
+                egui::Panel::top("hdr-wide")
+                    .exact_size(48.0)
+                    .frame(
+                        Frame::new()
+                            .fill(ABYSS)
+                            .inner_margin(Margin::symmetric(16, 0)),
+                    )
+                    .show(ui, |ui| app.header(ui, &mut Clicks::default()));
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let _ = run_wide(frame_input());
+        let mut wide_visited: Vec<(egui::accesskit::Role, String)> = Vec::new();
+        for _ in 0..8 {
+            let out = run_wide(key_input(egui::Key::Tab, egui::Modifiers::NONE));
+            if let (Some(fid), Some(update)) = (
+                ctx_wide.memory(|m| m.focused()),
+                out.platform_output.accesskit_update.as_ref(),
+            ) {
+                let ak_id = fid.accesskit_id();
+                if let Some((_, node)) = update.nodes.iter().find(|(id, _)| *id == ak_id) {
+                    let entry = (node.role(), sp(node.label().unwrap_or("")));
+                    if wide_visited.first() == Some(&entry) {
+                        break;
+                    }
+                    wide_visited.push(entry);
+                }
+            }
+        }
+        assert!(
+            !wide_visited
+                .iter()
+                .any(|(r, _)| *r == egui::accesskit::Role::Status),
+            "unclipped status-live must not add a Tab stop: {wide_visited:?}"
+        );
+        assert!(
+            wide_visited
+                .iter()
+                .any(|(r, l)| *r == egui::accesskit::Role::Button && l == "Stop"),
+            "Stop should remain focusable when status is unclipped: {wide_visited:?}"
+        );
+    }
+
+    #[test]
+    fn dock_focus_order_is_left_to_right_with_recovery_links() {
+        let root_c = PathBuf::from(r"C:\");
+        let f0 = sample_cache_finding("DirectX shader cache", 500_000_000, &root_c);
+        let mut app = app_with(KnownDirs::default(), root_c, f0);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.last_clean = Some(Cleaned {
+            first_issue: Some(0),
+            drive: 0,
+            deleted: 100_000_000,
+            recycled: 200_000_000,
+            left: 50_000_000,
+            problems: 1,
+            refused: 0,
+            stopped: false,
+        });
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let run_dock = |input: egui::RawInput, app: &MopperApp| {
+            let mut input = input;
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 68.0)));
+            let mut clicks = Clicks::default();
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Panel::bottom("dock-test")
+                    .exact_size(68.0)
+                    .frame(
+                        Frame::new()
+                            .fill(DEEP)
+                            .inner_margin(Margin::symmetric(16, 0)),
+                    )
+                    .show(ui, |ui| app.dock(ui, &mut clicks));
+            });
+            out.textures_delta.clear();
+            (out, clicks)
+        };
+
+        // Initial frame to register focusable dock widgets.
+        let _ = run_dock(frame_input(), &app);
+
+        let mut visited: Vec<(egui::accesskit::Role, String)> = Vec::new();
+        for _ in 0..10 {
+            let (out, _) = run_dock(key_input(egui::Key::Tab, egui::Modifiers::NONE), &app);
+            if let (Some(fid), Some(update)) = (
+                ctx.memory(|m| m.focused()),
+                out.platform_output.accesskit_update.as_ref(),
+            ) {
+                let ak_id = fid.accesskit_id();
+                if let Some((_, node)) = update.nodes.iter().find(|(id, _)| *id == ak_id) {
+                    let entry = (node.role(), sp(node.label().unwrap_or("")));
+                    if visited.first() == Some(&entry) {
+                        break;
+                    }
+                    visited.push(entry);
+                }
+            }
+        }
+
+        let pos = |role: egui::accesskit::Role, needle: &str| {
+            visited
+                .iter()
+                .position(|(r, l)| *r == role && l.contains(needle))
+                .unwrap_or_else(|| {
+                    panic!("expected ({role:?}, *{needle}*) in visited: {visited:?}")
+                })
+        };
+
+        let i_details = pos(egui::accesskit::Role::Link, "Open details");
+        let i_bin = pos(egui::accesskit::Role::Link, "Open Recycle Bin");
+        let i_scan = pos(egui::accesskit::Role::Button, "Scan again");
+        let i_clean = pos(egui::accesskit::Role::Button, "Clean ");
+
+        assert!(
+            i_details < i_bin && i_bin < i_scan && i_scan < i_clean,
+            "Tab order in dock should move left-to-right (Open details -> Open Recycle Bin -> Scan again -> Clean): {visited:?}"
+        );
+
+        // Entering confirm mode keeps double-tap safety by moving focus to Cancel.
+        app.last_clean = None;
+        ctx.memory_mut(|m| m.request_focus(dock_clean_id()));
+        let _ = run_dock(frame_input(), &app);
+        let (_, clicks) = run_dock(key_input(egui::Key::Enter, egui::Modifiers::NONE), &app);
+        assert!(
+            matches!(clicks.clean, Some(CleanClick::Ask)),
+            "Enter on dock clean button should request confirmation"
+        );
+        app.apply(clicks);
+        assert!(matches!(app.clean_state, CleanState::Confirm));
+        let (out, _) = run_dock(frame_input(), &app);
+        let focused_label = ctx
+            .memory(|m| m.focused())
+            .and_then(|fid| {
+                out.platform_output
+                    .accesskit_update
+                    .as_ref()?
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == fid.accesskit_id())
+                    .and_then(|(_, n)| n.label().map(sp))
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            focused_label, "Cancel",
+            "entering confirm mode must focus Cancel for double-tap safety"
         );
     }
 
