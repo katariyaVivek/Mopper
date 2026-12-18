@@ -112,9 +112,12 @@ fn split_command_with(cmd: &str, is_file: impl Fn(&str) -> bool) -> (String, Str
     let split = |end: usize| (cmd[..end].to_string(), cmd[end..].trim().to_string());
     let has_ext = |p: &str| {
         let name = p.rsplit(['\\', '/']).next().unwrap_or(p);
-        name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && !ext.bytes().any(|b| b.is_ascii_whitespace()))
+        name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && !ext.is_empty() && !ext.bytes().any(|b| b.is_ascii_whitespace())
+        })
     };
-    let ends_with_exe = |p: &str| p.len() >= 4 && p.as_bytes()[p.len() - 4..].eq_ignore_ascii_case(b".exe");
+    let ends_with_exe =
+        |p: &str| p.len() >= 4 && p.as_bytes()[p.len() - 4..].eq_ignore_ascii_case(b".exe");
     // A filename argument can itself complete a different existing path.
     // Do not guess which program the registry intended to launch.
     let mut candidates = ends.iter().copied().filter(|&end| {
@@ -122,7 +125,11 @@ fn split_command_with(cmd: &str, is_file: impl Fn(&str) -> bool) -> (String, Str
         has_ext(prog) && is_file(prog)
     });
     if let Some(end) = candidates.next() {
-        return if candidates.next().is_some() { Default::default() } else { split(end) };
+        return if candidates.next().is_some() {
+            Default::default()
+        } else {
+            split(end)
+        };
     }
     if let Some(&first_exe) = ends.iter().find(|&&end| ends_with_exe(&cmd[..end])) {
         return split(first_exe);
@@ -172,10 +179,19 @@ fn is_bare_filename(p: &str) -> bool {
 /// Resolves a built-in Windows binary under the OS-reported Windows or
 /// System32 directory, failing closed if that directory is unavailable.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn resolve_system_binary_with(root: SystemRoot, name: &str, windows_dir: Option<&str>, system_dir: Option<&str>) -> Result<String, String> {
+fn resolve_system_binary_with(
+    root: SystemRoot,
+    name: &str,
+    windows_dir: Option<&str>,
+    system_dir: Option<&str>,
+) -> Result<String, String> {
     let dir = match root {
-        SystemRoot::Windows => windows_dir.filter(|s| !s.is_empty()).ok_or_else(|| "Windows didn't say where it is installed".to_string())?,
-        SystemRoot::System32 => system_dir.filter(|s| !s.is_empty()).ok_or_else(|| "Windows didn't say where its System32 folder is".to_string())?,
+        SystemRoot::Windows => windows_dir
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Windows didn't say where it is installed".to_string())?,
+        SystemRoot::System32 => system_dir
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Windows didn't say where its System32 folder is".to_string())?,
     };
     Ok(join_win_path(dir, name))
 }
@@ -200,7 +216,9 @@ fn resolve_uninstaller_exe_with(
         return Ok(file.to_string());
     }
     if !is_bare_filename(file) {
-        return Err(format!("the uninstaller Windows lists for it isn't an absolute path ({file})"));
+        return Err(format!(
+            "the uninstaller Windows lists for it isn't an absolute path ({file})"
+        ));
     }
     let sys = system_dir.filter(|s| !s.is_empty());
     let win = windows_dir.filter(|s| !s.is_empty());
@@ -220,7 +238,9 @@ fn resolve_uninstaller_exe_with(
             }
         }
     }
-    Err(format!("the uninstaller Windows lists for it isn't in Windows' system folders ({file})"))
+    Err(format!(
+        "the uninstaller Windows lists for it isn't in Windows' system folders ({file})"
+    ))
 }
 
 /// A Windows Installer product code, `{8-4-4-4-12}` hex digits.
@@ -231,7 +251,13 @@ pub fn is_product_code(s: &str) -> bool {
     b.len() == 38
         && b[0] == b'{'
         && b[37] == b'}'
-        && s[1..37].char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() })
+        && s[1..37].char_indices().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
 }
 
 /// A running program, for "close it first" checks. Read only.
@@ -321,13 +347,21 @@ pub struct KnownDirs {
 
 impl KnownDirs {
     pub fn from_env() -> Self {
-        let get = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let get = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
         let local_appdata = get("LOCALAPPDATA");
         let userprofile = get("USERPROFILE");
         let locallow_appdata = userprofile
             .as_ref()
             .map(|p| p.join("AppData").join("LocalLow"))
-            .or_else(|| local_appdata.as_ref().and_then(|p| p.parent().map(|a| a.join("LocalLow"))));
+            .or_else(|| {
+                local_appdata
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|a| a.join("LocalLow")))
+            });
         KnownDirs {
             local_appdata,
             locallow_appdata,
@@ -346,7 +380,8 @@ impl KnownDirs {
     /// e.g. a redirected AppData) are left out, so nothing there is listed
     /// before the user opts in to that drive (decision 7).
     pub fn only_on(&self, roots: &[PathBuf]) -> KnownDirs {
-        let keep = |p: &Option<PathBuf>| p.clone().filter(|p| roots.iter().any(|r| is_within(p, r)));
+        let keep =
+            |p: &Option<PathBuf>| p.clone().filter(|p| roots.iter().any(|r| is_within(p, r)));
         KnownDirs {
             local_appdata: keep(&self.local_appdata),
             locallow_appdata: keep(&self.locallow_appdata),
@@ -376,7 +411,11 @@ impl KnownDirs {
             ("your user folder", &self.userprofile),
         ]
         .into_iter()
-        .filter_map(|(name, p)| p.clone().filter(|p| !roots.iter().any(|r| is_within(p, r))).map(|p| (name, p)))
+        .filter_map(|(name, p)| {
+            p.clone()
+                .filter(|p| !roots.iter().any(|r| is_within(p, r)))
+                .map(|p| (name, p))
+        })
         .collect()
     }
 
@@ -428,7 +467,8 @@ pub fn norm(p: &Path) -> String {
 /// Both inputs must come from [`norm`].
 pub fn is_within_norm(child: &str, parent: &str) -> bool {
     child == parent
-        || (child.starts_with(parent) && (parent.ends_with('\\') || child[parent.len()..].starts_with('\\')))
+        || (child.starts_with(parent)
+            && (parent.ends_with('\\') || child[parent.len()..].starts_with('\\')))
 }
 
 /// True if `child` is `parent` or inside it (case-insensitive).
@@ -480,7 +520,9 @@ pub fn check_chain(p: &Path) -> Result<(), ChainError> {
                     Ok(m) if is_reparse(&m) => return Err(ChainError::Linked),
                     Ok(m) if m.file_type().is_dir() => {}
                     Ok(_) => return Err(ChainError::NotDir),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ChainError::NotFound),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ChainError::NotFound)
+                    }
                     Err(e) => return Err(ChainError::Io(e)),
                 }
             }
@@ -500,7 +542,8 @@ fn real_folder(p: &Path) -> bool {
 #[cfg(windows)]
 pub type Held = std::fs::File;
 #[cfg(not(windows))]
-pub type Held = ();
+#[derive(Debug)]
+pub struct Held;
 
 /// Why a folder couldn't be held.
 #[derive(Debug)]
@@ -536,7 +579,11 @@ pub fn pin(dir: &Path) -> Result<Held, PinError> {
         return Err(PinError::Moved);
     }
     let real = final_path(h.as_raw_handle()).ok_or(PinError::Moved)?;
-    if norm(&real) == norm(&long_path(dir)) { Ok(h) } else { Err(PinError::Moved) }
+    if norm(&real) == norm(&long_path(dir)) {
+        Ok(h)
+    } else {
+        Err(PinError::Moved)
+    }
 }
 
 /// Development fallback (Linux): the folder resolves to itself, with no link
@@ -544,7 +591,11 @@ pub fn pin(dir: &Path) -> Result<Held, PinError> {
 #[cfg(not(windows))]
 pub fn pin(dir: &Path) -> Result<Held, PinError> {
     let real = std::fs::canonicalize(dir).map_err(PinError::Open)?;
-    if real_folder(dir) && norm(&real) == norm(dir) { Ok(()) } else { Err(PinError::Moved) }
+    if real_folder(dir) && norm(&real) == norm(dir) {
+        Ok(Held)
+    } else {
+        Err(PinError::Moved)
+    }
 }
 
 /// Where an open handle really is, every junction and link resolved.
@@ -553,7 +604,8 @@ pub fn final_path(h: std::os::windows::io::RawHandle) -> Option<PathBuf> {
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let mut buf = vec![0u16; 1024];
     // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS = 0.
-    let n = unsafe { GetFinalPathNameByHandleW(h as _, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+    let n = unsafe { GetFinalPathNameByHandleW(h as _, buf.as_mut_ptr(), buf.len() as u32, 0) }
+        as usize;
     if n == 0 || n >= buf.len() {
         return None;
     }
@@ -653,13 +705,19 @@ pub fn bus_name(bus_type: Option<i32>) -> &'static str {
 /// * The drive Windows runs from is always scanned ("C: first"), whatever
 ///   its bus, even when Windows itself was started from a USB drive.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn fixed_disk_kind(bus_type: Option<i32>, device_hotplug: Option<bool>, system: bool) -> DriveKind {
+pub fn fixed_disk_kind(
+    bus_type: Option<i32>,
+    device_hotplug: Option<bool>,
+    system: bool,
+) -> DriveKind {
     use bus::*;
     if system {
         return DriveKind::Internal;
     }
     match bus_type {
-        Some(SATA | ATA | ATAPI | SAS | SCSI | SSA | RAID | SPACES | SCM | UFS | VIRTUAL) => DriveKind::Internal,
+        Some(SATA | ATA | ATAPI | SAS | SCSI | SSA | RAID | SPACES | SCM | UFS | VIRTUAL) => {
+            DriveKind::Internal
+        }
         Some(NVME) if device_hotplug == Some(false) => DriveKind::Internal,
         _ => DriveKind::Removable,
     }
@@ -683,11 +741,16 @@ mod win {
     /// Mopper's own window, if it is in front (it is: the user just clicked
     /// in it), so Windows puts the prompt over it.
     pub(crate) fn own_window() -> HWND {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
         unsafe {
             let w = GetForegroundWindow();
             let mut pid = 0u32;
-            if !w.is_null() && GetWindowThreadProcessId(w, &mut pid) != 0 && pid == std::process::id() {
+            if !w.is_null()
+                && GetWindowThreadProcessId(w, &mut pid) != 0
+                && pid == std::process::id()
+            {
                 w
             } else {
                 std::ptr::null_mut()
@@ -707,11 +770,12 @@ mod win {
             use windows::Win32::System::Com::{
                 CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
             };
-            let hr = unsafe {
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-            };
+            let hr =
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
             if hr.is_ok() {
-                Ok(ComSta { _not_send: std::marker::PhantomData })
+                Ok(ComSta {
+                    _not_send: std::marker::PhantomData,
+                })
             } else {
                 Err(hr)
             }
@@ -746,21 +810,27 @@ mod win {
     /// The Windows directory reported by `GetWindowsDirectoryW` (e.g. `C:\Windows`).
     pub(super) fn windows_dir() -> Result<String, String> {
         use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
-        query_win_dir(GetWindowsDirectoryW).ok_or_else(|| "Windows didn't say where it is installed".to_string())
+        query_win_dir(GetWindowsDirectoryW)
+            .ok_or_else(|| "Windows didn't say where it is installed".to_string())
     }
 
     /// The System32 directory reported by `GetSystemDirectoryW` (e.g. `C:\Windows\System32`).
     pub(super) fn system_dir() -> Result<String, String> {
         use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-        query_win_dir(GetSystemDirectoryW).ok_or_else(|| "Windows didn't say where its System32 folder is".to_string())
+        query_win_dir(GetSystemDirectoryW)
+            .ok_or_else(|| "Windows didn't say where its System32 folder is".to_string())
     }
 
     /// Resolves a built-in Windows binary strictly under the OS-reported
     /// Windows or System32 directory.
     pub(super) fn resolve_system_binary(root: SystemRoot, name: &str) -> Result<PathBuf, String> {
         let path = match root {
-            SystemRoot::Windows => resolve_system_binary_with(root, name, windows_dir().ok().as_deref(), None)?,
-            SystemRoot::System32 => resolve_system_binary_with(root, name, None, system_dir().ok().as_deref())?,
+            SystemRoot::Windows => {
+                resolve_system_binary_with(root, name, windows_dir().ok().as_deref(), None)?
+            }
+            SystemRoot::System32 => {
+                resolve_system_binary_with(root, name, None, system_dir().ok().as_deref())?
+            }
         };
         Ok(PathBuf::from(path))
     }
@@ -785,7 +855,7 @@ mod win {
     /// Reads device properties only, nothing on the drive itself.
     pub fn bus_info(letter: char) -> (Option<i32>, Option<bool>) {
         unsafe {
-            let dev = wide(&format!("\\\\.\\{letter}:"));
+            let dev = wide(format!("\\\\.\\{letter}:"));
             let h = CreateFileW(
                 dev.as_ptr(),
                 0,
@@ -813,11 +883,12 @@ mod win {
                 &mut ret,
                 std::ptr::null_mut(),
             );
-            let bus = if ok == 0 || (ret as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
-                None
-            } else {
-                Some((*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR)).BusType)
-            };
+            let bus =
+                if ok == 0 || (ret as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+                    None
+                } else {
+                    Some((*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR)).BusType)
+                };
             let mut hp: STORAGE_HOTPLUG_INFO = std::mem::zeroed();
             let ok = DeviceIoControl(
                 h,
@@ -866,7 +937,9 @@ mod win {
 
     fn is_system_drive(letter: char) -> bool {
         let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-        sys.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&letter))
+        sys.chars()
+            .next()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&letter))
     }
 
     pub fn drives() -> Vec<Drive> {
@@ -924,11 +997,26 @@ mod win {
                 label = String::from_utf16_lossy(&name[..n]);
             }
             // Other drives' Recycle Bins are read when the user scans them.
-            let recycle_bin = if kind == DriveKind::Internal { recycle_bin_bytes(&root) } else { 0 };
-            out.push(Drive { root: PathBuf::from(root), label, kind, total, free, recycle_bin, bus, hotplug });
+            let recycle_bin = if kind == DriveKind::Internal {
+                recycle_bin_bytes(&root)
+            } else {
+                0
+            };
+            out.push(Drive {
+                root: PathBuf::from(root),
+                label,
+                kind,
+                total,
+                free,
+                recycle_bin,
+                bus,
+                hotplug,
+            });
         }
         // C: (the system drive) first, as decided in question 7.
-        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_uppercase();
+        let sys = std::env::var("SystemDrive")
+            .unwrap_or_else(|_| "C:".into())
+            .to_uppercase();
         out.sort_by_key(|d| !d.root.to_string_lossy().to_uppercase().starts_with(&sys));
         out
     }
@@ -937,9 +1025,18 @@ mod win {
         use winreg::enums::*;
         use winreg::RegKey;
         let roots = [
-            (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-            (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-            (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+            (
+                HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
         ];
         let mut out = Vec::new();
         for (hive, path) in roots {
@@ -947,7 +1044,9 @@ mod win {
                 continue;
             };
             for sub in key.enum_keys().flatten() {
-                let Ok(k) = key.open_subkey_with_flags(&sub, KEY_READ) else { continue };
+                let Ok(k) = key.open_subkey_with_flags(&sub, KEY_READ) else {
+                    continue;
+                };
                 let name: String = k.get_value("DisplayName").unwrap_or_default();
                 if name.trim().is_empty() {
                     continue;
@@ -960,10 +1059,15 @@ mod win {
                 // and patches listed under the app they belong to.
                 let hidden = num("SystemComponent") == 1
                     || !text("ParentKeyName").trim().is_empty()
-                    || ["update", "hotfix", "security update", "update rollup"].contains(&text("ReleaseType").trim().to_lowercase().as_str());
+                    || ["update", "hotfix", "security update", "update rollup"]
+                        .contains(&text("ReleaseType").trim().to_lowercase().as_str());
                 let msi = num("WindowsInstaller") == 1 && is_product_code(&sub);
-                let removable = !hidden && num("NoRemove") != 1 && (msi || !uninstall.trim().is_empty());
-                let entry = Some(AppEntry { machine: hive == HKEY_LOCAL_MACHINE, key: format!("{path}\\{sub}") });
+                let removable =
+                    !hidden && num("NoRemove") != 1 && (msi || !uninstall.trim().is_empty());
+                let entry = Some(AppEntry {
+                    machine: hive == HKEY_LOCAL_MACHINE,
+                    key: format!("{path}\\{sub}"),
+                });
                 let loc: String = k.get_value("InstallLocation").unwrap_or_default();
                 let mut location = clean_path(&loc);
                 if location.is_none() {
@@ -976,7 +1080,14 @@ mod win {
                         }
                     }
                 }
-                out.push(InstalledApp { name: name.trim().to_string(), publisher, location, source: AppSource::Programs, entry, removable });
+                out.push(InstalledApp {
+                    name: name.trim().to_string(),
+                    publisher,
+                    location,
+                    source: AppSource::Programs,
+                    entry,
+                    removable,
+                });
             }
         }
         out.extend(store_apps());
@@ -989,20 +1100,40 @@ mod win {
         use winreg::enums::*;
         use winreg::RegKey;
         const PACKAGES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
-        let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(PACKAGES, KEY_READ) else {
+        let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(PACKAGES, KEY_READ)
+        else {
             return vec![];
         };
         let mut out: Vec<InstalledApp> = Vec::new();
         for full in key.enum_keys().flatten() {
-            let Some((publisher, id_name)) = crate::leftovers::package_names(&full) else { continue };
+            let Some((publisher, id_name)) = crate::leftovers::package_names(&full) else {
+                continue;
+            };
             let k = key.open_subkey_with_flags(&full, KEY_READ).ok();
-            let display: String = k.as_ref().and_then(|k| k.get_value("DisplayName").ok()).unwrap_or_default();
-            let name = if display.trim().is_empty() || display.starts_with('@') { id_name } else { display.trim().to_string() };
-            let root: String = k.as_ref().and_then(|k| k.get_value("PackageRootFolder").ok()).unwrap_or_default();
+            let display: String = k
+                .as_ref()
+                .and_then(|k| k.get_value("DisplayName").ok())
+                .unwrap_or_default();
+            let name = if display.trim().is_empty() || display.starts_with('@') {
+                id_name
+            } else {
+                display.trim().to_string()
+            };
+            let root: String = k
+                .as_ref()
+                .and_then(|k| k.get_value("PackageRootFolder").ok())
+                .unwrap_or_default();
             if out.iter().any(|a| a.name == name) {
                 continue; // one entry per app, not per version or architecture
             }
-            out.push(InstalledApp { name, publisher, location: clean_path(&root), source: AppSource::Store, entry: None, removable: true });
+            out.push(InstalledApp {
+                name,
+                publisher,
+                location: clean_path(&root),
+                source: AppSource::Store,
+                entry: None,
+                removable: true,
+            });
         }
         out
     }
@@ -1030,7 +1161,9 @@ mod win {
         if lower.contains("\\windows\\") || !lower.contains(":\\") {
             return None;
         }
-        p.parent().map(Path::to_path_buf).filter(|d| d.as_os_str().len() > 3)
+        p.parent()
+            .map(Path::to_path_buf)
+            .filter(|d| d.as_os_str().len() > 3)
     }
 
     /// Windows background mode lowers CPU, I/O and memory priority of the
@@ -1038,8 +1171,12 @@ mod win {
     pub fn set_background(on: bool) {
         use windows_sys::Win32::System::Threading::*;
         unsafe {
-            let mode = if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END };
-            SetThreadPriority(GetCurrentThread(), mode as i32);
+            let mode = if on {
+                THREAD_MODE_BACKGROUND_BEGIN
+            } else {
+                THREAD_MODE_BACKGROUND_END
+            };
+            SetThreadPriority(GetCurrentThread(), mode);
         }
         if !on {
             low_memory_priority();
@@ -1048,7 +1185,11 @@ mod win {
 
     fn open_entry(e: &AppEntry) -> std::io::Result<winreg::RegKey> {
         use winreg::enums::*;
-        let hive = if e.machine { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+        let hive = if e.machine {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        };
         winreg::RegKey::predef(hive).open_subkey_with_flags(&e.key, KEY_READ)
     }
 
@@ -1065,7 +1206,9 @@ mod win {
     pub fn uninstall_command(e: &AppEntry) -> Result<String, String> {
         let k = match open_entry(e) {
             Ok(k) => k,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err("Windows no longer lists it".into()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err("Windows no longer lists it".into())
+            }
             Err(err) => return Err(format!("Windows didn't let Mopper read its entry ({err})")),
         };
         if k.get_value::<u32, _>("NoRemove").unwrap_or(0) == 1 {
@@ -1109,7 +1252,9 @@ mod win {
                     unsafe { WaitForSingleObject(*h, 0) == WAIT_OBJECT_0 }
                 }
                 #[cfg(test)]
-                UninstallProcInner::Mock(exited) => exited.load(std::sync::atomic::Ordering::SeqCst),
+                UninstallProcInner::Mock(exited) => {
+                    exited.load(std::sync::atomic::Ordering::SeqCst)
+                }
             }
         }
 
@@ -1182,7 +1327,9 @@ mod win {
             } else {
                 let e = std::io::Error::last_os_error();
                 Err(NotStarted::Failed(match e.raw_os_error() {
-                    Some(2) | Some(3) => format!("the uninstaller Windows lists for it isn't there any more ({file})"),
+                    Some(2) | Some(3) => format!(
+                        "the uninstaller Windows lists for it isn't there any more ({file})"
+                    ),
                     _ => format!("Windows didn't start it ({e})"),
                 }))
             }
@@ -1193,12 +1340,20 @@ mod win {
     /// daylight-saving rule that applied on that date.
     pub fn local_date(unix: u64) -> Option<(i32, u32, u32)> {
         use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-        use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        use windows_sys::Win32::System::Time::{
+            FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime,
+        };
         let t = unix.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
-        let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+        let ft = FILETIME {
+            dwLowDateTime: t as u32,
+            dwHighDateTime: (t >> 32) as u32,
+        };
         let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
         let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
-        let ok = unsafe { FileTimeToSystemTime(&ft, &mut utc) != 0 && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0 };
+        let ok = unsafe {
+            FileTimeToSystemTime(&ft, &mut utc) != 0
+                && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+        };
         ok.then_some((local.wYear as i32, local.wMonth as u32, local.wDay as u32))
     }
 
@@ -1206,7 +1361,9 @@ mod win {
     /// now would be refused to *Retry as administrator* too.
     pub fn is_elevated() -> bool {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
         unsafe {
             let mut token: HANDLE = std::ptr::null_mut();
@@ -1215,7 +1372,13 @@ mod win {
             }
             let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
             let mut len = 0u32;
-            let ok = GetTokenInformation(token, TokenElevation, &mut e as *mut _ as *mut _, std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len);
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut e as *mut _ as *mut _,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            );
             CloseHandle(token);
             ok != 0 && e.TokenIsElevated != 0
         }
@@ -1226,7 +1389,9 @@ mod win {
     pub fn low_memory_priority() {
         use windows_sys::Win32::System::Threading::*;
         unsafe {
-            let info = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_LOW };
+            let info = MEMORY_PRIORITY_INFORMATION {
+                MemoryPriority: MEMORY_PRIORITY_LOW,
+            };
             SetThreadInformation(
                 GetCurrentThread(),
                 ThreadMemoryPriority,
@@ -1241,7 +1406,10 @@ mod win {
         use windows_sys::Win32::System::SystemInformation::GetTickCount;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
         unsafe {
-            let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            let mut li = LASTINPUTINFO {
+                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
             if GetLastInputInfo(&mut li) == 0 {
                 return None;
             }
@@ -1263,12 +1431,21 @@ mod win {
     // The PDH handles are only used from the pace thread that created them.
     unsafe impl Send for OtherWrites {}
 
-    const SKIP: &[&str] = &["_total", "idle", "system", "secure system", "registry", "memory compression"];
+    const SKIP: &[&str] = &[
+        "_total",
+        "idle",
+        "system",
+        "secure system",
+        "registry",
+        "memory compression",
+    ];
 
     impl OtherWrites {
         pub fn open() -> Option<Self> {
             use windows_sys::Win32::System::Performance::*;
-            let path: Vec<u16> = "\\Process(*)\\IO Write Bytes/sec\0".encode_utf16().collect();
+            let path: Vec<u16> = "\\Process(*)\\IO Write Bytes/sec\0"
+                .encode_utf16()
+                .collect();
             unsafe {
                 let mut query: isize = 0;
                 if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
@@ -1280,7 +1457,11 @@ mod win {
                     return None;
                 }
                 PdhCollectQueryData(query);
-                Some(OtherWrites { query, counter, buf: Vec::new() })
+                Some(OtherWrites {
+                    query,
+                    counter,
+                    buf: Vec::new(),
+                })
             }
         }
 
@@ -1292,14 +1473,28 @@ mod win {
                     return None;
                 }
                 let (mut size, mut count) = (0u32, 0u32);
-                let r = PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, std::ptr::null_mut());
+                let r = PdhGetFormattedCounterArrayW(
+                    self.counter,
+                    PDH_FMT_DOUBLE,
+                    &mut size,
+                    &mut count,
+                    std::ptr::null_mut(),
+                );
                 if r != PDH_MORE_DATA || size == 0 {
                     return None;
                 }
                 // u64-aligned buffer, reused between calls.
                 self.buf.resize(size as usize + 8, 0);
-                let items = self.buf.as_mut_ptr().add(self.buf.as_ptr().align_offset(8)) as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-                if PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, items) != 0 {
+                let items = self.buf.as_mut_ptr().add(self.buf.as_ptr().align_offset(8))
+                    as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                if PdhGetFormattedCounterArrayW(
+                    self.counter,
+                    PDH_FMT_DOUBLE,
+                    &mut size,
+                    &mut count,
+                    items,
+                ) != 0
+                {
                     return None;
                 }
                 let mut total = 0.0;
@@ -1309,7 +1504,8 @@ mod win {
                     while *it.szName.add(n) != 0 {
                         n += 1;
                     }
-                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.szName, n)).to_lowercase();
+                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.szName, n))
+                        .to_lowercase();
                     if SKIP.contains(&name.as_str()) || name.starts_with("mopper") {
                         continue;
                     }
@@ -1354,15 +1550,27 @@ mod win {
             let mut buf = vec![0u16; 32_768];
             let mut more = Process32FirstW(snap, &mut e) != 0;
             while more {
-                let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                let n = e
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(e.szExeFile.len());
                 let name = String::from_utf16_lossy(&e.szExeFile[..n]);
                 let mut path = None;
                 if e.th32ProcessID != 0 {
                     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
                     if !h.is_null() {
                         let mut len = buf.len() as u32;
-                        if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0 {
-                            path = Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])));
+                        if QueryFullProcessImageNameW(
+                            h,
+                            PROCESS_NAME_WIN32,
+                            buf.as_mut_ptr(),
+                            &mut len,
+                        ) != 0
+                        {
+                            path = Some(PathBuf::from(std::ffi::OsString::from_wide(
+                                &buf[..len as usize],
+                            )));
                         }
                         CloseHandle(h);
                     }
@@ -1398,7 +1606,11 @@ mod win {
         /// item's resolved filesystem path right before deletion, aborting
         /// with `E_ABORT` if the item was swapped or modified. One item per
         /// operation, so stopping one never stops another.
-        pub fn recycle(&self, path: &Path, check: impl Fn(&Path) -> RecycleCheck + Send + Sync + 'static) -> Recycled {
+        pub fn recycle(
+            &self,
+            path: &Path,
+            check: impl Fn(&Path) -> RecycleCheck + Send + Sync + 'static,
+        ) -> Recycled {
             use std::os::windows::ffi::OsStringExt;
             use std::sync::{Arc, Mutex};
             use windows::core::{implement, Ref, HRESULT, HSTRING, PCWSTR};
@@ -1425,22 +1637,32 @@ mod win {
 
             #[allow(non_snake_case)]
             impl IFileOperationProgressSink_Impl for Sink_Impl {
-                fn PreDeleteItem(&self, flags: u32, item: Ref<IShellItem>) -> windows::core::Result<()> {
+                fn PreDeleteItem(
+                    &self,
+                    flags: u32,
+                    item: Ref<IShellItem>,
+                ) -> windows::core::Result<()> {
                     if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
                         self.state.lock().unwrap_or_else(|p| p.into_inner()).no_bin = true;
                         return Err(E_ABORT.into());
                     }
                     let Some(shell_item) = item.as_ref() else {
-                        self.state.lock().unwrap_or_else(|p| p.into_inner()).rejected =
-                            Some(RecycleCheck::Failed(std::io::Error::other("Windows didn't identify the item to recycle")));
+                        self.state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .rejected = Some(RecycleCheck::Failed(std::io::Error::other(
+                            "Windows didn't identify the item to recycle",
+                        )));
                         return Err(E_ABORT.into());
                     };
                     let item_path = unsafe {
                         let pwstr = match shell_item.GetDisplayName(SIGDN_FILESYSPATH) {
                             Ok(p) => p,
                             Err(e) => {
-                                self.state.lock().unwrap_or_else(|p| p.into_inner()).rejected =
-                                    Some(RecycleCheck::Failed(hresult_error(e.code())));
+                                self.state
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .rejected = Some(RecycleCheck::Failed(hresult_error(e.code())));
                                 return Err(E_ABORT.into());
                             }
                         };
@@ -1451,44 +1673,149 @@ mod win {
                     match (self.check)(&item_path) {
                         RecycleCheck::Allow => Ok(()),
                         reject => {
-                            self.state.lock().unwrap_or_else(|p| p.into_inner()).rejected = Some(reject);
+                            self.state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .rejected = Some(reject);
                             Err(E_ABORT.into())
                         }
                     }
                 }
-                fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, hr: HRESULT, in_bin: Ref<IShellItem>) -> windows::core::Result<()> {
-                    self.state.lock().unwrap_or_else(|p| p.into_inner()).after = Some((hr, !in_bin.is_null()));
+                fn PostDeleteItem(
+                    &self,
+                    _: u32,
+                    _: Ref<IShellItem>,
+                    hr: HRESULT,
+                    in_bin: Ref<IShellItem>,
+                ) -> windows::core::Result<()> {
+                    self.state.lock().unwrap_or_else(|p| p.into_inner()).after =
+                        Some((hr, !in_bin.is_null()));
                     Ok(())
                 }
-                fn StartOperations(&self) -> windows::core::Result<()> { Ok(()) }
-                fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> { Ok(()) }
-                fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
-                fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
-                fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
-                fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
-                fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
-                fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
-                fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
-                fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
-                fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> { Ok(()) }
-                fn ResetTimer(&self) -> windows::core::Result<()> { Ok(()) }
-                fn PauseTimer(&self) -> windows::core::Result<()> { Ok(()) }
-                fn ResumeTimer(&self) -> windows::core::Result<()> { Ok(()) }
+                fn StartOperations(&self) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn PreRenameItem(
+                    &self,
+                    _: u32,
+                    _: Ref<IShellItem>,
+                    _: &PCWSTR,
+                ) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn PostRenameItem(
+                    &self,
+                    _: u32,
+                    _: Ref<IShellItem>,
+                    _: &PCWSTR,
+                    _: HRESULT,
+                    _: Ref<IShellItem>,
+                ) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn PreMoveItem(
+                    &self,
+                    _: u32,
+                    _: Ref<IShellItem>,
+                    _: Ref<IShellItem>,
+                    _: &PCWSTR,
+                ) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn PostMoveItem(
+                    &self,
+                    _: u32,
+                    _: Ref<IShellItem>,
+                    _: Ref<IShellItem>,
+                    _: &PCWSTR,
+                    _: HRESULT,
+                    _: Ref<IShellItem>,
+                ) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn PreCopyItem(
+                    &self,
+                    _: u32,
+                    _: Ref<IShellItem>,
+                    _: Ref<IShellItem>,
+                    _: &PCWSTR,
+                ) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn PostCopyItem(
+                    &self,
+                    _: u32,
+                    _: Ref<IShellItem>,
+                    _: Ref<IShellItem>,
+                    _: &PCWSTR,
+                    _: HRESULT,
+                    _: Ref<IShellItem>,
+                ) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn PreNewItem(
+                    &self,
+                    _: u32,
+                    _: Ref<IShellItem>,
+                    _: &PCWSTR,
+                ) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn PostNewItem(
+                    &self,
+                    _: u32,
+                    _: Ref<IShellItem>,
+                    _: &PCWSTR,
+                    _: &PCWSTR,
+                    _: u32,
+                    _: HRESULT,
+                    _: Ref<IShellItem>,
+                ) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn ResetTimer(&self) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn PauseTimer(&self) -> windows::core::Result<()> {
+                    Ok(())
+                }
+                fn ResumeTimer(&self) -> windows::core::Result<()> {
+                    Ok(())
+                }
             }
 
             let state = Arc::new(Mutex::new(State::default()));
             let result: windows::core::Result<bool> = (|| unsafe {
-                let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+                let op: IFileOperation =
+                    CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
                 // No dialogs of any kind; recycle rather than delete. The
                 // callback, not a dialog, decides what happens to an item
                 // Windows can't recycle.
-                op.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD)?;
-                let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
-                let sink: IFileOperationProgressSink = Sink { state: state.clone(), check: Box::new(check) }.into();
+                op.SetOperationFlags(
+                    FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD,
+                )?;
+                let item: IShellItem =
+                    SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
+                let sink: IFileOperationProgressSink = Sink {
+                    state: state.clone(),
+                    check: Box::new(check),
+                }
+                .into();
                 op.DeleteItem(&item, &sink)?;
                 let performed = op.PerformOperations();
-                let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false);
-                performed.map(|_| aborted).or_else(|e| if aborted { Ok(true) } else { Err(e) })
+                let aborted = op
+                    .GetAnyOperationsAborted()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                performed
+                    .map(|_| aborted)
+                    .or_else(|e| if aborted { Ok(true) } else { Err(e) })
             })();
             let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
             if st.no_bin {
@@ -1496,7 +1823,9 @@ mod win {
             }
             if let Some(reject) = st.rejected.take() {
                 return match reject {
-                    RecycleCheck::Allow => Recycled::Failed(std::io::Error::other("unexpected recycle check state")),
+                    RecycleCheck::Allow => {
+                        Recycled::Failed(std::io::Error::other("unexpected recycle check state"))
+                    }
                     RecycleCheck::Changed(n) => Recycled::Changed(n),
                     RecycleCheck::Linked => Recycled::Linked,
                     RecycleCheck::Cloud => Recycled::Cloud,
@@ -1504,7 +1833,14 @@ mod win {
                 };
             }
             // The shell's own codes for "can't recycle this".
-            let no_bin = |hr: HRESULT| [COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND].contains(&hr);
+            let no_bin = |hr: HRESULT| {
+                [
+                    COPYENGINE_E_RECYCLE_SIZE_TOO_BIG,
+                    COPYENGINE_E_RECYCLE_FORCE_NUKE,
+                    COPYENGINE_E_RECYCLE_BIN_NOT_FOUND,
+                ]
+                .contains(&hr)
+            };
             match (result, st.after) {
                 (Err(e), _) if no_bin(e.code()) => Recycled::NoBin,
                 (Err(e), _) => Recycled::Failed(hresult_error(e.code())),
@@ -1512,8 +1848,12 @@ mod win {
                 (Ok(_), Some((hr, _))) if hr.is_err() => Recycled::Failed(hresult_error(hr)),
                 (Ok(_), Some((_, true))) => Recycled::Done,
                 (Ok(_), Some((_, false))) => Recycled::DeletedForGood,
-                (Ok(true), None) => Recycled::Failed(std::io::Error::other("Windows stopped the operation before it started")),
-                (Ok(false), None) => Recycled::Failed(std::io::Error::other("Windows didn't report what happened to it")),
+                (Ok(true), None) => Recycled::Failed(std::io::Error::other(
+                    "Windows stopped the operation before it started",
+                )),
+                (Ok(false), None) => Recycled::Failed(std::io::Error::other(
+                    "Windows didn't report what happened to it",
+                )),
             }
         }
     }
@@ -1552,7 +1892,9 @@ mod win {
     /// True when Windows client-area animations are disabled in Accessibility
     /// settings (`SPI_GETCLIENTAREAANIMATION` returns FALSE).
     pub fn reduced_motion() -> bool {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+        };
         let mut enabled: i32 = 1;
         let ok = unsafe {
             SystemParametersInfoW(
@@ -1570,7 +1912,8 @@ mod win {
     pub fn inspect_path_kind(path: &Path) -> PathKind {
         let norm = normalize_inspect_path(path);
         let raw_s = norm.to_string_lossy();
-        let is_drive_root = raw_s.len() == 3 && raw_s.as_bytes()[1] == b':' && raw_s.as_bytes()[2] == b'\\';
+        let is_drive_root =
+            raw_s.len() == 3 && raw_s.as_bytes()[1] == b':' && raw_s.as_bytes()[2] == b'\\';
         unsafe {
             if is_drive_root {
                 let w = wide(&*raw_s);
@@ -1580,7 +1923,9 @@ mod win {
                     return if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
                         PathKind::NotFound
                     } else {
-                        PathKind::Unreadable(std::io::Error::from_raw_os_error(err as i32).to_string())
+                        PathKind::Unreadable(
+                            std::io::Error::from_raw_os_error(err as i32).to_string(),
+                        )
                     };
                 }
                 return if attr & FILE_ATTRIBUTE_DIRECTORY != 0 {
@@ -1648,9 +1993,12 @@ mod win {
                 return None;
             }
             let _guard = ComGuard;
-            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
             let opts = dialog.GetOptions().ok()?;
-            dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                .ok()?;
             let _ = dialog.SetTitle(&HSTRING::from("Choose a folder to inspect"));
             dialog.Show(None).ok()?;
             let item = dialog.GetResult().ok()?;
@@ -1663,15 +2011,22 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{Recycler, UninstallProcess, drives, free_space, harden_process_search_paths, input_idle_ms, inspect_path_kind, installed_apps, is_elevated, local_date, low_memory_priority, pick_folder, reduced_motion, start_uninstaller, still_listed, uninstall_command, memory_used, recycle_bin, running_processes, set_background, show_in_explorer, OtherWrites};
+pub use win::{
+    drives, free_space, harden_process_search_paths, input_idle_ms, inspect_path_kind,
+    installed_apps, is_elevated, local_date, low_memory_priority, memory_used, pick_folder,
+    recycle_bin, reduced_motion, running_processes, set_background, show_in_explorer,
+    start_uninstaller, still_listed, uninstall_command, OtherWrites, Recycler, UninstallProcess,
+};
 #[cfg(windows)]
-pub(crate) use win::{ComSta, own_window, wide};
+pub(crate) use win::{own_window, wide, ComSta};
 
 // ------------------------------------------------------------ elsewhere --
 
 #[cfg(not(windows))]
 pub fn drives() -> Vec<Drive> {
-    let root = std::env::var_os("MOPPER_SCAN_ROOT").map(PathBuf::from).unwrap_or_else(|| "/".into());
+    let root = std::env::var_os("MOPPER_SCAN_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/".into());
     let (mut total, mut free) = (0, 0);
     if let Ok(c) = std::ffi::CString::new(root.to_string_lossy().as_bytes()) {
         unsafe {
@@ -1682,11 +2037,26 @@ pub fn drives() -> Vec<Drive> {
             }
         }
     }
-    if let Some(t) = std::env::var("MOPPER_DEMO_TOTAL").ok().and_then(|v| v.parse().ok()) {
+    if let Some(t) = std::env::var("MOPPER_DEMO_TOTAL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
         total = t;
-        free = std::env::var("MOPPER_DEMO_FREE").ok().and_then(|v| v.parse().ok()).unwrap_or(free);
+        free = std::env::var("MOPPER_DEMO_FREE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(free);
     }
-    vec![Drive { root, label: "Local Disk".into(), kind: DriveKind::Internal, total, free, recycle_bin: 0, bus: None, hotplug: None }]
+    vec![Drive {
+        root,
+        label: "Local Disk".into(),
+        kind: DriveKind::Internal,
+        total,
+        free,
+        recycle_bin: 0,
+        bus: None,
+        hotplug: None,
+    }]
 }
 
 #[cfg(not(windows))]
@@ -1723,13 +2093,23 @@ pub fn installed_apps() -> Vec<InstalledApp> {
             let name: String = it.next().unwrap_or("").into();
             let publisher = it.next().unwrap_or("").into();
             let location = it.next().filter(|l| !l.is_empty()).map(PathBuf::from);
-            let entry = it.next().filter(|m| !m.is_empty()).map(|m| AppEntry { machine: false, key: m.into() });
+            let entry = it.next().filter(|m| !m.is_empty()).map(|m| AppEntry {
+                machine: false,
+                key: m.into(),
+            });
             // Like Windows: an uninstalled app isn't listed.
             if entry.as_ref().is_some_and(|e| !still_listed(e)) {
                 return None;
             }
             let removable = entry.is_some();
-            Some(InstalledApp { name, publisher, location, source: AppSource::Programs, entry, removable })
+            Some(InstalledApp {
+                name,
+                publisher,
+                location,
+                source: AppSource::Programs,
+                entry,
+                removable,
+            })
         })
         .collect()
 }
@@ -1797,7 +2177,9 @@ pub fn running_processes() -> std::io::Result<Vec<Proc>> {
         let path = std::fs::read_link(e.path().join("exe")).ok();
         let name = match path.as_ref().and_then(|p| p.file_name()) {
             Some(n) => n.to_string_lossy().into_owned(),
-            None => std::fs::read_to_string(e.path().join("comm")).map(|s| s.trim().to_string()).unwrap_or_default(),
+            None => std::fs::read_to_string(e.path().join("comm"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
         };
         out.push(Proc { name, path });
     }
@@ -1824,7 +2206,11 @@ impl Recycler {
         Ok(Recycler)
     }
 
-    pub fn recycle(&self, path: &Path, check: impl Fn(&Path) -> RecycleCheck + Send + Sync + 'static) -> Recycled {
+    pub fn recycle(
+        &self,
+        path: &Path,
+        check: impl Fn(&Path) -> RecycleCheck + Send + Sync + 'static,
+    ) -> Recycled {
         #[cfg(test)]
         {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -1839,9 +2225,16 @@ impl Recycler {
                 RecycleCheck::Cloud => return Recycled::Cloud,
                 RecycleCheck::Failed(e) => return Recycled::Failed(e),
             }
-            let bin = path.ancestors().skip(1).map(|a| a.join(TEST_BIN)).find(|b| b.is_dir());
+            let bin = path
+                .ancestors()
+                .skip(1)
+                .map(|a| a.join(TEST_BIN))
+                .find(|b| b.is_dir());
             if let Some(bin) = bin {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 let to = bin.join(format!("{}-{name}", N.fetch_add(1, Ordering::Relaxed)));
                 return match std::fs::rename(path, to) {
                     Ok(()) => Recycled::Done,
@@ -1850,7 +2243,10 @@ impl Recycler {
             }
         }
         let _ = (path, check);
-        Recycled::Failed(std::io::Error::new(std::io::ErrorKind::Unsupported, "Mopper only recycles on Windows"))
+        Recycled::Failed(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Mopper only recycles on Windows",
+        ))
     }
 }
 
@@ -1898,7 +2294,9 @@ pub fn memory_used() -> u64 {
 
 #[cfg(not(windows))]
 pub fn show_in_explorer(path: &Path) {
-    let _ = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
+    let _ = std::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn();
 }
 
 #[cfg(not(windows))]
@@ -1918,7 +2316,9 @@ pub fn inspect_path_kind(path: &Path) -> PathKind {
 
 #[cfg(not(windows))]
 pub fn pick_folder() -> Option<PathBuf> {
-    std::env::var_os("MOPPER_PICK_FOLDER").filter(|v| !v.is_empty()).map(PathBuf::from)
+    std::env::var_os("MOPPER_PICK_FOLDER")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 /// What a target path is, checked without following symlinks or junctions.
@@ -1948,7 +2348,11 @@ pub fn normalize_inspect_path(path: &Path) -> PathBuf {
         s.push('\\');
         return PathBuf::from(s);
     }
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
         while s.len() > 3 && s.ends_with(['\\', '/']) {
             s.pop();
         }
@@ -2011,10 +2415,10 @@ pub fn ancestor_paths(path: &Path) -> Vec<(String, PathBuf)> {
     }
 
     // Unix absolute path, e.g. `/tmp/a/b`
-    if s.starts_with('/') {
+    if let Some(rest) = s.strip_prefix('/') {
         let mut cur = String::from("/");
         out.push(("/".to_string(), PathBuf::from(&cur)));
-        for part in s[1..].split('/').filter(|p| !p.is_empty()) {
+        for part in rest.split('/').filter(|p| !p.is_empty()) {
             if cur.len() > 1 {
                 cur.push('/');
             }
@@ -2062,11 +2466,27 @@ impl WinTool {
 
 fn tool_spec(tool: WinTool) -> (SystemRoot, &'static str, Option<&'static str>) {
     match tool {
-        WinTool::StorageSettings => (SystemRoot::Windows, "explorer.exe", Some("ms-settings:storagesense")),
-        WinTool::RecycleBin => (SystemRoot::Windows, "explorer.exe", Some("shell:RecycleBinFolder")),
+        WinTool::StorageSettings => (
+            SystemRoot::Windows,
+            "explorer.exe",
+            Some("ms-settings:storagesense"),
+        ),
+        WinTool::RecycleBin => (
+            SystemRoot::Windows,
+            "explorer.exe",
+            Some("shell:RecycleBinFolder"),
+        ),
         WinTool::SystemProtection => (SystemRoot::System32, "SystemPropertiesProtection.exe", None),
-        WinTool::PerformanceOptions => (SystemRoot::System32, "SystemPropertiesPerformance.exe", None),
-        WinTool::InstalledApps => (SystemRoot::Windows, "explorer.exe", Some("ms-settings:appsfeatures")),
+        WinTool::PerformanceOptions => (
+            SystemRoot::System32,
+            "SystemPropertiesPerformance.exe",
+            None,
+        ),
+        WinTool::InstalledApps => (
+            SystemRoot::Windows,
+            "explorer.exe",
+            Some("ms-settings:appsfeatures"),
+        ),
     }
 }
 
@@ -2137,39 +2557,103 @@ mod tests {
         ];
         let is_file = |p: &str| files.iter().any(|f| f.eq_ignore_ascii_case(p));
         let cases: [(&str, &str, &str); 18] = [
-            (r#""C:\Program Files\Foo\unins000.exe" /SILENT"#, r"C:\Program Files\Foo\unins000.exe", "/SILENT"),
-            (r"C:\Program Files\Foo\unins000.exe /x", r"C:\Program Files\Foo\unins000.exe", "/x"),
+            (
+                r#""C:\Program Files\Foo\unins000.exe" /SILENT"#,
+                r"C:\Program Files\Foo\unins000.exe",
+                "/SILENT",
+            ),
+            (
+                r"C:\Program Files\Foo\unins000.exe /x",
+                r"C:\Program Files\Foo\unins000.exe",
+                "/x",
+            ),
             // Two existing explicit executable paths are ambiguous.
             (r"C:\Program Files\My.exe Tools\unins.exe /u", "", ""),
             // Gone: Windows would run C:\Program.exe here. Mopper names the gone one.
-            (r"C:\Program Files\Bar\uninstall.exe", r"C:\Program Files\Bar\uninstall.exe", ""),
+            (
+                r"C:\Program Files\Bar\uninstall.exe",
+                r"C:\Program Files\Bar\uninstall.exe",
+                "",
+            ),
             // Unquoted .bat / .cmd with spaces: planted C:\Program.exe and My.exe must not hijack it.
-            (r"C:\Program Files\My App\uninstall.bat /quiet", r"C:\Program Files\My App\uninstall.bat", "/quiet"),
-            (r"C:\Program Files\My App\uninstall.cmd /quiet", r"C:\Program Files\My App\uninstall.cmd", "/quiet"),
+            (
+                r"C:\Program Files\My App\uninstall.bat /quiet",
+                r"C:\Program Files\My App\uninstall.bat",
+                "/quiet",
+            ),
+            (
+                r"C:\Program Files\My App\uninstall.cmd /quiet",
+                r"C:\Program Files\My App\uninstall.cmd",
+                "/quiet",
+            ),
             // Tab-separated .exe arguments: planted prefix .exe must not hijack it.
-            ("C:\\Program Files\\My App\\remove.exe\t/S", r"C:\Program Files\My App\remove.exe", "/S"),
+            (
+                "C:\\Program Files\\My App\\remove.exe\t/S",
+                r"C:\Program Files\My App\remove.exe",
+                "/S",
+            ),
             // Consecutive spaces inside the path and mixed spaces/tabs before arguments.
-            ("C:\\Program Files\\My  App\\unins.bat  \t /quiet", r"C:\Program Files\My  App\unins.bat", "/quiet"),
+            (
+                "C:\\Program Files\\My  App\\unins.bat  \t /quiet",
+                r"C:\Program Files\My  App\unins.bat",
+                "/quiet",
+            ),
             // Extensionless deeper uninstaller: longest-first .exe probing beats planted C:\Program.exe.
-            (r"C:\Program Files\My App\remove /S", r"C:\Program Files\My App\remove.exe", "/S"),
+            (
+                r"C:\Program Files\My App\remove /S",
+                r"C:\Program Files\My App\remove.exe",
+                "/S",
+            ),
             // No .exe named: as Windows does, .exe added.
-            (r"C:\Apps\Tool\remove --all", r"C:\Apps\Tool\remove.exe", "--all"),
-            ("MsiExec.exe /X{11111111-2222-3333-4444-555555555555}", "MsiExec.exe", "/X{11111111-2222-3333-4444-555555555555}"),
-            ("rundll32.exe shell32.dll,Control_RunDLL", "rundll32.exe", "shell32.dll,Control_RunDLL"),
-            (r"  C:\Gone\Setup.EXE  --uninstall --force ", r"C:\Gone\Setup.EXE", "--uninstall --force"),
-            ("C:\\Gone\\Setup.EXE\t\t--uninstall", r"C:\Gone\Setup.EXE", "--uninstall"),
+            (
+                r"C:\Apps\Tool\remove --all",
+                r"C:\Apps\Tool\remove.exe",
+                "--all",
+            ),
+            (
+                "MsiExec.exe /X{11111111-2222-3333-4444-555555555555}",
+                "MsiExec.exe",
+                "/X{11111111-2222-3333-4444-555555555555}",
+            ),
+            (
+                "rundll32.exe shell32.dll,Control_RunDLL",
+                "rundll32.exe",
+                "shell32.dll,Control_RunDLL",
+            ),
+            (
+                r"  C:\Gone\Setup.EXE  --uninstall --force ",
+                r"C:\Gone\Setup.EXE",
+                "--uninstall --force",
+            ),
+            (
+                "C:\\Gone\\Setup.EXE\t\t--uninstall",
+                r"C:\Gone\Setup.EXE",
+                "--uninstall",
+            ),
             ("nothing here", "nothing", "here"),
             (r#""C:\unterminated quote"#, r"C:\unterminated quote", ""),
-            (r"C:\Program Files (x86)\Zzq\unins.exe", r"C:\Program Files (x86)\Zzq\unins.exe", ""),
+            (
+                r"C:\Program Files (x86)\Zzq\unins.exe",
+                r"C:\Program Files (x86)\Zzq\unins.exe",
+                "",
+            ),
             ("   \t  ", "", ""),
         ];
         for (cmd, prog, args) in cases {
-            assert_eq!(split_command_with(cmd, is_file), (prog.to_string(), args.to_string()), "{cmd}");
+            assert_eq!(
+                split_command_with(cmd, is_file),
+                (prog.to_string(), args.to_string()),
+                "{cmd}"
+            );
         }
 
-        assert_eq!(split_command_with(r"C:\Tool.exe data.msi", |_| true), (String::new(), String::new()));
+        assert_eq!(
+            split_command_with(r"C:\Tool.exe data.msi", |_| true),
+            (String::new(), String::new())
+        );
         // End-to-end filesystem check with split_command against planted prefix .exe.
-        let dir = std::env::temp_dir().join(format!("mopper-split-cmd-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("mopper-split-cmd-test-{}", std::process::id()));
         let app_dir = dir.join("My App");
         std::fs::create_dir_all(&app_dir).unwrap();
         let planted = dir.join("My.exe");
@@ -2181,8 +2665,14 @@ mod tests {
 
         let bat_s = bat.to_string_lossy().into_owned();
         let exe_s = exe.to_string_lossy().into_owned();
-        assert_eq!(split_command(&format!("{bat_s} /quiet")), (bat_s, "/quiet".to_string()));
-        assert_eq!(split_command(&format!("{exe_s}\t/S")), (exe_s, "/S".to_string()));
+        assert_eq!(
+            split_command(&format!("{bat_s} /quiet")),
+            (bat_s, "/quiet".to_string())
+        );
+        assert_eq!(
+            split_command(&format!("{exe_s}\t/S")),
+            (exe_s, "/S".to_string())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2238,7 +2728,21 @@ mod tests {
         let sys = Some(r"C:\Windows\System32");
         let win = Some(r"C:\Windows");
 
-        for bad in ["planted.exe", "unknown.exe", "unknown", "", "   ", ".", "..", r".\planted.exe", r"..\planted.exe", r"sub\planted.exe", "sub/planted.exe", r"C:planted.exe", r"\Windows\System32\MsiExec.exe"] {
+        for bad in [
+            "planted.exe",
+            "unknown.exe",
+            "unknown",
+            "",
+            "   ",
+            ".",
+            "..",
+            r".\planted.exe",
+            r"..\planted.exe",
+            r"sub\planted.exe",
+            "sub/planted.exe",
+            r"C:planted.exe",
+            r"\Windows\System32\MsiExec.exe",
+        ] {
             assert!(
                 resolve_uninstaller_exe_with(bad, sys, win, is_file).is_err(),
                 "expected {bad:?} to fail closed"
@@ -2259,7 +2763,10 @@ mod tests {
             r"\\server\share\unins.exe",
             r"\\?\C:\Program Files\Foo\unins000.exe",
         ] {
-            assert_eq!(resolve_uninstaller_exe_with(abs, sys, win, is_file), Ok(abs.to_string()));
+            assert_eq!(
+                resolve_uninstaller_exe_with(abs, sys, win, is_file),
+                Ok(abs.to_string())
+            );
         }
     }
 
@@ -2268,15 +2775,38 @@ mod tests {
         let win = Some(r"C:\Windows");
         let sys = Some(r"C:\Windows\System32");
         let cases = [
-            (WinTool::StorageSettings, r"C:\Windows\explorer.exe", Some("ms-settings:storagesense")),
-            (WinTool::RecycleBin, r"C:\Windows\explorer.exe", Some("shell:RecycleBinFolder")),
-            (WinTool::SystemProtection, r"C:\Windows\System32\SystemPropertiesProtection.exe", None),
-            (WinTool::PerformanceOptions, r"C:\Windows\System32\SystemPropertiesPerformance.exe", None),
-            (WinTool::InstalledApps, r"C:\Windows\explorer.exe", Some("ms-settings:appsfeatures")),
+            (
+                WinTool::StorageSettings,
+                r"C:\Windows\explorer.exe",
+                Some("ms-settings:storagesense"),
+            ),
+            (
+                WinTool::RecycleBin,
+                r"C:\Windows\explorer.exe",
+                Some("shell:RecycleBinFolder"),
+            ),
+            (
+                WinTool::SystemProtection,
+                r"C:\Windows\System32\SystemPropertiesProtection.exe",
+                None,
+            ),
+            (
+                WinTool::PerformanceOptions,
+                r"C:\Windows\System32\SystemPropertiesPerformance.exe",
+                None,
+            ),
+            (
+                WinTool::InstalledApps,
+                r"C:\Windows\explorer.exe",
+                Some("ms-settings:appsfeatures"),
+            ),
         ];
         for (tool, expected_exe, expected_arg) in cases {
             let (root, program, arg) = tool_spec(tool);
-            assert_eq!(resolve_system_binary_with(root, program, win, sys), Ok(expected_exe.to_string()));
+            assert_eq!(
+                resolve_system_binary_with(root, program, win, sys),
+                Ok(expected_exe.to_string())
+            );
             assert_eq!(arg, expected_arg);
             // Fails closed when the required OS directory is missing.
             assert!(resolve_system_binary_with(root, program, None, None).is_err());
@@ -2292,26 +2822,53 @@ mod tests {
         assert!(Path::new(&sys_dir).is_absolute());
 
         let explorer = win::resolve_system_binary(SystemRoot::Windows, "explorer.exe").unwrap();
-        assert!(explorer.is_file(), "expected explorer.exe at {}", explorer.display());
+        assert!(
+            explorer.is_file(),
+            "expected explorer.exe at {}",
+            explorer.display()
+        );
 
-        let msi = resolve_uninstaller_exe_with("MsiExec.exe", Some(&sys_dir), Some(&win_dir), |p| Path::new(p).is_file()).unwrap();
+        let msi =
+            resolve_uninstaller_exe_with("MsiExec.exe", Some(&sys_dir), Some(&win_dir), |p| {
+                Path::new(p).is_file()
+            })
+            .unwrap();
         assert!(msi.to_lowercase().ends_with(r"\system32\msiexec.exe"));
         assert!(Path::new(&msi).is_file());
 
-        let rundll = resolve_uninstaller_exe_with("rundll32.exe", Some(&sys_dir), Some(&win_dir), |p| Path::new(p).is_file()).unwrap();
+        let rundll =
+            resolve_uninstaller_exe_with("rundll32.exe", Some(&sys_dir), Some(&win_dir), |p| {
+                Path::new(p).is_file()
+            })
+            .unwrap();
         assert!(rundll.to_lowercase().ends_with(r"\system32\rundll32.exe"));
         assert!(Path::new(&rundll).is_file());
 
         // Unknown bare name fails closed even if called against real OS dirs.
-        assert!(resolve_uninstaller_exe_with("mopper_nonexistent_planted_binary.exe", Some(&sys_dir), Some(&win_dir), |p| Path::new(p).is_file()).is_err());
+        assert!(resolve_uninstaller_exe_with(
+            "mopper_nonexistent_planted_binary.exe",
+            Some(&sys_dir),
+            Some(&win_dir),
+            |p| Path::new(p).is_file()
+        )
+        .is_err());
     }
 
     #[test]
     fn expands_variables_as_windows_does() {
         std::env::set_var("MOPPER_TEST_ZZQ", r"C:\Zzq");
-        assert_eq!(expand_vars(r"%MOPPER_TEST_ZZQ%\unins.exe /x"), r"C:\Zzq\unins.exe /x");
-        assert_eq!(expand_vars("100% sure %MOPPER_TEST_ZZQ%"), r"100% sure C:\Zzq");
-        assert_eq!(expand_vars("%MOPPER_TEST_UNSET_ZZQ%\\a %%"), "%MOPPER_TEST_UNSET_ZZQ%\\a %%");
+        assert_eq!(
+            expand_vars(r"%MOPPER_TEST_ZZQ%\unins.exe /x"),
+            r"C:\Zzq\unins.exe /x"
+        );
+        assert_eq!(
+            expand_vars("100% sure %MOPPER_TEST_ZZQ%"),
+            r"100% sure C:\Zzq"
+        );
+        assert_eq!(
+            expand_vars("%MOPPER_TEST_UNSET_ZZQ%\\a %%"),
+            "%MOPPER_TEST_UNSET_ZZQ%\\a %%"
+        );
         assert_eq!(expand_vars("%"), "%");
     }
 
@@ -2319,7 +2876,14 @@ mod tests {
     fn knows_a_windows_installer_product_code() {
         assert!(is_product_code("{11111111-2222-3333-4444-55555555AAAA}"));
         assert!(is_product_code("{a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6}"));
-        for no in ["11111111-2222-3333-4444-555555555555", "{11111111-2222-3333-4444-55555555555}", "{1111111-12222-3333-4444-555555555555}", "{11111111-2222-3333-4444-55555555555G}", "Zzq Paint", ""] {
+        for no in [
+            "11111111-2222-3333-4444-555555555555",
+            "{11111111-2222-3333-4444-55555555555}",
+            "{1111111-12222-3333-4444-555555555555}",
+            "{11111111-2222-3333-4444-55555555555G}",
+            "Zzq Paint",
+            "",
+        ] {
             assert!(!is_product_code(no), "{no}");
         }
     }
@@ -2345,47 +2909,113 @@ mod tests {
         let make = |name: &str, values: &[(&str, &str)], dwords: &[(&str, u32)]| {
             let key = format!(r"{BASE}\{name}");
             let (k, _) = hkcu.create_subkey(&key).unwrap();
-            values.iter().for_each(|(n, v)| k.set_value(n, &v.to_string()).unwrap());
+            values
+                .iter()
+                .for_each(|(n, v)| k.set_value(n, &v.to_string()).unwrap());
             dwords.iter().for_each(|(n, v)| k.set_value(n, v).unwrap());
-            (AppEntry { machine: false, key: key.clone() }, Gone(key))
+            (
+                AppEntry {
+                    machine: false,
+                    key: key.clone(),
+                },
+                Gone(key),
+            )
         };
         let pid = std::process::id();
         let name = format!("MopperTest-{pid}");
         let remove = format!(r#""%SystemRoot%\System32\reg.exe" delete "HKCU\{BASE}\{name}" /f"#);
-        let (entry, _gone) = make(&name, &[("DisplayName", &name), ("Publisher", "Mopper tests"), ("UninstallString", &remove)], &[]);
+        let (entry, _gone) = make(
+            &name,
+            &[
+                ("DisplayName", &name),
+                ("Publisher", "Mopper tests"),
+                ("UninstallString", &remove),
+            ],
+            &[],
+        );
 
         let listed = installed_apps().into_iter().find(|a| a.name == name);
         let cmd = uninstall_command(&entry);
-        eprintln!("REAL UNINSTALL: listed {:?}; command {cmd:?}", listed.as_ref().map(|a| (a.removable, &a.entry)));
+        eprintln!(
+            "REAL UNINSTALL: listed {:?}; command {cmd:?}",
+            listed.as_ref().map(|a| (a.removable, &a.entry))
+        );
         let listed = listed.expect("Windows lists the test entry");
         assert!(listed.removable && listed.entry.as_ref() == Some(&entry));
         let cmd = cmd.unwrap();
-        assert!(!cmd.contains('%') && cmd.to_lowercase().contains(r"\system32\reg.exe"), "{cmd}");
+        assert!(
+            !cmd.contains('%') && cmd.to_lowercase().contains(r"\system32\reg.exe"),
+            "{cmd}"
+        );
         assert!(still_listed(&entry));
-        let proc = start_uninstaller(&cmd).unwrap().expect("ShellExecuteExW returned a process handle");
+        let proc = start_uninstaller(&cmd)
+            .unwrap()
+            .expect("ShellExecuteExW returned a process handle");
         let start = std::time::Instant::now();
         while still_listed(&entry) {
-            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the uninstaller never removed the entry");
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(60),
+                "the uninstaller never removed the entry"
+            );
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         while !proc.has_exited() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the uninstaller process never exited");
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(60),
+                "the uninstaller process never exited"
+            );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert_eq!(uninstall_command(&entry), Err("Windows no longer lists it".to_string()));
+        assert_eq!(
+            uninstall_command(&entry),
+            Err("Windows no longer lists it".to_string())
+        );
 
-        let (kept, _g1) = make(&format!("MopperTest-{pid}-kept"), &[("DisplayName", "Kept"), ("UninstallString", "x.exe")], &[("NoRemove", 1)]);
-        assert_eq!(uninstall_command(&kept), Err("Windows marks it as one that can't be removed".to_string()));
-        assert!(!installed_apps().into_iter().any(|a| a.name == "Kept" && a.removable));
+        let (kept, _g1) = make(
+            &format!("MopperTest-{pid}-kept"),
+            &[("DisplayName", "Kept"), ("UninstallString", "x.exe")],
+            &[("NoRemove", 1)],
+        );
+        assert_eq!(
+            uninstall_command(&kept),
+            Err("Windows marks it as one that can't be removed".to_string())
+        );
+        assert!(!installed_apps()
+            .into_iter()
+            .any(|a| a.name == "Kept" && a.removable));
 
-        let code = "{0A1B2C3D-0000-4000-8000-00000000ZZQ0}".replace("ZZQ", &format!("{:03}", pid % 1000));
-        let (msi, _g2) = make(&code, &[("DisplayName", "Zzq MSI"), ("UninstallString", "MsiExec.exe /I{whatever}")], &[("WindowsInstaller", 1)]);
+        let code =
+            "{0A1B2C3D-0000-4000-8000-00000000ZZQ0}".replace("ZZQ", &format!("{:03}", pid % 1000));
+        let (msi, _g2) = make(
+            &code,
+            &[
+                ("DisplayName", "Zzq MSI"),
+                ("UninstallString", "MsiExec.exe /I{whatever}"),
+            ],
+            &[("WindowsInstaller", 1)],
+        );
         let msi_cmd = uninstall_command(&msi).unwrap();
-        assert!(msi_cmd.to_lowercase().ends_with(&format!(r#"\system32\msiexec.exe" /x {}"#, code.to_lowercase())), "{msi_cmd}");
+        assert!(
+            msi_cmd.to_lowercase().ends_with(&format!(
+                r#"\system32\msiexec.exe" /x {}"#,
+                code.to_lowercase()
+            )),
+            "{msi_cmd}"
+        );
 
-        let (missing, _g3) = make(&format!("MopperTest-{pid}-missing"), &[("DisplayName", "Missing"), ("UninstallString", r"C:\MopperTestNowhere\unins000.exe /x")], &[]);
+        let (missing, _g3) = make(
+            &format!("MopperTest-{pid}-missing"),
+            &[
+                ("DisplayName", "Missing"),
+                ("UninstallString", r"C:\MopperTestNowhere\unins000.exe /x"),
+            ],
+            &[],
+        );
         match start_uninstaller(&uninstall_command(&missing).unwrap()) {
-            Err(NotStarted::Failed(why)) => assert!(why.starts_with("the uninstaller Windows lists for it isn't there any more"), "{why}"),
+            Err(NotStarted::Failed(why)) => assert!(
+                why.starts_with("the uninstaller Windows lists for it isn't there any more"),
+                "{why}"
+            ),
             other => panic!("{other:?}"),
         }
     }
@@ -2396,11 +3026,19 @@ mod tests {
     #[test]
     fn uninstaller_process_reports_exit_after_command_finishes() {
         let cmd = expand_vars(r#""%SystemRoot%\System32\PING.EXE" -n 3 127.0.0.1"#);
-        let proc = start_uninstaller(&cmd).unwrap().expect("ShellExecuteExW returned a process handle");
-        assert!(!proc.has_exited(), "process should still be running right after launch");
+        let proc = start_uninstaller(&cmd)
+            .unwrap()
+            .expect("ShellExecuteExW returned a process handle");
+        assert!(
+            !proc.has_exited(),
+            "process should still be running right after launch"
+        );
         let start = std::time::Instant::now();
         while !proc.has_exited() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(15), "test process never exited");
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(15),
+                "test process never exited"
+            );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(proc.has_exited());
@@ -2408,7 +3046,10 @@ mod tests {
 
     #[test]
     fn within() {
-        assert!(is_within(Path::new(r"C:\Users\A\AppData"), Path::new(r"c:\users")));
+        assert!(is_within(
+            Path::new(r"C:\Users\A\AppData"),
+            Path::new(r"c:\users")
+        ));
         assert!(!is_within(Path::new(r"C:\Users2"), Path::new(r"C:\Users")));
         assert!(is_within(Path::new(r"C:\Windows"), Path::new(r"C:\")));
         assert!(is_within(Path::new(r"C:\Users"), Path::new(r"C:\Users\")));
@@ -2427,28 +3068,118 @@ mod tests {
         let cases: [Case; 24] = [
             ("bus unknown, system drive", None, None, true, Internal),
             ("bus unknown, other drive", None, None, false, Removable),
-            ("bus unknown, other drive, hot-plug said no", None, Some(false), false, Removable),
-            ("FireWire (1394)", Some(bus::IEEE1394), Some(false), false, Removable),
+            (
+                "bus unknown, other drive, hot-plug said no",
+                None,
+                Some(false),
+                false,
+                Removable,
+            ),
+            (
+                "FireWire (1394)",
+                Some(bus::IEEE1394),
+                Some(false),
+                false,
+                Removable,
+            ),
             ("USB", Some(bus::USB), Some(false), false, Removable),
             ("SD card", Some(bus::SD), None, false, Removable),
             ("MMC", Some(bus::MMC), None, false, Removable),
-            ("NVMe, hot-pluggable (Thunderbolt/USB4 enclosure)", Some(bus::NVME), Some(true), false, Removable),
-            ("NVMe, not hot-pluggable", Some(bus::NVME), Some(false), false, Internal),
-            ("NVMe, hot-plug unknown, other drive", Some(bus::NVME), None, false, Removable),
-            ("NVMe, hot-plug unknown, system drive", Some(bus::NVME), None, true, Internal),
-            ("NVMe system drive in a hot-plug slot", Some(bus::NVME), Some(true), true, Internal),
-            ("SATA on a hot-plug port", Some(bus::SATA), Some(true), false, Internal),
+            (
+                "NVMe, hot-pluggable (Thunderbolt/USB4 enclosure)",
+                Some(bus::NVME),
+                Some(true),
+                false,
+                Removable,
+            ),
+            (
+                "NVMe, not hot-pluggable",
+                Some(bus::NVME),
+                Some(false),
+                false,
+                Internal,
+            ),
+            (
+                "NVMe, hot-plug unknown, other drive",
+                Some(bus::NVME),
+                None,
+                false,
+                Removable,
+            ),
+            (
+                "NVMe, hot-plug unknown, system drive",
+                Some(bus::NVME),
+                None,
+                true,
+                Internal,
+            ),
+            (
+                "NVMe system drive in a hot-plug slot",
+                Some(bus::NVME),
+                Some(true),
+                true,
+                Internal,
+            ),
+            (
+                "SATA on a hot-plug port",
+                Some(bus::SATA),
+                Some(true),
+                false,
+                Internal,
+            ),
             ("SAS", Some(bus::SAS), None, false, Internal),
             ("SCSI", Some(bus::SCSI), None, false, Internal),
             ("RAID", Some(bus::RAID), None, false, Internal),
             ("Storage Spaces", Some(bus::SPACES), None, false, Internal),
-            ("virtual machine's own disk", Some(bus::VIRTUAL), None, false, Internal),
-            ("Windows answered 'unknown bus'", Some(bus::UNKNOWN), Some(false), false, Removable),
-            ("iSCSI (storage network)", Some(bus::ISCSI), Some(false), false, Removable),
-            ("Fibre Channel (storage network)", Some(bus::FIBRE), Some(false), false, Removable),
-            ("disk image file (VHD)", Some(bus::FILE_BACKED_VIRTUAL), Some(false), false, Removable),
-            ("a bus newer than Mopper knows", Some(20), Some(false), false, Removable),
-            ("USB system drive (Windows started from USB)", Some(bus::USB), Some(true), true, Internal),
+            (
+                "virtual machine's own disk",
+                Some(bus::VIRTUAL),
+                None,
+                false,
+                Internal,
+            ),
+            (
+                "Windows answered 'unknown bus'",
+                Some(bus::UNKNOWN),
+                Some(false),
+                false,
+                Removable,
+            ),
+            (
+                "iSCSI (storage network)",
+                Some(bus::ISCSI),
+                Some(false),
+                false,
+                Removable,
+            ),
+            (
+                "Fibre Channel (storage network)",
+                Some(bus::FIBRE),
+                Some(false),
+                false,
+                Removable,
+            ),
+            (
+                "disk image file (VHD)",
+                Some(bus::FILE_BACKED_VIRTUAL),
+                Some(false),
+                false,
+                Removable,
+            ),
+            (
+                "a bus newer than Mopper knows",
+                Some(20),
+                Some(false),
+                false,
+                Removable,
+            ),
+            (
+                "USB system drive (Windows started from USB)",
+                Some(bus::USB),
+                Some(true),
+                true,
+                Internal,
+            ),
         ];
         for (what, b, hp, sys, want) in cases {
             let got = fixed_disk_kind(b, hp, sys);
@@ -2470,7 +3201,10 @@ mod tests {
         };
         let c = dirs.only_on(&[r"C:\".into()]);
         eprintln!("ONLY ON C: {c:?}");
-        assert_eq!(c.local_appdata.as_deref(), Some(Path::new(r"C:\Users\A\AppData\Local")));
+        assert_eq!(
+            c.local_appdata.as_deref(),
+            Some(Path::new(r"C:\Users\A\AppData\Local"))
+        );
         assert_eq!(c.windir.as_deref(), Some(Path::new(r"C:\Windows")));
         assert!(c.appdata.is_none() && c.temp.is_none());
         let e = dirs.only_on(&[r"E:\".into()]);
@@ -2481,7 +3215,13 @@ mod tests {
         // The share has no drive to opt in to, so it is reported instead.
         let off = dirs.outside(&[r"C:\".into(), r"E:\".into()]);
         eprintln!("ON NO DRIVE: {off:?}");
-        assert_eq!(off, vec![("AppData\\Roaming", PathBuf::from(r"\\server\profiles\A\AppData\Roaming"))]);
+        assert_eq!(
+            off,
+            vec![(
+                "AppData\\Roaming",
+                PathBuf::from(r"\\server\profiles\A\AppData\Roaming")
+            )]
+        );
     }
 
     #[test]
@@ -2494,22 +3234,44 @@ mod tests {
         let c = dirs.only_on(&[r"C:\".into()]);
         assert!(c.locallow_appdata.is_none());
         let e = dirs.only_on(&[r"E:\".into()]);
-        assert_eq!(e.locallow_appdata.as_deref(), Some(Path::new(r"E:\Users\A\AppData\LocalLow")));
+        assert_eq!(
+            e.locallow_appdata.as_deref(),
+            Some(Path::new(r"E:\Users\A\AppData\LocalLow"))
+        );
         assert!(!e.is_empty());
-        assert_eq!(dirs.expand("LOCALAPPDATALOW"), Some(Path::new(r"E:\Users\A\AppData\LocalLow")));
+        assert_eq!(
+            dirs.expand("LOCALAPPDATALOW"),
+            Some(Path::new(r"E:\Users\A\AppData\LocalLow"))
+        );
     }
 
     /// The bus, hot-plug answer and resulting kind for this PC's drives.
     #[test]
     fn normalizes_inspect_paths_and_builds_ancestor_breadcrumbs() {
-        assert_eq!(normalize_inspect_path(Path::new(r"\\?\C:\Users\Alex\AppData\")), PathBuf::from(r"C:\Users\Alex\AppData"));
-        assert_eq!(normalize_inspect_path(Path::new(r"\\?\UNC\server\share\dir\")), PathBuf::from(r"\\server\share\dir"));
-        assert_eq!(normalize_inspect_path(Path::new("C:")), PathBuf::from(r"C:\"));
-        assert_eq!(normalize_inspect_path(Path::new(r"C:\")), PathBuf::from(r"C:\"));
-        assert_eq!(normalize_inspect_path(Path::new("/tmp/a/b/")), PathBuf::from("/tmp/a/b"));
+        assert_eq!(
+            normalize_inspect_path(Path::new(r"\\?\C:\Users\Alex\AppData\")),
+            PathBuf::from(r"C:\Users\Alex\AppData")
+        );
+        assert_eq!(
+            normalize_inspect_path(Path::new(r"\\?\UNC\server\share\dir\")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            normalize_inspect_path(Path::new("C:")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            normalize_inspect_path(Path::new(r"C:\")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            normalize_inspect_path(Path::new("/tmp/a/b/")),
+            PathBuf::from("/tmp/a/b")
+        );
         assert_eq!(normalize_inspect_path(Path::new("/")), PathBuf::from("/"));
 
-        let win_crumbs = ancestor_paths(Path::new(r"C:\Users\Alex\AppData\Local\Blender Foundation"));
+        let win_crumbs =
+            ancestor_paths(Path::new(r"C:\Users\Alex\AppData\Local\Blender Foundation"));
         assert_eq!(
             win_crumbs,
             vec![
@@ -2517,8 +3279,14 @@ mod tests {
                 ("Users".into(), PathBuf::from(r"C:\Users")),
                 ("Alex".into(), PathBuf::from(r"C:\Users\Alex")),
                 ("AppData".into(), PathBuf::from(r"C:\Users\Alex\AppData")),
-                ("Local".into(), PathBuf::from(r"C:\Users\Alex\AppData\Local")),
-                ("Blender Foundation".into(), PathBuf::from(r"C:\Users\Alex\AppData\Local\Blender Foundation")),
+                (
+                    "Local".into(),
+                    PathBuf::from(r"C:\Users\Alex\AppData\Local")
+                ),
+                (
+                    "Blender Foundation".into(),
+                    PathBuf::from(r"C:\Users\Alex\AppData\Local\Blender Foundation")
+                ),
             ]
         );
 
@@ -2526,9 +3294,15 @@ mod tests {
         assert_eq!(
             unc_crumbs,
             vec![
-                (r"\\fileserver\share".into(), PathBuf::from(r"\\fileserver\share")),
+                (
+                    r"\\fileserver\share".into(),
+                    PathBuf::from(r"\\fileserver\share")
+                ),
                 ("team".into(), PathBuf::from(r"\\fileserver\share\team")),
-                ("docs".into(), PathBuf::from(r"\\fileserver\share\team\docs")),
+                (
+                    "docs".into(),
+                    PathBuf::from(r"\\fileserver\share\team\docs")
+                ),
             ]
         );
 
@@ -2553,8 +3327,18 @@ mod tests {
         for d in drives() {
             let letter = d.root.to_string_lossy().chars().next().unwrap_or('?');
             let (b, hp) = win::bus_info(letter);
-            eprintln!("THIS PC {} bus={b:?} ({}) hotplug={hp:?} -> {:?}, Recycle Bin {} B", d.root.display(), bus_name(b), d.kind, d.recycle_bin);
-            assert_eq!((d.bus, d.hotplug), (b, hp), "the drive list keeps what Windows said");
+            eprintln!(
+                "THIS PC {} bus={b:?} ({}) hotplug={hp:?} -> {:?}, Recycle Bin {} B",
+                d.root.display(),
+                bus_name(b),
+                d.kind,
+                d.recycle_bin
+            );
+            assert_eq!(
+                (d.bus, d.hotplug),
+                (b, hp),
+                "the drive list keeps what Windows said"
+            );
         }
     }
 }
