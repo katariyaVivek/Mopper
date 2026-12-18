@@ -499,20 +499,26 @@ struct CacheTask {
     kind: Kind,
 }
 
+fn reserve_task(
+    reserved: &mut Vec<PathBuf>,
+    tasks: &mut Vec<CacheTask>,
+    paths: Vec<PathBuf>,
+    kind: Kind,
+) {
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| !reserved.iter().any(|c| is_within(p, c) || is_within(c, p)))
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    reserved.extend(paths.iter().cloned());
+    tasks.push(CacheTask { paths, kind });
+}
+
 fn caches(cx: &Ctx) -> Claimed {
     let mut reserved: Vec<PathBuf> = Vec::new();
     let mut tasks: Vec<CacheTask> = Vec::new();
-    let mut reserve = |paths: Vec<PathBuf>, kind: Kind| {
-        let paths: Vec<PathBuf> = paths
-            .into_iter()
-            .filter(|p| !reserved.iter().any(|c| is_within(p, c) || is_within(c, p)))
-            .collect();
-        if paths.is_empty() {
-            return;
-        }
-        reserved.extend(paths.iter().cloned());
-        tasks.push(CacheTask { paths, kind });
-    };
 
     // Rules without patterns only authorise cleanup of findings made below.
     // Expand and reserve paths in canonical RULES order before measuring so
@@ -545,72 +551,13 @@ fn caches(cx: &Ctx) -> Claimed {
             action: r.action(),
             m,
         };
-        reserve(paths, k);
-    }
-    if cx.cancelled() {
-        return Vec::new();
-    }
-    for c in rules::find_chromium_caches(&cx.dirs) {
-        if cx.cancelled() {
-            return Vec::new();
-        }
-        let names: Vec<String> = {
-            let mut v: Vec<String> = c
-                .dirs
-                .iter()
-                .filter_map(|d| platform::comps(d).last().cloned())
-                .collect();
-            v.sort();
-            v.dedup();
-            v
-        };
-        let consequence = format!(
-            "{} rebuilds these caches as you use it. Pages and screens may load a little slower at first. Only cache folders are counted; Chromium-based apps keep sign-ins, cookies and settings in other folders, so you should stay signed in.",
-            c.app
-        );
-        let mut evidence = vec![
-            format!("Found {} cache folder{} ({}) arranged the way Chromium-based apps — browsers and apps built on Electron — store data they can rebuild.",
-                c.dirs.len(), if c.dirs.len() == 1 { "" } else { "s" }, names.join(", ")),
-            "Chromium recreates these folders automatically when they are missing.".into(),
-        ];
-        // Only the layout says this is Chromium for apps Mopper doesn't know:
-        // never pre-selected, not promised to be rebuilt, and recycled rather
-        // than deleted (decision 24).
-        let rule = if c.known {
-            "chromium"
-        } else {
-            "chromium-layout"
-        };
-        let (confidence, m) = if c.known {
-            (Confidence::Verified, WHOLE_FOLDER)
-        } else {
-            evidence.push(format!("Mopper doesn't know {} by name, so it can't confirm the app rebuilds these. It would send them to the Recycle Bin.", c.app));
-            (
-                Confidence::Possible,
-                Measure {
-                    preselect: false,
-                    rebuilt: false,
-                    ..WHOLE_FOLDER
-                },
-            )
-        };
-        let action = rules::by_id(rule).map_or(Action::Recycle, |r| r.action());
-        let k = Kind {
-            title: format!("{} cache", c.app),
-            app: c.app,
-            consequence,
-            evidence,
-            rule: Some(rule),
-            confidence,
-            action,
-            m,
-        };
-        reserve(c.dirs, k);
+        reserve_task(&mut reserved, &mut tasks, paths, k);
     }
 
     // A sorted parallel iterator can still finish out of order. Complete
-    // the cheap named-file checks before starting recursive walks.
-    let (fast, recursive): (Vec<_>, Vec<_>) = tasks
+    // the cheap named-file checks before starting Chromium discovery or
+    // recursive walks so the first finding appears immediately.
+    let (fast, mut recursive): (Vec<_>, Vec<_>) = tasks
         .into_iter()
         .partition(|t| !t.kind.m.scope.only_files.is_empty());
     let run = |tasks: Vec<CacheTask>| -> Claimed {
@@ -676,6 +623,71 @@ fn caches(cx: &Ctx) -> Claimed {
             .collect()
     };
     let mut claimed = run(fast);
+    if cx.cancelled() {
+        return claimed;
+    }
+
+    for c in rules::find_chromium_caches_cancellable(&cx.dirs, &cx.cancel) {
+        if cx.cancelled() {
+            return claimed;
+        }
+        let names: Vec<String> = {
+            let mut v: Vec<String> = c
+                .dirs
+                .iter()
+                .filter_map(|d| platform::comps(d).last().cloned())
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let consequence = format!(
+            "{} rebuilds these caches as you use it. Pages and screens may load a little slower at first. Only cache folders are counted; Chromium-based apps keep sign-ins, cookies and settings in other folders, so you should stay signed in.",
+            c.app
+        );
+        let mut evidence = vec![
+            format!("Found {} cache folder{} ({}) arranged the way Chromium-based apps — browsers and apps built on Electron — store data they can rebuild.",
+                c.dirs.len(), if c.dirs.len() == 1 { "" } else { "s" }, names.join(", ")),
+            "Chromium recreates these folders automatically when they are missing.".into(),
+        ];
+        // Only the layout says this is Chromium for apps Mopper doesn't know:
+        // never pre-selected, not promised to be rebuilt, and recycled rather
+        // than deleted (decision 24).
+        let rule = if c.known {
+            "chromium"
+        } else {
+            "chromium-layout"
+        };
+        let (confidence, m) = if c.known {
+            (Confidence::Verified, WHOLE_FOLDER)
+        } else {
+            evidence.push(format!("Mopper doesn't know {} by name, so it can't confirm the app rebuilds these. It would send them to the Recycle Bin.", c.app));
+            (
+                Confidence::Possible,
+                Measure {
+                    preselect: false,
+                    rebuilt: false,
+                    ..WHOLE_FOLDER
+                },
+            )
+        };
+        let action = rules::by_id(rule).map_or(Action::Recycle, |r| r.action());
+        let k = Kind {
+            title: format!("{} cache", c.app),
+            app: c.app,
+            consequence,
+            evidence,
+            rule: Some(rule),
+            confidence,
+            action,
+            m,
+        };
+        reserve_task(&mut reserved, &mut recursive, c.dirs, k);
+    }
+    if cx.cancelled() {
+        return claimed;
+    }
+
     claimed.extend(run(recursive));
     claimed
 }
@@ -1613,6 +1625,109 @@ pub(crate) mod tests {
         assert!(
             !rules_emitted.contains(&Some("chromium-layout")),
             "chromium cache is inside TEMP so user-temp owns it"
+        );
+    }
+
+    /// Cheap named-file rules (`thumbnails`) emit before Chromium discovery
+    /// begins; cancelling when `thumbnails` arrives prevents Chromium discovery
+    /// from ever listing app folders.
+    #[test]
+    fn fast_rules_emit_before_chromium_discovery() {
+        let base = std::env::temp_dir().join(format!("mopper-fast-first-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let explorer = local.join("Microsoft").join("Windows").join("Explorer");
+        fs::create_dir_all(&explorer).unwrap();
+        fs::write(
+            explorer.join("thumbcache_32.db"),
+            vec![0u8; 2 * MB as usize],
+        )
+        .unwrap();
+        let chromium_app = local.join("ZzqChromiumFirstTest");
+        for dir in ["GPUCache", "Cache"] {
+            fs::create_dir_all(chromium_app.join(dir)).unwrap();
+            fs::write(
+                chromium_app.join(dir).join("f.bin"),
+                vec![0u8; 2 * MB as usize],
+            )
+            .unwrap();
+        }
+
+        // 1. Cancel as soon as the first finding triggers repaint: thumbnails
+        //    must have already emitted, and Chromium discovery must never list
+        //    the Chromium app folder.
+        crate::walk::LISTED.lock().unwrap().clear();
+        let (mut cx, rx) = ctx(KnownDirs {
+            local_appdata: Some(local.clone()),
+            ..Default::default()
+        });
+        let cancel_on_emit = cx.cancel.clone();
+        cx.repaint = Arc::new(move || {
+            cancel_on_emit.store(true, Relaxed);
+        });
+        let claimed = caches(&cx);
+        let listed_after_cancel: Vec<PathBuf> = crate::walk::LISTED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| is_within(p, &chromium_app))
+            .cloned()
+            .collect();
+        let cancelled_rules: Vec<Option<&'static str>> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                ScanEvent::Finding(f) => Some(f.rule),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cancelled_rules,
+            vec![Some("thumbnails")],
+            "thumbnails should emit before Chromium discovery runs"
+        );
+        assert!(
+            listed_after_cancel.is_empty(),
+            "Chromium app folder was listed before thumbnails emitted: {listed_after_cancel:?}"
+        );
+        assert!(
+            claimed
+                .iter()
+                .any(|(p, b, listed)| p == &explorer && *b == 2 * MB && *listed),
+            "thumbnails path must be recorded in Claimed"
+        );
+
+        // 2. Uncancelled run emits thumbnails first and then Chromium cache,
+        //    recording both in Claimed.
+        let (cx, rx) = ctx(KnownDirs {
+            local_appdata: Some(local.clone()),
+            ..Default::default()
+        });
+        let claimed = caches(&cx);
+        let rules_emitted: Vec<Option<&'static str>> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                ScanEvent::Finding(f) => Some(f.rule),
+                _ => None,
+            })
+            .collect();
+        fs::remove_dir_all(&base).unwrap();
+
+        assert_eq!(
+            rules_emitted,
+            vec![Some("thumbnails"), Some("chromium-layout")],
+            "thumbnails must emit before Chromium cache findings: {rules_emitted:?}"
+        );
+        assert!(
+            claimed
+                .iter()
+                .any(|(p, b, listed)| p == &explorer && *b == 2 * MB && *listed),
+            "thumbnails path must be recorded in Claimed"
+        );
+        assert!(
+            claimed
+                .iter()
+                .any(|(p, b, listed)| p == &chromium_app.join("Cache") && *b == 2 * MB && *listed),
+            "Chromium Cache path must be recorded in Claimed"
         );
     }
 

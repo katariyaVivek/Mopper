@@ -7,6 +7,7 @@
 
 use crate::platform::{self, is_within_norm, norm, AppSource, InstalledApp, KnownDirs};
 use crate::walk::list_dir;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// Why a folder name is never treated as an app leftover, shared between
@@ -260,57 +261,86 @@ impl<'a> OwnerIndex<'a> {
 
     /// Returns the installed app this folder most likely belongs to, if any.
     pub fn owner(&self, folder: &Path, name: &str) -> Option<&'a InstalledApp> {
-        if self.apps.is_empty() {
-            return None;
-        }
-        let folder_norm = norm(folder);
-        // 1. An app is installed in (or contains) this folder.
-        if let Some(a) = self.apps.iter().find(|a| {
-            a.location
-                .as_deref()
-                .is_some_and(|l| is_within_norm(l, &folder_norm) || is_within_norm(&folder_norm, l))
-        }) {
-            return Some(a.app);
-        }
-        // 2. The folder name matches an app name or publisher.
-        let f = folder_stem(name);
-        if f.is_empty() {
-            return None;
-        }
-        if f.len() < 3 {
-            return self
-                .apps
-                .iter()
-                .find(|a| a.publisher_first.as_deref() == Some(f.as_str()))
-                .map(|a| a.app);
-        }
-        let close = |x: &str| !x.is_empty() && (x.contains(&f) || (x.len() >= 4 && f.contains(x)));
-        self.apps
-            .iter()
-            .find(|a| {
-                close(&a.name_sq)
-                    || close(&a.publisher_sq)
-                    || a.publisher_first.as_deref() == Some(f.as_str())
-                    || a.name_first.as_deref().is_some_and(|w| f.starts_with(w))
-            })
-            .map(|a| a.app)
+        find_owner(folder, name, self.apps.iter())
     }
 }
 
-/// Returns the installed app this folder most likely belongs to, if any.
-pub fn owner<'a>(folder: &Path, name: &str, apps: &'a [InstalledApp]) -> Option<&'a InstalledApp> {
-    if apps.is_empty() {
+trait MatchableApp<'a> {
+    fn app(&self) -> &'a InstalledApp;
+    fn location_norm(&self) -> Option<Cow<'_, str>>;
+    fn name_sq(&self) -> Cow<'_, str>;
+    fn publisher_sq(&self) -> Cow<'_, str>;
+    fn name_first(&self) -> Option<Cow<'_, str>>;
+    fn publisher_first(&self) -> Option<Cow<'_, str>>;
+}
+
+impl<'a> MatchableApp<'a> for &IndexedApp<'a> {
+    fn app(&self) -> &'a InstalledApp {
+        self.app
+    }
+
+    fn location_norm(&self) -> Option<Cow<'_, str>> {
+        self.location.as_deref().map(Cow::Borrowed)
+    }
+
+    fn name_sq(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.name_sq)
+    }
+
+    fn publisher_sq(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.publisher_sq)
+    }
+
+    fn name_first(&self) -> Option<Cow<'_, str>> {
+        self.name_first.as_deref().map(Cow::Borrowed)
+    }
+
+    fn publisher_first(&self) -> Option<Cow<'_, str>> {
+        self.publisher_first.as_deref().map(Cow::Borrowed)
+    }
+}
+
+impl<'a> MatchableApp<'a> for &'a InstalledApp {
+    fn app(&self) -> &'a InstalledApp {
+        self
+    }
+
+    fn location_norm(&self) -> Option<Cow<'_, str>> {
+        self.location.as_deref().map(|l| Cow::Owned(norm(l)))
+    }
+
+    fn name_sq(&self) -> Cow<'_, str> {
+        Cow::Owned(squash(&self.name))
+    }
+
+    fn publisher_sq(&self) -> Cow<'_, str> {
+        Cow::Owned(squash(&self.publisher))
+    }
+
+    fn name_first(&self) -> Option<Cow<'_, str>> {
+        first_word(&self.name).map(Cow::Owned)
+    }
+
+    fn publisher_first(&self) -> Option<Cow<'_, str>> {
+        first_word(&self.publisher).map(Cow::Owned)
+    }
+}
+
+fn find_owner<'a, I>(folder: &Path, name: &str, mut apps: I) -> Option<&'a InstalledApp>
+where
+    I: ExactSizeIterator + Clone,
+    I::Item: MatchableApp<'a>,
+{
+    if apps.len() == 0 {
         return None;
     }
     let folder_norm = norm(folder);
     // 1. An app is installed in (or contains) this folder.
-    if let Some(a) = apps.iter().find(|a| {
-        a.location.as_deref().is_some_and(|l| {
-            let l = norm(l);
-            is_within_norm(&l, &folder_norm) || is_within_norm(&folder_norm, &l)
-        })
+    if let Some(a) = apps.clone().find(|a| {
+        a.location_norm()
+            .is_some_and(|l| is_within_norm(&l, &folder_norm) || is_within_norm(&folder_norm, &l))
     }) {
-        return Some(a);
+        return Some(a.app());
     }
     // 2. The folder name matches an app name or publisher.
     let f = folder_stem(name);
@@ -319,18 +349,23 @@ pub fn owner<'a>(folder: &Path, name: &str, apps: &'a [InstalledApp]) -> Option<
     }
     if f.len() < 3 {
         return apps
-            .iter()
-            .find(|a| first_word(&a.publisher).as_deref() == Some(f.as_str()));
+            .find(|a| a.publisher_first().as_deref() == Some(f.as_str()))
+            .map(|a| a.app());
     }
     let close = |x: &str| !x.is_empty() && (x.contains(&f) || (x.len() >= 4 && f.contains(x)));
-    apps.iter().find(|a| {
-        let n = squash(&a.name);
-        let p = squash(&a.publisher);
-        close(&n)
-            || close(&p)
-            || first_word(&a.publisher).as_deref() == Some(f.as_str())
-            || first_word(&a.name).is_some_and(|w| w.len() >= 4 && f.starts_with(&w))
+    apps.find(|a| {
+        close(&a.name_sq())
+            || close(&a.publisher_sq())
+            || a.publisher_first().as_deref() == Some(f.as_str())
+            || a.name_first()
+                .is_some_and(|w| w.len() >= 4 && f.starts_with(w.as_ref()))
     })
+    .map(|a| a.app())
+}
+
+/// Returns the installed app this folder most likely belongs to, if any.
+pub fn owner<'a>(folder: &Path, name: &str, apps: &'a [InstalledApp]) -> Option<&'a InstalledApp> {
+    find_owner(folder, name, apps.iter())
 }
 
 fn first_word(s: &str) -> Option<String> {

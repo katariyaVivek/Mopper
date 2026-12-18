@@ -1423,8 +1423,8 @@ mod win {
     /// while Mopper reads folders are not counted. It also counts network
     /// uploads, which only makes the scan back off a little more often.
     pub struct OtherWrites {
-        query: isize,
-        counter: isize,
+        query: windows_sys::Win32::System::Performance::PDH_HQUERY,
+        counter: windows_sys::Win32::System::Performance::PDH_HCOUNTER,
         buf: Vec<u8>,
     }
 
@@ -1447,11 +1447,11 @@ mod win {
                 .encode_utf16()
                 .collect();
             unsafe {
-                let mut query: isize = 0;
+                let mut query: PDH_HQUERY = std::ptr::null_mut();
                 if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
                     return None;
                 }
-                let mut counter: isize = 0;
+                let mut counter: PDH_HCOUNTER = std::ptr::null_mut();
                 if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 {
                     PdhCloseQuery(query);
                     return None;
@@ -1609,7 +1609,7 @@ mod win {
         pub fn recycle(
             &self,
             path: &Path,
-            check: impl Fn(&Path) -> RecycleCheck + Send + 'static,
+            check: impl Fn(&Path) -> RecycleCheck + Send + Sync + 'static,
         ) -> Recycled {
             use std::os::windows::ffi::OsStringExt;
             use std::sync::{Arc, Mutex};
@@ -1632,7 +1632,7 @@ mod win {
             #[implement(IFileOperationProgressSink)]
             struct Sink {
                 state: Arc<Mutex<State>>,
-                check: Box<dyn Fn(&Path) -> RecycleCheck + Send>,
+                check: Box<dyn Fn(&Path) -> RecycleCheck + Send + Sync>,
             }
 
             #[allow(non_snake_case)]
@@ -2209,7 +2209,7 @@ impl Recycler {
     pub fn recycle(
         &self,
         path: &Path,
-        check: impl Fn(&Path) -> RecycleCheck + Send + 'static,
+        check: impl Fn(&Path) -> RecycleCheck + Send + Sync + 'static,
     ) -> Recycled {
         #[cfg(test)]
         {
