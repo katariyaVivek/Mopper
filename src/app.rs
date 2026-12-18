@@ -5004,6 +5004,11 @@ impl MopperApp {
                                         }
                                     });
                                 }
+                                // Keep later auto ids (Show all, file rows, the
+                                // checklist below) independent of how many rows
+                                // scrolling left on screen: advance the counter as
+                                // if every row had been drawn.
+                                ui.skip_ahead_auto_ids(shown - (last - first));
                                 if last < shown {
                                     ui.add_space((shown - last) as f32 * stride);
                                 }
