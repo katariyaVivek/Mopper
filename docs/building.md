@@ -146,12 +146,26 @@ with `--nocapture`, so each test's observed result is in the log, along with
 the `rustc` version and the `.exe` size in bytes. Test output names temporary
 folders relative to `%TEMP%`; the test step also redacts the runner's user
 folder name on the way to the log and fails if the raw output contained it.
-A second job, `size`, builds the build-1 commit (2857afb), this commit with
-`panic = "abort"`, this commit as shipped (OpenGL only, `panic = "unwind"`)
-and this commit with the `wgpu` renderer both ways (`--features wgpu`) on
-the same runner, and prints each `.exe` size. It uploads the wgpu build with
-`panic = "unwind"` as *Mopper-windows-wgpu-experiment*, for
+A second job, `size`, runs only when the workflow is triggered manually
+(`workflow_dispatch`); routine pushes run only `build`. On a manual run,
+`build` produces and logs the shipped binary (OpenGL only, `panic = "unwind"`)
+and uploads *Mopper-windows*, while `size` uses Cargo caching and a shared
+`target` directory to build the build-1 commit (`2857afb`), this commit with
+`panic = "abort"`, and this commit with the `wgpu` renderer both ways
+(`--features wgpu`), printing each `.exe` size and uploading the `wgpu` build
+with `panic = "unwind"` as *Mopper-windows-wgpu-experiment* for
 `docs/memory-test-prompt.md` only.
+
+To compare release variants locally (add `--target x86_64-pc-windows-gnu` on
+Linux):
+
+```bash
+cargo build --release                                          # OpenGL only, panic=unwind (as shipped)
+CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release        # OpenGL only, panic=abort
+cargo build --release --features wgpu                          # with wgpu, panic=unwind
+CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release --features wgpu  # with wgpu, panic=abort
+```
+
 CI uploads `mopper.exe` and `packaging/README.txt`, which tells whoever
 downloads it what the build deletes and that cleanup hasn't yet been run on
 a real PC (kept 14 days). The runner's scan report stays on the runner and
