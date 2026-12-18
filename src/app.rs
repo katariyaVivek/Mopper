@@ -5721,16 +5721,44 @@ impl MopperApp {
                             let has_rows = !node.children.is_empty() || !big_files.is_empty() || rest_other > 0;
                             if has_rows {
                                 ui.add_space(2.0);
-                                for child in node.children.iter().take(shown) {
-                                    hline(ui);
-                                    let sz = if child.unreadable > 0 {
-                                        format!("≥\u{a0}{}", amount(child.bytes))
-                                    } else {
-                                        amount(child.bytes)
-                                    };
-                                    if inspect_item_row(ui, &child.name, &sz, true) {
-                                        c.inspect_child = Some(child.name.clone());
-                                    }
+                                let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
+                                let list_top = ui.cursor().min.y;
+                                let clip = ui.clip_rect();
+                                let (first, last) = if shown == 0 || !clip.is_positive() {
+                                    (0, 0)
+                                } else {
+                                    let first = (((clip.min.y - list_top) / stride).floor() - 1.0)
+                                        .max(0.0)
+                                        as usize;
+                                    let last = ((((clip.max.y - list_top) / stride).ceil() + 1.0)
+                                        .max(0.0)
+                                        as usize)
+                                        .min(shown);
+                                    (first.min(last), last)
+                                };
+                                if first > 0 {
+                                    ui.add_space(first as f32 * stride);
+                                }
+                                for (idx, child) in node.children[first..last].iter().enumerate() {
+                                    ui.push_id(first + idx, |ui| {
+                                        hline(ui);
+                                        let sz = if child.unreadable > 0 {
+                                            format!("≥\u{a0}{}", amount(child.bytes))
+                                        } else {
+                                            amount(child.bytes)
+                                        };
+                                        if inspect_item_row(ui, &child.name, &sz, true) {
+                                            c.inspect_child = Some(child.name.clone());
+                                        }
+                                    });
+                                }
+                                // Keep later auto ids (Show all, file rows, the
+                                // checklist below) independent of how many rows
+                                // scrolling left on screen: advance the counter as
+                                // if every row had been drawn.
+                                ui.skip_ahead_auto_ids(shown - (last - first));
+                                if last < shown {
+                                    ui.add_space((shown - last) as f32 * stride);
                                 }
                                 if node.children.len() > INSPECT_CHILDREN_SHOWN {
                                     hline(ui);
@@ -8613,6 +8641,9 @@ fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), sense);
+    if is_dir && resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     let state = ControlState::of(ui, &resp, is_dir);
     paint_row_bg(ui, rect, 4.0, false, is_dir, &resp, state);
     let p = ui.painter();
@@ -18158,6 +18189,334 @@ mod tests {
         assert!(app.inspected.as_ref().unwrap().cache.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// With `show_all = true` and 1,000+ subfolders inside a bounded `ScrollArea`,
+    /// `inspected_block` culls off-screen rows using `clip_rect`, keeps the exact
+    /// 47 px per-row content height, delivers clicks to scrolled-to rows, and
+    /// restores the 12-row view when toggling `Show fewer`.
+    #[test]
+    fn inspected_block_culls_offscreen_rows_and_preserves_height_click_and_toggle() {
+        const TOTAL: usize = 1_000;
+        const STRIDE: f32 = 47.0;
+        const MB: u64 = 1024 * 1024;
+
+        fn collect_texts_with_pos(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    out.push((t.galley.text().to_string(), rect));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts_with_pos(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut root_node = node("ManyFolders", 20 * GB);
+        root_node.children = (0..TOTAL)
+            .map(|i| node(&format!("folder_{i:04}"), (TOTAL - i) as u64 * MB))
+            .collect();
+        root_node.other_bytes = 80 * MB;
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/ManyFolders"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![("big.bin".into(), 50 * MB)],
+            },
+            cache: None,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+        let base_input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        let render_scroll = |app: &MopperApp,
+                             input: egui::RawInput,
+                             scroll_y: Option<f32>|
+         -> (egui::FullOutput, f32, Clicks) {
+            let mut content_h = 0.0f32;
+            let mut clicks = Clicks::default();
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt("list")
+                        .auto_shrink([false, false])
+                        .max_height(380.0);
+                    if let Some(y) = scroll_y {
+                        sa = sa.vertical_scroll_offset(y);
+                    }
+                    let sr = sa.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.set_width(ui.available_width() - 6.0);
+                        app.inspected_block(ui, &mut clicks);
+                    });
+                    content_h = sr.content_size.y;
+                });
+            });
+            out.textures_delta.clear();
+            (out, content_h, clicks)
+        };
+
+        // 1. Collapsed (12 rows): settle layout and record baseline content height.
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (_, collapsed_h, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+
+        // 2. Expand to Show all (1,000 rows).
+        app.apply(Clicks {
+            inspect_show_all: true,
+            ..Default::default()
+        });
+        assert!(app.inspected.as_ref().unwrap().show_all);
+
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (out_top, expanded_h, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+        let expected_h = collapsed_h + (TOTAL - INSPECT_CHILDREN_SHOWN) as f32 * STRIDE;
+        assert!(
+            (expanded_h - expected_h).abs() <= 0.5,
+            "expected expanded height {expected_h}, got {expanded_h} (collapsed={collapsed_h})"
+        );
+
+        let mut top_texts = Vec::new();
+        for c in &out_top.shapes {
+            collect_texts_with_pos(&c.shape, &mut top_texts);
+        }
+        let top_folder_rows: Vec<&str> = top_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("folder_").then_some(t.as_str()))
+            .collect();
+        assert!(
+            top_folder_rows.contains(&"folder_0000"),
+            "expected first row at top, got {top_folder_rows:?}"
+        );
+        assert!(
+            top_folder_rows.len() <= 20,
+            "expected culled rows (<= 20) in 380 px viewport, got {}",
+            top_folder_rows.len()
+        );
+        assert!(!top_folder_rows.contains(&"folder_0500"));
+
+        // 3. Scroll down to row 500, verify culling and click hit-testing.
+        let scroll_mid = 500.0 * STRIDE;
+        let _ = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        let (out_mid, mid_h, _) = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        assert!((mid_h - expected_h).abs() <= 0.5);
+
+        let mut mid_texts = Vec::new();
+        for c in &out_mid.shapes {
+            collect_texts_with_pos(&c.shape, &mut mid_texts);
+        }
+        let mid_folder_rows: Vec<&str> = mid_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("folder_").then_some(t.as_str()))
+            .collect();
+        assert!(
+            mid_folder_rows.len() <= 20,
+            "expected culled rows (<= 20) when scrolled to middle, got {}",
+            mid_folder_rows.len()
+        );
+        assert!(!mid_folder_rows.contains(&"folder_0000"));
+        assert!(!mid_folder_rows.contains(&"folder_0999"));
+
+        let (_, target_rect) = mid_texts
+            .iter()
+            .find(|(t, _)| t == "folder_0500")
+            .expect("folder_0500 should be visible at scroll_mid");
+        let click_pos = target_rect.center();
+
+        let mut press = base_input.clone();
+        press.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = render_scroll(&app, press, Some(scroll_mid));
+
+        let mut release = base_input.clone();
+        release.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let (_, _, clicks) = render_scroll(&app, release, Some(scroll_mid));
+        assert_eq!(clicks.inspect_child.as_deref(), Some("folder_0500"));
+
+        // 4. Scroll to bottom: Show fewer, big_files, and rest_other remain aligned.
+        let scroll_bottom = expanded_h;
+        let _ = render_scroll(&app, base_input.clone(), Some(scroll_bottom));
+        let (out_bot, bot_h, _) = render_scroll(&app, base_input.clone(), Some(scroll_bottom));
+        assert!((bot_h - expected_h).abs() <= 0.5);
+        let mut bot_texts = Vec::new();
+        for c in &out_bot.shapes {
+            collect_texts_with_pos(&c.shape, &mut bot_texts);
+        }
+        assert!(bot_texts.iter().any(|(t, _)| t == "Show fewer"));
+        assert!(bot_texts.iter().any(|(t, _)| t == "big.bin"));
+        assert!(bot_texts
+            .iter()
+            .any(|(t, _)| t == "Files and small folders"));
+
+        // 5. Toggle Show fewer restores INSPECT_CHILDREN_SHOWN (12) rows and height.
+        app.apply(Clicks {
+            inspect_show_all: true,
+            ..Default::default()
+        });
+        assert!(!app.inspected.as_ref().unwrap().show_all);
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (_, restored_h, _) = render_scroll(&app, base_input, Some(0.0));
+        assert!(
+            (restored_h - collapsed_h).abs() <= 0.5,
+            "expected restored height {collapsed_h}, got {restored_h}"
+        );
+    }
+
+    /// Edge cases for `inspected_block` row culling: empty child list, clip rect
+    /// completely above or below the list, and inverted/empty clip rect.
+    #[test]
+    fn inspected_block_culling_handles_empty_scrolled_past_and_inverted_clip_rects() {
+        const MB: u64 = 1024 * 1024;
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut root_node = node("EdgeFolder", 10 * GB);
+        root_node.children = (0..50).map(|i| node(&format!("sub_{i:02}"), MB)).collect();
+        root_node.other_bytes = 2 * MB;
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/EdgeFolder"),
+            rel_path: vec![],
+            show_all: true,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0))),
+            ..Default::default()
+        };
+
+        // Inverted / empty clip rect (Rect::NOTHING) must not panic.
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            ui.set_clip_rect(Rect::NOTHING);
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+
+        // Clip rect completely above list (list starts far below clip.max.y).
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            ui.add_space(600.0);
+            ui.set_clip_rect(Rect::from_min_max(
+                Pos2::new(0.0, 0.0),
+                Pos2::new(720.0, 200.0),
+            ));
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+
+        // Clip rect completely below list (scrolled past all 50 rows).
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            ui.set_clip_rect(Rect::from_min_max(
+                Pos2::new(0.0, 10_000.0),
+                Pos2::new(720.0, 10_400.0),
+            ));
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+
+        // Empty child list (`shown == 0`) with `other_bytes > 0`.
+        if let Some(insp) = &mut app.inspected {
+            if let InspectStage::Ready { root_node, .. } = &mut insp.stage {
+                root_node.children.clear();
+            }
+        }
+        let mut out = ctx.run_ui(input, |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Tabbing through virtualized directory rows in `inspected_block` enters the
+    /// 1-row overscan buffer and scrolls the outer `ScrollArea` smoothly.
+    #[test]
+    fn inspected_block_tab_focus_scrolls_into_overscan_rows() {
+        const MB: u64 = 1024 * 1024;
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut root_node = node("TabFolder", 10 * GB);
+        root_node.children = (0..100)
+            .map(|i| node(&format!("tabdir_{i:03}"), MB))
+            .collect();
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/TabFolder"),
+            rel_path: vec![],
+            show_all: true,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(720.0, 320.0);
+        let run = |input: egui::RawInput| -> f32 {
+            let mut offset = 0.0f32;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let sr = egui::ScrollArea::vertical()
+                        .id_salt("list")
+                        .auto_shrink([false, false])
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            app.inspected_block(ui, &mut Clicks::default());
+                        });
+                    offset = sr.state.clamped_offset().y;
+                });
+            });
+            out.textures_delta.clear();
+            offset
+        };
+
+        let mut last_offset = run(idle_input(size));
+        assert_eq!(last_offset, 0.0);
+
+        let mut t = 0.0f64;
+        for _ in 0..16 {
+            t += 0.25;
+            let mut tab = tab_input(size);
+            tab.time = Some(t);
+            let _ = run(tab);
+            t += 0.25;
+            let mut idle = idle_input(size);
+            idle.time = Some(t);
+            last_offset = run(idle);
+        }
+        assert!(
+            last_offset > 100.0,
+            "expected Tab navigation through virtualized rows to scroll ScrollArea, offset={last_offset}"
+        );
     }
 
     /// Relative luminance of an opaque sRGB channel value (0..=255) per WCAG 2.1.
