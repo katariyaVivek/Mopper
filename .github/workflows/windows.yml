@@ -10,6 +10,10 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -36,6 +40,19 @@ jobs:
           "mopper.exe bytes: $((Get-Item target\release\mopper.exe).Length)"
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item target\release\mopper.exe, packaging\README.txt out\
+      - name: Generate SHA-256 checksum
+        id: checksum
+        run: |
+          if (Test-Path out\mopper.exe) {
+            $hash = (Get-FileHash -Path out\mopper.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  mopper.exe" | Set-Content -Path out\SHA256SUMS.txt -Encoding ascii
+            '### Mopper-windows (`mopper.exe`)' | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+            '' | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+            ('SHA-256: `{0}`' -f $hash) | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+            'exists=true' | Add-Content -Path $env:GITHUB_OUTPUT
+          } else {
+            'exists=false' | Add-Content -Path $env:GITHUB_OUTPUT
+          }
       - name: Smoke test (headless scan of this runner)
         # mopper.exe is a windowed app, so PowerShell must be told to wait for it.
         # Only the timing lines are printed: the rest of the report lists this
@@ -44,13 +61,19 @@ jobs:
           $p = Start-Process -FilePath .\target\release\mopper.exe -ArgumentList '--report','mopper-report.txt' -Wait -PassThru
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
           Get-Content mopper-report.txt -TotalCount 7
+      - name: Attest build provenance
+        if: success() && steps.checksum.outputs.exists == 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: out/mopper.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           if-no-files-found: ignore
           name: Mopper-windows
-          # The exe and packaging/README.txt (what it deletes and what hasn't been
-          # tested); the scan report stays on the runner. Kept 14 days.
+          # The exe, SHA256SUMS.txt, and packaging/README.txt (what it deletes
+          # and what hasn't been tested); the scan report stays on the runner.
+          # Kept 14 days.
           path: out/
           retention-days: 14
 
@@ -61,6 +84,10 @@ jobs:
     # all on the same runner with the same toolchain. The wgpu build with
     # panic = "unwind" is uploaded for the memory test.
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -88,10 +115,29 @@ jobs:
           "$h with wgpu, panic=abort mopper.exe bytes: $((Get-Item target-wgpu-abort\release\mopper.exe).Length)"
           New-Item -ItemType Directory -Force out-wgpu | Out-Null
           Copy-Item target-wgpu-unwind\release\mopper.exe, packaging\README.txt out-wgpu\
+      - name: Generate SHA-256 checksum
+        id: checksum
+        run: |
+          if (Test-Path out-wgpu\mopper.exe) {
+            $hash = (Get-FileHash -Path out-wgpu\mopper.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  mopper.exe" | Set-Content -Path out-wgpu\SHA256SUMS.txt -Encoding ascii
+            '### Mopper-windows-wgpu-experiment (`mopper.exe`)' | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+            '' | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+            ('SHA-256: `{0}`' -f $hash) | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+            'exists=true' | Add-Content -Path $env:GITHUB_OUTPUT
+          } else {
+            'exists=false' | Add-Content -Path $env:GITHUB_OUTPUT
+          }
+      - name: Attest build provenance
+        if: success() && steps.checksum.outputs.exists == 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: out-wgpu/mopper.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           # Only for docs/memory-test-prompt.md: the same program with the
-          # wgpu renderer built in (MOPPER_RENDERER=wgpu picks it). Kept 14 days.
+          # wgpu renderer built in (MOPPER_RENDERER=wgpu picks it), along with
+          # SHA256SUMS.txt and packaging/README.txt. Kept 14 days.
           name: Mopper-windows-wgpu-experiment
           path: out-wgpu/
           retention-days: 14
