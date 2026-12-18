@@ -43,12 +43,30 @@ On a Windows machine with Rust installed, plain `cargo build --locked --release`
 
 ## Run it on Windows
 
+If you downloaded `mopper.exe` from GitHub Actions (`Mopper-windows` or
+`Mopper-windows-wgpu-experiment`), verify it before running:
+
+- **With GitHub CLI** (verifies the signed build provenance attestation and
+  matching workflow commit):
+
+  ```powershell
+  gh attestation verify mopper.exe -R katariyaVivek/Mopper
+  ```
+
+- **With PowerShell** (built into Windows — compare the SHA-256 hash against
+  `SHA256SUMS.txt` in the download and the GitHub Actions run summary):
+
+  ```powershell
+  Get-FileHash .\mopper.exe -Algorithm SHA256
+  ```
+
+Windows SmartScreen may warn that the app is from an unknown publisher,
+because the build isn't code-signed yet. After verifying the download, choose
+**More info › Run anyway**.
+
 Double-click `mopper.exe`. It starts scanning immediately and stops when you
 close it. It changes nothing on your drives unless you tick rows and confirm
 cleaning them in the dock (decisions 24 and 25).
-
-Windows SmartScreen may warn that the app is from an unknown publisher,
-because the build isn't code-signed yet. Choose **More info › Run anyway**.
 
 Running as administrator is not required. Without it, a few system folders
 (such as `System Volume Information`) can't be read; Mopper says so in the
@@ -173,11 +191,15 @@ cargo build --locked --release --features wgpu                          # with w
 CARGO_PROFILE_RELEASE_PANIC=abort cargo build --locked --release --features wgpu  # with wgpu, panic=abort
 ```
 
-CI uploads `mopper.exe` and `packaging/README.txt`, which tells whoever
-downloads it what the build deletes and that cleanup hasn't yet been run on
-a real PC (kept 14 days). The runner's scan report stays on the runner and
-only its timing lines are printed, because this repository's logs are
-public.
+Both *Mopper-windows* and *Mopper-windows-wgpu-experiment* upload `mopper.exe`,
+`SHA256SUMS.txt`, and `packaging/README.txt`, which tells whoever downloads it
+what the build deletes and that cleanup hasn't yet been run on a real PC (kept
+14 days). Each job also prints the SHA-256 digest of `mopper.exe` in the GitHub
+Actions run summary and publishes a GitHub build provenance attestation
+verifiable with `gh attestation verify mopper.exe -R katariyaVivek/Mopper` (or
+`Get-FileHash .\mopper.exe -Algorithm SHA256` against `SHA256SUMS.txt`). The
+runner's scan report stays on the runner and only its timing lines are printed,
+because this repository's logs are public.
 
 ## Dependency security audit
 
