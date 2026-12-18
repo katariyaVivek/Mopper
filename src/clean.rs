@@ -4305,15 +4305,30 @@ pub(crate) mod tests {
 
     fn assert_log_empty(log: &Mutex<Log>) {
         let g = log.lock().unwrap();
-        assert!(g.deleted.is_empty(), "expected empty deleted log, got {:?}", g.deleted);
-        assert!(g.recycled.is_empty(), "expected empty recycled log, got {:?}", g.recycled);
+        assert!(
+            g.deleted.is_empty(),
+            "expected empty deleted log, got {:?}",
+            g.deleted
+        );
+        assert!(
+            g.recycled.is_empty(),
+            "expected empty recycled log, got {:?}",
+            g.recycled
+        );
     }
 
     fn chromium_findings_for(dirs: &KnownDirs) -> Vec<Finding> {
         rules::find_chromium_caches(dirs)
             .into_iter()
             .map(|c| {
-                let mut f = finding(c.dirs, if c.known { "chromium" } else { "chromium-layout" });
+                let mut f = finding(
+                    c.dirs,
+                    if c.known {
+                        "chromium"
+                    } else {
+                        "chromium-layout"
+                    },
+                );
                 f.app = c.app;
                 if !c.known {
                     f.confidence = Confidence::Possible;
@@ -4339,7 +4354,11 @@ pub(crate) mod tests {
         write(&outside_cache, 64);
 
         // Chromium rule fixture (Brave): valid cache dir + outside folder.
-        let brave_profile = local.join("BraveSoftware").join("Brave-Browser").join("User Data").join("Default");
+        let brave_profile = local
+            .join("BraveSoftware")
+            .join("Brave-Browser")
+            .join("User Data")
+            .join("Default");
         let brave_gpu_file = brave_profile.join("GPUCache").join("g.bin");
         let brave_cache_file = brave_profile.join("Cache").join("c.bin");
         write(&brave_gpu_file, 40);
@@ -4350,15 +4369,23 @@ pub(crate) mod tests {
         // Pattern rule: [valid, outside] and [outside, valid] via both clean() and CleanBatch::clean_logged().
         let cancel = AtomicBool::new(false);
         let mut batch = CleanBatch::new();
-        for paths in [vec![ex.clone(), outside.clone()], vec![outside.clone(), ex.clone()]] {
+        for paths in [
+            vec![ex.clone(), outside.clone()],
+            vec![outside.clone(), ex.clone()],
+        ] {
             let mut f = finding(paths, "thumbnails");
             scan(&mut f);
             assert!(f.bytes > 0);
-            assert_eq!(clean(&f, &dirs, &base).unwrap_err(), Refused::FolderChanged(outside.clone()));
+            assert_eq!(
+                clean(&f, &dirs, &base).unwrap_err(),
+                Refused::FolderChanged(outside.clone())
+            );
 
             let log = Mutex::new(Log::default());
             assert_eq!(
-                batch.clean_logged(&f, &dirs, &base, &log, &cancel).unwrap_err(),
+                batch
+                    .clean_logged(&f, &dirs, &base, &log, &cancel)
+                    .unwrap_err(),
                 Refused::FolderChanged(outside.clone())
             );
             assert_log_empty(&log);
@@ -4372,16 +4399,24 @@ pub(crate) mod tests {
             .find(|f| f.rule == Some("chromium") && f.app == "Brave")
             .expect("expected Brave chromium finding");
         let valid_brave_dir = brave.paths[0].clone();
-        for paths in [vec![valid_brave_dir.clone(), outside.clone()], vec![outside.clone(), valid_brave_dir.clone()]] {
+        for paths in [
+            vec![valid_brave_dir.clone(), outside.clone()],
+            vec![outside.clone(), valid_brave_dir.clone()],
+        ] {
             let mut f = brave.clone();
             f.paths = paths;
             scan(&mut f);
             assert!(f.bytes > 0);
-            assert_eq!(clean(&f, &dirs, &base).unwrap_err(), Refused::FolderChanged(outside.clone()));
+            assert_eq!(
+                clean(&f, &dirs, &base).unwrap_err(),
+                Refused::FolderChanged(outside.clone())
+            );
 
             let log = Mutex::new(Log::default());
             assert_eq!(
-                batch.clean_logged(&f, &dirs, &base, &log, &cancel).unwrap_err(),
+                batch
+                    .clean_logged(&f, &dirs, &base, &log, &cancel)
+                    .unwrap_err(),
                 Refused::FolderChanged(outside.clone())
             );
             assert_log_empty(&log);
@@ -4398,7 +4433,11 @@ pub(crate) mod tests {
         let (base, dirs, roaming) = leftover_setup("auth-chromium-cross");
         let local = dirs.local_appdata.as_ref().unwrap().clone();
 
-        let brave_profile = local.join("BraveSoftware").join("Brave-Browser").join("User Data").join("Default");
+        let brave_profile = local
+            .join("BraveSoftware")
+            .join("Brave-Browser")
+            .join("User Data")
+            .join("Default");
         let brave_gpu = brave_profile.join("GPUCache").join("g.bin");
         let brave_cache = brave_profile.join("Cache").join("c.bin");
         write(&brave_gpu, 40);
@@ -4419,10 +4458,26 @@ pub(crate) mod tests {
         settle();
 
         let findings = chromium_findings_for(&dirs);
-        assert_eq!(findings.len(), 3, "expected Brave, Vivaldi, and custom Chromium findings");
-        let brave = findings.iter().find(|f| f.rule == Some("chromium") && f.app == "Brave").unwrap().clone();
-        let vivaldi = findings.iter().find(|f| f.rule == Some("chromium") && f.app == "Vivaldi").unwrap().clone();
-        let custom = findings.iter().find(|f| f.rule == Some("chromium-layout")).unwrap().clone();
+        assert_eq!(
+            findings.len(),
+            3,
+            "expected Brave, Vivaldi, and custom Chromium findings"
+        );
+        let brave = findings
+            .iter()
+            .find(|f| f.rule == Some("chromium") && f.app == "Brave")
+            .unwrap()
+            .clone();
+        let vivaldi = findings
+            .iter()
+            .find(|f| f.rule == Some("chromium") && f.app == "Vivaldi")
+            .unwrap()
+            .clone();
+        let custom = findings
+            .iter()
+            .find(|f| f.rule == Some("chromium-layout"))
+            .unwrap()
+            .clone();
 
         let cancel = AtomicBool::new(false);
         let mut batch = CleanBatch::new();
@@ -4430,13 +4485,18 @@ pub(crate) mod tests {
         // Mixing Brave and Vivaldi cache paths in either order.
         let brave_dir = brave.paths[0].clone();
         let vivaldi_dir = vivaldi.paths[0].clone();
-        for paths in [vec![brave_dir.clone(), vivaldi_dir.clone()], vec![vivaldi_dir.clone(), brave_dir.clone()]] {
+        for paths in [
+            vec![brave_dir.clone(), vivaldi_dir.clone()],
+            vec![vivaldi_dir.clone(), brave_dir.clone()],
+        ] {
             let mut mixed = brave.clone();
             mixed.paths = paths;
             scan(&mut mixed);
             let log = Mutex::new(Log::default());
             assert_eq!(
-                batch.clean_logged(&mixed, &dirs, &base, &log, &cancel).unwrap_err(),
+                batch
+                    .clean_logged(&mixed, &dirs, &base, &log, &cancel)
+                    .unwrap_err(),
                 Refused::FolderChanged(vivaldi_dir.clone())
             );
             assert_log_empty(&log);
@@ -4446,34 +4506,59 @@ pub(crate) mod tests {
         let mut vivaldi_mixed = vivaldi.clone();
         vivaldi_mixed.paths = vec![vivaldi_dir.clone(), brave_dir.clone()];
         scan(&mut vivaldi_mixed);
-        assert_eq!(clean(&vivaldi_mixed, &dirs, &base).unwrap_err(), Refused::FolderChanged(brave_dir.clone()));
+        assert_eq!(
+            clean(&vivaldi_mixed, &dirs, &base).unwrap_err(),
+            Refused::FolderChanged(brave_dir.clone())
+        );
 
         // Swapping rule IDs between `chromium` and `chromium-layout` (with matching rule action).
         let mut brave_as_layout = brave.clone();
         brave_as_layout.rule = Some("chromium-layout");
         brave_as_layout.action = Action::Recycle;
-        assert!(matches!(clean(&brave_as_layout, &dirs, &base), Err(Refused::FolderChanged(_))));
+        assert!(matches!(
+            clean(&brave_as_layout, &dirs, &base),
+            Err(Refused::FolderChanged(_))
+        ));
 
         let mut custom_as_known = custom.clone();
         custom_as_known.rule = Some("chromium");
         custom_as_known.action = Action::DeleteNow;
-        assert!(matches!(clean(&custom_as_known, &dirs, &base), Err(Refused::FolderChanged(_))));
+        assert!(matches!(
+            clean(&custom_as_known, &dirs, &base),
+            Err(Refused::FolderChanged(_))
+        ));
 
         // Changing `f.app` on known and layout-only Chromium findings.
         let mut brave_wrong_known_app = brave.clone();
         brave_wrong_known_app.app = "Vivaldi".into();
-        assert!(matches!(clean(&brave_wrong_known_app, &dirs, &base), Err(Refused::FolderChanged(_))));
+        assert!(matches!(
+            clean(&brave_wrong_known_app, &dirs, &base),
+            Err(Refused::FolderChanged(_))
+        ));
 
         let mut brave_unknown_app = brave.clone();
         brave_unknown_app.app = "NotABrowser".into();
-        assert!(matches!(clean(&brave_unknown_app, &dirs, &base), Err(Refused::FolderChanged(_))));
+        assert!(matches!(
+            clean(&brave_unknown_app, &dirs, &base),
+            Err(Refused::FolderChanged(_))
+        ));
 
         let mut custom_wrong_app = custom.clone();
         custom_wrong_app.app = "OtherElectronApp".into();
-        assert!(matches!(clean(&custom_wrong_app, &dirs, &base), Err(Refused::FolderChanged(_))));
+        assert!(matches!(
+            clean(&custom_wrong_app, &dirs, &base),
+            Err(Refused::FolderChanged(_))
+        ));
 
         // Confirm zero deletions or recycles across all three apps.
-        for p in [&brave_gpu, &brave_cache, &vivaldi_gpu, &vivaldi_code, &custom_gpu, &custom_cache] {
+        for p in [
+            &brave_gpu,
+            &brave_cache,
+            &vivaldi_gpu,
+            &vivaldi_code,
+            &custom_gpu,
+            &custom_cache,
+        ] {
             assert!(p.exists(), "expected file to remain intact after refusal");
         }
         fs::remove_dir_all(&base).unwrap();
@@ -4513,7 +4598,12 @@ pub(crate) mod tests {
         let mut lo_forged = leftover(&lo, vec![]);
         lo_forged.action = Action::DeleteNow;
         let log = Mutex::new(Log::default());
-        assert_eq!(batch.clean_logged(&lo_forged, &dirs, &base, &log, &cancel).unwrap_err(), Refused::NotCleanable);
+        assert_eq!(
+            batch
+                .clean_logged(&lo_forged, &dirs, &base, &log, &cancel)
+                .unwrap_err(),
+            Refused::NotCleanable
+        );
         assert_log_empty(&log);
         assert!(lo_file.exists());
 
@@ -4525,7 +4615,9 @@ pub(crate) mod tests {
         layout_forged.action = Action::DeleteNow;
         let log = Mutex::new(Log::default());
         assert_eq!(
-            batch.clean_logged(&layout_forged, &dirs, &base, &log, &cancel).unwrap_err(),
+            batch
+                .clean_logged(&layout_forged, &dirs, &base, &log, &cancel)
+                .unwrap_err(),
             Refused::NotCleanable
         );
         assert_log_empty(&log);
@@ -4534,36 +4626,54 @@ pub(crate) mod tests {
         // Forge Action::Recycle on DeleteNow `thumbnails`.
         let mut thumb_forged_action = scanned(vec![ex.clone()]);
         thumb_forged_action.action = Action::Recycle;
-        assert_eq!(clean(&thumb_forged_action, &dirs, &base).unwrap_err(), Refused::NotCleanable);
+        assert_eq!(
+            clean(&thumb_forged_action, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
         assert!(thumb_file.exists());
 
         // Alter f.scope.min_age_days on both `thumbnails` (0 -> 7) and `user-temp` (7 -> 0).
         let mut thumb_forged_age = scanned(vec![ex.clone()]);
         thumb_forged_age.scope.min_age_days = 7;
-        assert_eq!(clean(&thumb_forged_age, &dirs, &base).unwrap_err(), Refused::NotCleanable);
+        assert_eq!(
+            clean(&thumb_forged_age, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
         assert!(thumb_file.exists());
 
         let mut temp_forged_age = finding(vec![temp.clone()], "user-temp");
         scan(&mut temp_forged_age);
         temp_forged_age.scope.min_age_days = 0;
-        assert_eq!(clean(&temp_forged_age, &dirs, &base).unwrap_err(), Refused::NotCleanable);
+        assert_eq!(
+            clean(&temp_forged_age, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
         assert!(old_tmp.exists());
 
         // Empty f.paths vector on pattern, chromium-layout, and leftover rules.
         let mut empty_thumb = scanned(vec![ex.clone()]);
         empty_thumb.paths.clear();
-        assert_eq!(clean(&empty_thumb, &dirs, &base).unwrap_err(), Refused::NotCleanable);
+        assert_eq!(
+            clean(&empty_thumb, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
 
         let mut empty_layout = chromium_findings_for(&dirs)
             .into_iter()
             .find(|f| f.rule == Some("chromium-layout"))
             .unwrap();
         empty_layout.paths.clear();
-        assert_eq!(clean(&empty_layout, &dirs, &base).unwrap_err(), Refused::NotCleanable);
+        assert_eq!(
+            clean(&empty_layout, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
 
         let mut empty_lo = leftover(&lo, vec![]);
         empty_lo.paths.clear();
-        assert_eq!(clean(&empty_lo, &dirs, &base).unwrap_err(), Refused::NotCleanable);
+        assert_eq!(
+            clean(&empty_lo, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
 
         // Confirm zero filesystem changes across all fixtures.
         assert!(thumb_file.exists());
@@ -4596,23 +4706,37 @@ pub(crate) mod tests {
         scan(&mut two_paths);
         let log = Mutex::new(Log::default());
         assert_eq!(
-            batch.clean_logged(&two_paths, &dirs, &base, &log, &cancel).unwrap_err(),
+            batch
+                .clean_logged(&two_paths, &dirs, &base, &log, &cancel)
+                .unwrap_err(),
             Refused::NotCleanable
         );
         assert_log_empty(&log);
-        assert_eq!(clean(&two_paths, &dirs, &base).unwrap_err(), Refused::NotCleanable);
+        assert_eq!(
+            clean(&two_paths, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
 
         // Non-Group::Leftovers group on the `leftover` rule must be refused as NotCleanable.
         let mut wrong_group = leftover(&lo1, vec![]);
         wrong_group.group = Group::CachesTemp;
-        assert_eq!(clean(&wrong_group, &dirs, &base).unwrap_err(), Refused::NotCleanable);
+        assert_eq!(
+            clean(&wrong_group, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
 
         // Path outside candidate roots and short (< 3 squashed chars) folder name must be refused as FolderChanged.
         let outside_lo = leftover(&outside, vec![]);
-        assert_eq!(clean(&outside_lo, &dirs, &base).unwrap_err(), Refused::FolderChanged(outside.clone()));
+        assert_eq!(
+            clean(&outside_lo, &dirs, &base).unwrap_err(),
+            Refused::FolderChanged(outside.clone())
+        );
 
         let short_finding = leftover(&short_lo, vec![]);
-        assert_eq!(clean(&short_finding, &dirs, &base).unwrap_err(), Refused::FolderChanged(short_lo.clone()));
+        assert_eq!(
+            clean(&short_finding, &dirs, &base).unwrap_err(),
+            Refused::FolderChanged(short_lo.clone())
+        );
 
         // Confirm all folders and files remain completely intact.
         assert!(lo1.join("a.bin").exists());
@@ -4628,7 +4752,11 @@ pub(crate) mod tests {
         let local = dirs.local_appdata.as_ref().unwrap().clone();
 
         // Brave (will be poisoned) and Vivaldi (will remain valid).
-        let brave_profile = local.join("BraveSoftware").join("Brave-Browser").join("User Data").join("Default");
+        let brave_profile = local
+            .join("BraveSoftware")
+            .join("Brave-Browser")
+            .join("User Data")
+            .join("Default");
         let brave_gpu = brave_profile.join("GPUCache").join("g.bin");
         let brave_cache = brave_profile.join("Cache").join("c.bin");
         write(&brave_gpu, 40);
@@ -4656,11 +4784,19 @@ pub(crate) mod tests {
         settle();
 
         let findings = chromium_findings_for(&dirs);
-        let mut brave_poisoned = findings.iter().find(|f| f.rule == Some("chromium") && f.app == "Brave").unwrap().clone();
+        let mut brave_poisoned = findings
+            .iter()
+            .find(|f| f.rule == Some("chromium") && f.app == "Brave")
+            .unwrap()
+            .clone();
         brave_poisoned.paths.push(outside.clone());
         scan(&mut brave_poisoned);
 
-        let vivaldi_valid = findings.iter().find(|f| f.rule == Some("chromium") && f.app == "Vivaldi").unwrap().clone();
+        let vivaldi_valid = findings
+            .iter()
+            .find(|f| f.rule == Some("chromium") && f.app == "Vivaldi")
+            .unwrap()
+            .clone();
 
         let mut lo_poisoned = leftover(&lo_poison_a, vec![]);
         lo_poisoned.paths.push(lo_poison_b.clone());
@@ -4673,7 +4809,9 @@ pub(crate) mod tests {
         // 1. Poisoned Brave finding is refused with an empty log.
         let log1 = Mutex::new(Log::default());
         assert_eq!(
-            batch.clean_logged(&brave_poisoned, &dirs, &base, &log1, &cancel).unwrap_err(),
+            batch
+                .clean_logged(&brave_poisoned, &dirs, &base, &log1, &cancel)
+                .unwrap_err(),
             Refused::FolderChanged(outside.clone())
         );
         assert_log_empty(&log1);
@@ -4681,14 +4819,22 @@ pub(crate) mod tests {
         // 2. Poisoned multi-path leftover finding is refused with an empty log.
         let log2 = Mutex::new(Log::default());
         assert_eq!(
-            batch.clean_logged(&lo_poisoned, &dirs, &base, &log2, &cancel).unwrap_err(),
+            batch
+                .clean_logged(&lo_poisoned, &dirs, &base, &log2, &cancel)
+                .unwrap_err(),
             Refused::NotCleanable
         );
         assert_log_empty(&log2);
 
         // 3. Subsequent valid Vivaldi finding cleans normally in the same batch.
         let r_vivaldi = batch
-            .clean_logged(&vivaldi_valid, &dirs, &base, &Mutex::new(Log::default()), &cancel)
+            .clean_logged(
+                &vivaldi_valid,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &cancel,
+            )
             .unwrap();
         assert!(r_vivaldi.problems.is_empty(), "{:?}", r_vivaldi.problems);
         assert_eq!(r_vivaldi.deleted.bytes, vivaldi_valid.bytes);
@@ -4696,7 +4842,13 @@ pub(crate) mod tests {
 
         // 4. Subsequent valid leftover finding recycles normally in the same batch.
         let r_lo = batch
-            .clean_logged(&lo_valid_finding, &dirs, &base, &Mutex::new(Log::default()), &cancel)
+            .clean_logged(
+                &lo_valid_finding,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &cancel,
+            )
             .unwrap();
         assert!(r_lo.problems.is_empty(), "{:?}", r_lo.problems);
         assert_eq!(r_lo.recycled.bytes, 85);
