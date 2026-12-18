@@ -38,6 +38,8 @@ windows-sys = { version = "0.59", features = [
     # Startup search-path hardening (SetDllDirectoryW and BASE_SEARCH_PATH_* in src/platform.rs).
     "Win32_System_LibraryLoader",
     "Win32_System_WindowsProgramming",
+    # Attach to parent console when printing --version from a GUI subsystem binary.
+    "Win32_System_Console",
 ] }
 # Only for the Recycle Bin: the shell's IFileOperation and the progress
 # callback that stops any item Windows can't recycle (src/platform.rs).
@@ -48,6 +50,9 @@ windows-core = "0.62"
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "x11", "wayland"] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

@@ -34,6 +34,11 @@ fn main() -> eframe::Result<()> {
     #[cfg(feature = "heap-stats")]
     heapstats::start_logger();
     let args: Vec<String> = std::env::args().collect();
+    if is_version_flag(&args) {
+        platform::attach_parent_console();
+        println!("{}", version_string());
+        return Ok(());
+    }
     // The read-only helper Retry as administrator starts (src/elevated.rs):
     // it measures what it is asked over the pipe, answers and exits. No
     // window, no scan.
@@ -58,11 +63,15 @@ fn main() -> eframe::Result<()> {
     // Start scanning before the window is even created: the first findings
     // are often ready by the time the first frame is drawn (decision 6A).
     let scan = scanner::start(app::repaint_window());
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("Mopper")
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([860.0, 560.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let mut options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Mopper")
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([860.0, 560.0]),
+        viewport,
         centered: true,
         ..Default::default()
     };
@@ -72,6 +81,103 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(app::MopperApp::new(cc, scan)))),
     )
+}
+
+const APP_ICON_ICO: &[u8] = include_bytes!("../packaging/mopper.ico");
+
+fn is_version_flag(args: &[String]) -> bool {
+    matches!(args.get(1).map(String::as_str), Some("--version" | "-V"))
+}
+
+fn version_string() -> String {
+    format!("mopper {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn load_app_icon() -> Option<eframe::egui::IconData> {
+    decode_ico_dib(APP_ICON_ICO)
+}
+
+/// Decodes the largest uncompressed 32-bit BGRA DIB entry from a Windows `.ico`
+/// file into `eframe::egui::IconData` without pulling in an image-decoding crate.
+fn decode_ico_dib(bytes: &[u8]) -> Option<eframe::egui::IconData> {
+    if bytes.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let ico_type = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    if reserved != 0 || ico_type != 1 || count == 0 {
+        return None;
+    }
+    let dir_end = 6usize.checked_add(count.checked_mul(16)?)?;
+    if bytes.len() < dir_end {
+        return None;
+    }
+
+    let mut best: Option<(u32, u32, usize, usize)> = None;
+    for i in 0..count {
+        let entry = &bytes[6 + i * 16..6 + (i + 1) * 16];
+        let w = if entry[0] == 0 {
+            256
+        } else {
+            u32::from(entry[0])
+        };
+        let h = if entry[1] == 0 {
+            256
+        } else {
+            u32::from(entry[1])
+        };
+        let size = usize::try_from(u32::from_le_bytes([
+            entry[8], entry[9], entry[10], entry[11],
+        ]))
+        .ok()?;
+        let offset = usize::try_from(u32::from_le_bytes([
+            entry[12], entry[13], entry[14], entry[15],
+        ]))
+        .ok()?;
+        let end = offset.checked_add(size)?;
+        if end > bytes.len() || size < 40 {
+            continue;
+        }
+        let payload = &bytes[offset..end];
+        // Skip PNG-compressed entries (e.g. 256x256); decode 32-bit BI_RGB DIBs.
+        if payload.starts_with(b"\x89PNG\r\n\x1a\n") {
+            continue;
+        }
+        let header_size = usize::try_from(u32::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3],
+        ]))
+        .ok()?;
+        let bit_count = u16::from_le_bytes([payload[14], payload[15]]);
+        let compression = u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+        if header_size < 40 || bit_count != 32 || compression != 0 {
+            continue;
+        }
+        let pixel_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        if header_size.checked_add(pixel_bytes)? > payload.len() {
+            continue;
+        }
+        if best.is_none_or(|(bw, bh, _, _)| w * h > bw * bh) {
+            best = Some((w, h, offset + header_size, pixel_bytes));
+        }
+    }
+
+    let (width, height, pixel_offset, pixel_bytes) = best?;
+    let src = &bytes[pixel_offset..pixel_offset + pixel_bytes];
+    let row_bytes = (width as usize) * 4;
+    let mut rgba = Vec::with_capacity(pixel_bytes);
+    // DIB pixel rows are stored bottom-up in BGRA order.
+    for y in (0..height as usize).rev() {
+        let row = &src[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+    }
+    Some(eframe::egui::IconData {
+        rgba,
+        width,
+        height,
+    })
 }
 
 /// Memory experiment (docs/performance.md): `MOPPER_RENDERER=wgpu` draws with
@@ -102,5 +208,49 @@ fn choose_renderer(options: &mut eframe::NativeOptions) {
                     .ok_or_else(|| "no software adapter".to_string())
             }));
         options.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(setup);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_ico_dib, is_version_flag, load_app_icon, version_string};
+
+    #[test]
+    fn version_flag_recognizes_long_and_short_forms() {
+        assert!(is_version_flag(&["mopper".into(), "--version".into()]));
+        assert!(is_version_flag(&["mopper".into(), "-V".into()]));
+        assert!(!is_version_flag(&["mopper".into()]));
+        assert!(!is_version_flag(&["mopper".into(), "-v".into()]));
+        assert!(!is_version_flag(&["mopper".into(), "--report".into()]));
+        assert!(!is_version_flag(&[
+            "mopper".into(),
+            "--measure-as-admin".into()
+        ]));
+    }
+
+    #[test]
+    fn version_string_matches_package_version() {
+        assert_eq!(
+            version_string(),
+            format!("mopper {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn app_icon_decodes_to_expected_dimensions_and_rgba() {
+        let icon = load_app_icon().expect("embedded packaging/mopper.ico should decode");
+        assert_eq!(icon.width, 48);
+        assert_eq!(icon.height, 48);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+        assert!(
+            icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+            "decoded icon should contain visible non-transparent pixels"
+        );
+    }
+
+    #[test]
+    fn decode_ico_dib_rejects_invalid_bytes() {
+        assert!(decode_ico_dib(&[]).is_none());
+        assert!(decode_ico_dib(b"not an ico").is_none());
     }
 }

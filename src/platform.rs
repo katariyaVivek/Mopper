@@ -850,6 +850,21 @@ mod win {
         }
     }
 
+    /// Attach to the parent console when a GUI subsystem binary is invoked
+    /// interactively with a CLI flag such as `--version`. When stdout is
+    /// already redirected to a pipe or file, keep the existing handle.
+    pub fn attach_parent_console() {
+        use windows_sys::Win32::System::Console::{
+            AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+        };
+        unsafe {
+            let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+            if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+
     /// The drive's bus type and whether Windows says the device can be
     /// unplugged while running. Either is None when Windows wouldn't say.
     /// Reads device properties only, nothing on the drive itself.
@@ -2012,9 +2027,9 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    drives, free_space, harden_process_search_paths, input_idle_ms, inspect_path_kind,
-    installed_apps, is_elevated, local_date, low_memory_priority, memory_used, pick_folder,
-    recycle_bin, reduced_motion, running_processes, set_background, show_in_explorer,
+    attach_parent_console, drives, free_space, harden_process_search_paths, input_idle_ms,
+    inspect_path_kind, installed_apps, is_elevated, local_date, low_memory_priority, memory_used,
+    pick_folder, recycle_bin, reduced_motion, running_processes, set_background, show_in_explorer,
     start_uninstaller, still_listed, uninstall_command, OtherWrites, Recycler, UninstallProcess,
 };
 #[cfg(windows)]
@@ -2301,6 +2316,9 @@ pub fn show_in_explorer(path: &Path) {
 
 #[cfg(not(windows))]
 pub fn harden_process_search_paths() {}
+
+#[cfg(not(windows))]
+pub fn attach_parent_console() {}
 
 #[cfg(not(windows))]
 pub fn inspect_path_kind(path: &Path) -> PathKind {
