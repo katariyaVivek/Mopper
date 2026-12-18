@@ -4002,16 +4002,18 @@ impl MopperApp {
                     Some(_) => format!("Mopper cleaned it on {date}, leaving {}. {} now.", amount(r.then), amount(r.now)),
                     None => format!("{} on {date}, {} now.", amount(r.then), amount(r.now)),
                 };
-                let cons = (cons_w > ROW_MID_MIN_W).then(|| wrap_mist(ui, text, cons_w));
+                let cons = (cons_w > ROW_MID_MIN_W).then(|| wrap_mist(ui, text.clone(), cons_w));
                 let h = cons.as_ref().map_or(ROW_H, |g| (g.size().y + 18.0).max(ROW_H));
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
                 let p = ui.painter();
                 let tg = trunc(p, &r.label, 15.0, FOAM, title_w, false);
                 p.galley(Pos2::new(rect.min.x + 28.0, rect.center().y - tg.size().y / 2.0), tg, FOAM);
                 if let Some(g) = cons {
                     p.galley(Pos2::new(rect.min.x + cons_dx, rect.center().y - g.size().y / 2.0), g, MIST);
                 }
-                size_text(p, rect, &format!("+{}", amount(r.grew())), FOAM);
+                let delta = format!("+{}", amount(r.grew()));
+                size_text(p, rect, &delta, FOAM);
+                a11y::row_summary(&resp, &[&r.label, &text, &delta]);
             }
             if let Some(note) = self.coverage_note() {
                 hline(ui);
@@ -4316,6 +4318,7 @@ impl MopperApp {
         if !size.is_empty() {
             size_text(p, rect, &size, if r.size.is_some() { FOAM } else { MIST });
         }
+        a11y::row_summary(&resp, &[&r.app.name, &about, &size]);
         if let Some(tip) = tip {
             accessible_tooltip(&resp, &tip);
         }
@@ -4708,7 +4711,7 @@ impl MopperApp {
                 let lg = ui.painter().layout_no_wrap(label.into(), FontId::proportional(13.0), Color32::PLACEHOLDER);
                 let cons_w = row_mid_width(width, 200.0, lg.size().x + 16.0).max(ROW_MID_MIN_W);
                 let cg = wrap_mist(ui, m.consequence.into(), cons_w);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, (cg.size().y + 20.0).max(48.0)), Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, (cg.size().y + 20.0).max(48.0)), Sense::hover());
                 let p = ui.painter();
                 p.text(Pos2::new(rect.min.x + 28.0, rect.center().y), Align2::LEFT_CENTER, m.name, FontId::proportional(15.0), FOAM);
                 let lr = Rect::from_min_size(Pos2::new(rect.max.x - ROW_RIGHT_RESERVE - lg.size().x, rect.center().y - lg.size().y / 2.0), lg.size());
@@ -4716,6 +4719,7 @@ impl MopperApp {
                 p.galley(Pos2::new(rect.min.x + 200.0, rect.center().y - cg.size().y / 2.0), cg, MIST);
                 let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
                 size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
+                a11y::row_summary(&resp, &[m.name, m.consequence, &size]);
                 let r = link_in_rect(ui, hit, ui.scope_id().with(("act", m.name)), label, &format!("{label}, {}", m.name), 13.0, SHALLOWS, true, None);
                 if r.clicked() {
                     match act {
@@ -4772,7 +4776,7 @@ impl MopperApp {
             ),
         };
         // Header
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
+        let (rect, hdr_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
         let p = ui.painter();
         p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height())), 0.0, stripe);
         if g == Group::CachesTemp {
@@ -4787,9 +4791,15 @@ impl MopperApp {
         p.text(Pos2::new(rect.min.x + 50.0, rect.min.y + 18.0), Align2::LEFT_CENTER, name, FontId::new(15.0, semi()), FOAM);
         let w = rect.width() - 50.0 - SIZE_COL - 52.0;
         p.galley(Pos2::new(rect.min.x + 50.0, rect.min.y + 30.0), trunc(p, sub, 13.0, MIST, w, false), MIST);
-        if has_items {
-            size_text(p, rect, &amount(total), FOAM);
+        let total_text = has_items.then(|| amount(total));
+        if let Some(t) = &total_text {
+            size_text(p, rect, t, FOAM);
         }
+        let hdr_label = match &total_text {
+            Some(t) => format!("{name}, {sub}, {t}"),
+            None => format!("{name}, {sub}"),
+        };
+        a11y::heading(&hdr_resp, &hdr_label);
 
         if !has_items {
             hline(ui);
@@ -5337,11 +5347,12 @@ fn receipt_rule(ui: &mut Ui) {
 }
 
 fn receipt_line(ui: &mut Ui, k: &str, v: &str, strong: bool) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
     let p = ui.painter();
     p.text(Pos2::new(r.min.x, r.center().y), Align2::LEFT_CENTER, k, FontId::proportional(13.0), MIST);
     let font = if strong { FontId::new(13.0, semi()) } else { FontId::proportional(13.0) };
     paint_tabular(p, Pos2::new(r.max.x, r.center().y), Align2::RIGHT_CENTER, v, font, FOAM);
+    a11y::static_text(&resp, &format!("{k}: {v}"));
 }
 
 /// Lays out `text` with each ASCII digit (`0`–`9`) centered in a fixed advance
@@ -5897,6 +5908,8 @@ fn folder_row(ui: &mut Ui, name: &str, bytes: u64, partial: bool, can_open: bool
     }
     if can_open {
         a11y::disclosure(&resp, &format!("{name}, {size}"), open);
+    } else {
+        a11y::static_text(&resp, &format!("{name}, {size}"));
     }
     can_open && resp.clicked()
 }
@@ -5930,8 +5943,9 @@ fn hline(ui: &mut Ui) {
 }
 
 fn note_row(ui: &mut Ui, text: &str) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
     ui.painter().text(Pos2::new(r.min.x + 50.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(13.0), MIST);
+    a11y::static_text(&resp, text);
 }
 
 /// Adds a folder measured as administrator to a drive's tree: to every
@@ -12937,6 +12951,190 @@ mod tests {
         });
         let f_row = find_a11y(&folder_tree, |n| n.role() == a11y::Role::DisclosureTriangle && n.label().is_some_and(|l| l.starts_with("Users,")));
         assert_eq!(f_row.is_expanded(), Some(true));
+    }
+
+    #[test]
+    fn a11y_static_text_receipts_group_headers_and_data_rows() {
+        // 1. Pre-clean receipt lines.
+        let mut f = test_finding("Thumbnails", "Rebuilt automatically.", Some("thumbnails"), 300 << 20, r"C:\a");
+        f.action = Action::DeleteNow;
+        let pre_tree = a11y_tree(|ui| receipt(ui, &f, 200 << 20, 100 << 20, false, &mut Clicks::default()));
+        for (k, v) in [
+            ("Deleted for good", amount(200 << 20)),
+            ("To the Recycle Bin", amount(0)),
+            ("Kept", amount(100 << 20)),
+            ("Total", amount(300 << 20)),
+        ] {
+            let expected = format!("{k}: {v}");
+            let n = find_a11y(&pre_tree, |n| n.role() == a11y::Role::Label && n.label() == Some(expected.as_str()));
+            assert_eq!(n.value(), None);
+        }
+
+        // 2. Post-clean what_happened receipt lines.
+        let mut post = Receipt {
+            measured: 350 << 20,
+            free_before: Some(100 << 30),
+            free_after: Some((100 << 30) + (200 << 20)),
+            ..Default::default()
+        };
+        post.deleted.add("a.db".into(), 100 << 20);
+        post.deleted.add("b.db".into(), 100 << 20);
+        post.recycled.add("b.tmp".into(), 50 << 20);
+        post.kept.add("k.dat".into(), 60 << 20);
+        post.in_use.add("lock.db".into(), 25 << 20);
+        post.denied.add("sys.db".into(), 15 << 20);
+        let post_outcome = Ok(post);
+        let post_tree = a11y_tree(|ui| what_happened(ui, 0, &post_outcome, "C:", true, true, &mut Clicks::default()));
+        for expected in [
+            format!("Deleted · 2 files: {}", amount(200 << 20)),
+            format!("Recycled · 1 file: {}", amount(50 << 20)),
+            format!("Kept: {}", amount(60 << 20)),
+            format!("Left, in use · 1: {}", amount(25 << 20)),
+            format!("Left, Windows refused · 1: {}", amount(15 << 20)),
+            format!("The scan measured: {}", amount(350 << 20)),
+            format!("C: free space: +{}", amount(200 << 20)),
+        ] {
+            let n = find_a11y(&post_tree, |n| n.role() == a11y::Role::Label && n.label() == Some(expected.as_str()));
+            assert_eq!(n.value(), None);
+        }
+
+        // 3. Group headers (CachesTemp with items + sibling checkbox, Leftovers with items, Leftovers empty + note_row).
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut d1 = test_drive(Path::new(r"C:\"));
+        d1.recycle_bin = 10 << 20;
+        tx.send(ScanEvent::Drives(vec![d1])).unwrap();
+        app.drain_events();
+        app.auto_done = true;
+        app.apps_loaded = true;
+
+        let f_cache = test_finding("Thumbnails", "Rebuilt automatically.", Some("thumbnails"), 200 << 20, r"C:\a");
+        let mut f_left = test_finding("OldAppData", "No installed app matched.", None, 150 << 20, r"C:\left");
+        f_left.group = Group::Leftovers;
+        app.findings.extend([f_cache, f_left]);
+        app.checked.extend([true, false]);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.order[Group::Leftovers as usize].push(1);
+        app.outcome.extend([None, None]);
+
+        let cache_tree = a11y_tree(|ui| app.group(ui, Group::CachesTemp, &mut Clicks::default(), false));
+        let cache_hdr = find_a11y(&cache_tree, |n| n.role() == a11y::Role::Heading);
+        let cache_hdr_lbl = cache_hdr.label().unwrap();
+        assert!(cache_hdr_lbl.contains("Caches & temporary files"), "{cache_hdr_lbl}");
+        assert!(cache_hdr_lbl.contains("Verified caches are selected."), "{cache_hdr_lbl}");
+        assert!(cache_hdr_lbl.contains(&amount(200 << 20)), "{cache_hdr_lbl}");
+        assert_eq!(cache_hdr.value(), None);
+        // Group checkbox remains an independent sibling node.
+        let gbox = find_a11y(&cache_tree, |n| n.role() == a11y::Role::CheckBox && n.label().is_some_and(|l| l.contains("verified caches")));
+        assert_eq!(gbox.toggled(), Some(a11y::Toggled::True));
+
+        let left_tree = a11y_tree(|ui| app.group(ui, Group::Leftovers, &mut Clicks::default(), false));
+        let left_hdr = find_a11y(&left_tree, |n| n.role() == a11y::Role::Heading);
+        let left_hdr_lbl = left_hdr.label().unwrap();
+        assert!(left_hdr_lbl.contains("App leftovers"), "{left_hdr_lbl}");
+        assert!(left_hdr_lbl.contains("Review before recycling. These start unchecked."), "{left_hdr_lbl}");
+        assert!(left_hdr_lbl.contains(&amount(150 << 20)), "{left_hdr_lbl}");
+
+        // Empty group emits heading without total and note_row with Role::Label (scanning and done states).
+        app.order[Group::Leftovers as usize].clear();
+        let scanning_tree = a11y_tree(|ui| app.group(ui, Group::Leftovers, &mut Clicks::default(), false));
+        let scanning_hdr = find_a11y(&scanning_tree, |n| n.role() == a11y::Role::Heading);
+        assert_eq!(scanning_hdr.label(), Some("App leftovers, Review before recycling. These start unchecked."));
+        let scan_note = find_a11y(&scanning_tree, |n| n.role() == a11y::Role::Label && n.label() == Some("Scanning C:…"));
+        assert_eq!(scan_note.value(), None);
+
+        app.drives[0].status = DriveStatus::Done(0.0);
+        let empty_tree = a11y_tree(|ui| app.group(ui, Group::Leftovers, &mut Clicks::default(), false));
+        let empty_hdr = find_a11y(&empty_tree, |n| n.role() == a11y::Role::Heading);
+        assert_eq!(empty_hdr.label(), Some("App leftovers, Review before recycling. These start unchecked."));
+        let note = find_a11y(&empty_tree, |n| n.role() == a11y::Role::Label && n.label() == Some("Nothing found here."));
+        assert_eq!(note.value(), None);
+
+        // 4. grew_block rows when expanded.
+        app.history.open = true;
+        let change = history::Change {
+            key: "folder:downloads".into(),
+            label: "Downloads".into(),
+            drive: 0,
+            then: 1 << 30,
+            now: 2 << 30,
+            since: 1_700_000_000,
+            cleaned_from: None,
+        };
+        let grew_tree = a11y_tree(|ui| app.grew_block(ui, &[&change], &mut Clicks::default()));
+        let grew_row = find_a11y(&grew_tree, |n| n.role() == a11y::Role::Label && n.label().is_some_and(|l| l.starts_with("Downloads,")));
+        let grew_lbl = grew_row.label().unwrap();
+        assert!(grew_lbl.contains(&amount(1 << 30)), "{grew_lbl}");
+        assert!(grew_lbl.contains(&amount(2 << 30)), "{grew_lbl}");
+        assert!(grew_lbl.contains(&format!("+{}", amount(1 << 30))), "{grew_lbl}");
+        assert_eq!(grew_row.value(), None);
+
+        // 5. managed_block rows when expanded.
+        app.managed_open = true;
+        let managed = app.managed();
+        let managed_tree = a11y_tree(|ui| app.managed_block(ui, &managed, &mut Clicks::default()));
+        let bin_row = find_a11y(&managed_tree, |n| n.role() == a11y::Role::Label && n.label().is_some_and(|l| l.starts_with("Recycle Bin,")));
+        let bin_lbl = bin_row.label().unwrap();
+        assert!(bin_lbl.contains(&amount(10 << 20)), "{bin_lbl}");
+        assert_eq!(bin_row.value(), None);
+        // Existing action control stays a separate sibling node.
+        let bin_act = find_a11y(&managed_tree, |n| n.role() == a11y::Role::Button && n.label().is_some_and(|l| l.contains("Recycle Bin")));
+        assert!(!bin_act.is_disabled());
+
+        // 6. app_row: non-elided normal app, empty publisher app, and uninstalled app.
+        let mk_app = |name: &str, publisher: &str| InstalledApp {
+            name: name.into(),
+            publisher: publisher.into(),
+            location: None,
+            source: AppSource::Programs,
+            removable: true,
+            entry: None,
+        };
+        app.apps_open = true;
+        app.apps_view = vec![
+            AppRow { app: mk_app("DemoApp", "Acme"), size: Some((120 << 20, false)), gone: false },
+            AppRow { app: mk_app("SoloApp", ""), size: Some((80 << 20, false)), gone: false },
+            AppRow { app: mk_app("OldApp", "Legacy"), size: None, gone: true },
+        ];
+        let apps_tree = a11y_tree(|ui| app.apps_block(ui, &mut Clicks::default()));
+        let demo_expected = format!("DemoApp, Acme, {}", amount(120 << 20));
+        let demo_node = find_a11y(&apps_tree, |n| n.role() == a11y::Role::Label && n.label() == Some(demo_expected.as_str()));
+        assert_eq!(demo_node.value(), None);
+        let solo_expected = format!("SoloApp, {}", amount(80 << 20));
+        let solo_node = find_a11y(&apps_tree, |n| n.role() == a11y::Role::Label && n.label() == Some(solo_expected.as_str()));
+        assert_eq!(solo_node.value(), None);
+        let gone_node = find_a11y(&apps_tree, |n| n.role() == a11y::Role::Label && n.label() == Some("OldApp, Uninstalled"));
+        assert_eq!(gone_node.value(), None);
+
+        // 7. Non-expandable folder_row emits Role::Label without DisclosureTriangle; expandable emits only DisclosureTriangle.
+        let leaf_tree = a11y_tree(|ui| {
+            folder_row(ui, "Files and small folders", 500 << 20, false, false, false, 0.0, 2);
+            folder_row(ui, "System Volume Information", 4 << 30, true, false, false, 0.0, 0);
+        });
+        let leaf_expected = format!("Files and small folders, {}", amount(500 << 20));
+        let leaf_node = find_a11y(&leaf_tree, |n| n.role() == a11y::Role::Label && n.label() == Some(leaf_expected.as_str()));
+        assert_eq!(leaf_node.value(), None);
+        let partial_expected = format!("System Volume Information, ≥\u{a0}{}", amount(4 << 30));
+        let partial_node = find_a11y(&leaf_tree, |n| n.role() == a11y::Role::Label && n.label() == Some(partial_expected.as_str()));
+        assert_eq!(partial_node.value(), None);
+        assert!(
+            !leaf_tree.nodes.iter().any(|(_, n)| n.role() == a11y::Role::DisclosureTriangle),
+            "non-expandable folder_row must not emit DisclosureTriangle"
+        );
+
+        let exp_tree = a11y_tree(|ui| {
+            folder_row(ui, "Users", 40 << 30, false, true, false, 0.0, 0);
+        });
+        let exp_expected = format!("Users, {}", amount(40 << 30));
+        assert_eq!(
+            exp_tree.nodes.iter().filter(|(_, n)| n.label() == Some(exp_expected.as_str())).count(),
+            1,
+            "expandable folder_row must not duplicate spoken text"
+        );
+
+        // 8. Standalone note_row emits Role::Label.
+        let note_tree = a11y_tree(|ui| note_row(ui, "Scan D: to check this drive."));
+        let note_node = find_a11y(&note_tree, |n| n.role() == a11y::Role::Label && n.label() == Some("Scan D: to check this drive."));
+        assert_eq!(note_node.value(), None);
     }
 
     #[test]
