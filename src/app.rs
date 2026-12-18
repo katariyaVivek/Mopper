@@ -3903,8 +3903,10 @@ impl MopperApp {
         }
         if let Some(d) = c.scan_drive {
             if let Some(s) = self.drives.get_mut(d) {
-                if matches!(s.status, DriveStatus::NotScanned | DriveStatus::Failed(_))
-                    && self.scan.commands.send(Command::ScanDrive(d)).is_ok()
+                if matches!(
+                    s.status,
+                    DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
+                ) && self.scan.commands.send(Command::ScanDrive(d)).is_ok()
                 {
                     s.status = DriveStatus::Queued;
                     s.tree = DirNode {
@@ -4252,6 +4254,7 @@ impl MopperApp {
             Some(DriveStatus::Done(_)) => 2,
             Some(DriveStatus::NotScanned) => 3,
             Some(DriveStatus::Failed(_)) => 4,
+            Some(DriveStatus::Stopped) => 5,
             _ => 0,
         }
     }
@@ -5032,13 +5035,25 @@ impl MopperApp {
         );
         items.sort_by_key(|a| std::cmp::Reverse(a.1));
         if items.is_empty() {
-            let empty = match &d.status {
-                DriveStatus::Queued | DriveStatus::Scanning(_) => "Scanning…",
-                DriveStatus::Done(_) => "No large folders.",
+            match &d.status {
+                DriveStatus::Queued | DriveStatus::Scanning(_) => {
+                    ui.label(RichText::new("Scanning…").size(13.0).color(MIST));
+                }
+                DriveStatus::Done(_) => {
+                    ui.label(RichText::new("No large folders.").size(13.0).color(MIST));
+                }
                 DriveStatus::NotScanned | DriveStatus::Failed(_) => unreachable!(),
-                DriveStatus::Stopped => "Scan stopped",
-            };
-            ui.label(RichText::new(empty).size(13.0).color(MIST));
+                DriveStatus::Stopped => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new("Scan stopped").size(13.0).color(MIST));
+                        ui.label(RichText::new("·").size(13.0).color(MIST));
+                        if link(ui, &format!("Scan {letter}"), 13.0) {
+                            c.scan_drive = Some(self.drive_sel);
+                        }
+                    });
+                }
+            }
         } else {
             let m = self.motion();
             const ROOT_LIMIT: usize = 5;
@@ -5489,7 +5504,9 @@ impl MopperApp {
                                 ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
                                 if matches!(
                                     d.status,
-                                    DriveStatus::NotScanned | DriveStatus::Failed(_)
+                                    DriveStatus::NotScanned
+                                        | DriveStatus::Failed(_)
+                                        | DriveStatus::Stopped
                                 ) {
                                     ui.label(RichText::new("·").size(13.0).color(MIST));
                                     if link(ui, &format!("Scan {}", d.letter()), 13.0) {
@@ -5581,7 +5598,10 @@ impl MopperApp {
                     ui.add_space(10.0);
                 }
                 if let Some(d) = self.drives.get(self.drive_sel) {
-                    if matches!(d.status, DriveStatus::NotScanned | DriveStatus::Failed(_)) {
+                    if matches!(
+                        d.status,
+                        DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
+                    ) {
                         self.drive_prompt_card(ui, d, c);
                         ui.add_space(10.0);
                     }
@@ -5944,6 +5964,12 @@ impl MopperApp {
                 CAUTION,
                 reason.as_str(),
                 "Try scanning again".to_string(),
+            ),
+            DriveStatus::Stopped => (
+                format!("Scan of {letter} was stopped"),
+                FOAM,
+                "Mopper stopped before finishing this drive. Scan it again to see its folders, or use Scan again in the header for a full scan.",
+                format!("Scan {letter}"),
             ),
             _ => return,
         };
@@ -6521,7 +6547,9 @@ impl MopperApp {
                 });
                 ui.add_space(10.0);
             }
-            let ready = self.auto_done && !self.restarting;
+            let ready = (self.auto_done || self.scan_stopped)
+                && self.scans_running == 0
+                && !self.restarting;
             for &k in &visible.rows {
                 let r = &self.apps_view[k];
                 hline(ui);
@@ -7120,7 +7148,10 @@ impl MopperApp {
                     .iter()
                     .filter(|c| c.drive == self.drive_sel)
                     .collect();
-                let status = if !self.history.recorded_once {
+                let status = if self.scan_stopped && !self.history.recorded_once {
+                    "Stopped scans aren't added to history. Run a full scan to record this one."
+                        .to_string()
+                } else if !self.history.recorded_once {
                     "Mopper adds this scan once it finishes.".to_string()
                 } else if on_drive.is_empty() {
                     "Mopper compares from your next scan on another day.".to_string()
@@ -7408,10 +7439,16 @@ impl MopperApp {
                     format!("Scanning {letter}…")
                 }
                 Some((letter, DriveStatus::Failed(_))) => format!("Couldn't read {letter}."),
+                Some((letter, DriveStatus::Stopped)) => {
+                    format!("Scan stopped before finishing {letter}.")
+                }
                 _ => match g {
                     Group::CachesTemp if !self.auto_done && !self.scan_stopped => "Looking…".into(),
                     Group::Leftovers if !self.apps_loaded && !self.scan_stopped => {
                         "Checked after caches, once the installed-app list is read.".into()
+                    }
+                    _ if self.scan_stopped => {
+                        "Scan stopped before finishing. Run Scan again for a complete check.".into()
                     }
                     _ => "Nothing found here.".into(),
                 },
@@ -8726,7 +8763,10 @@ enum DriveRowAction {
 /// Shared accessible drive row in the left column / narrow details.
 fn drive_row(ui: &mut Ui, idx: usize, d: &DriveState) -> DriveRowAction {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
-    let can_scan = matches!(d.status, DriveStatus::NotScanned | DriveStatus::Failed(_));
+    let can_scan = matches!(
+        d.status,
+        DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
+    );
     let scan_rect = can_scan.then(|| {
         Rect::from_min_size(
             Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0),
@@ -24859,6 +24899,272 @@ mod tests {
         assert_eq!(statuses2.len(), 1);
         assert_eq!(statuses2[0].0, *status_id);
         assert!(statuses2[0].1.label().unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn stopped_drive_shows_per_drive_scan_actions_and_rescans_without_clearing_other_drives() {
+        let (base, dirs, _ex) = setup("ui-stopped-drive-rescan");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        let mut d0 = test_drive(Path::new(r"C:\"));
+        d0.label = "System".into();
+        let mut d1 = test_drive(Path::new(r"D:\"));
+        d1.label = "Data".into();
+        events_tx.send(ScanEvent::Drives(vec![d0, d1])).unwrap();
+        app.drain_events();
+
+        // Simulate C: finished and D: stopped partway with an empty tree.
+        app.drives[0].status = DriveStatus::Done(2.0);
+        app.drives[0].tree = DirNode {
+            name: r"C:\".into(),
+            bytes: 10 << 30,
+            files: 500,
+            children: vec![DirNode {
+                name: "Users".into(),
+                bytes: 10 << 30,
+                files: 500,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.drives[1].status = DriveStatus::Stopped;
+        app.drives[1].tree = DirNode {
+            name: r"D:\".into(),
+            ..Default::default()
+        };
+        app.scans_running = 0;
+        app.auto_done = false;
+        app.scan_stopped = true;
+        app.stopping_scan = false;
+
+        // 1. other_drives shows a Scan action for the stopped D: drive.
+        app.drive_sel = 0;
+        let other_tree = a11y_tree(|ui| app.other_drives(ui, &mut Clicks::default()));
+        let other_scan = find_a11y(&other_tree, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan D:")
+        });
+        assert!(!other_scan.is_disabled());
+
+        // 2. Selecting D: shows Scan D: in narrow_strip_with, drive_prompt_card (via checklist),
+        //    and inline next to "Scan stopped" in largest.
+        app.drive_sel = 1;
+        let narrow_texts = painted(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+        assert!(
+            narrow_texts.iter().any(|t| t == "Scan D:"),
+            "narrow_strip should show Scan D: for stopped drive: {narrow_texts:?}"
+        );
+
+        let prompt_tree = a11y_tree(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        let prompt_btn = find_a11y(&prompt_tree, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan D:")
+        });
+        assert!(!prompt_btn.is_disabled());
+        assert!(
+            !prompt_tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == a11y::Role::Alert),
+            "stopped drive prompt card should not emit an assertive error alert"
+        );
+
+        let largest_texts = painted(|ui| app.largest(ui, &app.drives[1], &mut Clicks::default()));
+        assert!(
+            largest_texts.iter().any(|t| t == "Scan stopped")
+                && largest_texts.iter().any(|t| t == "Scan D:"),
+            "empty largest panel for stopped drive should show Scan stopped and Scan D:: {largest_texts:?}"
+        );
+
+        // 3. Dispatching per-drive Scan on stopped D: sends Command::ScanDrive(1), transitions
+        //    D: to Queued, and preserves C:'s completed status and folder tree.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert!(matches!(app.drives[1].status, DriveStatus::Queued));
+        assert_eq!(app.scans_running, 1);
+        assert!(matches!(app.drives[0].status, DriveStatus::Done(_)));
+        assert_eq!(app.drives[0].tree.children.len(), 1);
+        assert_eq!(app.drives[0].tree.children[0].name, "Users");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stopped_scan_enables_installed_apps_actions_once_idle() {
+        let (base, dirs, _ex) = setup("ui-stopped-apps-ready");
+        let (mut app, _tx) = bare_app(dirs);
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Stopped,
+            denied: vec![],
+        });
+        app.auto_done = false;
+        app.scan_stopped = true;
+        app.scans_running = 0;
+        app.restarting = false;
+        app.apps_loaded = true;
+        app.apps_open = true;
+        let desktop_app = InstalledApp {
+            name: "DemoApp".into(),
+            publisher: "Acme".into(),
+            location: None,
+            source: AppSource::Programs,
+            removable: true,
+            entry: None,
+        };
+        let store_app = InstalledApp {
+            name: "StoreApp".into(),
+            publisher: "Contoso".into(),
+            location: None,
+            source: AppSource::Store,
+            removable: true,
+            entry: None,
+        };
+        app.apps_view = vec![
+            AppRow::new(desktop_app, Some((50 << 20, false)), &app.dirs, &app.drives),
+            AppRow::new(store_app, Some((20 << 20, false)), &app.dirs, &app.drives),
+        ];
+
+        let idle_tree = a11y_tree(|ui| app.apps_block(ui, &mut Clicks::default()));
+        let uninstall_link = find_a11y(&idle_tree, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Uninstall DemoApp")
+        });
+        assert!(!uninstall_link.is_disabled());
+        assert_ne!(
+            uninstall_link.description(),
+            Some("Available once the scan finishes.")
+        );
+        let store_link = find_a11y(&idle_tree, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Open Installed apps StoreApp")
+        });
+        assert!(!store_link.is_disabled());
+
+        // While a per-drive scan is actively running, uninstall links are disabled again.
+        app.scans_running = 1;
+        let busy_tree = a11y_tree(|ui| app.apps_block(ui, &mut Clicks::default()));
+        let busy_uninstall = find_a11y(&busy_tree, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Uninstall DemoApp")
+        });
+        assert!(busy_uninstall.is_disabled());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stopped_scan_empty_checklist_groups_never_claim_nothing_found() {
+        let (base, dirs, _ex) = setup("ui-stopped-groups");
+        let (mut app, _tx) = bare_app(dirs);
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Stopped,
+            denied: vec![],
+        });
+        app.auto_done = false;
+        app.scan_stopped = true;
+        app.apps_loaded = true;
+
+        for g in [Group::CachesTemp, Group::Leftovers] {
+            let texts = painted(|ui| app.group(ui, g, &mut Clicks::default(), false));
+            assert!(
+                !texts.iter().any(|t| t == "Nothing found here."),
+                "stopped drive group {g:?} must not claim nothing found: {texts:?}"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("Scan stopped before finishing C:")),
+                "stopped drive group {g:?} should explain scan stopped: {texts:?}"
+            );
+        }
+
+        // Even if the selected drive finished walking before the overall scan stopped,
+        // empty groups must still reflect the stopped scan rather than "Nothing found here.".
+        app.drives[0].status = DriveStatus::Done(1.0);
+        for g in [Group::CachesTemp, Group::Leftovers] {
+            let texts = painted(|ui| app.group(ui, g, &mut Clicks::default(), false));
+            assert!(
+                !texts.iter().any(|t| t == "Nothing found here."),
+                "scan_stopped fallback for {g:?} must not claim nothing found: {texts:?}"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("Scan stopped before finishing")),
+                "scan_stopped fallback for {g:?} should mention stopped scan: {texts:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stopped_scan_history_block_explains_stopped_scans_are_skipped() {
+        let (base, dirs, _ex) = setup("ui-stopped-history");
+        let (mut app, _tx) = bare_app(dirs);
+        app.history.dir = Some(base.join("Mopper"));
+        app.history.state = history::Loaded::On(history::History::new(1_765_000_000));
+        app.history.recorded_once = false;
+        app.auto_done = false;
+        app.scan_stopped = true;
+
+        let texts = painted(|ui| app.history_block(ui, &mut Clicks::default()));
+        let joined = texts.join(" ");
+        assert!(
+            !joined.contains("Mopper adds this scan once it finishes."),
+            "stopped scan must not promise history recording: {joined}"
+        );
+        assert!(
+            joined.contains("Stopped scans aren't added to history."),
+            "stopped scan history copy should explain stopped scans are skipped: {joined}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn status_phase_maps_stopped_drive_to_distinct_non_zero_phase() {
+        let (base, dirs, _ex) = setup("ui-stopped-status-phase");
+        let (mut app, _tx) = bare_app(dirs);
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Queued,
+            denied: vec![],
+        });
+        assert_eq!(app.status_phase(), 0);
+
+        app.drives[0].status = DriveStatus::Scanning(Instant::now());
+        assert_eq!(app.status_phase(), 1);
+
+        app.drives[0].status = DriveStatus::Done(1.0);
+        assert_eq!(app.status_phase(), 2);
+
+        app.drives[0].status = DriveStatus::NotScanned;
+        assert_eq!(app.status_phase(), 3);
+
+        app.drives[0].status = DriveStatus::Failed("denied".into());
+        assert_eq!(app.status_phase(), 4);
+
+        app.drives[0].status = DriveStatus::Stopped;
+        let stopped_phase = app.status_phase();
+        assert_eq!(stopped_phase, 5);
+        assert!(!matches!(stopped_phase, 0..=4));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
