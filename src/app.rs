@@ -1224,67 +1224,13 @@ impl MopperApp {
         }
     }
 
-    /// Applies any completed folder measurements from a cancelled or timed-out
-    /// retry, leaving unmeasured folders in `denied` so `≥` bounds stay accurate.
-    fn apply_retry_partial(
+    /// Applies completed elevated retry measurements to drives and findings,
+    /// returning `(completed, read, added, still)`.
+    fn apply_retry_entries<'a>(
         &mut self,
         jobs: &[RetryJob],
-        results: &[Option<elevated::Measured>],
-        prefix: &str,
-    ) -> String {
-        let on_drive = |j: &RetryJob| j.targets.iter().any(|t| matches!(t, RetryTarget::Drive(_)));
-        let drive_paths: std::collections::HashSet<&PathBuf> = jobs
-            .iter()
-            .filter(|j| on_drive(j))
-            .map(|j| &j.job.path)
-            .collect();
-        let (mut completed, mut read, mut added) = (0usize, 0u64, 0u64);
-        for (j, opt) in jobs.iter().zip(results) {
-            let Some(m) = opt else { continue };
-            completed += 1;
-            if on_drive(j) || !drive_paths.contains(&j.job.path) {
-                let got = m.listed || m.files > 0;
-                read += got as u64;
-                added += m.bytes;
-            }
-            for t in &j.targets {
-                match *t {
-                    RetryTarget::Drive(i) => {
-                        if let Some(d) = self.drives.get_mut(i) {
-                            add_measured(&mut d.tree, &d.info.root, &j.job.path, m);
-                            d.denied.retain(|p| *p != j.job.path);
-                        }
-                    }
-                    RetryTarget::Finding(i) => {
-                        if let Some(f) = self.findings.get_mut(i) {
-                            f.bytes += m.bytes;
-                            f.files += m.files;
-                            f.newest = f.newest.max(m.newest);
-                            f.unreadable = (f.unreadable + m.unreadable).saturating_sub(1);
-                            f.denied.retain(|p| *p != j.job.path);
-                        }
-                    }
-                }
-            }
-        }
-        if completed == 0 {
-            return format!("{prefix}. Sizes marked ≥ are still at least that.");
-        }
-        let of = format!(
-            "{completed} of {} {}",
-            jobs.len(),
-            if jobs.len() == 1 { "folder" } else { "folders" }
-        );
-        if read == 0 {
-            format!("{prefix} after {of}. Sizes marked ≥ are still at least that.")
-        } else {
-            format!("{prefix} after {of}: added {} from completed folders. Remaining sizes marked ≥ are still at least that.", amount(added))
-        }
-    }
-
-    /// Adds what the administrator could read: to the drive's folders and
-    /// to rows Mopper never cleans. Returns what to tell the user.
-    fn apply_retry(&mut self, jobs: &[RetryJob], results: &[elevated::Measured]) -> String {
+        results: impl IntoIterator<Item = Option<&'a elevated::Measured>>,
+    ) -> (usize, u64, u64, u64) {
         // A folder can be asked for twice, with different age limits (a row
         // counting only old files, and its drive counting everything). The
         // note counts each folder once, as its drive counts it.
@@ -1297,8 +1243,10 @@ impl MopperApp {
         // `read`: folders an administrator could list. `still`: folders even
         // an administrator couldn't (some are SYSTEM's alone), the asked-for
         // folder itself or folders inside it.
-        let (mut read, mut added, mut still) = (0u64, 0u64, 0u64);
-        for (j, m) in jobs.iter().zip(results) {
+        let (mut completed, mut read, mut added, mut still) = (0usize, 0u64, 0u64, 0u64);
+        for (j, opt) in jobs.iter().zip(results) {
+            let Some(m) = opt else { continue };
+            completed += 1;
             if on_drive(j) || !drive_paths.contains(&j.job.path) {
                 let got = m.listed || m.files > 0;
                 read += got as u64;
@@ -1325,6 +1273,38 @@ impl MopperApp {
                 }
             }
         }
+        (completed, read, added, still)
+    }
+
+    /// Applies any completed folder measurements from a cancelled or timed-out
+    /// retry, leaving unmeasured folders in `denied` so `≥` bounds stay accurate.
+    fn apply_retry_partial(
+        &mut self,
+        jobs: &[RetryJob],
+        results: &[Option<elevated::Measured>],
+        prefix: &str,
+    ) -> String {
+        let (completed, read, added, _) =
+            self.apply_retry_entries(jobs, results.iter().map(Option::as_ref));
+        if completed == 0 {
+            return format!("{prefix}. Sizes marked ≥ are still at least that.");
+        }
+        let of = format!(
+            "{completed} of {} {}",
+            jobs.len(),
+            if jobs.len() == 1 { "folder" } else { "folders" }
+        );
+        if read == 0 {
+            format!("{prefix} after {of}. Sizes marked ≥ are still at least that.")
+        } else {
+            format!("{prefix} after {of}: added {} from completed folders. Remaining sizes marked ≥ are still at least that.", amount(added))
+        }
+    }
+
+    /// Adds what the administrator could read: to the drive's folders and
+    /// to rows Mopper never cleans. Returns what to tell the user.
+    fn apply_retry(&mut self, jobs: &[RetryJob], results: &[elevated::Measured]) -> String {
+        let (_, read, added, still) = self.apply_retry_entries(jobs, results.iter().map(Some));
         self.backfill_app_sizes();
         let refused = plural(still, "folder", "folders");
         if read == 0 {
@@ -12275,6 +12255,85 @@ mod tests {
             after.iter().any(|t| t == "Recovery") && after.iter().any(|t| t == "12.0 GB"),
             "{after:?}"
         );
+    }
+
+    #[test]
+    fn apply_retry_partial_skips_none_deduplicates_drive_paths_and_retains_denied() {
+        let (mut app, root) = retry_app();
+        let jobs = app.retry_jobs();
+        let svi = root.join("System Volume Information");
+        let recovery = root.join("Recovery");
+        let locked = root.join("Windows").join("Temp").join("locked");
+        assert_eq!(jobs.len(), 4);
+
+        // 1. All-None results: nothing applied, all denied paths retained.
+        let none_results = vec![None; jobs.len()];
+        let note =
+            app.apply_retry_partial(&jobs, &none_results, "Cancelled measuring as administrator");
+        assert_eq!(
+            note,
+            "Cancelled measuring as administrator. Sizes marked ≥ are still at least that."
+        );
+        assert_eq!(
+            app.drives[0].denied,
+            vec![svi.clone(), recovery.clone(), locked.clone()]
+        );
+        assert_eq!(app.findings[0].denied, vec![locked.clone()]);
+        assert_eq!(
+            (app.drives[0].tree.bytes, app.findings[0].bytes),
+            (10 * GB, 3 * GB)
+        );
+
+        // 2. Partial results where:
+        //    - job 0 (SVI, Drive): None -> stays in drive.denied
+        //    - job 1 (Recovery, Drive): Some(12 GB) -> applied and removed from drive.denied
+        //    - job 2 (locked, Drive): None -> stays in drive.denied, still in drive_paths
+        //    - job 3 (locked, Finding): Some(2 GB) -> applied to finding & removed from
+        //      finding.denied, but NOT double-counted in `added` because `locked` is a drive job.
+        let partial_results = vec![
+            None,
+            Some(measured(12 * GB, 40, 0)),
+            None,
+            Some(measured(2 * GB, 7, 1)),
+        ];
+        let note = app.apply_retry_partial(
+            &jobs,
+            &partial_results,
+            "Cancelled measuring as administrator",
+        );
+        assert_eq!(
+            sp(&note),
+            "Cancelled measuring as administrator after 2 of 4 folders: added 12.0 GB from completed folders. Remaining sizes marked ≥ are still at least that."
+        );
+        assert_eq!(app.drives[0].denied, vec![svi.clone(), locked.clone()]);
+        assert!(app.findings[0].denied.is_empty());
+        assert_eq!(app.drives[0].tree.bytes, 22 * GB);
+        assert_eq!(
+            (
+                app.findings[0].bytes,
+                app.findings[0].files,
+                app.findings[0].unreadable
+            ),
+            (5 * GB, 7, 1)
+        );
+        assert!(!app.apps_sizes_updated);
+
+        // 3. Partial results where completed entries are only refused or deduplicated:
+        //    `completed > 0` with `read == 0` uses the no-added status format.
+        let (mut refused_app, _) = retry_app();
+        let refused_jobs = refused_app.retry_jobs();
+        let refused_partial = vec![Some(refused()), None, None, Some(measured(2 * GB, 7, 0))];
+        let note = refused_app.apply_retry_partial(
+            &refused_jobs,
+            &refused_partial,
+            "Measuring as administrator timed out",
+        );
+        assert_eq!(
+            note,
+            "Measuring as administrator timed out after 2 of 4 folders. Sizes marked ≥ are still at least that."
+        );
+        assert_eq!(refused_app.drives[0].denied, vec![recovery, locked]);
+        assert!(refused_app.findings[0].denied.is_empty());
     }
 
     /// Drains scanner events until nothing is being scanned.
