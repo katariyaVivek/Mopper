@@ -44,11 +44,18 @@ decision from the user first.
 ## Commands
 
 ```bash
-cargo test                                         # unit tests (run on Linux too)
-cargo build --release --target x86_64-pc-windows-gnu   # Windows .exe from Linux (needs mingw-w64)
-cargo run                                          # run the UI locally (Linux dev only)
-mopper --report out.txt                            # headless scan: timings + findings
+cargo test                                                               # unit tests (run on Linux too)
+cargo build --release --target x86_64-pc-windows-gnu                     # Windows .exe from Linux (needs mingw-w64)
+CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release                  # release variant: OpenGL only, panic=abort
+cargo build --release --features wgpu                                    # release variant: with wgpu, panic=unwind
+CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release --features wgpu  # release variant: with wgpu, panic=abort
+cargo run                                                                # run the UI locally (Linux dev only)
+mopper --report out.txt                                                  # headless scan: timings + findings
 ```
+
+CI's `size` job in `.github/workflows/windows.yml` runs only on manual
+`workflow_dispatch` (routine pushes run only `build`) and pairs
+*Mopper-windows* with *Mopper-windows-wgpu-experiment* in the same run.
 
 ## Conventions
 
