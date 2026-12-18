@@ -2226,11 +2226,34 @@ impl MopperApp {
             .enqueue(history::HistoryJob::Forget { op_gen, dir });
     }
 
+    /// An older save of a "Turn on" that a newer save merged into already
+    /// created history.txt. History is on from here, even if the newer save
+    /// fails, so the screen matches the disk.
+    fn apply_stale_history_result(&mut self, res: history::HistoryResult) {
+        if let (
+            history::HistoryResult::Saved {
+                saved: Some(on_disk),
+                ..
+            },
+            Some(PendingOp::Save(p) | PendingOp::RetryOn(p)),
+        ) = (res, self.history.pending.as_mut())
+        {
+            if p.from_off {
+                p.from_off = false;
+                if p.kind == SaveKind::TurnOn {
+                    p.kind = SaveKind::Scan;
+                }
+                self.history.state = history::Loaded::On(on_disk);
+            }
+        }
+    }
+
     /// Drains completed results from the background history worker, ignoring
     /// any superseded generations.
     fn poll_history(&mut self) {
         while let Some(res) = self.history.worker.try_recv() {
             if res.op_gen() != self.history.op_gen {
+                self.apply_stale_history_result(res);
                 continue;
             }
             let Some(pending) = self.history.pending.take() else {
@@ -13034,6 +13057,48 @@ mod tests {
         assert!(app.history.save_error.is_none());
         assert!(app.history.kept_keys.contains("rule:thumbnails"));
         assert!(mopper.join(history::FILE).is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_turn_on_save_that_created_the_file_switches_history_on() {
+        let (base, dirs, ex) = setup("history-stale-turn-on");
+        let f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        let mut app = app_with(dirs, base.clone(), f);
+        let pending = |snapshot| PendingSave {
+            snapshot,
+            from_off: true,
+            kind: SaveKind::TurnOn,
+            keys: Vec::new(),
+            changes: Vec::new(),
+            cleaned: Vec::new(),
+            note_on_ok: None,
+        };
+        app.history.state = history::Loaded::Off;
+        app.history.op_gen = 2;
+        app.history.pending = Some(PendingOp::Save(pending(history::History::default())));
+
+        // A failed older save changes nothing.
+        app.apply_stale_history_result(history::HistoryResult::Saved {
+            op_gen: 1,
+            result: Err("disk full".into()),
+            saved: None,
+        });
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        assert!(matches!(&app.history.pending, Some(PendingOp::Save(p)) if p.from_off));
+
+        // A successful older save means history.txt exists: history is on,
+        // and a later failure of the merged save must not say it stays off.
+        app.apply_stale_history_result(history::HistoryResult::Saved {
+            op_gen: 1,
+            result: Ok(()),
+            saved: Some(history::History::default()),
+        });
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert!(matches!(
+            &app.history.pending,
+            Some(PendingOp::Save(p)) if !p.from_off && p.kind == SaveKind::Scan
+        ));
         let _ = std::fs::remove_dir_all(&base);
     }
 

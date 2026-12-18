@@ -254,6 +254,10 @@ pub enum HistoryResult {
     Saved {
         op_gen: u64,
         result: Result<(), String>,
+        /// What is now on disk, when the save worked. Lets the UI show
+        /// history as on when a newer, merged save of the same "Turn on"
+        /// later fails after this one already created the file.
+        saved: Option<History>,
     },
     Forgotten {
         op_gen: u64,
@@ -478,9 +482,11 @@ fn execute_job(job: HistoryJob, shared: &WorkerShared) -> HistoryResult {
         } => {
             #[cfg(test)]
             shared.save_count.fetch_add(1, Ordering::SeqCst);
+            let result = save(&dir, &history).map_err(|e| e.to_string());
             HistoryResult::Saved {
                 op_gen,
-                result: save(&dir, &history).map_err(|e| e.to_string()),
+                saved: result.is_ok().then_some(history),
+                result,
             }
         }
         HistoryJob::Forget { op_gen, dir } => {
@@ -502,9 +508,11 @@ fn execute_job(job: HistoryJob, shared: &WorkerShared) -> HistoryResult {
                 } else {
                     #[cfg(test)]
                     shared.save_count.fetch_add(1, Ordering::SeqCst);
+                    let result = save(&dir, &history).map_err(|e| e.to_string());
                     HistoryResult::Saved {
                         op_gen,
-                        result: save(&dir, &history).map_err(|e| e.to_string()),
+                        saved: result.is_ok().then_some(history),
+                        result,
                     }
                 }
             } else {
