@@ -1535,12 +1535,19 @@ impl MopperApp {
         self.on_drive_iter(g).collect()
     }
 
+    /// Whether finding `i` can currently be ticked: its rule allows selection
+    /// and it has not already been cleaned in this session.
+    fn is_row_selectable(&self, i: usize) -> bool {
+        self.findings.get(i).is_some_and(Finding::selectable)
+            && !matches!(self.outcome.get(i), Some(Some(Ok(_))))
+    }
+
     /// The ticked findings on the selected drive.
     fn selection(&self) -> Sel {
         let mut s = Sel::default();
         for (i, f) in self.findings.iter().enumerate() {
             if !self.in_clean_selection(i)
-                || !f.selectable()
+                || !self.is_row_selectable(i)
                 || self.finding_drive_of(i) != self.drive_sel
             {
                 continue;
@@ -1598,6 +1605,7 @@ impl MopperApp {
         (0..self.findings.len())
             .filter(|&i| {
                 self.in_clean_selection(i)
+                    && self.is_row_selectable(i)
                     && self.findings[i].cleanable()
                     && self.finding_drive_of(i) == self.drive_sel
             })
@@ -2840,8 +2848,8 @@ impl MopperApp {
             }
         }
         if let Some(i) = c.toggle_check {
-            // What Mopper never cleans can't be selected.
-            self.checked[i] = !self.checked[i] && self.findings[i].selectable();
+            // What Mopper never cleans, or already cleaned, can't be selected.
+            self.checked[i] = !self.checked[i] && self.is_row_selectable(i);
         }
         if let Some(i) = c.toggle_open {
             if c.scroll_to_open {
@@ -2880,11 +2888,11 @@ impl MopperApp {
             }
         }
         if let Some(g) = c.group_box {
-            // The group box ticks verified, recommended items only.
+            // The group box ticks verified, recommended, uncleaned items only.
             let idx: Vec<usize> = self
                 .on_drive(g)
                 .into_iter()
-                .filter(|&i| self.findings[i].default_selected())
+                .filter(|&i| self.findings[i].default_selected() && self.is_row_selectable(i))
                 .collect();
             let all = idx.iter().all(|&i| self.checked[i]);
             for i in idx {
@@ -6084,7 +6092,10 @@ impl MopperApp {
         for i in self.on_drive_iter(g) {
             has_items = true;
             total += self.reclaimable(i);
-            if g == Group::CachesTemp && self.findings[i].default_selected() {
+            if g == Group::CachesTemp
+                && self.findings[i].default_selected()
+                && self.is_row_selectable(i)
+            {
                 rec_total += 1;
                 if self.checked[i] {
                     rec_on += 1;
@@ -6201,7 +6212,7 @@ impl MopperApp {
             if !more && first_size < SMALL_ROW {
                 hidden.0 += 1;
                 hidden.1 += self.reclaimable(i);
-                if self.checked[i] {
+                if self.checked[i] && self.is_row_selectable(i) {
                     hidden.2 += self.reclaimable(i);
                 }
                 continue;
@@ -6256,7 +6267,7 @@ impl MopperApp {
             &f.title,
             &line,
             &size,
-            f.selectable(),
+            self.is_row_selectable(i),
             self.checked[i],
             open,
             narrow,
@@ -20235,5 +20246,316 @@ mod tests {
             c2c >= 27.9,
             "expected >= 28.0px center-to-center spacing, got {c2c}"
         );
+    }
+
+    #[test]
+    fn cleaned_row_locks_checkbox_and_stays_openable() {
+        use egui::accesskit::Role;
+
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let f0 = sample_cache_finding("Windows thumbnail cache", 412 * 1024 * 1024, &root);
+        let f1 = sample_cache_finding("Chrome cache", 185 * 1024 * 1024, &root);
+        app.order[Group::CachesTemp as usize].extend([0, 1]);
+        app.checked.extend([true, false]);
+        app.outcome.extend([None, None]);
+        app.findings.extend([f0, f1]);
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        assert!(app.is_row_selectable(0));
+        assert!(app.is_row_selectable(1));
+
+        let mut r = Receipt {
+            measured: 412 * 1024 * 1024,
+            ..Default::default()
+        };
+        r.deleted.files = 1_240;
+        r.deleted.bytes = 412 * 1024 * 1024;
+        app.after_clean(0, &r);
+        app.outcome[0] = Some(Ok(r));
+
+        assert!(!app.is_row_selectable(0));
+        assert!(app.is_row_selectable(1));
+        assert!(!app.checked[0]);
+
+        // Toggling a cleaned row via click/keyboard leaves it unchecked.
+        app.apply(Clicks {
+            toggle_check: Some(0),
+            ..Default::default()
+        });
+        assert!(!app.checked[0]);
+
+        // Opening the cleaned row still works and shows its receipt.
+        app.apply(Clicks {
+            toggle_open: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(app.open_row, Some(0));
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let out = step(&ctx, frame_input(), &mut app);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit tree update should be emitted");
+        let nodes: Vec<&egui::accesskit::Node> = update.nodes.iter().map(|(_, n)| n).collect();
+
+        assert!(
+            !nodes.iter().any(|n| n.role() == Role::CheckBox
+                && n.label() == Some("Select Windows thumbnail cache")),
+            "cleaned row must not expose a Role::CheckBox"
+        );
+        assert!(
+            nodes.iter().any(|n| n.role() == Role::DisclosureTriangle
+                && n.label()
+                    .is_some_and(|l| l.starts_with("Windows thumbnail cache"))
+                && n.is_expanded() == Some(true)),
+            "cleaned row must keep its Role::DisclosureTriangle and remain openable"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.role() == Role::CheckBox && n.label() == Some("Select Chrome cache")),
+            "uncleaned sibling row must keep its Role::CheckBox"
+        );
+
+        let receipt_text = painted(|ui| app.opened(ui, 0, &mut Clicks::default()));
+        assert!(
+            receipt_text.iter().any(|t| t == "What happened"),
+            "opened cleaned row should display its receipt: {receipt_text:?}"
+        );
+    }
+
+    #[test]
+    fn group_box_toggles_only_uncleaned_verified_rows_and_disables_when_all_cleaned() {
+        use egui::accesskit::{Role, Toggled};
+
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let f0 = sample_cache_finding("Windows thumbnail cache", 412 * 1024 * 1024, &root);
+        let f1 = sample_cache_finding("Chrome cache", 185 * 1024 * 1024, &root);
+        assert!(f0.default_selected() && f1.default_selected());
+        app.order[Group::CachesTemp as usize].extend([0, 1]);
+        app.checked.extend([true, false]);
+        app.outcome.extend([None, None]);
+        app.findings.extend([f0, f1]);
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        // Clean row 0; row 1 remains uncleaned and unchecked.
+        let mut r0 = Receipt {
+            measured: 412 * 1024 * 1024,
+            ..Default::default()
+        };
+        r0.deleted.bytes = 412 * 1024 * 1024;
+        app.after_clean(0, &r0);
+        app.outcome[0] = Some(Ok(r0));
+
+        // Toggling the group box ticks only row 1, never row 0.
+        app.apply(Clicks {
+            group_box: Some(Group::CachesTemp),
+            ..Default::default()
+        });
+        assert!(!app.checked[0]);
+        assert!(app.checked[1]);
+
+        // Toggling again unticks row 1 while row 0 stays unchecked.
+        app.apply(Clicks {
+            group_box: Some(Group::CachesTemp),
+            ..Default::default()
+        });
+        assert!(!app.checked[0]);
+        assert!(!app.checked[1]);
+
+        // Clean row 1 as well: now no verified uncleaned rows remain.
+        let mut r1 = Receipt {
+            measured: 185 * 1024 * 1024,
+            ..Default::default()
+        };
+        r1.deleted.bytes = 185 * 1024 * 1024;
+        app.after_clean(1, &r1);
+        app.outcome[1] = Some(Ok(r1));
+
+        // Group checkbox renders disabled in AccessKit with rec_total == 0.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let out = step(&ctx, frame_input(), &mut app);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit tree update should be emitted");
+        let group_cb = update
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                (n.role() == Role::CheckBox
+                    && n.label()
+                        .is_some_and(|l| l.contains("verified caches & temporary files")))
+                .then_some(n)
+            })
+            .expect("group checkbox should be present");
+        assert!(
+            group_cb.is_disabled(),
+            "group checkbox must be disabled when all verified rows are cleaned"
+        );
+        assert_eq!(group_cb.toggled(), Some(Toggled::False));
+
+        // Clicking group_box when all verified rows are cleaned is a no-op.
+        app.apply(Clicks {
+            group_box: Some(Group::CachesTemp),
+            ..Default::default()
+        });
+        assert!(!app.checked[0]);
+        assert!(!app.checked[1]);
+    }
+
+    #[test]
+    fn cleaned_row_never_affects_dock_selection_or_overwrites_receipt() {
+        let (base, dirs, ex) = setup("lock-cleaned-receipt");
+        let chrome_profile = dirs
+            .local_appdata
+            .as_ref()
+            .unwrap()
+            .join("Google")
+            .join("Chrome")
+            .join("User Data")
+            .join("Default");
+        let chrome_cache = chrome_profile.join("Cache");
+        std::fs::create_dir_all(chrome_profile.join("GPUCache")).unwrap();
+        std::fs::create_dir_all(&chrome_cache).unwrap();
+        fs_write(&ex.join("thumbcache_32.db"), 400);
+        write(&chrome_cache.join("data_0"), 250);
+        settle();
+
+        let f0 = scanned(vec![ex.clone()]);
+        let mut f1 = crate::clean::tests::finding_for(vec![chrome_cache.clone()], "chromium");
+        f1.app = "Google Chrome".into();
+        f1.title = "Google Chrome cache".into();
+        f1.bytes = 250;
+        f1.files = 1;
+        f1.measured_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let mut app = app_with(dirs, base.clone(), f0);
+        app.order[Group::CachesTemp as usize].push(1);
+        app.checked.push(false);
+        app.outcome.push(None);
+        app.finding_drive.push(0);
+        app.findings.push(f1);
+
+        // Clean row 0 first.
+        app.start_cleaning();
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished())
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "first cleaner never finished"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.finish_cleaning();
+        assert!(matches!(
+            &app.outcome[0],
+            Some(Ok(r)) if r.deleted.files == 1 && r.deleted.bytes == 400
+        ));
+        assert!(!app.checked[0]);
+
+        // Even if row 0 were somehow checked and had leftover bytes, selection()
+        // and cleanable_selection() exclude it.
+        app.findings[0].bytes = 123;
+        app.checked[0] = true;
+        app.checked[1] = true;
+        let sel = app.selection();
+        assert_eq!(sel.now, 250);
+        assert_eq!(sel.can_now, 250);
+        assert_eq!(app.cleanable_selection(), vec![1]);
+
+        // Cleaning row 1 must not re-clean row 0 or overwrite its receipt.
+        app.start_cleaning();
+        let start = Instant::now();
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished())
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "second cleaner never finished"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.finish_cleaning();
+
+        assert!(
+            matches!(
+                &app.outcome[0],
+                Some(Ok(r)) if r.deleted.files == 1 && r.deleted.bytes == 400
+            ),
+            "prior receipt for row 0 must be preserved, got {:?}",
+            app.outcome[0]
+        );
+        assert!(
+            matches!(
+                &app.outcome[1],
+                Some(Ok(r)) if r.deleted.files == 1 && r.deleted.bytes == 250
+            ),
+            "row 1 should be cleaned normally, got {:?}",
+            app.outcome[1]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refused_row_remains_selectable_and_supports_inline_retry() {
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let f0 = sample_cache_finding("Chrome cache", 185 * 1024 * 1024, &root);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.checked.push(true);
+        app.outcome.push(Some(Err(CleanError::Refused(
+            crate::clean::Refused::AppRunning {
+                app: "Chrome".into(),
+                exe: "chrome.exe".into(),
+            },
+        ))));
+        app.findings.push(f0);
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        assert!(app.is_row_selectable(0));
+
+        app.apply(Clicks {
+            retry_clean: Some(0),
+            ..Default::default()
+        });
+        assert!(matches!(app.clean_state, CleanState::Confirm));
+        assert_eq!(app.retry_only, Some(0));
+        assert_eq!(app.cleanable_selection(), vec![0]);
+        assert_eq!(app.selection().can_now, 185 * 1024 * 1024);
     }
 }
