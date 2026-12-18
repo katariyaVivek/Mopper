@@ -205,9 +205,14 @@ because this repository's logs are public.
 
 ## Releases
 
-Tagged releases are published automatically by `.github/workflows/release.yml`
-(decision 29) without granting write permissions to routine CI runs in
-`.github/workflows/windows.yml`.
+**Not in use yet.** Decision 21 in `docs/decisions.md` says *stay private for
+now, no code signing yet*. Pushing a `v*.*.*` tag publishes a public GitHub
+Release, so do not push one until the owner records a decision that supersedes
+decision 21. Manual `workflow_dispatch` dry runs publish nothing and are safe.
+
+Once that decision is made, tagged releases are published by
+`.github/workflows/release.yml` without granting write permissions to routine
+CI runs in `.github/workflows/windows.yml`.
 
 To cut a release:
 
