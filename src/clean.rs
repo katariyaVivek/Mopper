@@ -3404,4 +3404,426 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&outside).unwrap(), vec![8u8; 40]);
         fs::remove_dir_all(&base).unwrap();
     }
+
+    // ---- Wildcard and Chromium/Electron boundary tests ----
+
+    #[test]
+    fn firefox_cleanup_deletes_only_cache2_and_preserves_profile_files() {
+        let (base, dirs, _) = setup("ff-boundary");
+        let local = dirs.local_appdata.as_ref().unwrap();
+        let profiles = local.join("Mozilla").join("Firefox").join("Profiles");
+        let p1 = profiles.join("abc123.default-release");
+        let p2 = profiles.join("xyz789.dev-edition");
+
+        // Cache files across two profiles (nested and top-level inside cache2).
+        write(&p1.join("cache2").join("entries").join("entry1.bin"), 120);
+        write(&p1.join("cache2").join("index"), 30);
+        write(&p2.join("cache2").join("entries").join("entry2.bin"), 80);
+
+        // Sibling profile data that must survive intact.
+        let p1_keep = [
+            ("places.sqlite", b"bookmarks-and-history".as_slice()),
+            ("logins.json", b"saved-passwords".as_slice()),
+            ("cookies.sqlite", b"session-cookies".as_slice()),
+        ];
+        let p2_keep = [
+            ("places.sqlite", b"dev-bookmarks".as_slice()),
+            ("logins.json", b"dev-logins".as_slice()),
+            ("cookies.sqlite", b"dev-cookies".as_slice()),
+        ];
+        for (name, body) in p1_keep {
+            fs::write(p1.join(name), body).unwrap();
+        }
+        for (name, body) in p2_keep {
+            fs::write(p2.join(name), body).unwrap();
+        }
+        settle();
+
+        let paths = rules::expand(r"%LOCALAPPDATA%\Mozilla\Firefox\Profiles\*\cache2", &dirs);
+        assert_eq!(paths.len(), 2, "expected both Firefox profile cache2 folders");
+        let mut f = finding(paths, "firefox");
+        scan(&mut f);
+        assert_eq!((f.files, f.bytes), (3, 230));
+
+        let r = clean(&f, &dirs, &base).unwrap();
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        assert_eq!((r.deleted.files, r.deleted.bytes), (3, 230));
+        assert!(tree(&p1.join("cache2")).iter().all(|(n, _)| n.ends_with('/')), "p1 cache2 should have no files left");
+        assert!(tree(&p2.join("cache2")).iter().all(|(n, _)| n.ends_with('/')), "p2 cache2 should have no files left");
+
+        for (name, body) in p1_keep {
+            assert_eq!(fs::read(p1.join(name)).unwrap(), body, "p1/{name} must survive");
+        }
+        for (name, body) in p2_keep {
+            assert_eq!(fs::read(p2.join(name)).unwrap(), body, "p2/{name} must survive");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn firefox_cleanup_refuses_forged_roots_and_symlinked_paths() {
+        let (base, dirs, _) = setup("ff-refuse");
+        let local = dirs.local_appdata.as_ref().unwrap();
+        let profiles = local.join("Mozilla").join("Firefox").join("Profiles");
+        let profile = profiles.join("abc123.default-release");
+        let cache2 = profile.join("cache2");
+
+        write(&cache2.join("entries").join("a.bin"), 64);
+        fs::write(profile.join("places.sqlite"), b"bookmarks").unwrap();
+        fs::write(profile.join("logins.json"), b"logins").unwrap();
+        fs::write(profile.join("cookies.sqlite"), b"cookies").unwrap();
+        settle();
+
+        // 1. Forged finding targeting the profile root is refused.
+        let mut forged_profile = finding(vec![profile.clone()], "firefox");
+        scan(&mut forged_profile);
+        assert!(matches!(clean(&forged_profile, &dirs, &base), Err(Refused::FolderChanged(_))));
+        assert!(cache2.join("entries").join("a.bin").exists());
+        assert_eq!(fs::read(profile.join("places.sqlite")).unwrap(), b"bookmarks");
+        assert_eq!(fs::read(profile.join("logins.json")).unwrap(), b"logins");
+        assert_eq!(fs::read(profile.join("cookies.sqlite")).unwrap(), b"cookies");
+
+        // 2. Forged finding targeting the Profiles directory is refused.
+        let mut forged_profiles = finding(vec![profiles.clone()], "firefox");
+        scan(&mut forged_profiles);
+        assert!(matches!(clean(&forged_profiles, &dirs, &base), Err(Refused::FolderChanged(_))));
+        assert!(cache2.join("entries").join("a.bin").exists());
+        assert_eq!(fs::read(profile.join("places.sqlite")).unwrap(), b"bookmarks");
+
+        // 3. Symlinked/junctioned profile directory is skipped by expand and refused by clean.
+        let linked_profile = profiles.join("linked.profile");
+        write(&linked_profile.join("cache2").join("entries").join("secret.bin"), 40);
+        fs::write(linked_profile.join("places.sqlite"), b"outside-bookmarks").unwrap();
+        let outside_profile = base.join("outside-ff-profile");
+        redirect(&linked_profile, &outside_profile);
+        settle();
+
+        let expanded = rules::expand(r"%LOCALAPPDATA%\Mozilla\Firefox\Profiles\*\cache2", &dirs);
+        assert!(
+            !expanded.iter().any(|p| p == &linked_profile.join("cache2")),
+            "rules::expand must skip symlinked profile directory"
+        );
+        let mut f_linked_profile = finding(vec![linked_profile.join("cache2")], "firefox");
+        scan(&mut f_linked_profile);
+        let r_linked_profile = clean(&f_linked_profile, &dirs, &base);
+        unlink(&linked_profile);
+        assert!(matches!(r_linked_profile, Err(Refused::FolderChanged(_) | Refused::Linked(_))));
+        assert!(outside_profile.join("cache2").join("entries").join("secret.bin").exists());
+        assert_eq!(fs::read(outside_profile.join("places.sqlite")).unwrap(), b"outside-bookmarks");
+
+        // 4. Symlinked/junctioned cache2 folder inside a real profile is refused and target survives.
+        let outside_cache2 = base.join("outside-ff-cache2");
+        redirect(&cache2, &outside_cache2);
+        settle();
+
+        let mut f_linked_cache2 = finding(vec![cache2.clone()], "firefox");
+        scan(&mut f_linked_cache2);
+        let r_linked_cache2 = clean(&f_linked_cache2, &dirs, &base);
+        unlink(&cache2);
+        assert!(matches!(r_linked_cache2, Err(Refused::FolderChanged(_) | Refused::Linked(_))));
+        assert!(outside_cache2.join("entries").join("a.bin").exists());
+        assert_eq!(fs::read(profile.join("places.sqlite")).unwrap(), b"bookmarks");
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn store_app_caches_cleanup_deletes_only_inetcache_and_tempstate() {
+        let (base, dirs, _) = setup("store-boundary");
+        let local = dirs.local_appdata.as_ref().unwrap();
+        let packages = local.join("Packages");
+        let pkg1 = packages.join("Contoso.Weather_8wekyb3d8bbwe");
+        let pkg2 = packages.join("Fabrikam.Notes_1234567890abc");
+
+        // Authorized cache files in AC\INetCache and TempState across multiple packages.
+        write(&pkg1.join("AC").join("INetCache").join("sub").join("tile.png"), 110);
+        write(&pkg1.join("TempState").join("tmp1.dat"), 45);
+        write(&pkg2.join("AC").join("INetCache").join("page.html"), 75);
+        write(&pkg2.join("TempState").join("nested").join("tmp2.dat"), 90);
+
+        // Sibling Store app state folders that must survive intact.
+        let keep_paths = [
+            (pkg1.join("LocalState").join("state.db"), b"p1-local-state".as_slice()),
+            (pkg1.join("RoamingState").join("sync.json"), b"p1-roaming-state".as_slice()),
+            (pkg1.join("Settings").join("settings.dat"), b"p1-settings".as_slice()),
+            (pkg1.join("LocalCache").join("app.db"), b"p1-local-cache".as_slice()),
+            (pkg1.join("AC").join("TokenBroker").join("token.dat"), b"p1-ac-sibling".as_slice()),
+            (pkg2.join("LocalState").join("notes.db"), b"p2-local-state".as_slice()),
+            (pkg2.join("RoamingState").join("prefs.json"), b"p2-roaming-state".as_slice()),
+            (pkg2.join("Settings").join("settings.dat"), b"p2-settings".as_slice()),
+            (pkg2.join("LocalCache").join("cache.dat"), b"p2-local-cache".as_slice()),
+        ];
+        for (p, body) in &keep_paths {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        settle();
+
+        let rule = rules::by_id("store-app-caches").unwrap();
+        let paths: Vec<PathBuf> = rule.patterns.iter().flat_map(|p| rules::expand(p, &dirs)).collect();
+        assert_eq!(paths.len(), 4, "expected INetCache and TempState for both packages");
+
+        let mut f = finding(paths, "store-app-caches");
+        scan(&mut f);
+        assert_eq!((f.files, f.bytes), (4, 320));
+
+        let r = clean(&f, &dirs, &base).unwrap();
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        assert_eq!((r.deleted.files, r.deleted.bytes), (4, 320));
+        assert!(tree(&pkg1.join("AC").join("INetCache")).iter().all(|(n, _)| n.ends_with('/')));
+        assert!(tree(&pkg1.join("TempState")).iter().all(|(n, _)| n.ends_with('/')));
+        assert!(tree(&pkg2.join("AC").join("INetCache")).iter().all(|(n, _)| n.ends_with('/')));
+        assert!(tree(&pkg2.join("TempState")).iter().all(|(n, _)| n.ends_with('/')));
+
+        for (p, body) in &keep_paths {
+            assert_eq!(fs::read(p).unwrap(), *body, "sibling state file must survive");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn store_app_caches_cleanup_refuses_forged_roots_and_symlinked_packages() {
+        let (base, dirs, _) = setup("store-refuse");
+        let local = dirs.local_appdata.as_ref().unwrap();
+        let packages = local.join("Packages");
+        let pkg = packages.join("Contoso.Weather_8wekyb3d8bbwe");
+
+        write(&pkg.join("AC").join("INetCache").join("a.bin"), 50);
+        write(&pkg.join("TempState").join("b.bin"), 60);
+        write(&pkg.join("LocalState").join("keep.db"), 70);
+        write(&pkg.join("AC").join("other.dat"), 30);
+        settle();
+
+        // 1. Forged finding targeting the package root is refused.
+        let mut forged_pkg = finding(vec![pkg.clone()], "store-app-caches");
+        scan(&mut forged_pkg);
+        assert!(matches!(clean(&forged_pkg, &dirs, &base), Err(Refused::FolderChanged(_))));
+        assert!(pkg.join("AC").join("INetCache").join("a.bin").exists());
+        assert!(pkg.join("TempState").join("b.bin").exists());
+        assert!(pkg.join("LocalState").join("keep.db").exists());
+
+        // 2. Forged finding targeting the package's AC directory is refused.
+        let mut forged_ac = finding(vec![pkg.join("AC")], "store-app-caches");
+        scan(&mut forged_ac);
+        assert!(matches!(clean(&forged_ac, &dirs, &base), Err(Refused::FolderChanged(_))));
+        assert!(pkg.join("AC").join("INetCache").join("a.bin").exists());
+        assert!(pkg.join("AC").join("other.dat").exists());
+
+        // 3. Symlinked/junctioned package directory is skipped by rules::expand and refused by clean.
+        let linked_pkg = packages.join("Linked.App_99999");
+        write(&linked_pkg.join("AC").join("INetCache").join("x.bin"), 40);
+        write(&linked_pkg.join("TempState").join("y.bin"), 50);
+        write(&linked_pkg.join("LocalState").join("precious.db"), 80);
+        let outside_pkg = base.join("outside-store-pkg");
+        redirect(&linked_pkg, &outside_pkg);
+        settle();
+
+        let expanded_inet = rules::expand(r"%LOCALAPPDATA%\Packages\*\AC\INetCache", &dirs);
+        let expanded_temp = rules::expand(r"%LOCALAPPDATA%\Packages\*\TempState", &dirs);
+        assert!(
+            !expanded_inet.iter().any(|p| p == &linked_pkg.join("AC").join("INetCache")),
+            "rules::expand must skip symlinked package for AC\\INetCache"
+        );
+        assert!(
+            !expanded_temp.iter().any(|p| p == &linked_pkg.join("TempState")),
+            "rules::expand must skip symlinked package for TempState"
+        );
+
+        let mut f_linked_inet = finding(vec![linked_pkg.join("AC").join("INetCache")], "store-app-caches");
+        scan(&mut f_linked_inet);
+        let r_inet = clean(&f_linked_inet, &dirs, &base);
+
+        let mut f_linked_temp = finding(vec![linked_pkg.join("TempState")], "store-app-caches");
+        scan(&mut f_linked_temp);
+        let r_temp = clean(&f_linked_temp, &dirs, &base);
+
+        unlink(&linked_pkg);
+        assert!(matches!(r_inet, Err(Refused::FolderChanged(_))));
+        assert!(matches!(r_temp, Err(Refused::FolderChanged(_))));
+        assert!(outside_pkg.join("AC").join("INetCache").join("x.bin").exists());
+        assert!(outside_pkg.join("TempState").join("y.bin").exists());
+        assert!(outside_pkg.join("LocalState").join("precious.db").exists());
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn chromium_and_layout_cleanup_deletes_only_cache_dirs_and_preserves_profile_data() {
+        let (base, dirs, roaming) = leftover_setup("chromium-boundary");
+        let local = dirs.local_appdata.as_ref().unwrap();
+
+        // Known Chromium browser with profile caches + User Data shader caches.
+        let user_data = local.join("BraveSoftware").join("Brave-Browser").join("User Data");
+        let default_profile = user_data.join("Default");
+        write(&default_profile.join("Cache").join("c1.bin"), 100);
+        write(&default_profile.join("Code Cache").join("js").join("c2.bin"), 80);
+        write(&default_profile.join("GPUCache").join("g1.bin"), 60);
+        write(&user_data.join("ShaderCache").join("s1.bin"), 40);
+        write(&user_data.join("GrShaderCache").join("s2.bin"), 30);
+
+        let known_keep = [
+            (default_profile.join("Bookmarks"), b"my-bookmarks".as_slice()),
+            (default_profile.join("Cookies"), b"my-cookies".as_slice()),
+            (default_profile.join("Login Data"), b"my-logins".as_slice()),
+            (default_profile.join("Extensions").join("ext1").join("manifest.json"), b"ext-manifest".as_slice()),
+            (user_data.join("Local State"), b"local-state".as_slice()),
+        ];
+        for (p, body) in &known_keep {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+
+        // Unknown Electron app matched only by layout (`chromium-layout`, recycled).
+        let electron_dir = roaming.join("QzxElectronBoundary");
+        write(&electron_dir.join("Cache").join("ec1.bin"), 55);
+        write(&electron_dir.join("Code Cache").join("ec2.bin"), 45);
+        write(&electron_dir.join("GPUCache").join("eg1.bin"), 35);
+
+        let layout_keep = [
+            (electron_dir.join("Bookmarks"), b"electron-bookmarks".as_slice()),
+            (electron_dir.join("Cookies"), b"electron-cookies".as_slice()),
+            (electron_dir.join("Login Data"), b"electron-logins".as_slice()),
+            (electron_dir.join("Extensions").join("ext2").join("manifest.json"), b"electron-ext".as_slice()),
+            (electron_dir.join("Local State"), b"electron-state".as_slice()),
+        ];
+        for (p, body) in &layout_keep {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        settle();
+
+        let caches = rules::find_chromium_caches(&dirs);
+        assert_eq!(caches.len(), 2, "expected one known Chromium app and one layout-only app");
+
+        for c in caches {
+            let mut f = finding(c.dirs, if c.known { "chromium" } else { "chromium-layout" });
+            f.app = c.app.clone();
+            if !c.known {
+                f.confidence = Confidence::Possible;
+            }
+            scan(&mut f);
+            let r = clean(&f, &dirs, &base).unwrap();
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            if c.known {
+                assert_eq!((r.deleted.files, r.deleted.bytes), (5, 310));
+            } else {
+                assert_eq!((r.recycled.files, r.recycled.bytes), (3, 135));
+            }
+        }
+
+        // All authorized cache directories have no files remaining.
+        for cache_dir in [
+            default_profile.join("Cache"),
+            default_profile.join("Code Cache"),
+            default_profile.join("GPUCache"),
+            user_data.join("ShaderCache"),
+            user_data.join("GrShaderCache"),
+            electron_dir.join("Cache"),
+            electron_dir.join("Code Cache"),
+            electron_dir.join("GPUCache"),
+        ] {
+            assert!(tree(&cache_dir).iter().all(|(n, _)| n.ends_with('/')), "cache dir should have no files left");
+        }
+
+        // All sibling profile files and Local State survive untouched.
+        for (p, body) in known_keep.iter().chain(layout_keep.iter()) {
+            assert_eq!(fs::read(p).unwrap(), *body, "profile data must survive");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn chromium_cleanup_refuses_forged_roots_mismatches_and_symlinks() {
+        let (base, dirs, roaming) = leftover_setup("chromium-refuse");
+        let local = dirs.local_appdata.as_ref().unwrap();
+
+        let user_data = local.join("BraveSoftware").join("Brave-Browser").join("User Data");
+        let default_profile = user_data.join("Default");
+        let cache_dir = default_profile.join("Cache");
+        write(&cache_dir.join("c.bin"), 90);
+        write(&default_profile.join("GPUCache").join("g.bin"), 40);
+        write(&user_data.join("ShaderCache").join("s.bin"), 30);
+        fs::write(default_profile.join("Bookmarks"), b"bookmarks").unwrap();
+        fs::write(default_profile.join("Cookies"), b"cookies").unwrap();
+        fs::write(default_profile.join("Login Data"), b"logins").unwrap();
+        write(&default_profile.join("Extensions").join("ext1").join("manifest.json"), 25);
+        fs::write(user_data.join("Local State"), b"state").unwrap();
+
+        let electron_dir = roaming.join("QzxElectronRefuse");
+        let electron_cache = electron_dir.join("Cache");
+        write(&electron_cache.join("ec.bin"), 50);
+        write(&electron_dir.join("GPUCache").join("eg.bin"), 35);
+        fs::write(electron_dir.join("Cookies"), b"electron-cookies").unwrap();
+        settle();
+
+        // 1. Forged findings targeting Default, User Data, and Extensions are refused.
+        for forged_path in [
+            default_profile.clone(),
+            user_data.clone(),
+            default_profile.join("Extensions"),
+        ] {
+            let mut f = finding(vec![forged_path], "chromium");
+            f.app = "Brave".into();
+            scan(&mut f);
+            assert!(matches!(clean(&f, &dirs, &base), Err(Refused::FolderChanged(_))));
+        }
+
+        // 2. Mismatched app name is refused.
+        let mut wrong_app = finding(vec![cache_dir.clone()], "chromium");
+        wrong_app.app = "Vivaldi".into();
+        scan(&mut wrong_app);
+        assert!(matches!(clean(&wrong_app, &dirs, &base), Err(Refused::FolderChanged(_))));
+
+        // 3. Swapped chromium and chromium-layout rules are refused.
+        let mut known_as_layout = finding(vec![cache_dir.clone()], "chromium-layout");
+        known_as_layout.app = "Brave".into();
+        known_as_layout.confidence = Confidence::Possible;
+        scan(&mut known_as_layout);
+        assert!(matches!(clean(&known_as_layout, &dirs, &base), Err(Refused::FolderChanged(_))));
+
+        let mut layout_as_known = finding(vec![electron_cache.clone()], "chromium");
+        layout_as_known.app = "QzxElectronRefuse".into();
+        scan(&mut layout_as_known);
+        assert!(matches!(clean(&layout_as_known, &dirs, &base), Err(Refused::FolderChanged(_))));
+
+        // Verify zero files were deleted by any of the forged/mismatched findings.
+        assert!(cache_dir.join("c.bin").exists());
+        assert!(default_profile.join("GPUCache").join("g.bin").exists());
+        assert!(user_data.join("ShaderCache").join("s.bin").exists());
+        assert!(default_profile.join("Bookmarks").exists());
+        assert!(default_profile.join("Extensions").join("ext1").join("manifest.json").exists());
+        assert!(electron_cache.join("ec.bin").exists());
+        assert!(electron_dir.join("Cookies").exists());
+
+        // 4. Symlinked/junctioned profile folder (Default) is refused with zero files deleted.
+        let outside_profile = base.join("outside-chromium-profile");
+        redirect(&default_profile, &outside_profile);
+        settle();
+
+        let mut f_linked_profile = finding(vec![cache_dir.clone()], "chromium");
+        f_linked_profile.app = "Brave".into();
+        scan(&mut f_linked_profile);
+        let r_linked_profile = clean(&f_linked_profile, &dirs, &base);
+        unlink(&default_profile);
+        assert!(matches!(r_linked_profile, Err(Refused::FolderChanged(_) | Refused::Linked(_))));
+        assert!(outside_profile.join("Cache").join("c.bin").exists());
+        assert!(outside_profile.join("GPUCache").join("g.bin").exists());
+        assert_eq!(fs::read(outside_profile.join("Bookmarks")).unwrap(), b"bookmarks");
+
+        // 5. Symlinked/junctioned User Data folder is refused with zero files deleted.
+        let outside_user_data = base.join("outside-chromium-userdata");
+        redirect(&user_data, &outside_user_data);
+        settle();
+
+        let mut f_linked_ud = finding(vec![user_data.join("ShaderCache")], "chromium");
+        f_linked_ud.app = "Brave".into();
+        scan(&mut f_linked_ud);
+        let r_linked_ud = clean(&f_linked_ud, &dirs, &base);
+        unlink(&user_data);
+        assert!(matches!(r_linked_ud, Err(Refused::FolderChanged(_) | Refused::Linked(_))));
+        assert!(outside_user_data.join("ShaderCache").join("s.bin").exists());
+        assert_eq!(fs::read(outside_user_data.join("Local State")).unwrap(), b"state");
+
+        fs::remove_dir_all(&base).unwrap();
+    }
 }
