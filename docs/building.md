@@ -16,7 +16,7 @@ sudo apt-get install -y gcc-mingw-w64-x86-64
 
 ### Upgrading the Rust toolchain
 
-Toolchain bumps are kept explicit in `rust-toolchain.toml` rather than automated by Dependabot so upstream Rust releases do not unexpectedly shift compiler behavior or invalidate the CI `Swatinem/rust-cache` entry. Both `rustup` and `.github/workflows/windows.yml` read `channel` from `rust-toolchain.toml` as the single source of truth.
+Toolchain bumps are kept explicit in `rust-toolchain.toml` rather than automated by Dependabot so upstream Rust releases do not unexpectedly shift compiler behavior or invalidate the CI `Swatinem/rust-cache` entry. Both `rustup` and the Windows CI/release workflows (`.github/workflows/windows.yml`, `.github/workflows/release.yml`) read `channel` from `rust-toolchain.toml` as the single source of truth.
 
 To upgrade on your chosen cadence:
 
@@ -43,8 +43,9 @@ On a Windows machine with Rust installed, plain `cargo build --locked --release`
 
 ## Run it on Windows
 
-If you downloaded `mopper.exe` from GitHub Actions (`Mopper-windows` or
-`Mopper-windows-wgpu-experiment`), verify it before running:
+If you downloaded `mopper.exe` from GitHub Releases or GitHub Actions
+(`Mopper-windows` or `Mopper-windows-wgpu-experiment`), verify it before
+running:
 
 - **With GitHub CLI** (verifies the signed build provenance attestation and
   matching workflow commit):
@@ -54,7 +55,8 @@ If you downloaded `mopper.exe` from GitHub Actions (`Mopper-windows` or
   ```
 
 - **With PowerShell** (built into Windows — compare the SHA-256 hash against
-  `SHA256SUMS.txt` in the download and the GitHub Actions run summary):
+  `SHA256SUMS.txt` in the release or download, or the GitHub Actions run
+  summary):
 
   ```powershell
   Get-FileHash .\mopper.exe -Algorithm SHA256
@@ -215,6 +217,52 @@ verifiable with `gh attestation verify mopper.exe -R katariyaVivek/Mopper` (or
 `Get-FileHash .\mopper.exe -Algorithm SHA256` against `SHA256SUMS.txt`). The
 runner's scan report stays on the runner and only its timing lines are printed,
 because this repository's logs are public.
+
+## Releases
+
+Tagged releases are published by `.github/workflows/release.yml`
+(decision 29) without granting write permissions to routine CI runs in
+`.github/workflows/windows.yml`. Builds are unsigned.
+
+To cut a release:
+
+1. Update `package.version` in `Cargo.toml` (and refresh `Cargo.lock` with
+   `cargo metadata --format-version 1 > /dev/null`), commit, and push.
+2. Push a matching Git tag prefixed with `v` (for example `v0.1.0`, or a
+   prerelease tag containing a hyphen such as `v0.1.0-rc.1`):
+
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+What `.github/workflows/release.yml` does:
+
+- **Build job (`windows-latest`, read-only `contents: read`)**:
+  - Verifies the pushed tag matches `package.version` in `Cargo.toml` before
+    compiling (fails fast on a mismatch).
+  - Runs the Windows release test suite
+    (`cargo test --locked --release -- --nocapture --test-threads=1`) with the
+    same runner user-folder redaction check as `.github/workflows/windows.yml`.
+  - Builds the default OpenGL-only `mopper.exe` (`panic = "unwind"`) and
+    enforces the 10 MB maximum file size check (decision 26).
+  - Runs the headless `--report` smoke test, printing only the first 7 timing
+    lines so runner paths and folder listings stay out of public logs.
+  - Generates an ASCII `SHA256SUMS.txt` (`<hash>  mopper.exe`) and writes the
+    digest to the run summary.
+- **Publish job (`ubuntu-latest`, runs only on `v*.*.*` tag pushes)**:
+  - Holds `contents: write`, `id-token: write`, and `attestations: write`.
+  - Verifies `SHA256SUMS.txt` against `mopper.exe`, creates a GitHub build
+    provenance attestation with `actions/attest-build-provenance`, and runs
+    `gh release create --generate-notes` attaching `mopper.exe`,
+    `SHA256SUMS.txt`, and `README.txt`.
+  - Tags containing a hyphen (such as `v0.1.0-rc.1`) are marked with
+    `--prerelease` so stable users stay on the latest stable release.
+
+To test the release pipeline without publishing a GitHub Release, trigger
+**Release** manually via `workflow_dispatch`: the `build` job runs all tests,
+redaction checks, the 10 MB size check, the `--report` smoke test, and checksum
+generation, and the `publish` job is skipped.
 
 ## Dependency security audit
 

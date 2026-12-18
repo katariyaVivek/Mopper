@@ -7,6 +7,7 @@ use crate::platform::{is_within, rel_comps, KnownDirs};
 use crate::walk::list_dir;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 pub struct Rule {
     /// Stable id, used by cleanup and in tests. Never shown.
@@ -642,10 +643,26 @@ const TOP_LEVEL_SKIP: &[&str] = &["packages", "temp", "programs", "crashdumps", 
 /// A folder counts when it contains `GPUCache` and either `Cache` or
 /// `Code Cache`: that combination is Chromium's own layout.
 pub fn find_chromium_caches(dirs: &KnownDirs) -> Vec<ChromiumCache> {
-    find_chromium_caches_with_budget(dirs, CHROMIUM_DIR_BUDGET)
+    let cancel = AtomicBool::new(false);
+    find_chromium_caches_cancellable(dirs, &cancel)
 }
 
-fn find_chromium_caches_with_budget(dirs: &KnownDirs, budget: usize) -> Vec<ChromiumCache> {
+/// Like [`find_chromium_caches`], stopping cooperatively when `cancel` is set.
+pub fn find_chromium_caches_cancellable(
+    dirs: &KnownDirs,
+    cancel: &AtomicBool,
+) -> Vec<ChromiumCache> {
+    find_chromium_caches_with_budget(dirs, CHROMIUM_DIR_BUDGET, cancel)
+}
+
+fn find_chromium_caches_with_budget(
+    dirs: &KnownDirs,
+    budget: usize,
+    cancel: &AtomicBool,
+) -> Vec<ChromiumCache> {
+    if budget == 0 || cancel.load(Relaxed) {
+        return Vec::new();
+    }
     let roots: Vec<&Path> = [&dirs.local_appdata, &dirs.appdata]
         .into_iter()
         .flatten()
@@ -654,21 +671,69 @@ fn find_chromium_caches_with_budget(dirs: &KnownDirs, budget: usize) -> Vec<Chro
     let per_root: Vec<Vec<ChromiumCache>> = if roots.len() > 1 {
         roots
             .into_par_iter()
-            .map(|root| visit_root(root, budget))
+            .map(|root| visit_root(root, budget, cancel))
             .collect()
     } else {
         roots
             .into_iter()
-            .map(|root| visit_root(root, budget))
+            .map(|root| visit_root(root, budget, cancel))
             .collect()
     };
     merge_caches(per_root.into_iter().flatten())
 }
 
-fn visit_root(root: &Path, budget: usize) -> Vec<ChromiumCache> {
-    let mut consumed = 0;
+struct ChromiumScan<'a> {
+    root: &'a Path,
+    consumed: &'a AtomicUsize,
+    budget: usize,
+    cancel: &'a AtomicBool,
+}
+
+fn visit_root(root: &Path, budget: usize, cancel: &AtomicBool) -> Vec<ChromiumCache> {
+    if budget == 0 || cancel.load(Relaxed) {
+        return Vec::new();
+    }
+    crate::pace::obey();
+    let mut subdirs = Vec::new();
+    let _ = list_dir(root, &mut |e| {
+        if e.is_dir && !e.is_link {
+            subdirs.push(e.name_to_string());
+        }
+    });
+    if cancel.load(Relaxed) {
+        return Vec::new();
+    }
+    let consumed = AtomicUsize::new(subdirs.len());
     let mut out = Vec::new();
-    visit(root, root, 0, &mut consumed, budget, &mut out);
+    let chromium_layout = detect_chromium_caches(root, root, &subdirs, &mut out);
+    if chromium_layout || consumed.load(Relaxed) >= budget || cancel.load(Relaxed) {
+        return out;
+    }
+    let children: Vec<PathBuf> = subdirs
+        .into_iter()
+        .filter(|s| {
+            !TOP_LEVEL_SKIP.iter().any(|k| s.eq_ignore_ascii_case(k))
+                && !CHROMIUM_CACHE_DIRS
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(s))
+        })
+        .map(|s| root.join(s))
+        .collect();
+    let scan = ChromiumScan {
+        root,
+        consumed: &consumed,
+        budget,
+        cancel,
+    };
+    let child_caches: Vec<Vec<ChromiumCache>> = children
+        .into_par_iter()
+        .map(|child| {
+            let mut local = Vec::new();
+            visit(&scan, &child, 1, &mut local);
+            local
+        })
+        .collect();
+    out.extend(child_caches.into_iter().flatten());
     out
 }
 
@@ -694,27 +759,12 @@ fn merge_caches(entries: impl IntoIterator<Item = ChromiumCache>) -> Vec<Chromiu
     found
 }
 
-fn visit(
+fn detect_chromium_caches(
     root: &Path,
     dir: &Path,
-    depth: u32,
-    consumed: &mut usize,
-    budget: usize,
+    subdirs: &[String],
     out: &mut Vec<ChromiumCache>,
-) {
-    if depth > 4 || *consumed >= budget {
-        return;
-    }
-    let mut subdirs = Vec::new();
-    let _ = list_dir(dir, &mut |e| {
-        if e.is_dir && !e.is_link {
-            subdirs.push(e.name_to_string());
-        }
-    });
-    // Parallelize independent roots. Within a root, spend the shared
-    // budget in stable order regardless of directory enumeration or scheduling.
-    subdirs.sort_unstable();
-    *consumed = consumed.saturating_add(subdirs.len());
+) -> bool {
     let has = |n: &str| subdirs.iter().any(|s| s.eq_ignore_ascii_case(n));
     let chromium_layout = has("GPUCache") && (has("Cache") || has("Code Cache"));
     // Chromium's per-install shader caches sit beside "Local State" in User Data.
@@ -744,28 +794,31 @@ fn visit(
             );
         }
     }
-    if chromium_layout || depth >= 4 || *consumed >= budget {
-        // Profiles never nest inside a profile, depth 4 is the deepest checked,
-        // and there is no work to do once the root's directory budget is spent.
+    chromium_layout
+}
+
+fn visit(scan: &ChromiumScan<'_>, dir: &Path, depth: u32, out: &mut Vec<ChromiumCache>) {
+    if depth > 4 || scan.cancel.load(Relaxed) || scan.consumed.load(Relaxed) >= scan.budget {
         return;
     }
-    if depth == 0 {
-        let children: Vec<PathBuf> = subdirs
-            .into_iter()
-            .filter(|s| {
-                !TOP_LEVEL_SKIP.iter().any(|k| s.eq_ignore_ascii_case(k))
-                    && !CHROMIUM_CACHE_DIRS
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(s))
-            })
-            .map(|s| dir.join(s))
-            .collect();
-        for child in children {
-            if *consumed >= budget {
-                break;
-            }
-            visit(root, &child, 1, consumed, budget, out);
+    crate::pace::obey();
+    let mut subdirs = Vec::new();
+    let _ = list_dir(dir, &mut |e| {
+        if e.is_dir && !e.is_link {
+            subdirs.push(e.name_to_string());
         }
+    });
+    if scan.cancel.load(Relaxed) {
+        return;
+    }
+    let total = scan
+        .consumed
+        .fetch_add(subdirs.len(), Relaxed)
+        .saturating_add(subdirs.len());
+    let chromium_layout = detect_chromium_caches(scan.root, dir, &subdirs, out);
+    if chromium_layout || depth >= 4 || total >= scan.budget || scan.cancel.load(Relaxed) {
+        // Profiles never nest inside a profile, depth 4 is the deepest checked,
+        // and there is no work to do once the root's directory budget is spent.
         return;
     }
     let is_microsoft = depth == 1
@@ -773,7 +826,7 @@ fn visit(
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("Microsoft"));
     for s in subdirs {
-        if *consumed >= budget {
+        if scan.cancel.load(Relaxed) || scan.consumed.load(Relaxed) >= scan.budget {
             break;
         }
         let skip = (is_microsoft && s.eq_ignore_ascii_case("Windows"))
@@ -782,7 +835,7 @@ fn visit(
                 .any(|c| c.eq_ignore_ascii_case(&s));
         if !skip {
             let child = dir.join(&s);
-            visit(root, &child, depth + 1, consumed, budget, out);
+            visit(scan, &child, depth + 1, out);
         }
     }
 }
@@ -1313,37 +1366,104 @@ mod tests {
             local_appdata: Some(base.clone()),
             ..Default::default()
         };
+        let cancel = AtomicBool::new(false);
         // With budget = 0, nothing is listed or found.
-        assert!(find_chromium_caches_with_budget(&dirs, 0).is_empty());
+        assert!(find_chromium_caches_with_budget(&dirs, 0, &cancel).is_empty());
         // Root itself lists 40 subdirs, immediately exhausting a budget of 5.
-        let found_zero = find_chromium_caches_with_budget(&dirs, 5);
+        let found_zero = find_chromium_caches_with_budget(&dirs, 5, &cancel);
         assert!(
             found_zero.is_empty(),
             "expected budget stop at root, got {} apps",
             found_zero.len()
         );
         // Mid-tree budget: root consumes 40, leaving 10 for this root, so it stops well before all 40 apps.
-        let found_partial = find_chromium_caches_with_budget(&dirs, 50);
+        let found_partial = find_chromium_caches_with_budget(&dirs, 50, &cancel);
         assert!(
             found_partial.len() < 40,
             "expected mid-tree budget stop, got all {} apps",
             found_partial.len()
         );
-        let sample = || {
-            find_chromium_caches_with_budget(&dirs, 100)
-                .into_iter()
-                .map(|c| (c.app, c.dirs))
-                .collect::<Vec<_>>()
-        };
-        let expected = sample();
-        assert!(!expected.is_empty() && expected.len() < 40);
-        for _ in 0..100 {
-            assert_eq!(sample(), expected);
+        // Parallel workers share the root budget atomically, so mid-tree truncation
+        // subsets may vary by thread schedule while staying bounded and sorted.
+        for _ in 0..20 {
+            let partial = find_chromium_caches_with_budget(&dirs, 100, &cancel);
+            assert!(
+                !partial.is_empty() && partial.len() < 40,
+                "expected bounded partial stop, got {} apps",
+                partial.len()
+            );
+            assert!(
+                partial.windows(2).all(|w| w[0].app < w[1].app),
+                "apps not sorted: {:?}",
+                partial.iter().map(|c| &c.app).collect::<Vec<_>>()
+            );
+            for c in &partial {
+                assert!(
+                    c.dirs.windows(2).all(|w| w[0] <= w[1]),
+                    "dirs not sorted for {}: {:?}",
+                    c.app,
+                    c.dirs
+                );
+            }
         }
-        // With a generous budget, all 40 apps are found.
-        let found_all = find_chromium_caches_with_budget(&dirs, 10_000);
+        // With a generous budget, all 40 apps are found deterministically.
+        let found_all = find_chromium_caches_with_budget(&dirs, 10_000, &cancel);
         fs::remove_dir_all(&base).unwrap();
         assert_eq!(found_all.len(), 40);
+        assert!(found_all.windows(2).all(|w| w[0].app < w[1].app));
+    }
+
+    #[test]
+    fn chromium_discovery_aborts_when_cancelled_and_sorts_full_traversal() {
+        let base = std::env::temp_dir().join(format!("mopper-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for i in 0..25 {
+            let app = base.join(format!("App{i:02}"));
+            for d in ["GPUCache", "Cache", "Code Cache"] {
+                fs::create_dir_all(app.join(d)).unwrap();
+            }
+        }
+        let dirs = KnownDirs {
+            local_appdata: Some(base.clone()),
+            ..Default::default()
+        };
+
+        // Pre-set cancel returns immediately without listing directories.
+        let cancelled = AtomicBool::new(true);
+        let started = std::time::Instant::now();
+        let aborted = find_chromium_caches_cancellable(&dirs, &cancelled);
+        let elapsed = started.elapsed();
+        assert!(
+            aborted.is_empty(),
+            "cancelled discovery returned {} apps",
+            aborted.len()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "cancelled discovery took too long: {elapsed:?}"
+        );
+
+        // Full uncancelled traversal returns deterministic, sorted output across runs.
+        let running = AtomicBool::new(false);
+        let first: Vec<(String, Vec<PathBuf>)> = find_chromium_caches_cancellable(&dirs, &running)
+            .into_iter()
+            .map(|c| (c.app, c.dirs))
+            .collect();
+        let second: Vec<(String, Vec<PathBuf>)> = find_chromium_caches_cancellable(&dirs, &running)
+            .into_iter()
+            .map(|c| (c.app, c.dirs))
+            .collect();
+        fs::remove_dir_all(&base).unwrap();
+
+        assert_eq!(first.len(), 25);
+        assert!(first.windows(2).all(|w| w[0].0 < w[1].0));
+        for (app, cache_dirs) in &first {
+            assert!(
+                cache_dirs.windows(2).all(|w| w[0] <= w[1]),
+                "dirs not sorted for {app}: {cache_dirs:?}"
+            );
+        }
+        assert_eq!(first, second);
     }
 
     #[test]

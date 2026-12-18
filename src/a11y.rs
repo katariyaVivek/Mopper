@@ -79,6 +79,39 @@ pub fn disclosure(resp: &Response, label: &str, expanded: bool) {
     });
 }
 
+/// Expose custom-painted static text (`Role::Label`) on a non-interactive slot.
+pub fn static_text(resp: &Response, text: &str) {
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_label(text);
+        node.clear_value();
+    });
+}
+
+/// Expose a custom-painted section heading (`Role::Heading`).
+pub fn heading(resp: &Response, text: &str) {
+    resp.widget_info(|| WidgetInfo::labeled(Role::Heading, true, text));
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_label(text);
+        node.clear_value();
+    });
+}
+
+/// Expose a custom-painted data row (`Role::Label`) by joining its non-empty
+/// fields with `", "` so missing subtitles or sizes leave no dangling separators.
+pub fn row_summary(resp: &Response, parts: &[&str]) {
+    let mut text = String::new();
+    for part in parts.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        text.push_str(part);
+    }
+    if !text.is_empty() {
+        static_text(resp, &text);
+    }
+}
+
 /// Expose a polite live status region (`Role::Status`, `Live::Polite`, atomic).
 pub fn live_status(resp: &Response, text: &str) {
     live_region(resp, Role::Status, Live::Polite, text);
@@ -252,6 +285,22 @@ mod tests {
 
             let (_, r_alert) = ui.allocate_exact_size(Vec2::new(200.0, 20.0), Sense::hover());
             live_alert(&r_alert, "Can't be undone");
+
+            let (_, r_text) = ui.allocate_exact_size(Vec2::new(200.0, 20.0), Sense::hover());
+            static_text(&r_text, "Deleted for good: 200 MB");
+
+            let (_, r_head) = ui.allocate_exact_size(Vec2::new(200.0, 32.0), Sense::hover());
+            heading(
+                &r_head,
+                "App leftovers, Review before recycling. These start unchecked.",
+            );
+
+            let (_, r_row) = ui.allocate_exact_size(Vec2::new(200.0, 24.0), Sense::hover());
+            row_summary(&r_row, &["DemoApp", "", "120 MB"]);
+
+            let (_, r_row_uninstalled) =
+                ui.allocate_exact_size(Vec2::new(200.0, 24.0), Sense::hover());
+            row_summary(&r_row_uninstalled, &["OldApp", "Uninstalled", ""]);
         });
 
         let btn = find_node(&update, "Scan again");
@@ -293,6 +342,25 @@ mod tests {
         assert_eq!(alert.role(), Role::Alert);
         assert_eq!(alert.live(), Some(Live::Assertive));
         assert!(alert.is_live_atomic());
+
+        let text = find_node(&update, "Deleted for good: 200 MB");
+        assert_eq!(text.role(), Role::Label);
+        assert_eq!(text.value(), None);
+
+        let head = find_node(
+            &update,
+            "App leftovers, Review before recycling. These start unchecked.",
+        );
+        assert_eq!(head.role(), Role::Heading);
+        assert_eq!(head.value(), None);
+
+        let row = find_node(&update, "DemoApp, 120 MB");
+        assert_eq!(row.role(), Role::Label);
+        assert_eq!(row.value(), None);
+
+        let row_uninstalled = find_node(&update, "OldApp, Uninstalled");
+        assert_eq!(row_uninstalled.role(), Role::Label);
+        assert_eq!(row_uninstalled.value(), None);
     }
 
     #[test]
