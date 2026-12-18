@@ -43,11 +43,14 @@ decision from the user first.
 
 ## Commands
 
+Requires Rust 1.95 or newer (`rust-version = "1.95"` in `Cargo.toml`); `rustup` automatically uses the toolchain pinned in `rust-toolchain.toml`.
+
 ```bash
-cargo test                                         # unit tests (run on Linux too)
-cargo build --release --target x86_64-pc-windows-gnu   # Windows .exe from Linux (needs mingw-w64)
-cargo run                                          # run the UI locally (Linux dev only)
-mopper --report out.txt                            # headless scan: timings + findings
+cargo metadata --locked --format-version 1 > /dev/null         # verify Cargo.lock matches Cargo.toml
+cargo test --locked                                            # unit tests (run on Linux too; matches CI)
+cargo build --locked --release --target x86_64-pc-windows-gnu  # Windows .exe from Linux (needs mingw-w64)
+cargo run                                                      # run the UI locally (Linux dev only)
+mopper --report out.txt                                        # headless scan: timings + findings
 ```
 
 ## Conventions
