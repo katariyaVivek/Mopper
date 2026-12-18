@@ -8338,7 +8338,7 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
                     |ui| {
                         ui.set_width(text_w);
                         ui.add(
-                            egui::Label::new(RichText::new(text).size(12.0).color(MIST))
+                            egui::Label::new(RichText::new(text).size(12.0).color(FOAM))
                                 .wrap()
                                 .selectable(true),
                         );
@@ -15929,6 +15929,67 @@ mod tests {
                     "scrollbar {label} on {bg_name} contrast {ratio:.2}:1 is below 3.0:1"
                 );
             }
+        }
+    }
+
+    /// Selectable folder path text in `path_copy_row` must meet WCAG 2.2 AA
+    /// 1.4.3 (>= 4.5:1) against both its resting `ABYSS` frame and the global
+    /// `visuals.selection.bg_fill` (`WATER`) when selected.
+    #[test]
+    fn selectable_path_text_contrast_meets_wcag_aa() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let selection_bg = ctx.global_style().visuals.selection.bg_fill;
+
+        let resting_ratio = contrast_ratio(FOAM, ABYSS);
+        assert!(
+            resting_ratio >= 4.5,
+            "FOAM on ABYSS contrast {resting_ratio:.2}:1 is below 4.5:1"
+        );
+        let selected_ratio = contrast_ratio(FOAM, selection_bg);
+        assert!(
+            selected_ratio >= 4.5,
+            "FOAM on selection.bg_fill contrast {selected_ratio:.2}:1 is below 4.5:1"
+        );
+
+        let sample_path = r"C:\Users\alice\AppData\Local\Example\Cache";
+        let shapes = painted_shapes(|ui| {
+            path_copy_row(ui, sample_path, false);
+        });
+        let path_colors: Vec<Color32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.text() == sample_path => Some(
+                    t.galley
+                        .job
+                        .sections
+                        .iter()
+                        .map(|sec| {
+                            t.override_text_color.unwrap_or_else(|| {
+                                if sec.format.color == Color32::PLACEHOLDER {
+                                    t.fallback_color
+                                } else {
+                                    sec.format.color
+                                }
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            !path_colors.is_empty(),
+            "path_copy_row should paint the selectable path text"
+        );
+        for color in path_colors {
+            assert_eq!(color, FOAM, "path_copy_row path text should use FOAM");
+            let ratio = contrast_ratio(color, selection_bg);
+            assert!(
+                ratio >= 4.5,
+                "path_copy_row text on selection.bg_fill contrast {ratio:.2}:1 is below 4.5:1"
+            );
         }
     }
 
