@@ -1398,7 +1398,7 @@ mod win {
         /// item's resolved filesystem path right before deletion, aborting
         /// with `E_ABORT` if the item was swapped or modified. One item per
         /// operation, so stopping one never stops another.
-        pub fn recycle(&self, path: &Path, check: impl Fn(&Path) -> RecycleCheck + Send + 'static) -> Recycled {
+        pub fn recycle(&self, path: &Path, check: impl Fn(&Path) -> RecycleCheck + Send + Sync + 'static) -> Recycled {
             use std::os::windows::ffi::OsStringExt;
             use std::sync::{Arc, Mutex};
             use windows::core::{implement, Ref, HRESULT, HSTRING, PCWSTR};
@@ -1420,7 +1420,7 @@ mod win {
             #[implement(IFileOperationProgressSink)]
             struct Sink {
                 state: Arc<Mutex<State>>,
-                check: Box<dyn Fn(&Path) -> RecycleCheck + Send>,
+                check: Box<dyn Fn(&Path) -> RecycleCheck + Send + Sync>,
             }
 
             #[allow(non_snake_case)]
@@ -1824,7 +1824,7 @@ impl Recycler {
         Ok(Recycler)
     }
 
-    pub fn recycle(&self, path: &Path, check: impl Fn(&Path) -> RecycleCheck + Send + 'static) -> Recycled {
+    pub fn recycle(&self, path: &Path, check: impl Fn(&Path) -> RecycleCheck + Send + Sync + 'static) -> Recycled {
         #[cfg(test)]
         {
             use std::sync::atomic::{AtomicU64, Ordering};
