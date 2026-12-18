@@ -1253,23 +1253,35 @@ impl MopperApp {
     /// administrator can read wouldn't be cleaned; its receipt says so.
     fn retry_jobs(&self) -> Vec<RetryJob> {
         let mut v: Vec<RetryJob> = Vec::new();
-        let mut add = |path: &PathBuf, older_than: u64, t: RetryTarget| match v
-            .iter_mut()
-            .find(|j| j.job.path == *path && j.job.older_than == older_than)
-        {
-            Some(j) => j.targets.push(t),
-            None => v.push(RetryJob {
-                job: elevated::Job {
-                    path: path.clone(),
-                    older_than,
-                },
-                targets: vec![t],
-            }),
-        };
+        let mut by_key: std::collections::HashMap<(&Path, u64), usize> =
+            std::collections::HashMap::new();
+        fn add<'a>(
+            v: &mut Vec<RetryJob>,
+            by_key: &mut std::collections::HashMap<(&'a Path, u64), usize>,
+            path: &'a Path,
+            older_than: u64,
+            t: RetryTarget,
+        ) {
+            match by_key.entry((path, older_than)) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    v[*e.get()].targets.push(t);
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(v.len());
+                    v.push(RetryJob {
+                        job: elevated::Job {
+                            path: path.to_path_buf(),
+                            older_than,
+                        },
+                        targets: vec![t],
+                    });
+                }
+            }
+        }
         for (i, d) in self.drives.iter().enumerate() {
-            d.denied
-                .iter()
-                .for_each(|p| add(p, 0, RetryTarget::Drive(i)));
+            for p in &d.denied {
+                add(&mut v, &mut by_key, p, 0, RetryTarget::Drive(i));
+            }
         }
         let now = (self.clock)();
         for (i, f) in self
@@ -1279,9 +1291,9 @@ impl MopperApp {
             .filter(|(_, f)| f.hold().is_some())
         {
             let older_than = f.scope.cutoff_at(now);
-            f.denied
-                .iter()
-                .for_each(|p| add(p, older_than, RetryTarget::Finding(i)));
+            for p in &f.denied {
+                add(&mut v, &mut by_key, p, older_than, RetryTarget::Finding(i));
+            }
         }
         v
     }
@@ -1440,6 +1452,10 @@ impl MopperApp {
         // an administrator couldn't (some are SYSTEM's alone), the asked-for
         // folder itself or folders inside it.
         let (mut completed, mut read, mut added, mut still) = (0usize, 0u64, 0u64, 0u64);
+        let mut drive_done: std::collections::HashMap<usize, std::collections::HashSet<&Path>> =
+            std::collections::HashMap::new();
+        let mut finding_done: std::collections::HashMap<usize, std::collections::HashSet<&Path>> =
+            std::collections::HashMap::new();
         for (j, opt) in jobs.iter().zip(results) {
             let Some(m) = opt else { continue };
             completed += 1;
@@ -1453,8 +1469,11 @@ impl MopperApp {
                 match *t {
                     RetryTarget::Drive(i) => {
                         if let Some(d) = self.drives.get_mut(i) {
-                            add_measured(&mut d.tree, &d.info.root, &j.job.path, m);
-                            d.denied.retain(|p| *p != j.job.path);
+                            add_measured_unsorted(&mut d.tree, &d.info.root, &j.job.path, m);
+                            drive_done
+                                .entry(i)
+                                .or_default()
+                                .insert(j.job.path.as_path());
                         }
                     }
                     RetryTarget::Finding(i) => {
@@ -1463,10 +1482,24 @@ impl MopperApp {
                             f.files += m.files;
                             f.newest = f.newest.max(m.newest);
                             f.unreadable = (f.unreadable + m.unreadable).saturating_sub(1);
-                            f.denied.retain(|p| *p != j.job.path);
+                            finding_done
+                                .entry(i)
+                                .or_default()
+                                .insert(j.job.path.as_path());
                         }
                     }
                 }
+            }
+        }
+        for (i, done) in drive_done {
+            if let Some(d) = self.drives.get_mut(i) {
+                d.denied.retain(|p| !done.contains(p.as_path()));
+                sort_dir_tree(&mut d.tree);
+            }
+        }
+        for (i, done) in finding_done {
+            if let Some(f) = self.findings.get_mut(i) {
+                f.denied.retain(|p| !done.contains(p.as_path()));
             }
         }
         (completed, read, added, still)
@@ -8867,49 +8900,43 @@ fn note_row(ui: &mut Ui, text: &str) {
     a11y::static_text(&resp, text);
 }
 
-/// Adds a folder measured as administrator to a drive's tree: to every
-/// folder above it that the tree has; then as that folder's own entry when
-/// it is big enough and directly inside one the tree has, or else as files
-/// there. Each folder on the way loses the one unreadable folder this was
-/// and gains whatever an administrator couldn't read either.
-fn add_measured(
+fn add_measured_unsorted(
     tree: &mut DirNode,
     root: &std::path::Path,
     path: &std::path::Path,
     m: &elevated::Measured,
-) {
+) -> bool {
     const KEEP: u64 = 1024 * 1024;
     let Ok(rel) = path.strip_prefix(root) else {
-        return;
+        return false;
     };
-    let parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    if parts.is_empty() {
-        return;
+    let mut comps = rel.components().peekable();
+    if comps.peek().is_none() {
+        return false;
     }
-    fn go(node: &mut DirNode, parts: &[String], m: &elevated::Measured) {
+    let mut node = tree;
+    loop {
         node.bytes += m.bytes;
         node.files += m.files;
         node.newest = node.newest.max(m.newest);
         node.unreadable = (node.unreadable + m.unreadable).saturating_sub(1);
-        let Some((first, rest)) = parts.split_first() else {
+        let Some(comp) = comps.next() else {
             // This is the folder itself: what's inside isn't broken down. A
             // folder an administrator couldn't list either stays marked.
             node.other_bytes += m.bytes;
             node.denied &= !m.listed;
-            return;
+            return true;
         };
-        if let Some(child) = node
+        let first = comp.as_os_str().to_string_lossy();
+        let child_idx = node
             .children
-            .iter_mut()
-            .find(|c| c.name.eq_ignore_ascii_case(first))
-        {
-            go(child, rest, m);
-        } else if rest.is_empty() && m.bytes >= KEEP {
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(&first));
+        if let Some(idx) = child_idx {
+            node = &mut node.children[idx];
+        } else if comps.peek().is_none() && m.bytes >= KEEP {
             node.children.push(DirNode {
-                name: first.clone(),
+                name: first.into_owned(),
                 bytes: m.bytes,
                 files: m.files,
                 newest: m.newest,
@@ -8918,12 +8945,36 @@ fn add_measured(
                 denied: !m.listed,
                 ..Default::default()
             });
+            return true;
         } else {
             node.other_bytes += m.bytes;
+            return true;
         }
-        node.children.sort_by_key(|a| std::cmp::Reverse(a.bytes));
     }
-    go(tree, &parts, m);
+}
+
+fn sort_dir_tree(node: &mut DirNode) {
+    node.children.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+    for child in &mut node.children {
+        sort_dir_tree(child);
+    }
+}
+
+/// Adds a folder measured as administrator to a drive's tree: to every
+/// folder above it that the tree has; then as that folder's own entry when
+/// it is big enough and directly inside one the tree has, or else as files
+/// there. Each folder on the way loses the one unreadable folder this was
+/// and gains whatever an administrator couldn't read either.
+#[cfg(test)]
+fn add_measured(
+    tree: &mut DirNode,
+    root: &std::path::Path,
+    path: &std::path::Path,
+    m: &elevated::Measured,
+) {
+    if add_measured_unsorted(tree, root, path, m) {
+        sort_dir_tree(tree);
+    }
 }
 
 fn small_note(ui: &mut Ui, text: &str, indent: f32) {
@@ -13790,6 +13841,218 @@ mod tests {
         );
         assert_eq!(refused_app.drives[0].denied, vec![recovery, locked]);
         assert!(refused_app.findings[0].denied.is_empty());
+    }
+
+    #[test]
+    fn retry_jobs_deduplication_preserves_drive_first_order_and_distinct_cutoffs() {
+        const DAY: u64 = 86_400;
+        let root_a = std::env::temp_dir().join("zzq-retry-dedup-a");
+        let root_b = std::env::temp_dir().join("zzq-retry-dedup-b");
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        app.clock = || 30 * DAY;
+
+        let shared_zero = root_a.join("SharedZero");
+        let shared_aged = root_a.join("SharedAged");
+        let drive_only = root_b.join("DriveOnly");
+        let finding_only = root_a.join("FindingOnly");
+
+        app.drives.push(DriveState {
+            info: test_drive(&root_a),
+            tree: node("root_a", 0),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![shared_zero.clone(), shared_aged.clone()],
+        });
+        app.drives.push(DriveState {
+            info: test_drive(&root_b),
+            tree: node("root_b", 0),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![shared_zero.clone(), drive_only.clone()],
+        });
+
+        let ff = crate::clean::tests::finding_for;
+        // Held finding with min_age_days = 0 (same cutoff 0 as drives -> merges with shared_zero)
+        let mut f_zero = ff(vec![root_a.clone()], "windows-temp");
+        f_zero.scope.min_age_days = 0;
+        f_zero.denied = vec![shared_zero.clone(), finding_only.clone()];
+
+        // Held finding with min_age_days > 0 (distinct cutoff -> separate job for shared_aged)
+        let mut f_aged_1 = ff(vec![root_a.clone()], "windows-temp");
+        f_aged_1.scope.min_age_days = 7;
+        f_aged_1.denied = vec![shared_aged.clone()];
+
+        // Second held finding with the same 7-day cutoff -> merges with f_aged_1
+        let mut f_aged_2 = ff(vec![root_a.clone()], "windows-temp");
+        f_aged_2.scope.min_age_days = 7;
+        f_aged_2.denied = vec![shared_aged.clone()];
+
+        for f in [f_zero, f_aged_1, f_aged_2] {
+            app.checked.push(false);
+            app.outcome.push(None);
+            app.finding_drive.push(0);
+            app.order[f.group as usize].push(app.findings.len());
+            app.findings.push(f);
+        }
+
+        let jobs = app.retry_jobs();
+        let expected_cutoff = 23 * DAY;
+        let summary: Vec<(PathBuf, u64, Vec<RetryTarget>)> = jobs
+            .into_iter()
+            .map(|j| (j.job.path, j.job.older_than, j.targets))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    shared_zero,
+                    0,
+                    vec![
+                        RetryTarget::Drive(0),
+                        RetryTarget::Drive(1),
+                        RetryTarget::Finding(0),
+                    ]
+                ),
+                (shared_aged.clone(), 0, vec![RetryTarget::Drive(0)]),
+                (drive_only, 0, vec![RetryTarget::Drive(1)]),
+                (finding_only, 0, vec![RetryTarget::Finding(0)]),
+                (
+                    shared_aged,
+                    expected_cutoff,
+                    vec![RetryTarget::Finding(1), RetryTarget::Finding(2)]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_retry_preserves_equal_byte_sibling_order_and_edge_cases() {
+        let root = std::env::temp_dir().join("zzq-retry-order");
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let mut tree = node("root", 10 * GB);
+        tree.unreadable = 6;
+        let mut existing = node("Existing", 0);
+        (existing.files, existing.denied, existing.unreadable) = (0, true, 1);
+        tree.children = vec![existing];
+
+        let alpha = root.join("Alpha");
+        let beta = root.join("Beta");
+        let gamma = root.join("Gamma");
+        let small = root.join("Tiny");
+        let case_match = root.join("existing"); // matches "Existing" case-insensitively
+        let empty_rel = root.clone();
+
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree,
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![
+                alpha.clone(),
+                beta.clone(),
+                gamma.clone(),
+                small.clone(),
+                case_match.clone(),
+                empty_rel.clone(),
+            ],
+        });
+
+        let jobs = app.retry_jobs();
+        let results = vec![
+            measured(2 * GB, 5, 0),     // Alpha: 2 GB
+            measured(2 * GB, 5, 0),     // Beta: 2 GB (tie with Alpha)
+            measured(5 * GB, 5, 0),     // Gamma: 5 GB (largest)
+            measured(512 * 1024, 1, 0), // Tiny: < 1 MiB KEEP -> folded into other_bytes
+            measured(2 * GB, 5, 0),     // existing -> updates "Existing" to 2 GB
+            measured(9 * GB, 9, 0),     // root itself -> empty rel path, tree untouched
+        ];
+        app.apply_retry(&jobs, &results);
+
+        let d = &app.drives[0];
+        assert!(d.denied.is_empty());
+        // Gamma (5 GB) first, then Existing (2 GB), Alpha (2 GB), Beta (2 GB) in stable order.
+        let names: Vec<(&str, u64)> = d
+            .tree
+            .children
+            .iter()
+            .map(|c| (c.name.as_str(), c.bytes))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("Gamma", 5 * GB),
+                ("Existing", 2 * GB),
+                ("Alpha", 2 * GB),
+                ("Beta", 2 * GB),
+            ]
+        );
+        // Tiny (< 1 MiB) was folded into root.other_bytes, and empty_rel did not add 9 GB.
+        assert_eq!(d.tree.other_bytes, 512 * 1024);
+        assert_eq!(d.tree.bytes, 10 * GB + 11 * GB + 512 * 1024);
+        assert!(!d.tree.child("Existing").unwrap().denied);
+    }
+
+    #[test]
+    fn retry_large_batch_deduplicates_prunes_and_sorts_correctly() {
+        const N: usize = 2_000;
+        let root = std::env::temp_dir().join("zzq-retry-large");
+        let (mut app, _events) = bare_app(KnownDirs::default());
+
+        let mut tree = node("root", 0);
+        tree.unreadable = N as u32;
+        let mut denied = Vec::with_capacity(N);
+        for i in 0..N {
+            denied.push(root.join(format!("dir_{i:04}")));
+        }
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree,
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: denied.clone(),
+        });
+
+        let ff = crate::clean::tests::finding_for;
+        let mut f = ff(vec![root.clone()], "windows-temp");
+        f.unreadable = N as u32;
+        f.denied = denied;
+        app.checked.push(false);
+        app.outcome.push(None);
+        app.finding_drive.push(0);
+        app.order[f.group as usize].push(0);
+        app.findings.push(f);
+
+        let jobs = app.retry_jobs();
+        // Held finding has non-zero min_age_days, so each folder has a drive job and a finding job.
+        assert_eq!(jobs.len(), N * 2);
+
+        let mut results = Vec::with_capacity(jobs.len());
+        for (idx, _) in jobs.iter().enumerate() {
+            let folder_idx = idx % N;
+            let bytes = ((folder_idx as u64) + 1) * 2 * 1024 * 1024;
+            results.push(measured(bytes, 1, 0));
+        }
+        let note = app.apply_retry(&jobs, &results);
+        assert!(
+            note.contains("Measured 2,000 folders as administrator:"),
+            "{note}"
+        );
+        assert!(app.drives[0].denied.is_empty());
+        assert!(app.findings[0].denied.is_empty());
+        assert_eq!(app.drives[0].tree.children.len(), N);
+        assert!(
+            app.drives[0]
+                .tree
+                .children
+                .windows(2)
+                .all(|w| w[0].bytes >= w[1].bytes),
+            "drive tree children must be sorted descending by bytes"
+        );
+        assert_eq!(
+            app.drives[0].tree.children[0].name,
+            format!("dir_{:04}", N - 1)
+        );
+        assert_eq!(app.drives[0].tree.children[N - 1].name, "dir_0000");
     }
 
     /// Drains scanner events until nothing is being scanned.
