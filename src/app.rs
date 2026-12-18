@@ -380,6 +380,7 @@ impl AppSort {
 }
 
 /// Filtered and sorted indices into `MopperApp::apps_view`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct VisibleApps {
     rows: Vec<usize>,
     matches: usize,
@@ -388,14 +389,73 @@ struct VisibleApps {
     job_row: Option<usize>,
 }
 
+/// Inputs that determine `VisibleApps` for `MopperApp::visible_apps_cache`.
+#[derive(Clone, PartialEq, Eq)]
+struct VisibleAppsKey {
+    apps_view_rev: u64,
+    apps_view_len: usize,
+    apps_view_ptr: usize,
+    apps_query: String,
+    apps_sort: AppSort,
+    apps_all: bool,
+    uninstall_app: Option<InstalledApp>,
+}
+
+/// Cached `VisibleApps` paired with the inputs it was computed from.
+struct VisibleAppsCache {
+    key: VisibleAppsKey,
+    visible: VisibleApps,
+}
+
+/// The drive index that holds `own`, falling back to drive 0 (matching
+/// `drive_of` for the Linux dev setup).
+fn app_drive_index(drives: &[DriveState], own: &Path) -> Option<usize> {
+    drives
+        .iter()
+        .position(|d| is_within(own, &d.info.root))
+        .or_else(|| (!drives.is_empty()).then_some(0))
+}
+
 /// An app in *Installed apps*, as listed when the card was opened.
 struct AppRow {
     app: InstalledApp,
+    /// Precomputed lowercase search/sort keys.
+    name_lower: String,
+    publisher_lower: String,
+    /// Precomputed own install folder (from `uninstall::own_folder`).
+    own_folder: Option<PathBuf>,
+    /// Index into `MopperApp::drives` holding `own_folder` (with drive 0 fallback).
+    drive_idx: Option<usize>,
     /// Its install folder's size as the drive walk measured it, and whether
     /// part of it couldn't be read. None: not measured.
     size: Option<(u64, bool)>,
     /// Uninstalled with Mopper since the card was opened.
     gone: bool,
+}
+
+impl AppRow {
+    fn new(
+        app: InstalledApp,
+        size: Option<(u64, bool)>,
+        dirs: &KnownDirs,
+        drives: &[DriveState],
+    ) -> Self {
+        let name_lower = app.name.to_lowercase();
+        let publisher_lower = app.publisher.to_lowercase();
+        let own_folder = uninstall::own_folder(&app, dirs);
+        let drive_idx = own_folder
+            .as_deref()
+            .and_then(|own| app_drive_index(drives, own));
+        Self {
+            app,
+            name_lower,
+            publisher_lower,
+            own_folder,
+            drive_idx,
+            size,
+            gone: false,
+        }
+    }
 }
 
 /// Uninstalling one app (decision 27), shown in place under its row.
@@ -644,12 +704,16 @@ pub struct MopperApp {
     /// Its rows, listed when it was opened, largest first; never re-sorted
     /// while it stays open (decision 12).
     apps_view: Vec<AppRow>,
+    /// Monotonic revision bumped whenever `apps_view` is replaced or reordered.
+    apps_view_rev: u64,
     /// Live search text and explicit sort order inside *Installed apps*.
     apps_query: String,
     apps_sort: AppSort,
     /// True when in-place size backfill populated or updated at least one
     /// row's size while *Installed apps* stayed open.
     apps_sizes_updated: bool,
+    /// Cached filtered/sorted indices into `apps_view`.
+    visible_apps_cache: Option<VisibleAppsCache>,
     uninstall: Option<UninstallJob>,
     /// How Mopper reaches Windows to uninstall; tests swap it.
     os: uninstall::Os,
@@ -745,9 +809,11 @@ impl MopperApp {
             apps_open: false,
             apps_all: false,
             apps_view: vec![],
+            apps_view_rev: 0,
             apps_query: String::new(),
             apps_sort: AppSort::Largest,
             apps_sizes_updated: false,
+            visible_apps_cache: None,
             uninstall: None,
             os: uninstall::WINDOWS,
             reduced_motion: platform::reduced_motion(),
@@ -1379,9 +1445,11 @@ impl MopperApp {
         self.apps_open = false;
         self.apps_all = false;
         self.apps_view.clear();
+        self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
         self.apps_query.clear();
         self.apps_sort = AppSort::Largest;
         self.apps_sizes_updated = false;
+        self.visible_apps_cache = None;
         self.uninstall = None;
         self.scans_running = 1;
         self.scan_stopped = false;
@@ -1427,6 +1495,14 @@ impl MopperApp {
                             .unwrap_or(0);
                     }
                     self.finding_drive = self.findings.iter().map(|f| self.drive_of(f)).collect();
+                    for row in &mut self.apps_view {
+                        row.drive_idx = row
+                            .own_folder
+                            .as_deref()
+                            .and_then(|own| app_drive_index(&self.drives, own));
+                    }
+                    self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
+                    self.visible_apps_cache = None;
                 }
                 ScanEvent::Phase(p) => self.phase = p,
                 ScanEvent::Finding(f) => {
@@ -2134,33 +2210,24 @@ impl MopperApp {
         )
     }
 
-    /// The drive that holds `own`, falling back to the first drive (matching
-    /// `drive_of` for the Linux dev setup).
-    fn app_drive(&self, own: &Path) -> Option<&DriveState> {
-        self.drives
-            .iter()
-            .find(|d| is_within(own, &d.info.root))
-            .or_else(|| self.drives.first())
-    }
-
-    /// Measured size of `app`'s own install folder from its scanned drive tree.
-    fn app_size(&self, app: &InstalledApp) -> Option<(u64, bool)> {
-        let own = uninstall::own_folder(app, &self.dirs)?;
-        let d = self.app_drive(&own).filter(|d| d.scanned())?;
-        let rel = platform::rel_comps(&own, &d.info.root);
+    /// Measured size of an app's own install folder from its cached drive tree.
+    fn app_size_for(&self, own: Option<&Path>, drive_idx: Option<usize>) -> Option<(u64, bool)> {
+        let own = own?;
+        let d = drive_idx
+            .and_then(|idx| self.drives.get(idx))
+            .filter(|d| d.scanned())?;
+        let rel = platform::rel_comps(own, &d.info.root);
         // Under 1 MB a folder is folded into its parent: no size of its own.
         node_at(&d.tree, &rel)
             .filter(|_| !rel.is_empty())
             .map(|n| (n.bytes, n.unreadable > 0))
     }
 
-    /// Whether the drive holding `app`'s own install folder is still queued or
+    /// Whether the drive holding `row`'s own install folder is still queued or
     /// scanning, so its size can arrive once that drive finishes.
-    fn app_drive_pending(&self, app: &InstalledApp) -> bool {
-        let Some(own) = uninstall::own_folder(app, &self.dirs) else {
-            return false;
-        };
-        self.app_drive(&own)
+    fn app_drive_pending(&self, row: &AppRow) -> bool {
+        row.drive_idx
+            .and_then(|idx| self.drives.get(idx))
             .is_some_and(|d| matches!(d.status, DriveStatus::Queued | DriveStatus::Scanning(_)))
     }
 
@@ -2170,8 +2237,10 @@ impl MopperApp {
             b.size
                 .map(|s| s.0)
                 .cmp(&a.size.map(|s| s.0))
-                .then_with(|| a.app.name.to_lowercase().cmp(&b.app.name.to_lowercase()))
+                .then_with(|| a.name_lower.cmp(&b.name_lower))
         });
+        self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
+        self.visible_apps_cache = None;
     }
 
     /// Recomputes measured sizes for open *Installed apps* rows in place
@@ -2185,7 +2254,10 @@ impl MopperApp {
             if self.apps_view[i].gone {
                 continue;
             }
-            let new_size = self.app_size(&self.apps_view[i].app);
+            let new_size = self.app_size_for(
+                self.apps_view[i].own_folder.as_deref(),
+                self.apps_view[i].drive_idx,
+            );
             if new_size.is_some() && self.apps_view[i].size != new_size {
                 self.apps_view[i].size = new_size;
                 updated = true;
@@ -2203,17 +2275,17 @@ impl MopperApp {
             .apps
             .iter()
             .filter(|a| a.removable && a.source != AppSource::Shortcut)
-            .map(|a| AppRow {
-                app: a.clone(),
-                size: self.app_size(a),
-                gone: false,
+            .map(|a| {
+                let mut row = AppRow::new(a.clone(), None, &self.dirs, &self.drives);
+                row.size = self.app_size_for(row.own_folder.as_deref(), row.drive_idx);
+                row
             })
             .collect();
         rows.sort_by(|a, b| {
             b.size
                 .map(|s| s.0)
                 .cmp(&a.size.map(|s| s.0))
-                .then_with(|| a.app.name.to_lowercase().cmp(&b.app.name.to_lowercase()))
+                .then_with(|| a.name_lower.cmp(&b.name_lower))
         });
         rows
     }
@@ -2234,6 +2306,7 @@ impl MopperApp {
             app: r.app.clone(),
             stage: Stage::Ask,
         });
+        self.visible_apps_cache = None;
     }
 
     /// *Uninstall {app}* confirmed: starts its own uninstaller.
@@ -2644,6 +2717,7 @@ impl MopperApp {
             self.drive_sel = 0;
         }
         self.sync_folder_explanations();
+        self.sync_visible_apps();
         self.sync_inspected_cache();
         let sel = self.selection();
         let mut c = Clicks::default();
@@ -3025,6 +3099,7 @@ impl MopperApp {
         if c.history_retry {
             self.retry_history();
         }
+        let mut visible_apps_dirty = false;
         if c.apps_open {
             self.apps_open = !self.apps_open;
             self.apps_query.clear();
@@ -3035,12 +3110,16 @@ impl MopperApp {
                 self.apps_view = self.app_rows();
                 self.apps_all = false;
             }
+            self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
+            visible_apps_dirty = true;
         }
         if c.apps_all {
             self.apps_all = !self.apps_all;
+            visible_apps_dirty = true;
         }
         if let Some(q) = c.apps_query {
             self.apps_query = q;
+            visible_apps_dirty = true;
         }
         if let Some(s) = c.apps_sort {
             self.apps_sort = s;
@@ -3048,14 +3127,17 @@ impl MopperApp {
                 self.sort_apps_view_largest();
                 self.apps_sizes_updated = false;
             }
+            visible_apps_dirty = true;
         }
         if c.apps_sort_by_size {
             self.sort_apps_view_largest();
             self.apps_sort = AppSort::Largest;
             self.apps_sizes_updated = false;
+            visible_apps_dirty = true;
         }
         if let Some(r) = c.uninstall_ask {
             self.ask_uninstall(r);
+            visible_apps_dirty = true;
         }
         if c.uninstall_go {
             self.go_uninstall();
@@ -3077,6 +3159,10 @@ impl MopperApp {
         }
         if c.uninstall_close && !self.uninstall_busy() {
             self.uninstall = None;
+            visible_apps_dirty = true;
+        }
+        if visible_apps_dirty {
+            self.sync_visible_apps();
         }
         if c.uninstall_clean {
             self.clean_left();
@@ -5211,9 +5297,31 @@ impl MopperApp {
             .count()
     }
 
-    /// Filters and sorts indices into `apps_view` without mutating the
-    /// underlying snapshot, keeping any active uninstall job visible.
-    fn visible_apps(&self) -> VisibleApps {
+    fn visible_apps_cache_matches(&self, cache: &VisibleAppsCache) -> bool {
+        cache.key.apps_view_rev == self.apps_view_rev
+            && cache.key.apps_view_len == self.apps_view.len()
+            && cache.key.apps_view_ptr == self.apps_view.as_ptr() as usize
+            && cache.key.apps_sort == self.apps_sort
+            && cache.key.apps_all == self.apps_all
+            && cache.key.apps_query == self.apps_query
+            && cache.key.uninstall_app.as_ref() == self.uninstall.as_ref().map(|j| &j.app)
+    }
+
+    fn visible_apps_key(&self) -> VisibleAppsKey {
+        VisibleAppsKey {
+            apps_view_rev: self.apps_view_rev,
+            apps_view_len: self.apps_view.len(),
+            apps_view_ptr: self.apps_view.as_ptr() as usize,
+            apps_query: self.apps_query.clone(),
+            apps_sort: self.apps_sort,
+            apps_all: self.apps_all,
+            uninstall_app: self.uninstall.as_ref().map(|j| j.app.clone()),
+        }
+    }
+
+    /// Computes filtered and sorted indices into `apps_view` using precomputed
+    /// lowercase row keys, keeping any active uninstall job visible.
+    fn compute_visible_apps(&self) -> VisibleApps {
         let total = self.apps_view.len();
         let needle = self.apps_query.trim().to_lowercase();
         let filtering = !needle.is_empty();
@@ -5227,9 +5335,8 @@ impl MopperApp {
                 if !filtering {
                     return true;
                 }
-                let app = &self.apps_view[k].app;
-                app.name.to_lowercase().contains(&needle)
-                    || app.publisher.to_lowercase().contains(&needle)
+                let row = &self.apps_view[k];
+                row.name_lower.contains(&needle) || row.publisher_lower.contains(&needle)
             })
             .collect();
 
@@ -5239,30 +5346,16 @@ impl MopperApp {
             AppSort::Largest => {}
             AppSort::NameAsc => indices.sort_by(|&a, &b| {
                 let (ra, rb) = (&self.apps_view[a], &self.apps_view[b]);
-                ra.app
-                    .name
-                    .to_lowercase()
-                    .cmp(&rb.app.name.to_lowercase())
-                    .then_with(|| {
-                        ra.app
-                            .publisher
-                            .to_lowercase()
-                            .cmp(&rb.app.publisher.to_lowercase())
-                    })
+                ra.name_lower
+                    .cmp(&rb.name_lower)
+                    .then_with(|| ra.publisher_lower.cmp(&rb.publisher_lower))
                     .then_with(|| a.cmp(&b))
             }),
             AppSort::NameDesc => indices.sort_by(|&a, &b| {
                 let (ra, rb) = (&self.apps_view[a], &self.apps_view[b]);
-                rb.app
-                    .name
-                    .to_lowercase()
-                    .cmp(&ra.app.name.to_lowercase())
-                    .then_with(|| {
-                        rb.app
-                            .publisher
-                            .to_lowercase()
-                            .cmp(&ra.app.publisher.to_lowercase())
-                    })
+                rb.name_lower
+                    .cmp(&ra.name_lower)
+                    .then_with(|| rb.publisher_lower.cmp(&ra.publisher_lower))
                     .then_with(|| a.cmp(&b))
             }),
         }
@@ -5286,6 +5379,43 @@ impl MopperApp {
             filtering,
             job_row,
         }
+    }
+
+    /// Populates or refreshes `visible_apps_cache` when *Installed apps* is open
+    /// and inputs have changed.
+    fn sync_visible_apps(&mut self) {
+        if !self.apps_open {
+            self.visible_apps_cache = None;
+            return;
+        }
+        if self
+            .visible_apps_cache
+            .as_ref()
+            .is_some_and(|c| self.visible_apps_cache_matches(c))
+        {
+            return;
+        }
+        let visible = self.compute_visible_apps();
+        let key = self.visible_apps_key();
+        self.visible_apps_cache = Some(VisibleAppsCache { key, visible });
+    }
+
+    /// Borrows cached `VisibleApps` when valid, falling back to an on-demand
+    /// computation when uninitialized or after direct field mutation in tests.
+    fn visible_apps_cached(&self) -> std::borrow::Cow<'_, VisibleApps> {
+        if let Some(cache) = &self.visible_apps_cache {
+            if self.visible_apps_cache_matches(cache) {
+                return std::borrow::Cow::Borrowed(&cache.visible);
+            }
+        }
+        std::borrow::Cow::Owned(self.compute_visible_apps())
+    }
+
+    /// Filters and sorts indices into `apps_view` without mutating the
+    /// underlying snapshot, keeping any active uninstall job visible.
+    #[cfg(test)]
+    fn visible_apps(&self) -> VisibleApps {
+        self.visible_apps_cached().into_owned()
     }
 
     fn apps_toolbar(&self, ui: &mut Ui, visible: &VisibleApps, c: &mut Clicks) {
@@ -5428,7 +5558,7 @@ impl MopperApp {
             a11y_label: &a11y_label,
         };
         if collapsible_card(ui, self.motion(), open, &header, |ui| {
-            let visible = self.visible_apps();
+            let visible = self.visible_apps_cached();
             hline(ui);
             self.apps_toolbar(ui, &visible, c);
             if visible.filtering && visible.matches == 0 {
@@ -5478,7 +5608,7 @@ impl MopperApp {
             if self
                 .apps_view
                 .iter()
-                .any(|r| r.size.is_none() && !r.gone && !self.app_drive_pending(&r.app))
+                .any(|r| r.size.is_none() && !r.gone && !self.app_drive_pending(r))
             {
                 hline(ui);
                 ui.add_space(6.0);
@@ -5571,7 +5701,7 @@ impl MopperApp {
             (true, _) => String::new(),
             (false, Some((b, true))) => format!("≥\u{a0}{}", amount(b)),
             (false, Some((b, false))) => amount(b),
-            (false, None) if self.app_drive_pending(&r.app) => "measuring…".into(),
+            (false, None) if self.app_drive_pending(r) => "measuring…".into(),
             (false, None) => "not measured".into(),
         };
         if !size.is_empty() {
@@ -9569,15 +9699,18 @@ mod tests {
         app.auto_done = true;
         app.scans_running = 0;
         app.apps_open = true;
-        let mk = |name: &str, publisher: &str, size: Option<u64>| AppRow {
-            app: InstalledApp {
-                name: name.into(),
-                publisher: publisher.into(),
-                removable: true,
-                ..Default::default()
-            },
-            size: size.map(|b| (b, false)),
-            gone: false,
+        let mk = |name: &str, publisher: &str, size: Option<u64>| {
+            AppRow::new(
+                InstalledApp {
+                    name: name.into(),
+                    publisher: publisher.into(),
+                    removable: true,
+                    ..Default::default()
+                },
+                size.map(|b| (b, false)),
+                &KnownDirs::default(),
+                &[],
+            )
         };
         // 13 measured apps so the unmeasured ones sit past APPS_SHOWN (12).
         for i in 0..13 {
@@ -9678,15 +9811,18 @@ mod tests {
         app.auto_done = true;
         app.scans_running = 0;
         app.apps_open = true;
-        let mk = |name: &str, publisher: &str, size: Option<u64>| AppRow {
-            app: InstalledApp {
-                name: name.into(),
-                publisher: publisher.into(),
-                removable: true,
-                ..Default::default()
-            },
-            size: size.map(|b| (b, false)),
-            gone: false,
+        let mk = |name: &str, publisher: &str, size: Option<u64>| {
+            AppRow::new(
+                InstalledApp {
+                    name: name.into(),
+                    publisher: publisher.into(),
+                    removable: true,
+                    ..Default::default()
+                },
+                size.map(|b| (b, false)),
+                &KnownDirs::default(),
+                &[],
+            )
         };
         // Stored in Largest order as app_rows() produces: measured desc, then unmeasured asc.
         app.apps_view = vec![
@@ -9855,16 +9991,17 @@ mod tests {
         app.auto_done = true;
         app.scans_running = 0;
         let long_name = "Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.40.33810";
-        let long_row = AppRow {
-            app: InstalledApp {
+        let long_row = AppRow::new(
+            InstalledApp {
                 name: long_name.into(),
                 publisher: "Microsoft Corporation".into(),
                 removable: true,
                 ..Default::default()
             },
-            size: Some((48 * 1024 * 1024, false)),
-            gone: false,
-        };
+            Some((48 * 1024 * 1024, false)),
+            &app.dirs,
+            &app.drives,
+        );
         let ctx = egui::Context::default();
         setup_style(&ctx);
         let hover_pos = Pos2::new(120.0, 24.0);
@@ -9931,21 +10068,34 @@ mod tests {
             mk_drive(r"E:\", DriveKind::Removable, DriveStatus::NotScanned),
             mk_drive(r"F:\", DriveKind::Internal, DriveStatus::Done(1.0)),
         ];
-        let mk = |name: &str, loc: Option<&str>| AppRow {
-            app: InstalledApp {
-                name: name.into(),
-                publisher: "Pub".into(),
-                location: loc.map(PathBuf::from),
-                removable: true,
-                ..Default::default()
-            },
-            size: None,
-            gone: false,
+        let mk = |name: &str, loc: Option<&str>, dirs: &KnownDirs, drives: &[DriveState]| {
+            AppRow::new(
+                InstalledApp {
+                    name: name.into(),
+                    publisher: "Pub".into(),
+                    location: loc.map(PathBuf::from),
+                    removable: true,
+                    ..Default::default()
+                },
+                None,
+                dirs,
+                drives,
+            )
         };
         // Scanning and Queued drives show "measuring…".
         app.apps_view = vec![
-            mk("Scanning App", Some(r"C:\Program Files\ScanningApp")),
-            mk("Queued App", Some(r"D:\Games\QueuedApp")),
+            mk(
+                "Scanning App",
+                Some(r"C:\Program Files\ScanningApp"),
+                &app.dirs,
+                &app.drives,
+            ),
+            mk(
+                "Queued App",
+                Some(r"D:\Games\QueuedApp"),
+                &app.dirs,
+                &app.drives,
+            ),
         ];
         let pending = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
         assert_eq!(
@@ -9960,9 +10110,19 @@ mod tests {
 
         // Removable (NotScanned), Done (unmeasured), and no-location apps show "not measured".
         app.apps_view = vec![
-            mk("External App", Some(r"E:\Apps\ExtApp")),
-            mk("Done Small App", Some(r"F:\Apps\SmallApp")),
-            mk("No Location App", None),
+            mk(
+                "External App",
+                Some(r"E:\Apps\ExtApp"),
+                &app.dirs,
+                &app.drives,
+            ),
+            mk(
+                "Done Small App",
+                Some(r"F:\Apps\SmallApp"),
+                &app.dirs,
+                &app.drives,
+            ),
+            mk("No Location App", None, &app.dirs, &app.drives),
         ];
         let done = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
         assert_eq!(
@@ -10132,6 +10292,316 @@ mod tests {
         });
         assert!(!app.apps_sizes_updated);
         assert_eq!(row_names(&app), vec!["Alpha Tool", "Zeta Studio"]);
+    }
+
+    #[test]
+    fn visible_apps_cache_reuses_across_frames_and_invalidates_on_mutations() {
+        let root_c = PathBuf::from(r"C:\");
+        let root_d = PathBuf::from(r"D:\");
+        let dirs = KnownDirs {
+            program_files: Some(root_c.join("Program Files")),
+            ..Default::default()
+        };
+        let (mut app, events) = bare_app(dirs);
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        // Populate InstalledApps BEFORE ScanEvent::Drives to verify late drive_idx refresh.
+        let mut apps = Vec::new();
+        for i in 0..15 {
+            apps.push(InstalledApp {
+                name: format!("App {:02}", 15 - i),
+                publisher: if i % 2 == 0 {
+                    "Alpha Corp".into()
+                } else {
+                    "Beta LLC".into()
+                },
+                location: Some(if i == 0 {
+                    PathBuf::from(r"Z:\OtherDrive\FallbackApp")
+                } else if i % 2 == 0 {
+                    root_c.join("Program Files").join(format!("App{i:02}"))
+                } else {
+                    root_d.join("Games").join(format!("App{i:02}"))
+                }),
+                removable: true,
+                ..Default::default()
+            });
+        }
+        // Tie-breaking test pair: same case-insensitive name, distinct publishers.
+        apps.push(InstalledApp {
+            name: "SameName".into(),
+            publisher: "Zeta Pub".into(),
+            removable: true,
+            ..Default::default()
+        });
+        apps.push(InstalledApp {
+            name: "samename".into(),
+            publisher: "Alpha Pub".into(),
+            removable: true,
+            ..Default::default()
+        });
+        events.send(ScanEvent::InstalledApps(apps)).unwrap();
+        app.drain_events();
+
+        // Open Installed apps while drives are still empty: drive_idx is None.
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(app.apps_view.iter().all(|r| r.drive_idx.is_none()));
+        assert!(matches!(
+            app.visible_apps_cached(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        // Repeated draw() frames reuse the exact cached Vec<usize> without reallocation.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let draw_once = |app: &mut MopperApp| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0))),
+                    ..Default::default()
+                },
+                |ui| app.draw(ui),
+            );
+            out.textures_delta.clear();
+        };
+        draw_once(&mut app);
+        let ptr_1 = app
+            .visible_apps_cache
+            .as_ref()
+            .expect("cache populated")
+            .visible
+            .rows
+            .as_ptr();
+        draw_once(&mut app);
+        let ptr_2 = app
+            .visible_apps_cache
+            .as_ref()
+            .expect("cache populated")
+            .visible
+            .rows
+            .as_ptr();
+        assert_eq!(ptr_1, ptr_2, "steady-state frames must reuse cached rows");
+
+        // ScanEvent::Drives populates drives, refreshes row.drive_idx (including drive 0 fallback),
+        // and invalidates the cache.
+        let mut d_c = test_drive(&root_c);
+        d_c.kind = DriveKind::Internal;
+        let mut d_d = test_drive(&root_d);
+        d_d.kind = DriveKind::Removable;
+        events.send(ScanEvent::Drives(vec![d_c, d_d])).unwrap();
+        app.drain_events();
+        assert!(
+            app.visible_apps_cache.is_none(),
+            "ScanEvent::Drives must invalidate visible_apps_cache"
+        );
+        let fallback_row = app
+            .apps_view
+            .iter()
+            .find(|r| r.app.name == "App 15")
+            .unwrap();
+        assert_eq!(
+            fallback_row.drive_idx,
+            Some(0),
+            "unmatched drive path must fall back to drive 0"
+        );
+        assert!(
+            app.app_drive_pending(fallback_row),
+            "C: is Queued so fallback row is pending"
+        );
+        let d_row = app
+            .apps_view
+            .iter()
+            .find(|r| r.app.name == "App 14")
+            .unwrap();
+        assert_eq!(d_row.drive_idx, Some(1));
+        assert!(
+            !app.app_drive_pending(d_row),
+            "D: is NotScanned so it is not pending"
+        );
+
+        // Invalidation on apps_all.
+        app.apply(Clicks {
+            apps_all: true,
+            ..Default::default()
+        });
+        assert_eq!(app.visible_apps_cached().rows.len(), app.apps_view.len());
+
+        // Invalidation on apps_sort (NameAsc & NameDesc) and tie-breaking by publisher_lower.
+        app.apply(Clicks {
+            apps_sort: Some(AppSort::NameAsc),
+            ..Default::default()
+        });
+        let asc_same: Vec<&str> = app
+            .visible_apps_cached()
+            .rows
+            .iter()
+            .map(|&k| &app.apps_view[k])
+            .filter(|r| r.name_lower == "samename")
+            .map(|r| r.app.publisher.as_str())
+            .collect();
+        assert_eq!(asc_same, vec!["Alpha Pub", "Zeta Pub"]);
+
+        app.apply(Clicks {
+            apps_sort: Some(AppSort::NameDesc),
+            ..Default::default()
+        });
+        let desc_same: Vec<&str> = app
+            .visible_apps_cached()
+            .rows
+            .iter()
+            .map(|&k| &app.apps_view[k])
+            .filter(|r| r.name_lower == "samename")
+            .map(|r| r.app.publisher.as_str())
+            .collect();
+        assert_eq!(desc_same, vec!["Zeta Pub", "Alpha Pub"]);
+
+        // Invalidation on apps_query.
+        app.apply(Clicks {
+            apps_query: Some("ALPHA PUB".into()),
+            ..Default::default()
+        });
+        assert_eq!(app.visible_apps_cached().matches, 1);
+
+        // Invalidation on uninstall start & close.
+        let target_row = app
+            .apps_view
+            .iter()
+            .position(|r| r.app.name == "App 15")
+            .unwrap();
+        app.apply(Clicks {
+            uninstall_ask: Some(target_row),
+            ..Default::default()
+        });
+        assert_eq!(app.visible_apps_cached().job_row, Some(target_row));
+        assert!(app.visible_apps_cached().rows.contains(&target_row));
+
+        app.apply(Clicks {
+            uninstall_close: true,
+            ..Default::default()
+        });
+        assert_eq!(app.visible_apps_cached().job_row, None);
+
+        // Invalidation on apps_view reorder via apps_sort_by_size.
+        app.apps_view[target_row].size = Some((500 * MB_, false));
+        app.apply(Clicks {
+            apps_sort_by_size: true,
+            ..Default::default()
+        });
+        assert_eq!(app.apps_view[0].app.name, "App 15");
+        assert!(matches!(
+            app.visible_apps_cached(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        // Direct field mutation without draw() misses the cache cleanly and falls back.
+        app.apps_query = "beta llc".into();
+        let fallback = app.visible_apps_cached();
+        assert!(matches!(fallback, std::borrow::Cow::Owned(_)));
+        assert_eq!(fallback.matches, 7);
+    }
+
+    #[test]
+    fn visible_apps_and_apps_block_cache_benchmark_400_apps() {
+        let root_c = PathBuf::from(r"C:\");
+        let root_d = PathBuf::from(r"D:\");
+        let dirs = KnownDirs {
+            program_files: Some(root_c.join("Program Files")),
+            ..Default::default()
+        };
+        let (mut app, events) = bare_app(dirs);
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        let mut d_c = test_drive(&root_c);
+        d_c.kind = DriveKind::Internal;
+        let mut d_d = test_drive(&root_d);
+        d_d.kind = DriveKind::Removable;
+        events.send(ScanEvent::Drives(vec![d_c, d_d])).unwrap();
+
+        let synthetic: Vec<InstalledApp> = (0..400)
+            .map(|i| InstalledApp {
+                name: format!("Synthetic App {:03} MixedCase", (i * 73) % 400),
+                publisher: format!("Publisher {:02} Corp", i % 25),
+                location: Some(if i % 2 == 0 {
+                    root_c.join("Program Files").join(format!("App{i:03}"))
+                } else {
+                    root_d.join("Apps").join(format!("App{i:03}"))
+                }),
+                removable: true,
+                ..Default::default()
+            })
+            .collect();
+        events.send(ScanEvent::InstalledApps(synthetic)).unwrap();
+        app.drain_events();
+
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            apps_sort: Some(AppSort::NameAsc),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            apps_all: true,
+            ..Default::default()
+        });
+
+        let expected = app.compute_visible_apps();
+        assert_eq!(expected.rows.len(), 400);
+
+        // Measure repeated uncached recomputation + own_folder drive checks vs cached lookups.
+        let iters = 200usize;
+        let t_uncached = Instant::now();
+        let mut uncached_checksum = 0usize;
+        for _ in 0..iters {
+            let v = app.compute_visible_apps();
+            uncached_checksum = uncached_checksum.wrapping_add(v.rows[0]);
+            let pending = app
+                .apps_view
+                .iter()
+                .filter(|r| {
+                    uninstall::own_folder(&r.app, &app.dirs)
+                        .and_then(|own| app_drive_index(&app.drives, &own))
+                        .and_then(|idx| app.drives.get(idx))
+                        .is_some_and(|d| {
+                            matches!(d.status, DriveStatus::Queued | DriveStatus::Scanning(_))
+                        })
+                })
+                .count();
+            uncached_checksum = uncached_checksum.wrapping_add(pending);
+        }
+        let uncached_dt = t_uncached.elapsed();
+
+        let t_cached = Instant::now();
+        let mut cached_checksum = 0usize;
+        for _ in 0..iters {
+            let v = app.visible_apps_cached();
+            assert!(matches!(v, std::borrow::Cow::Borrowed(_)));
+            cached_checksum = cached_checksum.wrapping_add(v.rows[0]);
+            let pending = app
+                .apps_view
+                .iter()
+                .filter(|r| app.app_drive_pending(r))
+                .count();
+            cached_checksum = cached_checksum.wrapping_add(pending);
+        }
+        let cached_dt = t_cached.elapsed();
+        assert_eq!(uncached_checksum, cached_checksum);
+
+        // Measure repeated apps_block frames with 400 apps.
+        let t_frames = Instant::now();
+        for _ in 0..20 {
+            let texts = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+            assert!(texts.iter().any(|t| t == "Name A-Z"));
+        }
+        let frames_dt = t_frames.elapsed();
+        eprintln!(
+            "400-app bench ({iters} iters): uncached={uncached_dt:?}, cached={cached_dt:?}, 20 apps_block frames={frames_dt:?}"
+        );
     }
 
     /// *Stop waiting* while Windows still lists the app ends the wait and
@@ -14937,8 +15407,13 @@ mod tests {
         );
     }
 
+    /// Tests that start a fake `chrome.exe` and tests that need no Chrome
+    /// running share the real process list; this keeps them from overlapping.
+    static CHROME_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn inline_try_again_retries_single_refused_row_in_place() {
+        let _chrome_guard = CHROME_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
         let (base, dirs, ex) = setup("ui-inline-retry");
         let chrome_profile = dirs
             .local_appdata
@@ -17460,11 +17935,12 @@ mod tests {
         app.apps.push(sample_app.clone());
         app.apps_loaded = true;
         app.apps_open = true;
-        app.apps_view = vec![AppRow {
-            app: sample_app.clone(),
-            size: Some((200 * 1024 * 1024, false)),
-            gone: false,
-        }];
+        app.apps_view = vec![AppRow::new(
+            sample_app.clone(),
+            Some((200 * 1024 * 1024, false)),
+            &app.dirs,
+            &app.drives,
+        )];
         app.uninstall = Some(UninstallJob {
             app: sample_app,
             stage: Stage::Ask,
@@ -18603,8 +19079,8 @@ mod tests {
             let ctx = egui::Context::default();
             setup_style(&ctx);
             let (mut app, _tx) = bare_app(KnownDirs::default());
-            let row_item = AppRow {
-                app: crate::platform::InstalledApp {
+            let row_item = AppRow::new(
+                crate::platform::InstalledApp {
                     name: "Example App".into(),
                     publisher: "Example Co".into(),
                     location: None,
@@ -18612,9 +19088,10 @@ mod tests {
                     entry: None,
                     removable: true,
                 },
-                size: Some((10_000_000, false)),
-                gone: false,
-            };
+                Some((10_000_000, false)),
+                &app.dirs,
+                &app.drives,
+            );
 
             let run = |app: &MopperApp, ready: bool, events: Vec<egui::Event>| {
                 let mut clicks = Clicks::default();
@@ -19248,11 +19725,12 @@ mod tests {
         };
         app.apps_loaded = true;
         app.apps_open = true;
-        app.apps_view = vec![AppRow {
-            app: demo_app.clone(),
-            size: Some((120 << 20, false)),
-            gone: false,
-        }];
+        app.apps_view = vec![AppRow::new(
+            demo_app.clone(),
+            Some((120 << 20, false)),
+            &app.dirs,
+            &app.drives,
+        )];
         app.uninstall = Some(UninstallJob {
             app: demo_app,
             stage: Stage::Ask,
@@ -19518,22 +19996,22 @@ mod tests {
             entry: None,
         };
         app.apps_open = true;
+        let mut old_row = AppRow::new(mk_app("OldApp", "Legacy"), None, &app.dirs, &app.drives);
+        old_row.gone = true;
         app.apps_view = vec![
-            AppRow {
-                app: mk_app("DemoApp", "Acme"),
-                size: Some((120 << 20, false)),
-                gone: false,
-            },
-            AppRow {
-                app: mk_app("SoloApp", ""),
-                size: Some((80 << 20, false)),
-                gone: false,
-            },
-            AppRow {
-                app: mk_app("OldApp", "Legacy"),
-                size: None,
-                gone: true,
-            },
+            AppRow::new(
+                mk_app("DemoApp", "Acme"),
+                Some((120 << 20, false)),
+                &app.dirs,
+                &app.drives,
+            ),
+            AppRow::new(
+                mk_app("SoloApp", ""),
+                Some((80 << 20, false)),
+                &app.dirs,
+                &app.drives,
+            ),
+            old_row,
         ];
         let apps_tree = a11y_tree(|ui| app.apps_block(ui, &mut Clicks::default()));
         let demo_expected = format!("DemoApp, Acme, {}", amount(120 << 20));
@@ -20904,6 +21382,7 @@ mod tests {
 
     #[test]
     fn cleaned_row_never_affects_dock_selection_or_overwrites_receipt() {
+        let _chrome_guard = CHROME_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
         let (base, dirs, ex) = setup("lock-cleaned-receipt");
         let chrome_profile = dirs
             .local_appdata
