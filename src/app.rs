@@ -22480,7 +22480,9 @@ mod tests {
         assert!(matches!(app.clean_state, CleanState::Idle));
         assert!(app.last_clean.as_ref().is_some_and(|c| c.stopped));
 
-        // History file persisted the cleaned record.
+        // History file persisted the cleaned record (saves run on the
+        // history worker; closing the window drains it, as on_exit does).
+        app.flush_history();
         let loaded = history::load(&hist_dir);
         let history::Loaded::On(h) = loaded else {
             panic!("expected history file to be saved");
@@ -22703,6 +22705,7 @@ mod tests {
         assert_eq!(app.close_guard, CloseGuard::ReadyToClose);
         assert!(matches!(app.clean_state, CleanState::Idle));
         assert_eq!(app.last_clean.as_ref().map(|c| c.deleted), Some(64));
+        app.flush_history();
         let history::Loaded::On(h) = history::load(&hist_dir) else {
             panic!("expected history file to be saved on Close anyway");
         };
