@@ -50,6 +50,7 @@ cargo metadata --locked --format-version 1 > /dev/null                          
 cargo fmt --all -- --check                                                        # formatting check (enforced by CI lint job)
 cargo clippy --locked --all-targets -- -D warnings                                # strict Clippy check (enforced by CI lint job)
 cargo test --locked                                                               # unit tests (run on Linux too; matches CI)
+cargo audit                                                                       # check Cargo.lock for RustSec advisories (needs `cargo install cargo-audit --locked`)
 cargo build --locked --release --target x86_64-pc-windows-gnu                     # Windows .exe from Linux (needs mingw-w64)
 CARGO_PROFILE_RELEASE_PANIC=abort cargo build --locked --release                  # release variant: OpenGL only, panic=abort
 cargo build --locked --release --features wgpu                                    # release variant: with wgpu, panic=unwind
