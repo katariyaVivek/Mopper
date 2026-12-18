@@ -131,9 +131,10 @@ recycled (its log line `TEMP AGE` says which case ran).
 
 CI is split across two workflows on `windows-latest`:
 
-- `.github/workflows/windows.yml` runs on `pull_request`, `push`, and
-  `workflow_dispatch`, cancelling superseded runs on pull requests and
-  non-default branches. Its `build` job runs every test with
+- `.github/workflows/windows.yml` runs on `push` and `workflow_dispatch`,
+  and on `pull_request` only for pull requests from forks (branches in this
+  repository already build on push), cancelling superseded runs on pull
+  requests and non-default branches. Its `build` job runs every test with
   `cargo test --release -- --nocapture --test-threads=1`, so each test's
   observed result is in the log, along with the `rustc` version and the `.exe`
   size in bytes. Test output names temporary folders relative to `%TEMP%`; the

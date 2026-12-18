@@ -4,7 +4,7 @@ Follow the product decisions, safety boundaries, and coding conventions in `CLAU
 
 ## CI Verification Commands
 
-The PR validation workflow (`.github/workflows/windows.yml`, triggered on `pull_request`, `push`, and `workflow_dispatch`) runs these exact commands on `windows-latest`:
+The PR validation workflow (`.github/workflows/windows.yml`, triggered on `push`, `workflow_dispatch`, and `pull_request` from forks) runs these exact commands on `windows-latest`:
 
 - **Tests (with runner username redaction check)**:
   ```bash
