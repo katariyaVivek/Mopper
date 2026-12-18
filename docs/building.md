@@ -16,7 +16,7 @@ sudo apt-get install -y gcc-mingw-w64-x86-64
 
 ### Upgrading the Rust toolchain
 
-Toolchain bumps are kept explicit in `rust-toolchain.toml` rather than automated by Dependabot so upstream Rust releases do not unexpectedly shift compiler behavior or invalidate the CI `Swatinem/rust-cache` entry. Both `rustup` and `.github/workflows/windows.yml` read `channel` from `rust-toolchain.toml` as the single source of truth.
+Toolchain bumps are kept explicit in `rust-toolchain.toml` rather than automated by Dependabot so upstream Rust releases do not unexpectedly shift compiler behavior or invalidate the CI `Swatinem/rust-cache` entry. Both `rustup` and the Windows workflows (`.github/workflows/windows.yml`, `.github/workflows/release.yml`) read `channel` from `rust-toolchain.toml` as the single source of truth.
 
 To upgrade on your chosen cadence:
 
@@ -43,8 +43,9 @@ On a Windows machine with Rust installed, plain `cargo build --locked --release`
 
 ## Run it on Windows
 
-If you downloaded `mopper.exe` from GitHub Actions (`Mopper-windows` or
-`Mopper-windows-wgpu-experiment`), verify it before running:
+If you downloaded `mopper.exe` from GitHub Releases or from GitHub Actions
+(`Mopper-windows` or `Mopper-windows-wgpu-experiment`), verify it before
+running:
 
 - **With GitHub CLI** (verifies the signed build provenance attestation and
   matching workflow commit):
@@ -54,7 +55,8 @@ If you downloaded `mopper.exe` from GitHub Actions (`Mopper-windows` or
   ```
 
 - **With PowerShell** (built into Windows — compare the SHA-256 hash against
-  `SHA256SUMS.txt` in the download and the GitHub Actions run summary):
+  `SHA256SUMS.txt` from the release or CI download, and the GitHub Actions run
+  summary):
 
   ```powershell
   Get-FileHash .\mopper.exe -Algorithm SHA256
@@ -215,6 +217,49 @@ verifiable with `gh attestation verify mopper.exe -R katariyaVivek/Mopper` (or
 `Get-FileHash .\mopper.exe -Algorithm SHA256` against `SHA256SUMS.txt`). The
 runner's scan report stays on the runner and only its timing lines are printed,
 because this repository's logs are public.
+
+## Releases
+
+Tagged public releases are built and published by
+`.github/workflows/release.yml` (decision 29), keeping routine push builds
+isolated in `.github/workflows/windows.yml` with read-only permissions.
+
+To cut a release:
+
+1. Update `package.version` in `Cargo.toml` (for example `0.1.0`, or
+   `0.1.0-rc.1` for a prerelease), update `Cargo.lock` if needed, and commit.
+2. Create and push a matching `v*.*.*` tag (for example `git tag v0.1.0 && git push origin v0.1.0`).
+
+What `.github/workflows/release.yml` does:
+
+- **Version check (`build` job, `contents: read`)**: verifies that the pushed
+  tag (with the leading `v` removed) matches `package.version` in `Cargo.toml`
+  before installing Rust or compiling.
+- **Test, build, size check, and smoke test**: runs
+  `cargo test --locked --release -- --nocapture --test-threads=1` with the same
+  runner user-folder redaction check as `.github/workflows/windows.yml`, builds
+  the default OpenGL-only `mopper.exe` (`panic = "unwind"`), enforces the
+  `< 10 MB` size target (decision 26), runs the headless `--report` smoke test
+  printing only the timing header lines, and generates an ASCII `SHA256SUMS.txt`
+  alongside `mopper.exe` and `packaging/README.txt`.
+- **Dry-run verification**: triggering `.github/workflows/release.yml` via
+  manual `workflow_dispatch` runs the full `build` job (tests, redaction check,
+  10 MB size check, `--report` smoke test, and `SHA256SUMS.txt` generation)
+  without running `publish` or creating a GitHub Release.
+- **Attestation and publishing (`publish` job)**: runs only on `v*.*.*` tag
+  pushes with job-scoped `contents: write`, `id-token: write`, and
+  `attestations: write` permissions. It downloads the staged assets, verifies
+  `SHA256SUMS.txt`, attests `mopper.exe` with `actions/attest-build-provenance`,
+  and publishes the GitHub Release via `gh release create --generate-notes` with
+  `mopper.exe`, `SHA256SUMS.txt`, and `README.txt`. Tags containing a hyphen
+  (such as `v0.1.0-rc.1`) are published with `--prerelease`.
+
+Verify any downloaded release binary before running:
+
+```powershell
+gh attestation verify mopper.exe -R katariyaVivek/Mopper
+Get-FileHash .\mopper.exe -Algorithm SHA256
+```
 
 ## Dependency security audit
 
