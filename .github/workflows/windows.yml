@@ -49,8 +49,6 @@ jobs:
         run: |
           cargo build --release
           "mopper.exe bytes: $((Get-Item target\release\mopper.exe).Length)"
-          New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item target\release\mopper.exe, packaging\README.txt out\
       - name: Smoke test (headless scan of this runner)
         # mopper.exe is a windowed app, so PowerShell must be told to wait for it.
         # Only the timing lines are printed: the rest of the report lists this
@@ -59,10 +57,12 @@ jobs:
           $p = Start-Process -FilePath .\target\release\mopper.exe -ArgumentList '--report','mopper-report.txt' -Wait -PassThru
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
           Get-Content mopper-report.txt -TotalCount 7
+      - name: Stage artifact
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target\release\mopper.exe, packaging\README.txt out\
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
         with:
-          if-no-files-found: ignore
           name: Mopper-windows
           # The exe and packaging/README.txt (what it deletes and what hasn't been
           # tested); the scan report stays on the runner. Kept 14 days.
@@ -70,39 +70,55 @@ jobs:
           retention-days: 14
 
   size:
-    # Where the exe's bytes come from: the build-1 commit, this commit with
-    # panic = "abort", this commit as shipped (OpenGL only, panic = "unwind"),
-    # and this commit with the second renderer (wgpu, decision 26) both ways,
-    # all on the same runner with the same toolchain. The wgpu build with
-    # panic = "unwind" is uploaded for the memory test.
+    # Manual-only size and renderer comparison (workflow_dispatch): compares
+    # the build-1 commit, this commit with panic = "abort", and this commit
+    # with the second renderer (wgpu, decision 26) both ways. The shipped
+    # variant (OpenGL only, panic = "unwind") is built and logged by the
+    # sibling `build` job in the same run. The wgpu build with panic = "unwind"
+    # is uploaded for docs/memory-test-prompt.md.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Build five ways
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch build-1 commit
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          rustc -vV
+          $PSNativeCommandUseErrorActionPreference = $true
+          $auth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_TOKEN"))
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --depth 1 origin 2857afb6b0cb30e3d85807bace230f23552054c9
           git worktree add ..\base 2857afb6b0cb30e3d85807bace230f23552054c9
+      - name: Build size variants
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc -vV
           cargo build --release --manifest-path ..\base\Cargo.toml --target-dir target-base
+          $baseBytes = (Get-Item target-base\release\mopper.exe).Length
+
           $env:CARGO_PROFILE_RELEASE_PANIC = "abort"
-          cargo build --release --target-dir target-abort
+          cargo build --release
           Remove-Item Env:CARGO_PROFILE_RELEASE_PANIC
-          cargo build --release --target-dir target-unwind
-          cargo build --release --features wgpu --target-dir target-wgpu-unwind
-          $env:CARGO_PROFILE_RELEASE_PANIC = "abort"
-          cargo build --release --features wgpu --target-dir target-wgpu-abort
-          Remove-Item Env:CARGO_PROFILE_RELEASE_PANIC
-          $h = git rev-parse --short HEAD
-          "2857afb (build 1, both renderers, panic=abort) mopper.exe bytes: $((Get-Item target-base\release\mopper.exe).Length)"
-          "$h OpenGL only, panic=abort mopper.exe bytes: $((Get-Item target-abort\release\mopper.exe).Length)"
-          "$h OpenGL only, panic=unwind (as shipped) mopper.exe bytes: $((Get-Item target-unwind\release\mopper.exe).Length)"
-          "$h with wgpu, panic=unwind mopper.exe bytes: $((Get-Item target-wgpu-unwind\release\mopper.exe).Length)"
-          "$h with wgpu, panic=abort mopper.exe bytes: $((Get-Item target-wgpu-abort\release\mopper.exe).Length)"
+          $abortBytes = (Get-Item target\release\mopper.exe).Length
+
+          cargo build --release --features wgpu
+          $wgpuUnwindBytes = (Get-Item target\release\mopper.exe).Length
           New-Item -ItemType Directory -Force out-wgpu | Out-Null
-          Copy-Item target-wgpu-unwind\release\mopper.exe, packaging\README.txt out-wgpu\
+          Copy-Item target\release\mopper.exe, packaging\README.txt out-wgpu\
+
+          $env:CARGO_PROFILE_RELEASE_PANIC = "abort"
+          cargo build --release --features wgpu
+          Remove-Item Env:CARGO_PROFILE_RELEASE_PANIC
+          $wgpuAbortBytes = (Get-Item target\release\mopper.exe).Length
+
+          $h = git rev-parse --short HEAD
+          "2857afb (build 1, both renderers, panic=abort) mopper.exe bytes: $baseBytes"
+          "$h OpenGL only, panic=abort mopper.exe bytes: $abortBytes"
+          "$h with wgpu, panic=unwind mopper.exe bytes: $wgpuUnwindBytes"
+          "$h with wgpu, panic=abort mopper.exe bytes: $wgpuAbortBytes"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           # Only for docs/memory-test-prompt.md: the same program with the
