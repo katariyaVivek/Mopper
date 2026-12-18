@@ -15,7 +15,9 @@
 //! and it writes nothing else (CLAUDE.md).
 
 use crate::model::{DirNode, Finding};
-use crate::platform::{self, check_chain, is_reparse, is_within, pin, rel_comps, ChainError, Held, KnownDirs, PinError};
+use crate::platform::{
+    self, check_chain, is_reparse, is_within, pin, rel_comps, ChainError, Held, KnownDirs, PinError,
+};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -251,7 +253,10 @@ fn linked_error(dir: &Path) -> io::Error {
 }
 
 fn moved_error(dir: &Path) -> io::Error {
-    io::Error::other(format!("{} changed or moved while Mopper was checking it", dir.display()))
+    io::Error::other(format!(
+        "{} changed or moved while Mopper was checking it",
+        dir.display()
+    ))
 }
 
 fn linked_or_moved(dir: &Path) -> io::Error {
@@ -265,23 +270,42 @@ fn linked_or_moved(dir: &Path) -> io::Error {
 /// the drive/root down: an error if anything other than plain folders is in
 /// the way, since Mopper never reads or writes through a link.
 fn folder_state(dir: &Path) -> io::Result<bool> {
-    if dir.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir)) {
-        return Err(io::Error::other(format!("{} isn't a plain folder path", dir.display())));
+    if dir
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(io::Error::other(format!(
+            "{} isn't a plain folder path",
+            dir.display()
+        )));
     }
     if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         match check_chain(parent) {
             Ok(()) => {}
             Err(ChainError::Linked) => return Err(linked_error(dir)),
             Err(ChainError::NotFound) => return Ok(false),
-            Err(ChainError::NotDir) => return Err(io::Error::other(format!("{} isn't a folder", parent.display()))),
-            Err(ChainError::Invalid) => return Err(io::Error::other(format!("{} isn't a plain folder path", dir.display()))),
+            Err(ChainError::NotDir) => {
+                return Err(io::Error::other(format!(
+                    "{} isn't a folder",
+                    parent.display()
+                )))
+            }
+            Err(ChainError::Invalid) => {
+                return Err(io::Error::other(format!(
+                    "{} isn't a plain folder path",
+                    dir.display()
+                )))
+            }
             Err(ChainError::Io(e)) => return Err(e),
         }
     }
     match std::fs::symlink_metadata(dir) {
         Ok(m) if is_reparse(&m) => Err(linked_error(dir)),
         Ok(m) if m.file_type().is_dir() => Ok(true),
-        Ok(_) => Err(io::Error::other(format!("{} isn't a folder", dir.display()))),
+        Ok(_) => Err(io::Error::other(format!(
+            "{} isn't a folder",
+            dir.display()
+        ))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
@@ -324,12 +348,17 @@ fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("Windows didn't let Mopper read it ({e})")),
     };
-    let meta = file.metadata().map_err(|e| format!("Windows didn't let Mopper read it ({e})"))?;
-    if !meta.is_file() || meta.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Windows didn't let Mopper read it ({e})"))?;
+    if !meta.is_file()
+        || meta.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
         return Err("it isn't a plain file".into());
     }
     match platform::final_path(file.as_raw_handle()) {
-        Some(real) if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => {}
+        Some(real)
+            if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => {}
         _ => return Err("it moved while Mopper was checking it".into()),
     }
     if meta.len() > MAX_FILE {
@@ -349,10 +378,14 @@ fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>,
     {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err("it isn't a plain file".into()),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err("it isn't a plain file".into())
+        }
         Err(e) => return Err(format!("Windows didn't let Mopper read it ({e})")),
     };
-    let meta = file.metadata().map_err(|e| format!("Windows didn't let Mopper read it ({e})"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Windows didn't let Mopper read it ({e})"))?;
     if !meta.is_file() {
         return Err("it isn't a plain file".into());
     }
@@ -411,13 +444,23 @@ fn verify_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other(format!("{} is a link, and Mopper doesn't read or write through links", path.display())));
+        return Err(io::Error::other(format!(
+            "{} is a link, and Mopper doesn't read or write through links",
+            path.display()
+        )));
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        return Err(io::Error::other(format!("{} isn't a plain file", path.display())));
+        return Err(io::Error::other(format!(
+            "{} isn't a plain file",
+            path.display()
+        )));
     }
     match platform::final_path(h) {
-        Some(real) if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => Ok(()),
+        Some(real)
+            if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) =>
+        {
+            Ok(())
+        }
         _ => Err(io::Error::other("it moved while Mopper was checking it")),
     }
 }
@@ -426,8 +469,14 @@ fn verify_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
 fn verify_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
     let path = dir.join(name);
     match std::fs::symlink_metadata(&path) {
-        Ok(m) if is_reparse(&m) => Err(io::Error::other(format!("{} is a link, and Mopper doesn't read or write through links", path.display()))),
-        Ok(m) if !m.file_type().is_file() => Err(io::Error::other(format!("{} isn't a plain file", path.display()))),
+        Ok(m) if is_reparse(&m) => Err(io::Error::other(format!(
+            "{} is a link, and Mopper doesn't read or write through links",
+            path.display()
+        ))),
+        Ok(m) if !m.file_type().is_file() => Err(io::Error::other(format!(
+            "{} isn't a plain file",
+            path.display()
+        ))),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -442,11 +491,12 @@ fn remove_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+        FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle,
+        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
         FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, FileDispositionInfo, FileDispositionInfoEx, SYNCHRONIZE,
+        FILE_SHARE_READ, SYNCHRONIZE,
     };
     let path = dir.join(name);
     let file = match std::fs::OpenOptions::new()
@@ -465,24 +515,48 @@ fn remove_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other(format!("{} is a link, and Mopper doesn't touch links", path.display())));
+        return Err(io::Error::other(format!(
+            "{} is a link, and Mopper doesn't touch links",
+            path.display()
+        )));
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        return Err(io::Error::other(format!("{} isn't a plain file", path.display())));
+        return Err(io::Error::other(format!(
+            "{} isn't a plain file",
+            path.display()
+        )));
     }
     match platform::final_path(h) {
-        Some(real) if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => {}
+        Some(real)
+            if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => {}
         _ => return Err(io::Error::other("it moved while Mopper was checking it")),
     }
-    let ex = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
-    let ok = unsafe { SetFileInformationByHandle(h as _, FileDispositionInfoEx, &ex as *const _ as *const _, std::mem::size_of_val(&ex) as u32) };
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            h as _,
+            FileDispositionInfoEx,
+            &ex as *const _ as *const _,
+            std::mem::size_of_val(&ex) as u32,
+        )
+    };
     if ok == 0 {
         let err = io::Error::last_os_error();
         if !matches!(err.raw_os_error(), Some(1 | 50 | 87)) {
             return Err(err);
         }
         let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        if unsafe { SetFileInformationByHandle(h as _, FileDispositionInfo, &old as *const _ as *const _, std::mem::size_of_val(&old) as u32) } == 0 {
+        if unsafe {
+            SetFileInformationByHandle(
+                h as _,
+                FileDispositionInfo,
+                &old as *const _ as *const _,
+                std::mem::size_of_val(&old) as u32,
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
     }
@@ -522,14 +596,27 @@ fn parse(text: &str) -> Result<History, String> {
             ("s", 5) => {
                 if let (Some(at), Some(basis), Some(bytes)) = (num(1), num(2), num(3)) {
                     if valid_key(f[4]) {
-                        h.sizes.push(Size { at, key: f[4].into(), basis, bytes });
+                        h.sizes.push(Size {
+                            at,
+                            key: f[4].into(),
+                            basis,
+                            bytes,
+                        });
                     }
                 }
             }
             ("c", 6) => {
-                if let (Some(at), Some(basis), Some(before), Some(left)) = (num(1), num(2), num(3), num(4)) {
+                if let (Some(at), Some(basis), Some(before), Some(left)) =
+                    (num(1), num(2), num(3), num(4))
+                {
                     if valid_key(f[5]) {
-                        h.cleaned.push(Cleaned { at, key: f[5].into(), basis, before, left });
+                        h.cleaned.push(Cleaned {
+                            at,
+                            key: f[5].into(),
+                            basis,
+                            before,
+                            left,
+                        });
                     }
                 }
             }
@@ -544,10 +631,16 @@ fn parse(text: &str) -> Result<History, String> {
 fn text(h: &History) -> String {
     let mut s = format!("{HEADER}\non\t{}\n", h.since);
     for x in h.sizes.iter().filter(|x| valid_key(&x.key)) {
-        s.push_str(&format!("s\t{}\t{}\t{}\t{}\n", x.at, x.basis, x.bytes, x.key));
+        s.push_str(&format!(
+            "s\t{}\t{}\t{}\t{}\n",
+            x.at, x.basis, x.bytes, x.key
+        ));
     }
     for c in h.cleaned.iter().filter(|c| valid_key(&c.key)) {
-        s.push_str(&format!("c\t{}\t{}\t{}\t{}\t{}\n", c.at, c.basis, c.before, c.left, c.key));
+        s.push_str(&format!(
+            "c\t{}\t{}\t{}\t{}\t{}\n",
+            c.at, c.basis, c.before, c.left, c.key
+        ));
     }
     s
 }
@@ -591,18 +684,27 @@ struct Days {
 
 impl Days {
     fn new(cal: Cal) -> Self {
-        Days { cal, memo: HashMap::new() }
+        Days {
+            cal,
+            memo: HashMap::new(),
+        }
     }
     fn of(&mut self, at: u64) -> i64 {
         let cal = self.cal;
-        *self.memo.entry(at).or_insert_with(|| cal(at).map_or((at / 86_400) as i64, |(y, m, d)| days_from_civil(y, m, d)))
+        *self.memo.entry(at).or_insert_with(|| {
+            cal(at).map_or((at / 86_400) as i64, |(y, m, d)| days_from_civil(y, m, d))
+        })
     }
 }
 
 /// "Nov 27", or "Nov 27, 2025" when it isn't this year.
 pub fn date_text(at: u64, now: u64, cal: Cal) -> String {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let Some((y, m, d)) = cal(at) else { return "an earlier day".into() };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let Some((y, m, d)) = cal(at) else {
+        return "an earlier day".into();
+    };
     let month = MONTHS[(m.clamp(1, 12) - 1) as usize];
     if cal(now).is_some_and(|n| n.0 == y) {
         format!("{month} {d}")
@@ -613,7 +715,10 @@ pub fn date_text(at: u64, now: u64, cal: Cal) -> String {
 
 impl History {
     pub fn new(now: u64) -> Self {
-        History { since: now, ..Default::default() }
+        History {
+            since: now,
+            ..Default::default()
+        }
     }
 
     /// Adds this scan's sizes. A size measured earlier the same day is
@@ -625,7 +730,8 @@ impl History {
             if !valid_key(&s.key) {
                 continue;
             }
-            self.sizes.retain(|o| !(o.key == s.key && days.of(o.at) == today));
+            self.sizes
+                .retain(|o| !(o.key == s.key && days.of(o.at) == today));
             self.sizes.push(Size { at: now, ..s });
         }
         self.prune(now, &mut days);
@@ -638,7 +744,8 @@ impl History {
         }
         let mut days = Days::new(cal);
         let today = days.of(now);
-        self.cleaned.retain(|o| !(o.key == c.key && days.of(o.at) == today));
+        self.cleaned
+            .retain(|o| !(o.key == c.key && days.of(o.at) == today));
         self.cleaned.push(Cleaned { at: now, ..c });
         self.prune(now, &mut days);
     }
@@ -646,7 +753,8 @@ impl History {
     fn prune(&mut self, now: u64, days: &mut Days) {
         // Entries "from the future" mean the clock was wrong when they were
         // written; they could never be compared, so they go.
-        let keep = |at: u64| at.saturating_add(KEEP_SECS) >= now && at <= now.saturating_add(86_400);
+        let keep =
+            |at: u64| at.saturating_add(KEEP_SECS) >= now && at <= now.saturating_add(86_400);
         self.sizes.retain(|s| keep(s.at));
         self.cleaned.retain(|c| keep(c.at));
         let mut ds: Vec<i64> = self.sizes.iter().map(|s| days.of(s.at)).collect();
@@ -669,14 +777,32 @@ impl History {
         let mut out = Vec::new();
         for c in current {
             let k = &c.size;
-            let first = self.sizes.iter().filter(|s| s.key == k.key && s.basis == k.basis && days.of(s.at) < today).min_by_key(|s| s.at);
-            let clean = self.cleaned.iter().filter(|x| x.key == k.key && x.basis == k.basis && days.of(x.at) < today).max_by_key(|x| x.at);
+            let first = self
+                .sizes
+                .iter()
+                .filter(|s| s.key == k.key && s.basis == k.basis && days.of(s.at) < today)
+                .min_by_key(|s| s.at);
+            let clean = self
+                .cleaned
+                .iter()
+                .filter(|x| x.key == k.key && x.basis == k.basis && days.of(x.at) < today)
+                .max_by_key(|x| x.at);
             let (then, since, cleaned_from) = match (first, clean) {
-                (f, Some(cl)) if f.is_none_or(|f| cl.at >= f.at) => (cl.left, cl.at, Some(cl.before)),
+                (f, Some(cl)) if f.is_none_or(|f| cl.at >= f.at) => {
+                    (cl.left, cl.at, Some(cl.before))
+                }
                 (Some(f), _) => (f.bytes, f.at, None),
                 _ => continue,
             };
-            out.push(Change { key: k.key.clone(), label: c.label.clone(), drive: c.drive, then, now: k.bytes, since, cleaned_from });
+            out.push(Change {
+                key: k.key.clone(),
+                label: c.label.clone(),
+                drive: c.drive,
+                then,
+                now: k.bytes,
+                since,
+                cleaned_from,
+            });
         }
         out.sort_by(|a, b| b.grew().cmp(&a.grew()).then(b.now.cmp(&a.now)));
         out
@@ -734,11 +860,23 @@ fn standard_folders(dirs: &KnownDirs) -> Vec<(&'static str, &'static str, PathBu
         }
     }
     let more = [
-        ("appdata-local", "Apps' data (AppData\\Local)", &dirs.local_appdata),
-        ("appdata-roaming", "Apps' settings (AppData\\Roaming)", &dirs.appdata),
+        (
+            "appdata-local",
+            "Apps' data (AppData\\Local)",
+            &dirs.local_appdata,
+        ),
+        (
+            "appdata-roaming",
+            "Apps' settings (AppData\\Roaming)",
+            &dirs.appdata,
+        ),
         ("programdata", "ProgramData", &dirs.programdata),
         ("program-files", "Program Files", &dirs.program_files),
-        ("program-files-x86", "Program Files (x86)", &dirs.program_files_x86),
+        (
+            "program-files-x86",
+            "Program Files (x86)",
+            &dirs.program_files_x86,
+        ),
         ("windows", "Windows folder", &dirs.windir),
     ];
     for (k, label, p) in more {
@@ -762,7 +900,13 @@ fn drive_letter(s: &str) -> bool {
 /// unreadable folder inside is a lower bound, and comparing lower bounds
 /// would call newly readable bytes growth. Also returns any skipped standard
 /// folder labels and skipped catalog finding counts per drive.
-pub fn measured(findings: Option<&[Finding]>, drives: &[DriveView], drives_to_keep: &[usize], dirs: &KnownDirs, now: u64) -> Measured {
+pub fn measured(
+    findings: Option<&[Finding]>,
+    drives: &[DriveView],
+    drives_to_keep: &[usize],
+    dirs: &KnownDirs,
+    now: u64,
+) -> Measured {
     let mut out = Vec::new();
     let mut skipped: Vec<Skipped> = Vec::new();
     let mut skipped_keys: Vec<String> = Vec::new();
@@ -770,16 +914,25 @@ pub fn measured(findings: Option<&[Finding]>, drives: &[DriveView], drives_to_ke
         if let Some(pos) = skipped.iter().position(|s| s.drive == drive) {
             &mut skipped[pos]
         } else {
-            skipped.push(Skipped { drive, ..Default::default() });
+            skipped.push(Skipped {
+                drive,
+                ..Default::default()
+            });
             skipped.last_mut().unwrap()
         }
     }
-    let drive_of = |p: &Path| drives.iter().position(|d| is_within(p, d.root)).unwrap_or(0);
+    let drive_of = |p: &Path| {
+        drives
+            .iter()
+            .position(|d| is_within(p, d.root))
+            .unwrap_or(0)
+    };
     for f in findings.unwrap_or_default() {
         if let Some((key, basis)) = key_of(f) {
             let drive = f.paths.first().map(|p| drive_of(p)).unwrap_or(0);
             if f.unreadable > 0 {
-                if !out.iter().any(|c: &Current| c.size.key == key) && !skipped_keys.contains(&key) {
+                if !out.iter().any(|c: &Current| c.size.key == key) && !skipped_keys.contains(&key)
+                {
                     skipped_keys.push(key);
                     skipped_for(&mut skipped, drive).findings += 1;
                 }
@@ -788,7 +941,16 @@ pub fn measured(findings: Option<&[Finding]>, drives: &[DriveView], drives_to_ke
             if out.iter().any(|c: &Current| c.size.key == key) {
                 continue;
             }
-            out.push(Current { size: Size { at: now, key, basis, bytes: f.bytes }, label: f.title.clone(), drive });
+            out.push(Current {
+                size: Size {
+                    at: now,
+                    key,
+                    basis,
+                    bytes: f.bytes,
+                },
+                label: f.title.clone(),
+                drive,
+            });
         }
     }
     let folders = standard_folders(dirs);
@@ -799,7 +961,12 @@ pub fn measured(findings: Option<&[Finding]>, drives: &[DriveView], drives_to_ke
         }
         let basis = d.letter.as_bytes()[0].to_ascii_uppercase() as u64;
         out.push(Current {
-            size: Size { at: now, key: format!("used:{}", d.letter), basis: d.total, bytes: d.total.saturating_sub(d.free) },
+            size: Size {
+                at: now,
+                key: format!("used:{}", d.letter),
+                basis: d.total,
+                bytes: d.total.saturating_sub(d.free),
+            },
             label: format!("Used space on {}", d.letter),
             drive: i,
         });
@@ -815,7 +982,16 @@ pub fn measured(findings: Option<&[Finding]>, drives: &[DriveView], drives_to_ke
             // folder has no size of its own to keep.
             if let Some(n) = node {
                 if n.unreadable == 0 && !n.denied {
-                    out.push(Current { size: Size { at: now, key: format!("dir:{k}"), basis, bytes: n.bytes }, label: (*label).into(), drive: i });
+                    out.push(Current {
+                        size: Size {
+                            at: now,
+                            key: format!("dir:{k}"),
+                            basis,
+                            bytes: n.bytes,
+                        },
+                        label: (*label).into(),
+                        drive: i,
+                    });
                 } else {
                     let s = skipped_for(&mut skipped, i);
                     if !s.folders.contains(label) {
@@ -826,7 +1002,10 @@ pub fn measured(findings: Option<&[Finding]>, drives: &[DriveView], drives_to_ke
         }
     }
     skipped.retain(|s| !s.is_empty());
-    Measured { current: out, skipped }
+    Measured {
+        current: out,
+        skipped,
+    }
 }
 
 #[cfg(test)]
@@ -838,10 +1017,19 @@ mod tests {
     const NOW: u64 = 20_000 * DAY + DAY / 2;
 
     fn size(at: u64, key: &str, bytes: u64) -> Size {
-        Size { at, key: key.into(), basis: 7, bytes }
+        Size {
+            at,
+            key: key.into(),
+            basis: 7,
+            bytes,
+        }
     }
     fn cur(key: &str, bytes: u64) -> Current {
-        Current { size: size(NOW, key, bytes), label: key.into(), drive: 0 }
+        Current {
+            size: size(NOW, key, bytes),
+            label: key.into(),
+            drive: 0,
+        }
     }
 
     #[test]
@@ -851,26 +1039,60 @@ mod tests {
             assert_eq!(days_from_civil(y, m, d), (t / DAY) as i64, "{t}");
         }
         assert_eq!(utc_date(1_764_201_600), Some((2025, 11, 27)));
-        assert_eq!(date_text(1_764_201_600, 1_764_201_600 + 10 * DAY, utc_date), "Nov 27");
-        assert_eq!(date_text(1_764_201_600, 1_764_201_600 + 60 * DAY, utc_date), "Nov 27, 2025");
+        assert_eq!(
+            date_text(1_764_201_600, 1_764_201_600 + 10 * DAY, utc_date),
+            "Nov 27"
+        );
+        assert_eq!(
+            date_text(1_764_201_600, 1_764_201_600 + 60 * DAY, utc_date),
+            "Nov 27, 2025"
+        );
     }
 
     #[test]
     fn grew_since_the_earliest_day_or_since_the_last_cleaning() {
         let mut h = History::new(NOW - 30 * DAY);
         h.record(NOW - 20 * DAY, utc_date, [size(0, "rule:zoom", 1 << 30)]);
-        h.record(NOW - 10 * DAY, utc_date, [size(0, "rule:zoom", 4 << 30), size(0, "used:C:", 100 << 30)]);
-        let ch = h.changes(&[cur("rule:zoom", 7 << 30), cur("used:C:", 90 << 30), cur("rule:new", 5)], NOW, utc_date);
+        h.record(
+            NOW - 10 * DAY,
+            utc_date,
+            [size(0, "rule:zoom", 4 << 30), size(0, "used:C:", 100 << 30)],
+        );
+        let ch = h.changes(
+            &[
+                cur("rule:zoom", 7 << 30),
+                cur("used:C:", 90 << 30),
+                cur("rule:new", 5),
+            ],
+            NOW,
+            utc_date,
+        );
         // Earliest day kept, biggest growth first; nothing earlier to compare
         // a new entry with.
         assert_eq!(ch.len(), 2);
-        assert_eq!((ch[0].key.as_str(), ch[0].then, ch[0].since, ch[0].grew()), ("rule:zoom", 1 << 30, NOW - 20 * DAY, 6 << 30));
+        assert_eq!(
+            (ch[0].key.as_str(), ch[0].then, ch[0].since, ch[0].grew()),
+            ("rule:zoom", 1 << 30, NOW - 20 * DAY, 6 << 30)
+        );
         assert_eq!((ch[1].key.as_str(), ch[1].grew()), ("used:C:", 0));
 
         // A cleaning after the earliest size becomes the starting point.
-        h.record_cleaned(NOW - 5 * DAY, utc_date, Cleaned { at: 0, key: "rule:zoom".into(), basis: 7, before: 5 << 30, left: 1 << 20 });
+        h.record_cleaned(
+            NOW - 5 * DAY,
+            utc_date,
+            Cleaned {
+                at: 0,
+                key: "rule:zoom".into(),
+                basis: 7,
+                before: 5 << 30,
+                left: 1 << 20,
+            },
+        );
         let ch = h.changes(&[cur("rule:zoom", 2 << 30)], NOW, utc_date);
-        assert_eq!((ch[0].then, ch[0].since, ch[0].cleaned_from), (1 << 20, NOW - 5 * DAY, Some(5 << 30)));
+        assert_eq!(
+            (ch[0].then, ch[0].since, ch[0].cleaned_from),
+            (1 << 20, NOW - 5 * DAY, Some(5 << 30))
+        );
     }
 
     #[test]
@@ -882,7 +1104,9 @@ mod tests {
         other.size.basis = 8;
         // Another basis (the rule counts differently now): not compared.
         // Measured earlier today: not compared either.
-        assert!(h.changes(&[other, cur("rule:b", 9)], NOW, utc_date).is_empty());
+        assert!(h
+            .changes(&[other, cur("rule:b", 9)], NOW, utc_date)
+            .is_empty());
         // Same day again: replaced, not added.
         h.record(NOW, utc_date, [size(0, "rule:b", 2)]);
         assert_eq!(h.sizes.iter().filter(|s| s.key == "rule:b").count(), 1);
@@ -911,8 +1135,25 @@ mod tests {
         let dir = base.join("Mopper");
         assert_eq!(load(&dir), Loaded::Off);
         let mut h = History::new(NOW);
-        h.record(NOW, utc_date, [size(0, "chromium:Google Chrome", 123), size(0, "bad\tkey", 1)]);
-        h.record_cleaned(NOW, utc_date, Cleaned { at: 0, key: "rule:a".into(), basis: 1, before: 9, left: 2 });
+        h.record(
+            NOW,
+            utc_date,
+            [
+                size(0, "chromium:Google Chrome", 123),
+                size(0, "bad\tkey", 1),
+            ],
+        );
+        h.record_cleaned(
+            NOW,
+            utc_date,
+            Cleaned {
+                at: 0,
+                key: "rule:a".into(),
+                basis: 1,
+                before: 9,
+                left: 2,
+            },
+        );
         save(&dir, &h).unwrap();
         // The bad name never reaches the file.
         h.sizes.retain(|s| valid_key(&s.key));
@@ -970,13 +1211,17 @@ mod tests {
             let link_appdata = base.join("link-appdata");
             std::os::unix::fs::symlink(&real_appdata, &link_appdata).unwrap();
             let linked_dir = link_appdata.join("Mopper");
-            assert!(matches!(load(&linked_dir), Loaded::Unreadable(ref why) if why.contains("link")));
+            assert!(
+                matches!(load(&linked_dir), Loaded::Unreadable(ref why) if why.contains("link"))
+            );
             assert!(save(&linked_dir, &h).is_err());
             assert!(forget(&linked_dir).is_err());
             assert!(real_appdata.join("Mopper").join(FILE).exists());
             // Also when the leaf Mopper folder does not exist under the linked ancestor.
             let linked_missing = link_appdata.join("MopperNew");
-            assert!(matches!(load(&linked_missing), Loaded::Unreadable(ref why) if why.contains("link")));
+            assert!(
+                matches!(load(&linked_missing), Loaded::Unreadable(ref why) if why.contains("link"))
+            );
             assert!(save(&linked_missing, &h).is_err());
             assert!(forget(&linked_missing).is_err());
             assert!(!real_appdata.join("MopperNew").exists());
@@ -991,7 +1236,10 @@ mod tests {
             assert!(!dir.join(TEMP).exists());
             assert!(forget(&dir).is_err());
             assert!(target.exists());
-            assert!(std::fs::symlink_metadata(dir.join(FILE)).unwrap().file_type().is_symlink());
+            assert!(std::fs::symlink_metadata(dir.join(FILE))
+                .unwrap()
+                .file_type()
+                .is_symlink());
             std::fs::remove_file(dir.join(FILE)).unwrap();
             std::fs::remove_dir(&dir).unwrap();
         }
@@ -1026,30 +1274,87 @@ mod tests {
             denied: vec![],
             left_by: None,
         };
-        assert_eq!(key_of(&f("thumbnails", "Windows", "Thumbnail and icon cache")).unwrap().0, "rule:thumbnails");
-        assert_eq!(key_of(&f("chromium", "Google Chrome", "Google Chrome cache")).unwrap().0, "chromium:Google Chrome");
-        assert_eq!(key_of(&f("chromium-layout", "SecretProject", "SecretProject cache")), None);
+        assert_eq!(
+            key_of(&f("thumbnails", "Windows", "Thumbnail and icon cache"))
+                .unwrap()
+                .0,
+            "rule:thumbnails"
+        );
+        assert_eq!(
+            key_of(&f("chromium", "Google Chrome", "Google Chrome cache"))
+                .unwrap()
+                .0,
+            "chromium:Google Chrome"
+        );
+        assert_eq!(
+            key_of(&f(
+                "chromium-layout",
+                "SecretProject",
+                "SecretProject cache"
+            )),
+            None
+        );
         assert_eq!(key_of(&f("leftover", "In AppData", "My Tax Files")), None);
         // A rule's basis changes when what it counts changes.
-        assert_ne!(key_of(&f("user-temp", "", "")).unwrap().1, key_of(&f("windows-temp", "", "")).unwrap().1);
+        assert_ne!(
+            key_of(&f("user-temp", "", "")).unwrap().1,
+            key_of(&f("windows-temp", "", "")).unwrap().1
+        );
 
         // Drives: the letter and standard folders, never a folder's own name.
-        let mut tree = DirNode { name: "/d".into(), ..Default::default() };
-        let mut users = DirNode { name: "Users".into(), ..Default::default() };
-        let mut me = DirNode { name: "me".into(), ..Default::default() };
-        me.children.push(DirNode { name: "Downloads".into(), bytes: 300, ..Default::default() });
-        me.children.push(DirNode { name: "Videos".into(), bytes: 900, unreadable: 1, ..Default::default() });
+        let mut tree = DirNode {
+            name: "/d".into(),
+            ..Default::default()
+        };
+        let mut users = DirNode {
+            name: "Users".into(),
+            ..Default::default()
+        };
+        let mut me = DirNode {
+            name: "me".into(),
+            ..Default::default()
+        };
+        me.children.push(DirNode {
+            name: "Downloads".into(),
+            bytes: 300,
+            ..Default::default()
+        });
+        me.children.push(DirNode {
+            name: "Videos".into(),
+            bytes: 900,
+            unreadable: 1,
+            ..Default::default()
+        });
         users.children.push(me);
         tree.children.push(users);
-        let dirs = KnownDirs { userprofile: Some(PathBuf::from("/d/Users/me")), ..Default::default() };
-        let view = |letter: &str| DriveView { letter: letter.into(), root: Path::new("/d"), total: 1000, free: 400, tree: &tree, scanned: true };
+        let dirs = KnownDirs {
+            userprofile: Some(PathBuf::from("/d/Users/me")),
+            ..Default::default()
+        };
+        let view = |letter: &str| DriveView {
+            letter: letter.into(),
+            root: Path::new("/d"),
+            total: 1000,
+            free: 400,
+            tree: &tree,
+            scanned: true,
+        };
         let got = measured(None, &[view("D:")], &[0], &dirs, NOW);
         let keys: Vec<&str> = got.current.iter().map(|c| c.size.key.as_str()).collect();
         // Videos had an unreadable folder: a lower bound isn't kept, and it is reported as skipped.
         assert_eq!(keys, ["used:D:", "dir:downloads"]);
         assert_eq!(got.current[0].size.bytes, 600);
-        assert_eq!(got.skipped, vec![Skipped { drive: 0, folders: vec!["Your Videos folder"], findings: 0 }]);
-        assert!(measured(None, &[view("mydisk")], &[0], &dirs, NOW).current.is_empty());
+        assert_eq!(
+            got.skipped,
+            vec![Skipped {
+                drive: 0,
+                folders: vec!["Your Videos folder"],
+                findings: 0
+            }]
+        );
+        assert!(measured(None, &[view("mydisk")], &[0], &dirs, NOW)
+            .current
+            .is_empty());
     }
 
     #[test]
@@ -1080,10 +1385,27 @@ mod tests {
             denied: vec![],
             left_by: None,
         };
-        let mut tree_c = DirNode { name: "/c".into(), ..Default::default() };
-        tree_c.children.push(DirNode { name: "Windows".into(), bytes: 2000, unreadable: 2, ..Default::default() });
-        tree_c.children.push(DirNode { name: "ProgramData".into(), bytes: 1000, denied: true, ..Default::default() });
-        tree_c.children.push(DirNode { name: "Program Files".into(), bytes: 1500, ..Default::default() });
+        let mut tree_c = DirNode {
+            name: "/c".into(),
+            ..Default::default()
+        };
+        tree_c.children.push(DirNode {
+            name: "Windows".into(),
+            bytes: 2000,
+            unreadable: 2,
+            ..Default::default()
+        });
+        tree_c.children.push(DirNode {
+            name: "ProgramData".into(),
+            bytes: 1000,
+            denied: true,
+            ..Default::default()
+        });
+        tree_c.children.push(DirNode {
+            name: "Program Files".into(),
+            bytes: 1500,
+            ..Default::default()
+        });
 
         let dirs = KnownDirs {
             windir: Some(PathBuf::from("/c/Windows")),
@@ -1091,7 +1413,14 @@ mod tests {
             program_files: Some(PathBuf::from("/c/Program Files")),
             ..Default::default()
         };
-        let views = [DriveView { letter: "C:".into(), root: Path::new("/c"), total: 10_000, free: 4_000, tree: &tree_c, scanned: true }];
+        let views = [DriveView {
+            letter: "C:".into(),
+            root: Path::new("/c"),
+            total: 10_000,
+            free: 4_000,
+            tree: &tree_c,
+            scanned: true,
+        }];
         let findings = [
             make_finding("windows-temp", "/c/Windows/Temp", 1),
             make_finding("thumbnails", "/c/Users/me/Explorer", 0),

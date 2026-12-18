@@ -31,7 +31,11 @@ pub fn toggle_button(resp: &Response, label: &str, selected: bool) {
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, label));
     resp.ctx.accesskit_node_builder(resp.id, |node| {
         node.clear_value();
-        node.set_toggled(if selected { Toggled::True } else { Toggled::False });
+        node.set_toggled(if selected {
+            Toggled::True
+        } else {
+            Toggled::False
+        });
     });
 }
 
@@ -48,8 +52,12 @@ pub fn link(resp: &Response, label: &str) {
 /// `Toggled` (`True`, `False`, or `Mixed`).
 pub fn checkbox(resp: &Response, label: &str, state: Toggled, enabled: bool) {
     match state {
-        Toggled::True => resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, true, label)),
-        Toggled::False => resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, false, label)),
+        Toggled::True => {
+            resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, true, label))
+        }
+        Toggled::False => {
+            resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, false, label))
+        }
         Toggled::Mixed => resp.widget_info(|| WidgetInfo::labeled(Role::CheckBox, enabled, label)),
     }
     resp.ctx.accesskit_node_builder(resp.id, |node| {
@@ -147,7 +155,9 @@ impl LiveThrottle {
             self.last_at = now;
             return self.last_text.clone();
         }
-        if text != self.last_text && (min_interval_secs <= 0.0 || now - self.last_at >= min_interval_secs) {
+        if text != self.last_text
+            && (min_interval_secs <= 0.0 || now - self.last_at >= min_interval_secs)
+        {
             self.last_text.clear();
             self.last_text.push_str(text);
             self.last_at = now;
@@ -159,16 +169,37 @@ impl LiveThrottle {
 /// Expose a polite live status region whose text updates are throttled per
 /// widget `Id` within the same `phase`.
 pub fn live_status_throttled(resp: &Response, phase: u8, text: &str, min_interval_secs: f64) {
-    live_region_throttled(resp, Role::Status, Live::Polite, phase, text, min_interval_secs);
+    live_region_throttled(
+        resp,
+        Role::Status,
+        Live::Polite,
+        phase,
+        text,
+        min_interval_secs,
+    );
 }
 
 /// Expose an assertive live alert region whose text updates are throttled per
 /// widget `Id` within the same `phase`.
 pub fn live_alert_throttled(resp: &Response, phase: u8, text: &str, min_interval_secs: f64) {
-    live_region_throttled(resp, Role::Alert, Live::Assertive, phase, text, min_interval_secs);
+    live_region_throttled(
+        resp,
+        Role::Alert,
+        Live::Assertive,
+        phase,
+        text,
+        min_interval_secs,
+    );
 }
 
-fn live_region_throttled(resp: &Response, role: Role, live: Live, phase: u8, text: &str, min_interval_secs: f64) {
+fn live_region_throttled(
+    resp: &Response,
+    role: Role,
+    live: Live,
+    phase: u8,
+    text: &str,
+    min_interval_secs: f64,
+) {
     let now = resp.ctx.input(|i| i.time);
     let key = resp.id.with("a11y_live_throttle");
     let announced = resp.ctx.data_mut(|d| {
@@ -183,7 +214,11 @@ mod tests {
     use super::*;
     use egui::{Pos2, RawInput, Rect, Sense, Vec2};
 
-    fn run_a11y(ctx: &egui::Context, time: f64, draw: impl FnMut(&mut egui::Ui)) -> egui::accesskit::TreeUpdate {
+    fn run_a11y(
+        ctx: &egui::Context,
+        time: f64,
+        draw: impl FnMut(&mut egui::Ui),
+    ) -> egui::accesskit::TreeUpdate {
         ctx.enable_accesskit();
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
@@ -192,16 +227,25 @@ mod tests {
         };
         let mut out = ctx.run_ui(input, draw);
         out.textures_delta.clear();
-        out.platform_output.accesskit_update.expect("accesskit update must be produced when enabled")
+        out.platform_output
+            .accesskit_update
+            .expect("accesskit update must be produced when enabled")
     }
 
-    fn find_node<'a>(update: &'a egui::accesskit::TreeUpdate, label: &str) -> &'a egui::accesskit::Node {
+    fn find_node<'a>(
+        update: &'a egui::accesskit::TreeUpdate,
+        label: &str,
+    ) -> &'a egui::accesskit::Node {
         update
             .nodes
             .iter()
             .find_map(|(_, n)| (n.label() == Some(label)).then_some(n))
             .unwrap_or_else(|| {
-                let labels: Vec<_> = update.nodes.iter().filter_map(|(_, n)| n.label().map(|l| (n.role(), l))).collect();
+                let labels: Vec<_> = update
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().map(|l| (n.role(), l)))
+                    .collect();
                 panic!("missing AccessKit node with label {label:?}; saw {labels:?}");
             })
     }
@@ -214,7 +258,12 @@ mod tests {
             button(&r_btn, "Scan again", true, None);
 
             let (_, r_dis) = ui.allocate_exact_size(Vec2::new(80.0, 32.0), Sense::hover());
-            button(&r_dis, "Clean now", false, Some("Available once the scan finishes."));
+            button(
+                &r_dis,
+                "Clean now",
+                false,
+                Some("Available once the scan finishes."),
+            );
 
             let (_, r_tog) = ui.allocate_exact_size(Vec2::new(80.0, 32.0), Sense::click());
             toggle_button(&r_tog, "C: 120 GB free", true);
@@ -241,12 +290,16 @@ mod tests {
             static_text(&r_text, "Deleted for good: 200 MB");
 
             let (_, r_head) = ui.allocate_exact_size(Vec2::new(200.0, 32.0), Sense::hover());
-            heading(&r_head, "App leftovers, Review before recycling. These start unchecked.");
+            heading(
+                &r_head,
+                "App leftovers, Review before recycling. These start unchecked.",
+            );
 
             let (_, r_row) = ui.allocate_exact_size(Vec2::new(200.0, 24.0), Sense::hover());
             row_summary(&r_row, &["DemoApp", "", "120 MB"]);
 
-            let (_, r_row_uninstalled) = ui.allocate_exact_size(Vec2::new(200.0, 24.0), Sense::hover());
+            let (_, r_row_uninstalled) =
+                ui.allocate_exact_size(Vec2::new(200.0, 24.0), Sense::hover());
             row_summary(&r_row_uninstalled, &["OldApp", "Uninstalled", ""]);
         });
 
@@ -294,7 +347,10 @@ mod tests {
         assert_eq!(text.role(), Role::Label);
         assert_eq!(text.value(), None);
 
-        let head = find_node(&update, "App leftovers, Review before recycling. These start unchecked.");
+        let head = find_node(
+            &update,
+            "App leftovers, Review before recycling. These start unchecked.",
+        );
         assert_eq!(head.role(), Role::Heading);
         assert_eq!(head.value(), None);
 
@@ -310,42 +366,85 @@ mod tests {
     #[test]
     fn live_throttle_holds_same_phase_and_passes_phase_changes() {
         let mut t = LiveThrottle::default();
-        assert_eq!(t.announce(1, "Scanning C: · 100 files", 0.0, 3.0), "Scanning C: · 100 files");
-        assert_eq!(t.announce(1, "Scanning C: · 200 files", 0.5, 3.0), "Scanning C: · 100 files");
-        assert_eq!(t.announce(1, "Scanning C: · 500 files", 2.9, 3.0), "Scanning C: · 100 files");
-        assert_eq!(t.announce(1, "Scanning C: · 900 files", 3.0, 3.0), "Scanning C: · 900 files");
+        assert_eq!(
+            t.announce(1, "Scanning C: · 100 files", 0.0, 3.0),
+            "Scanning C: · 100 files"
+        );
+        assert_eq!(
+            t.announce(1, "Scanning C: · 200 files", 0.5, 3.0),
+            "Scanning C: · 100 files"
+        );
+        assert_eq!(
+            t.announce(1, "Scanning C: · 500 files", 2.9, 3.0),
+            "Scanning C: · 100 files"
+        );
+        assert_eq!(
+            t.announce(1, "Scanning C: · 900 files", 3.0, 3.0),
+            "Scanning C: · 900 files"
+        );
         // Phase transition passes through immediately even within the 3.0s window.
-        assert_eq!(t.announce(2, "C: · 1,200 files · 4 s", 3.2, 3.0), "C: · 1,200 files · 4 s");
+        assert_eq!(
+            t.announce(2, "C: · 1,200 files · 4 s", 3.2, 3.0),
+            "C: · 1,200 files · 4 s"
+        );
     }
 
     #[test]
     fn live_status_throttled_updates_accesskit_tree_by_phase_and_interval() {
         let ctx = egui::Context::default();
         let u0 = run_a11y(&ctx, 0.0, |ui| {
-            let r = ui.interact(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 20.0)), ui.scope_id().with("s"), Sense::hover());
+            let r = ui.interact(
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 20.0)),
+                ui.scope_id().with("s"),
+                Sense::hover(),
+            );
             live_status_throttled(&r, 1, "Scanning C: · 10 files", 3.0);
         });
-        assert_eq!(find_node(&u0, "Scanning C: · 10 files").live(), Some(Live::Polite));
+        assert_eq!(
+            find_node(&u0, "Scanning C: · 10 files").live(),
+            Some(Live::Polite)
+        );
 
         // 1 second later in the same phase: held at previous text.
         let u1 = run_a11y(&ctx, 1.0, |ui| {
-            let r = ui.interact(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 20.0)), ui.scope_id().with("s"), Sense::hover());
+            let r = ui.interact(
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 20.0)),
+                ui.scope_id().with("s"),
+                Sense::hover(),
+            );
             live_status_throttled(&r, 1, "Scanning C: · 500 files", 3.0);
         });
-        assert_eq!(find_node(&u1, "Scanning C: · 10 files").role(), Role::Status);
+        assert_eq!(
+            find_node(&u1, "Scanning C: · 10 files").role(),
+            Role::Status
+        );
 
         // 3.5 seconds later in the same phase: milestone published.
         let u2 = run_a11y(&ctx, 3.5, |ui| {
-            let r = ui.interact(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 20.0)), ui.scope_id().with("s"), Sense::hover());
+            let r = ui.interact(
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 20.0)),
+                ui.scope_id().with("s"),
+                Sense::hover(),
+            );
             live_status_throttled(&r, 1, "Scanning C: · 2,000 files", 3.0);
         });
-        assert_eq!(find_node(&u2, "Scanning C: · 2,000 files").role(), Role::Status);
+        assert_eq!(
+            find_node(&u2, "Scanning C: · 2,000 files").role(),
+            Role::Status
+        );
 
         // Phase change at 3.8 seconds: published immediately.
         let u3 = run_a11y(&ctx, 3.8, |ui| {
-            let r = ui.interact(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 20.0)), ui.scope_id().with("s"), Sense::hover());
+            let r = ui.interact(
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 20.0)),
+                ui.scope_id().with("s"),
+                Sense::hover(),
+            );
             live_status_throttled(&r, 2, "C: · 2,400 files · 4 s", 0.0);
         });
-        assert_eq!(find_node(&u3, "C: · 2,400 files · 4 s").role(), Role::Status);
+        assert_eq!(
+            find_node(&u3, "C: · 2,400 files · 4 s").role(),
+            Role::Status
+        );
     }
 }
