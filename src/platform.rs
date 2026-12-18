@@ -1255,8 +1255,8 @@ mod win {
     /// while Mopper reads folders are not counted. It also counts network
     /// uploads, which only makes the scan back off a little more often.
     pub struct OtherWrites {
-        query: isize,
-        counter: isize,
+        query: windows_sys::Win32::System::Performance::PDH_HQUERY,
+        counter: windows_sys::Win32::System::Performance::PDH_HCOUNTER,
         buf: Vec<u8>,
     }
 
@@ -1270,11 +1270,11 @@ mod win {
             use windows_sys::Win32::System::Performance::*;
             let path: Vec<u16> = "\\Process(*)\\IO Write Bytes/sec\0".encode_utf16().collect();
             unsafe {
-                let mut query: isize = 0;
+                let mut query: PDH_HQUERY = std::ptr::null_mut();
                 if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
                     return None;
                 }
-                let mut counter: isize = 0;
+                let mut counter: PDH_HCOUNTER = std::ptr::null_mut();
                 if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 {
                     PdhCloseQuery(query);
                     return None;
