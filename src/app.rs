@@ -1146,14 +1146,52 @@ impl MopperApp {
             || self.uninstall_busy()
     }
 
+    /// True while an operation is actively progressing inside Mopper (excluding
+    /// passive `Stage::Waiting` on an external uninstaller window).
+    fn is_actively_working(&self) -> bool {
+        self.scans_running > 0
+            || self.restarting
+            || self.scan.progress.drive.load(Relaxed) != usize::MAX
+            || matches!(self.clean_state, CleanState::Running { .. })
+            || self.retry.is_some()
+            || matches!(
+                self.uninstall.as_ref().map(|j| &j.stage),
+                Some(Stage::Starting(_) | Stage::Looking(_))
+            )
+    }
+
+    /// True unless the root viewport is explicitly unfocused, minimized, or
+    /// occluded. `None` fields are treated as visible and focused so headless
+    /// test harnesses and platforms without occlusion reporting still work.
+    fn viewport_focused_and_visible(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| {
+            let vp = i.viewport();
+            let unfocused = !i.focused || vp.focused == Some(false);
+            let hidden = vp.minimized == Some(true) || vp.occluded == Some(true);
+            !unfocused && !hidden
+        })
+    }
+
+    /// Whether the active progress edge should animate its moving sweep rather
+    /// than rendering the calm static hairline.
+    fn sweep_animated(&self, ctx: &egui::Context) -> bool {
+        self.motion().sweep_enabled()
+            && self.viewport_focused_and_visible(ctx)
+            && self.is_actively_working()
+    }
+
     /// Active progress cue opacity (`0.0..=1.0`) and normalized sweep phase.
     fn active_sweep(&self, ctx: &egui::Context) -> (f32, f32) {
-        let m = self.motion();
+        let fade_s = if self.viewport_focused_and_visible(ctx) {
+            self.motion().projection_fade()
+        } else {
+            0.0
+        };
         let alpha = motion::animate_bool(
             ctx,
             Id::unique("mopper_active_sweep"),
             self.is_active(),
-            m.projection_fade(),
+            fade_s,
         );
         let phase = motion::sweep_phase(ctx, motion::SWEEP_CYCLE_S);
         (alpha, phase)
@@ -3081,8 +3119,8 @@ impl MopperApp {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
         let (sweep_alpha, _) = self.active_sweep(ui.ctx());
-        if sweep_alpha > 0.001 && self.motion().sweep_enabled() {
-            ui.ctx().request_repaint();
+        if sweep_alpha > 0.001 && self.sweep_animated(ui.ctx()) {
+            ui.ctx().request_repaint_after(motion::SWEEP_FRAME_INTERVAL);
         }
         if self.drive_sel >= self.drives.len() {
             self.drive_sel = 0;
@@ -4077,19 +4115,14 @@ impl MopperApp {
                 "This build deletes only File Explorer's thumbnail and icon cache, and only after you confirm. Everything else is read-only."
             },
         );
+        let animate_sweep = self.sweep_animated(ui.ctx());
         let (sweep_alpha, sweep_phase) = self.active_sweep(ui.ctx());
         if sweep_alpha > 0.001 {
             let edge = Rect::from_min_max(
                 Pos2::new(rect.min.x - 16.0, rect.max.y - 2.0),
                 Pos2::new(rect.max.x + 16.0, rect.max.y),
             );
-            paint_progress_edge(
-                ui.painter(),
-                edge,
-                sweep_phase,
-                sweep_alpha,
-                self.reduced_motion,
-            );
+            paint_progress_edge(ui.painter(), edge, sweep_phase, sweep_alpha, !animate_sweep);
         }
     }
 
@@ -4628,11 +4661,17 @@ impl MopperApp {
                 );
             }
         }
+        let animate_sweep = self.sweep_animated(ui.ctx());
+        let dock_fade = if self.viewport_focused_and_visible(ui.ctx()) {
+            self.motion().projection_fade()
+        } else {
+            0.0
+        };
         let dock_alpha = motion::animate_bool(
             ui.ctx(),
             Id::unique("mopper_dock_sweep"),
             running,
-            self.motion().projection_fade(),
+            dock_fade,
         );
         if dock_alpha > 0.001 {
             let edge = Rect::from_min_max(
@@ -4640,7 +4679,7 @@ impl MopperApp {
                 Pos2::new(rect.max.x + 16.0, rect.min.y + 2.0),
             );
             let phase = motion::sweep_phase(ui.ctx(), motion::SWEEP_CYCLE_S);
-            paint_progress_edge(&p, edge, phase, dock_alpha, self.reduced_motion);
+            paint_progress_edge(&p, edge, phase, dock_alpha, !animate_sweep);
         }
     }
 
@@ -4804,13 +4843,14 @@ impl MopperApp {
             ],
             Stroke::new(2.0, FOAM),
         );
+        let animate_sweep = self.sweep_animated(ctx);
         let (sweep_alpha, sweep_phase) = self.active_sweep(ctx);
         if sweep_alpha > 0.001 {
             let surf = Rect::from_min_max(
                 Pos2::new(inner.min.x, top),
                 Pos2::new(inner.max.x, (top + 2.5).min(inner.max.y)),
             );
-            paint_progress_edge(p, surf, sweep_phase, sweep_alpha, self.reduced_motion);
+            paint_progress_edge(p, surf, sweep_phase, sweep_alpha, !animate_sweep);
         }
         for k in 1..=4 {
             let y = inner.max.y - inner.height() * k as f32 / 5.0;
@@ -5686,16 +5726,44 @@ impl MopperApp {
                             let has_rows = !node.children.is_empty() || !big_files.is_empty() || rest_other > 0;
                             if has_rows {
                                 ui.add_space(2.0);
-                                for child in node.children.iter().take(shown) {
-                                    hline(ui);
-                                    let sz = if child.unreadable > 0 {
-                                        format!("≥\u{a0}{}", amount(child.bytes))
-                                    } else {
-                                        amount(child.bytes)
-                                    };
-                                    if inspect_item_row(ui, &child.name, &sz, true) {
-                                        c.inspect_child = Some(child.name.clone());
-                                    }
+                                let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
+                                let list_top = ui.cursor().min.y;
+                                let clip = ui.clip_rect();
+                                let (first, last) = if shown == 0 || !clip.is_positive() {
+                                    (0, 0)
+                                } else {
+                                    let first = (((clip.min.y - list_top) / stride).floor() - 1.0)
+                                        .max(0.0)
+                                        as usize;
+                                    let last = ((((clip.max.y - list_top) / stride).ceil() + 1.0)
+                                        .max(0.0)
+                                        as usize)
+                                        .min(shown);
+                                    (first.min(last), last)
+                                };
+                                if first > 0 {
+                                    ui.add_space(first as f32 * stride);
+                                }
+                                for (idx, child) in node.children[first..last].iter().enumerate() {
+                                    ui.push_id(first + idx, |ui| {
+                                        hline(ui);
+                                        let sz = if child.unreadable > 0 {
+                                            format!("≥\u{a0}{}", amount(child.bytes))
+                                        } else {
+                                            amount(child.bytes)
+                                        };
+                                        if inspect_item_row(ui, &child.name, &sz, true) {
+                                            c.inspect_child = Some(child.name.clone());
+                                        }
+                                    });
+                                }
+                                // Keep later auto ids (Show all, file rows, the
+                                // checklist below) independent of how many rows
+                                // scrolling left on screen: advance the counter as
+                                // if every row had been drawn.
+                                ui.skip_ahead_auto_ids(shown - (last - first));
+                                if last < shown {
+                                    ui.add_space((shown - last) as f32 * stride);
                                 }
                                 if node.children.len() > INSPECT_CHILDREN_SHOWN {
                                     hline(ui);
@@ -5764,6 +5832,8 @@ impl MopperApp {
             ),
             _ => return,
         };
+        let is_failed = matches!(d.status, DriveStatus::Failed(_));
+        let mut text_rect = Rect::NOTHING;
         Frame::new()
             .fill(DEEP)
             .stroke(Stroke::new(1.0, SHORE))
@@ -5781,7 +5851,7 @@ impl MopperApp {
                 if avail >= btn_w + 220.0 {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 16.0;
-                        ui.vertical(|ui| {
+                        let text_col = ui.vertical(|ui| {
                             ui.set_width((avail - btn_w - 16.0).max(160.0));
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.label(
@@ -5794,6 +5864,7 @@ impl MopperApp {
                                 egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
                             );
                         });
+                        text_rect = text_col.response.rect;
                         if button(ui, &cta, true, true) {
                             c.scan_drive = Some(self.drive_sel);
                         }
@@ -5801,13 +5872,16 @@ impl MopperApp {
                 } else {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.label(
+                        let h_resp = ui.label(
                             RichText::new(&heading)
                                 .size(15.0)
                                 .family(semi())
                                 .color(heading_color),
                         );
-                        ui.add(egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap());
+                        let b_resp = ui.add(
+                            egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
+                        );
+                        text_rect = h_resp.rect.union(b_resp.rect);
                         ui.add_space(6.0);
                         if button(ui, &cta, true, true) {
                             c.scan_drive = Some(self.drive_sel);
@@ -5815,26 +5889,48 @@ impl MopperApp {
                     });
                 }
             });
+        if is_failed {
+            let alert_text = if body.is_empty() {
+                heading
+            } else {
+                format!("{heading}. {body}")
+            };
+            let alert_resp = ui.interact(
+                text_rect,
+                ui.scope_id().with("drive-prompt-alert"),
+                Sense::hover(),
+            );
+            a11y::live_alert(&alert_resp, &alert_text);
+        }
     }
 
     /// Inline Caution-accented warning card at the top of the checklist when
     /// `history.txt` can't be read or a history write failed.
     fn history_warning_card(&self, ui: &mut Ui, c: &mut Clicks) {
-        let (title, body, show_forget) = match (&self.history.state, &self.history.save_error) {
-            (history::Loaded::Unreadable(why), _) => (
-                "History · can't be read",
-                format!(
+        let (title, body, show_forget, secondary_err, alert_phase) =
+            match (&self.history.state, &self.history.save_error) {
+                (history::Loaded::Unreadable(why), err) => {
+                    let body = format!(
                     "Mopper found a history file it can't use: {why}. The file was left as it is."
+                );
+                    (
+                        "History · can't be read",
+                        body,
+                        true,
+                        err.as_deref(),
+                        if err.is_some() { 2 } else { 1 },
+                    )
+                }
+                (_, Some(err)) => (
+                    "History · couldn't be saved",
+                    err.clone(),
+                    matches!(self.history.state, history::Loaded::On(_)),
+                    None,
+                    3,
                 ),
-                true,
-            ),
-            (_, Some(err)) => (
-                "History · couldn't be saved",
-                err.clone(),
-                matches!(self.history.state, history::Loaded::On(_)),
-            ),
-            _ => return,
-        };
+                _ => return,
+            };
+        let mut text_rect = Rect::NOTHING;
         let resp = Frame::new()
             .fill(DEEP)
             .stroke(Stroke::new(1.0, SHORE))
@@ -5847,14 +5943,16 @@ impl MopperApp {
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(title).size(15.0).family(semi()).color(FOAM));
+                let title_r = ui.label(RichText::new(title).size(15.0).family(semi()).color(FOAM));
                 ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
-                if let (history::Loaded::Unreadable(_), Some(err)) =
-                    (&self.history.state, &self.history.save_error)
-                {
+                let body_r =
+                    ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
+                text_rect = title_r.rect.union(body_r.rect);
+                if let Some(err) = secondary_err {
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(err).size(12.0).color(MIST)).wrap());
+                    let err_r =
+                        ui.add(egui::Label::new(RichText::new(err).size(12.0).color(MIST)).wrap());
+                    text_rect = text_rect.union(err_r.rect);
                 }
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
@@ -5870,6 +5968,21 @@ impl MopperApp {
                     }
                 });
             });
+        let mut alert_text = format!("{title}. {body}");
+        if let Some(err) = secondary_err.filter(|s| !s.is_empty()) {
+            if alert_text.ends_with('.') {
+                alert_text.push(' ');
+            } else {
+                alert_text.push_str(". ");
+            }
+            alert_text.push_str(err);
+        }
+        let alert_resp = ui.interact(
+            text_rect,
+            ui.scope_id().with("history-warning-alert"),
+            Sense::hover(),
+        );
+        a11y::live_alert_throttled(&alert_resp, alert_phase, &alert_text, 0.0);
         let r = resp.response.rect;
         ui.painter().rect_filled(
             Rect::from_min_size(r.min, Vec2::new(3.0, r.height())),
@@ -7504,16 +7617,22 @@ fn what_happened(
     can_scan_again: bool,
     c: &mut Clicks,
 ) {
+    let live_id = ui.scope_id().with(("what-happened-live", i));
     let r = match o {
         Ok(r) => r,
         Err(why) => {
-            ui.label(
+            let title_r = ui.label(
                 RichText::new("Nothing was cleaned")
                     .size(12.0)
                     .color(CAUTION),
             );
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(why.text()).size(12.0).color(FOAM)).wrap());
+            let why_text = why.text();
+            let body_r =
+                ui.add(egui::Label::new(RichText::new(&*why_text).size(12.0).color(FOAM)).wrap());
+            let alert_text = format!("Nothing was cleaned. {why_text}");
+            let alert_resp = ui.interact(title_r.rect.union(body_r.rect), live_id, Sense::hover());
+            a11y::live_alert(&alert_resp, &alert_text);
             if why.can_retry_inline() {
                 ui.add_space(8.0);
                 if button(ui, "Try again", true, can_retry) {
@@ -7524,12 +7643,16 @@ fn what_happened(
         }
     };
     if r.stopped {
-        ui.label(
+        let heading_r = ui.label(
             RichText::new("Cleaning stopped partway")
                 .size(12.0)
                 .color(CAUTION),
         );
+        let alert_resp = ui.interact(heading_r.rect, live_id, Sense::hover());
+        a11y::live_alert(&alert_resp, "Cleaning stopped partway");
     } else {
+        // A plain heading: a live region here would only announce "What
+        // happened" once per open receipt, on top of the dock's own result.
         ui.label(RichText::new("What happened").size(12.0).color(MIST));
     }
     ui.add_space(4.0);
@@ -8001,13 +8124,21 @@ fn paint_vgradient_3(
 }
 
 /// Subtle `SHALLOWS` progress sweep along a horizontal edge while an operation
-/// is active, or a calm static hairline when OS reduced motion is active.
-fn paint_progress_edge(p: &egui::Painter, edge: Rect, phase: f32, alpha: f32, reduced: bool) {
+/// is active, or a calm static hairline when OS reduced motion is active or
+/// sweep animation is paused (unfocused, minimized, occluded, or waiting on an
+/// external uninstaller).
+fn paint_progress_edge(
+    p: &egui::Painter,
+    edge: Rect,
+    phase: f32,
+    alpha: f32,
+    static_hairline: bool,
+) {
     let alpha = alpha.clamp(0.0, 1.0);
     if alpha <= 0.001 || edge.width() <= 0.0 || edge.height() <= 0.0 {
         return;
     }
-    if reduced {
+    if static_hairline {
         p.rect_filled(edge, 0.0, SHALLOWS.gamma_multiply(0.55 * alpha));
         return;
     }
@@ -8515,6 +8646,9 @@ fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), sense);
+    if is_dir && resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     let state = ControlState::of(ui, &resp, is_dir);
     paint_row_bg(ui, rect, 4.0, false, is_dir, &resp, state);
     let p = ui.painter();
@@ -9267,7 +9401,7 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
     let label = if copied { "Copied" } else { "Copy" };
     let color = if copied { SAFE } else { SHALLOWS };
     let mut clicked = false;
-    Frame::new()
+    let frame_resp = Frame::new()
         .fill(ABYSS)
         .stroke(Stroke::new(1.0, SHORE))
         .corner_radius(4.0)
@@ -9302,6 +9436,12 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
                 });
             });
         });
+    let status_resp = ui.interact(
+        Rect::from_min_size(frame_resp.response.rect.min, Vec2::ZERO),
+        ui.scope_id().with(("path-copy-status", text)),
+        Sense::hover(),
+    );
+    a11y::live_status(&status_resp, if copied { "Copied" } else { "" });
     clicked
 }
 
@@ -15286,6 +15426,249 @@ mod tests {
         );
     }
 
+    fn run_viewport_frame(
+        ctx: &egui::Context,
+        time: f64,
+        focused: bool,
+        vp_info: egui::ViewportInfo,
+        draw: impl FnMut(&mut Ui),
+    ) -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            focused,
+            ..Default::default()
+        };
+        input.viewports.insert(egui::ViewportId::ROOT, vp_info);
+        let mut out = ctx.run_ui(input, draw);
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn focused_active_scan_paces_sweep_to_50ms_and_renders_mesh() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = false;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+        // Establish idle baseline so fade-in starts from 0.0.
+        let _ = run_timed_frame(&ctx, 0.5, |ui| app.draw(ui));
+
+        // Start active scan in focused viewport and advance past the 0.22 s fade-in.
+        app.scans_running = 1;
+        let _ = run_timed_frame(&ctx, 1.0, |ui| app.draw(ui));
+        let _ = run_timed_frame(
+            &ctx,
+            1.0 + (motion::PROJECTION_FADE_S as f64) + 0.05,
+            |ui| {
+                app.draw(ui);
+            },
+        );
+        let out = run_timed_frame(
+            &ctx,
+            1.0 + (motion::PROJECTION_FADE_S as f64) + 0.10,
+            |ui| {
+                app.draw(ui);
+            },
+        );
+        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            delay >= motion::SWEEP_FRAME_INTERVAL && !delay.is_zero(),
+            "focused active scan must pace sweep to >= 50 ms (never 0), got {delay:?}"
+        );
+        assert_eq!(delay, motion::SWEEP_FRAME_INTERVAL);
+        assert!(
+            count_meshes(&out.shapes) >= 1,
+            "focused active scan should render the moving sweep mesh"
+        );
+
+        // Simulate 10 s of focused active scan with a drive walk running:
+        // scheduled frames must be capped at <= 200 (20 FPS).
+        app.scan.progress.drive.store(0, Relaxed);
+        let mut t = 2.0;
+        let end = 12.0;
+        let mut frames = 0usize;
+        while t < end {
+            let out_step = run_timed_frame(&ctx, t, |ui| app.draw(ui));
+            let step_delay = out_step.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(
+                step_delay >= motion::SWEEP_FRAME_INTERVAL,
+                "step delay dropped below 50 ms: {step_delay:?}"
+            );
+            frames += 1;
+            t += step_delay.as_secs_f64();
+        }
+        assert!(
+            frames <= 200,
+            "10 s focused active scan must schedule at most 200 frames, got {frames}"
+        );
+    }
+
+    #[test]
+    fn unfocused_minimized_and_occluded_active_scan_pauses_sweep_to_static_hairline() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = false;
+        app.scans_running = 1;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+        // Warm up in focused state so sweep_alpha is settled at 1.0.
+        let _ = run_timed_frame(&ctx, 1.0, |ui| app.draw(ui));
+
+        // 1. RawInput.focused = false (no drive walk -> Duration::MAX, 0 sweep meshes).
+        let out_unfocused =
+            run_viewport_frame(&ctx, 1.1, false, egui::ViewportInfo::default(), |ui| {
+                app.draw(ui);
+            });
+        assert_eq!(
+            out_unfocused.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "unfocused active scan with no drive walk must not schedule sweep repaints"
+        );
+        assert_eq!(
+            count_meshes(&out_unfocused.shapes),
+            0,
+            "unfocused active scan must render static hairline with zero sweep meshes"
+        );
+
+        // 2. ViewportInfo.minimized = Some(true) with active drive walk -> >= 500 ms.
+        app.scan.progress.drive.store(0, Relaxed);
+        let minimized_vp = egui::ViewportInfo {
+            minimized: Some(true),
+            ..Default::default()
+        };
+        let out_min = run_viewport_frame(&ctx, 1.2, true, minimized_vp, |ui| app.draw(ui));
+        assert!(
+            out_min.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                >= Duration::from_millis(500),
+            "minimized active drive walk must honor 500 ms throttle, got {:?}",
+            out_min.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        );
+        assert_eq!(
+            count_meshes(&out_min.shapes),
+            0,
+            "minimized active scan must render static hairline with zero sweep meshes"
+        );
+
+        // 3. ViewportInfo.occluded = Some(true) with active drive walk -> >= 500 ms.
+        let occluded_vp = egui::ViewportInfo {
+            occluded: Some(true),
+            ..Default::default()
+        };
+        let out_occ = run_viewport_frame(&ctx, 1.3, true, occluded_vp, |ui| app.draw(ui));
+        assert!(
+            out_occ.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                >= Duration::from_millis(500),
+            "occluded active drive walk must honor 500 ms throttle, got {:?}",
+            out_occ.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        );
+        assert_eq!(
+            count_meshes(&out_occ.shapes),
+            0,
+            "occluded active scan must render static hairline with zero sweep meshes"
+        );
+
+        // 4. Simulate 10 s of unfocused active drive walk: <= 20 frames (500 ms tick).
+        let mut t = 2.0;
+        let end = 12.0;
+        let mut frames = 0usize;
+        while t < end {
+            let out_step =
+                run_viewport_frame(&ctx, t, false, egui::ViewportInfo::default(), |ui| {
+                    app.draw(ui);
+                });
+            let step_delay = out_step.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(
+                step_delay >= Duration::from_millis(500),
+                "unfocused drive walk delay dropped below 500 ms: {step_delay:?}"
+            );
+            frames += 1;
+            t += step_delay.as_secs_f64();
+        }
+        assert!(
+            frames <= 20,
+            "10 s unfocused drive walk must schedule at most 20 frames, got {frames}"
+        );
+
+        // 5. Restoring focus immediately resumes the 50 ms moving sweep.
+        let focused_vp = egui::ViewportInfo {
+            focused: Some(true),
+            minimized: Some(false),
+            occluded: Some(false),
+            ..Default::default()
+        };
+        let out_resumed = run_viewport_frame(&ctx, 12.1, true, focused_vp, |ui| app.draw(ui));
+        assert_eq!(
+            out_resumed.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            motion::SWEEP_FRAME_INTERVAL
+        );
+        assert!(
+            count_meshes(&out_resumed.shapes) >= 1,
+            "restoring focus must immediately resume the moving sweep mesh"
+        );
+    }
+
+    #[test]
+    fn uninstall_waiting_stage_pauses_sweep_and_polls_at_one_second() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.scans_running = 0;
+        app.reduced_motion = false;
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "TestApp".into(),
+                ..Default::default()
+            },
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        assert!(app.is_active());
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+        // Focused viewport while uninstall is in Stage::Waiting must poll at 1 s
+        // and paint the static hairline (zero sweep meshes).
+        let out_wait = run_timed_frame(&ctx, 1.0, |ui| app.draw(ui));
+        let delay = out_wait.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(
+            delay,
+            Duration::from_secs(1),
+            "Stage::Waiting must poll at 1 s even when focused, got {delay:?}"
+        );
+        assert_eq!(
+            count_meshes(&out_wait.shapes),
+            0,
+            "Stage::Waiting must render static hairline with zero sweep meshes"
+        );
+
+        // If another active operation is also running, focused sweep animates at 50 ms.
+        app.scans_running = 1;
+        let out_both = run_timed_frame(&ctx, 1.1, |ui| app.draw(ui));
+        assert_eq!(
+            out_both.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            motion::SWEEP_FRAME_INTERVAL
+        );
+        assert!(
+            count_meshes(&out_both.shapes) >= 1,
+            "Stage::Waiting combined with an active scan should still animate the sweep"
+        );
+    }
+
     fn tab_events() -> Vec<egui::Event> {
         vec![egui::Event::Key {
             key: egui::Key::Tab,
@@ -17811,6 +18194,334 @@ mod tests {
         assert!(app.inspected.as_ref().unwrap().cache.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// With `show_all = true` and 1,000+ subfolders inside a bounded `ScrollArea`,
+    /// `inspected_block` culls off-screen rows using `clip_rect`, keeps the exact
+    /// 47 px per-row content height, delivers clicks to scrolled-to rows, and
+    /// restores the 12-row view when toggling `Show fewer`.
+    #[test]
+    fn inspected_block_culls_offscreen_rows_and_preserves_height_click_and_toggle() {
+        const TOTAL: usize = 1_000;
+        const STRIDE: f32 = 47.0;
+        const MB: u64 = 1024 * 1024;
+
+        fn collect_texts_with_pos(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    out.push((t.galley.text().to_string(), rect));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts_with_pos(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut root_node = node("ManyFolders", 20 * GB);
+        root_node.children = (0..TOTAL)
+            .map(|i| node(&format!("folder_{i:04}"), (TOTAL - i) as u64 * MB))
+            .collect();
+        root_node.other_bytes = 80 * MB;
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/ManyFolders"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![("big.bin".into(), 50 * MB)],
+            },
+            cache: None,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+        let base_input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        let render_scroll = |app: &MopperApp,
+                             input: egui::RawInput,
+                             scroll_y: Option<f32>|
+         -> (egui::FullOutput, f32, Clicks) {
+            let mut content_h = 0.0f32;
+            let mut clicks = Clicks::default();
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt("list")
+                        .auto_shrink([false, false])
+                        .max_height(380.0);
+                    if let Some(y) = scroll_y {
+                        sa = sa.vertical_scroll_offset(y);
+                    }
+                    let sr = sa.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.set_width(ui.available_width() - 6.0);
+                        app.inspected_block(ui, &mut clicks);
+                    });
+                    content_h = sr.content_size.y;
+                });
+            });
+            out.textures_delta.clear();
+            (out, content_h, clicks)
+        };
+
+        // 1. Collapsed (12 rows): settle layout and record baseline content height.
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (_, collapsed_h, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+
+        // 2. Expand to Show all (1,000 rows).
+        app.apply(Clicks {
+            inspect_show_all: true,
+            ..Default::default()
+        });
+        assert!(app.inspected.as_ref().unwrap().show_all);
+
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (out_top, expanded_h, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+        let expected_h = collapsed_h + (TOTAL - INSPECT_CHILDREN_SHOWN) as f32 * STRIDE;
+        assert!(
+            (expanded_h - expected_h).abs() <= 0.5,
+            "expected expanded height {expected_h}, got {expanded_h} (collapsed={collapsed_h})"
+        );
+
+        let mut top_texts = Vec::new();
+        for c in &out_top.shapes {
+            collect_texts_with_pos(&c.shape, &mut top_texts);
+        }
+        let top_folder_rows: Vec<&str> = top_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("folder_").then_some(t.as_str()))
+            .collect();
+        assert!(
+            top_folder_rows.contains(&"folder_0000"),
+            "expected first row at top, got {top_folder_rows:?}"
+        );
+        assert!(
+            top_folder_rows.len() <= 20,
+            "expected culled rows (<= 20) in 380 px viewport, got {}",
+            top_folder_rows.len()
+        );
+        assert!(!top_folder_rows.contains(&"folder_0500"));
+
+        // 3. Scroll down to row 500, verify culling and click hit-testing.
+        let scroll_mid = 500.0 * STRIDE;
+        let _ = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        let (out_mid, mid_h, _) = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        assert!((mid_h - expected_h).abs() <= 0.5);
+
+        let mut mid_texts = Vec::new();
+        for c in &out_mid.shapes {
+            collect_texts_with_pos(&c.shape, &mut mid_texts);
+        }
+        let mid_folder_rows: Vec<&str> = mid_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("folder_").then_some(t.as_str()))
+            .collect();
+        assert!(
+            mid_folder_rows.len() <= 20,
+            "expected culled rows (<= 20) when scrolled to middle, got {}",
+            mid_folder_rows.len()
+        );
+        assert!(!mid_folder_rows.contains(&"folder_0000"));
+        assert!(!mid_folder_rows.contains(&"folder_0999"));
+
+        let (_, target_rect) = mid_texts
+            .iter()
+            .find(|(t, _)| t == "folder_0500")
+            .expect("folder_0500 should be visible at scroll_mid");
+        let click_pos = target_rect.center();
+
+        let mut press = base_input.clone();
+        press.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = render_scroll(&app, press, Some(scroll_mid));
+
+        let mut release = base_input.clone();
+        release.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let (_, _, clicks) = render_scroll(&app, release, Some(scroll_mid));
+        assert_eq!(clicks.inspect_child.as_deref(), Some("folder_0500"));
+
+        // 4. Scroll to bottom: Show fewer, big_files, and rest_other remain aligned.
+        let scroll_bottom = expanded_h;
+        let _ = render_scroll(&app, base_input.clone(), Some(scroll_bottom));
+        let (out_bot, bot_h, _) = render_scroll(&app, base_input.clone(), Some(scroll_bottom));
+        assert!((bot_h - expected_h).abs() <= 0.5);
+        let mut bot_texts = Vec::new();
+        for c in &out_bot.shapes {
+            collect_texts_with_pos(&c.shape, &mut bot_texts);
+        }
+        assert!(bot_texts.iter().any(|(t, _)| t == "Show fewer"));
+        assert!(bot_texts.iter().any(|(t, _)| t == "big.bin"));
+        assert!(bot_texts
+            .iter()
+            .any(|(t, _)| t == "Files and small folders"));
+
+        // 5. Toggle Show fewer restores INSPECT_CHILDREN_SHOWN (12) rows and height.
+        app.apply(Clicks {
+            inspect_show_all: true,
+            ..Default::default()
+        });
+        assert!(!app.inspected.as_ref().unwrap().show_all);
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (_, restored_h, _) = render_scroll(&app, base_input, Some(0.0));
+        assert!(
+            (restored_h - collapsed_h).abs() <= 0.5,
+            "expected restored height {collapsed_h}, got {restored_h}"
+        );
+    }
+
+    /// Edge cases for `inspected_block` row culling: empty child list, clip rect
+    /// completely above or below the list, and inverted/empty clip rect.
+    #[test]
+    fn inspected_block_culling_handles_empty_scrolled_past_and_inverted_clip_rects() {
+        const MB: u64 = 1024 * 1024;
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut root_node = node("EdgeFolder", 10 * GB);
+        root_node.children = (0..50).map(|i| node(&format!("sub_{i:02}"), MB)).collect();
+        root_node.other_bytes = 2 * MB;
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/EdgeFolder"),
+            rel_path: vec![],
+            show_all: true,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0))),
+            ..Default::default()
+        };
+
+        // Inverted / empty clip rect (Rect::NOTHING) must not panic.
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            ui.set_clip_rect(Rect::NOTHING);
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+
+        // Clip rect completely above list (list starts far below clip.max.y).
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            ui.add_space(600.0);
+            ui.set_clip_rect(Rect::from_min_max(
+                Pos2::new(0.0, 0.0),
+                Pos2::new(720.0, 200.0),
+            ));
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+
+        // Clip rect completely below list (scrolled past all 50 rows).
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            ui.set_clip_rect(Rect::from_min_max(
+                Pos2::new(0.0, 10_000.0),
+                Pos2::new(720.0, 10_400.0),
+            ));
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+
+        // Empty child list (`shown == 0`) with `other_bytes > 0`.
+        if let Some(insp) = &mut app.inspected {
+            if let InspectStage::Ready { root_node, .. } = &mut insp.stage {
+                root_node.children.clear();
+            }
+        }
+        let mut out = ctx.run_ui(input, |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Tabbing through virtualized directory rows in `inspected_block` enters the
+    /// 1-row overscan buffer and scrolls the outer `ScrollArea` smoothly.
+    #[test]
+    fn inspected_block_tab_focus_scrolls_into_overscan_rows() {
+        const MB: u64 = 1024 * 1024;
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut root_node = node("TabFolder", 10 * GB);
+        root_node.children = (0..100)
+            .map(|i| node(&format!("tabdir_{i:03}"), MB))
+            .collect();
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/TabFolder"),
+            rel_path: vec![],
+            show_all: true,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(720.0, 320.0);
+        let run = |input: egui::RawInput| -> f32 {
+            let mut offset = 0.0f32;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let sr = egui::ScrollArea::vertical()
+                        .id_salt("list")
+                        .auto_shrink([false, false])
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            app.inspected_block(ui, &mut Clicks::default());
+                        });
+                    offset = sr.state.clamped_offset().y;
+                });
+            });
+            out.textures_delta.clear();
+            offset
+        };
+
+        let mut last_offset = run(idle_input(size));
+        assert_eq!(last_offset, 0.0);
+
+        let mut t = 0.0f64;
+        for _ in 0..16 {
+            t += 0.25;
+            let mut tab = tab_input(size);
+            tab.time = Some(t);
+            let _ = run(tab);
+            t += 0.25;
+            let mut idle = idle_input(size);
+            idle.time = Some(t);
+            last_offset = run(idle);
+        }
+        assert!(
+            last_offset > 100.0,
+            "expected Tab navigation through virtualized rows to scroll ScrollArea, offset={last_offset}"
+        );
     }
 
     /// Relative luminance of an opaque sRGB channel value (0..=255) per WCAG 2.1.
@@ -22485,7 +23196,9 @@ mod tests {
         assert!(matches!(app.clean_state, CleanState::Idle));
         assert!(app.last_clean.as_ref().is_some_and(|c| c.stopped));
 
-        // History file persisted the cleaned record.
+        // History file persisted the cleaned record (saves run on the
+        // history worker; closing the window drains it, as on_exit does).
+        app.flush_history();
         let loaded = history::load(&hist_dir);
         let history::Loaded::On(h) = loaded else {
             panic!("expected history file to be saved");
@@ -22708,6 +23421,7 @@ mod tests {
         assert_eq!(app.close_guard, CloseGuard::ReadyToClose);
         assert!(matches!(app.clean_state, CleanState::Idle));
         assert_eq!(app.last_clean.as_ref().map(|c| c.deleted), Some(64));
+        app.flush_history();
         let history::Loaded::On(h) = history::load(&hist_dir) else {
             panic!("expected history file to be saved on Close anyway");
         };
@@ -23081,5 +23795,369 @@ mod tests {
         assert_eq!(app.retry_only, Some(0));
         assert_eq!(app.cleanable_selection(), vec![0]);
         assert_eq!(app.selection().can_now, 185 * 1024 * 1024);
+    }
+
+    fn run_a11y_panel(
+        ctx: &egui::Context,
+        size: Vec2,
+        time: f64,
+        draw: impl FnMut(&mut Ui),
+    ) -> egui::accesskit::TreeUpdate {
+        ctx.enable_accesskit();
+        let mut input = idle_input(size);
+        input.time = Some(time);
+        let out = run_frame(ctx, input, draw);
+        out.platform_output
+            .accesskit_update
+            .expect("AccessKit tree update should be emitted")
+    }
+
+    #[test]
+    fn history_warning_card_emits_assertive_live_alert_for_unreadable_and_save_error_states() {
+        use egui::accesskit::{Live, Role};
+
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.history.state = history::Loaded::Unreadable("corrupt header".into());
+        app.history.save_error = None;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let u1 = run_a11y_panel(&ctx, Vec2::new(720.0, 240.0), 0.0, |ui| {
+            app.history_warning_card(ui, &mut Clicks::default());
+        });
+        let alerts1: Vec<_> = u1
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(
+            alerts1.len(),
+            1,
+            "unreadable history card should emit one Role::Alert"
+        );
+        let (id1, n1) = alerts1[0];
+        assert_eq!(n1.live(), Some(Live::Assertive));
+        assert!(n1.is_live_atomic());
+        let label1 = n1.label().expect("alert should have label");
+        assert!(
+            label1.contains("History · can't be read") && label1.contains("corrupt header"),
+            "unexpected unreadable alert label: {label1:?}"
+        );
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "showing history alert must not steal focus"
+        );
+
+        // Repaint with unchanged error: stable NodeId and identical label.
+        let u2 = run_a11y_panel(&ctx, Vec2::new(720.0, 240.0), 0.5, |ui| {
+            app.history_warning_card(ui, &mut Clicks::default());
+        });
+        let alerts2: Vec<_> = u2
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(alerts2.len(), 1);
+        assert_eq!(
+            alerts2[0].0, *id1,
+            "alert NodeId must stay stable on repaint"
+        );
+        assert_eq!(alerts2[0].1.label(), Some(label1));
+
+        // Add secondary save error while still unreadable: same NodeId, combined text.
+        app.history.save_error = Some("disk full".into());
+        let u3 = run_a11y_panel(&ctx, Vec2::new(720.0, 240.0), 1.0, |ui| {
+            app.history_warning_card(ui, &mut Clicks::default());
+        });
+        let alerts3: Vec<_> = u3
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(alerts3.len(), 1);
+        assert_eq!(alerts3[0].0, *id1);
+        assert_eq!(alerts3[0].1.live(), Some(Live::Assertive));
+        assert!(alerts3[0].1.is_live_atomic());
+        let label3 = alerts3[0].1.label().unwrap();
+        assert!(
+            label3.contains("History · can't be read")
+                && label3.contains("corrupt header")
+                && label3.contains("disk full"),
+            "combined unreadable + save error label missing parts: {label3:?}"
+        );
+
+        // Save-error-only state: same NodeId, save-error heading and reason.
+        app.history.state = history::Loaded::Off;
+        app.history.save_error = Some("permission denied".into());
+        let u4 = run_a11y_panel(&ctx, Vec2::new(720.0, 240.0), 1.5, |ui| {
+            app.history_warning_card(ui, &mut Clicks::default());
+        });
+        let alerts4: Vec<_> = u4
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(alerts4.len(), 1);
+        assert_eq!(alerts4[0].0, *id1);
+        assert_eq!(alerts4[0].1.live(), Some(Live::Assertive));
+        assert!(alerts4[0].1.is_live_atomic());
+        assert_eq!(
+            alerts4[0].1.label(),
+            Some("History · couldn't be saved. permission denied")
+        );
+    }
+
+    #[test]
+    fn drive_prompt_card_emits_assertive_alert_only_for_failed_drives_across_layouts() {
+        use egui::accesskit::{Live, Role};
+
+        let root = PathBuf::from(r"D:\");
+        let (app, _tx) = bare_app(KnownDirs::default());
+        let mut drive = DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::NotScanned,
+            denied: vec![],
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // DriveStatus::NotScanned must NOT emit an alert in either wide or narrow layouts.
+        for size in [Vec2::new(800.0, 240.0), Vec2::new(300.0, 240.0)] {
+            let u = run_a11y_panel(&ctx, size, 0.0, |ui| {
+                app.drive_prompt_card(ui, &drive, &mut Clicks::default());
+            });
+            assert!(
+                !u.nodes.iter().any(|(_, n)| n.role() == Role::Alert),
+                "NotScanned drive card must not emit Role::Alert at {size:?}"
+            );
+        }
+
+        // DriveStatus::Failed emits Role::Alert + Live::Assertive + atomic in wide layout.
+        drive.status = DriveStatus::Failed("The device is not ready.".into());
+        let u_wide = run_a11y_panel(&ctx, Vec2::new(800.0, 240.0), 1.0, |ui| {
+            app.drive_prompt_card(ui, &drive, &mut Clicks::default());
+        });
+        let wide_alerts: Vec<_> = u_wide
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(wide_alerts.len(), 1);
+        let (wide_id, wide_node) = wide_alerts[0];
+        assert_eq!(wide_node.live(), Some(Live::Assertive));
+        assert!(wide_node.is_live_atomic());
+        assert_eq!(
+            wide_node.label(),
+            Some("D: couldn't be read. The device is not ready.")
+        );
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "drive failure alert must not steal focus"
+        );
+
+        // Narrow (vertical) layout keeps the exact same NodeId and label.
+        let u_narrow = run_a11y_panel(&ctx, Vec2::new(300.0, 240.0), 1.5, |ui| {
+            app.drive_prompt_card(ui, &drive, &mut Clicks::default());
+        });
+        let narrow_alerts: Vec<_> = u_narrow
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(narrow_alerts.len(), 1);
+        assert_eq!(
+            narrow_alerts[0].0, *wide_id,
+            "drive failure alert NodeId must remain stable across wide and narrow layouts"
+        );
+        assert_eq!(narrow_alerts[0].1.live(), Some(Live::Assertive));
+        assert!(narrow_alerts[0].1.is_live_atomic());
+        assert_eq!(
+            narrow_alerts[0].1.label(),
+            Some("D: couldn't be read. The device is not ready.")
+        );
+    }
+
+    #[test]
+    fn what_happened_emits_assertive_alerts_for_errors_and_stops_and_no_live_region_for_ok() {
+        use egui::accesskit::{Live, Role};
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let err = CleanError::Refused(crate::clean::Refused::AppRunning {
+            app: "Chrome".into(),
+            exe: "chrome.exe".into(),
+        });
+        let expected_err_label = format!("Nothing was cleaned. {}", err.text());
+        let outcome_err: Result<Receipt, CleanError> = Err(err);
+
+        let u_err1 = run_a11y_panel(&ctx, Vec2::new(400.0, 300.0), 0.0, |ui| {
+            what_happened(
+                ui,
+                0,
+                &outcome_err,
+                "C:",
+                true,
+                true,
+                &mut Clicks::default(),
+            );
+        });
+        let err_alerts1: Vec<_> = u_err1
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(err_alerts1.len(), 1);
+        let (live_id, err_node) = err_alerts1[0];
+        assert_eq!(err_node.live(), Some(Live::Assertive));
+        assert!(err_node.is_live_atomic());
+        assert_eq!(err_node.label(), Some(expected_err_label.as_str()));
+        assert!(ctx.memory(|m| m.focused()).is_none());
+
+        // Repaint of same Err keeps stable NodeId and label.
+        let u_err2 = run_a11y_panel(&ctx, Vec2::new(400.0, 300.0), 0.5, |ui| {
+            what_happened(
+                ui,
+                0,
+                &outcome_err,
+                "C:",
+                true,
+                true,
+                &mut Clicks::default(),
+            );
+        });
+        let err_alerts2: Vec<_> = u_err2
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(err_alerts2.len(), 1);
+        assert_eq!(err_alerts2[0].0, *live_id);
+        assert_eq!(err_alerts2[0].1.label(), Some(expected_err_label.as_str()));
+
+        // Partial stop emits assertive Role::Alert on the same stable NodeId.
+        let outcome_stopped: Result<Receipt, CleanError> = Ok(Receipt {
+            stopped: true,
+            measured: 1024,
+            ..Default::default()
+        });
+        let u_stopped = run_a11y_panel(&ctx, Vec2::new(400.0, 300.0), 1.0, |ui| {
+            what_happened(
+                ui,
+                0,
+                &outcome_stopped,
+                "C:",
+                true,
+                true,
+                &mut Clicks::default(),
+            );
+        });
+        let stopped_alerts: Vec<_> = u_stopped
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(stopped_alerts.len(), 1);
+        assert_eq!(stopped_alerts[0].0, *live_id);
+        assert_eq!(stopped_alerts[0].1.live(), Some(Live::Assertive));
+        assert!(stopped_alerts[0].1.is_live_atomic());
+        assert_eq!(
+            stopped_alerts[0].1.label(),
+            Some("Cleaning stopped partway")
+        );
+
+        // A normal completion receipt is a plain heading: no alert and no
+        // live status (the dock already announces the result).
+        let outcome_ok: Result<Receipt, CleanError> = Ok(Receipt {
+            stopped: false,
+            measured: 1024,
+            ..Default::default()
+        });
+        let u_ok = run_a11y_panel(&ctx, Vec2::new(400.0, 300.0), 1.5, |ui| {
+            what_happened(ui, 0, &outcome_ok, "C:", true, true, &mut Clicks::default());
+        });
+        assert!(!u_ok
+            .nodes
+            .iter()
+            .any(|(_, n)| matches!(n.role(), Role::Alert | Role::Status)));
+    }
+
+    #[test]
+    fn path_copy_row_keeps_link_role_and_emits_polite_live_status() {
+        use egui::accesskit::{Live, Role};
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let sample_path = r"C:\Users\Demo\AppData\Local\Temp\Cache";
+
+        // Initial uncopied state: Role::Link("Copy") + Role::Status with empty label.
+        let u0 = run_a11y_panel(&ctx, Vec2::new(600.0, 120.0), 0.0, |ui| {
+            path_copy_row(ui, sample_path, false);
+        });
+        assert!(
+            u0.nodes
+                .iter()
+                .any(|(_, n)| n.role() == Role::Link && n.label() == Some("Copy")),
+            "uncopied path_copy_row should expose Role::Link labeled Copy"
+        );
+        let statuses0: Vec<_> = u0
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Status)
+            .collect();
+        assert_eq!(statuses0.len(), 1);
+        let (status_id, s0) = statuses0[0];
+        assert_eq!(s0.live(), Some(Live::Polite));
+        assert!(s0.is_live_atomic());
+        assert!(
+            s0.label().unwrap_or_default().is_empty(),
+            "uncopied status node should have empty label, got {:?}",
+            s0.label()
+        );
+
+        // Copied state: control remains Role::Link, companion Role::Status publishes "Copied".
+        let u1 = run_a11y_panel(&ctx, Vec2::new(600.0, 120.0), 0.5, |ui| {
+            path_copy_row(ui, sample_path, true);
+        });
+        assert!(
+            u1.nodes
+                .iter()
+                .any(|(_, n)| n.role() == Role::Link && n.label() == Some("Copied")),
+            "copied path_copy_row must keep Role::Link on the Copy control"
+        );
+        let statuses1: Vec<_> = u1
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Status)
+            .collect();
+        assert_eq!(statuses1.len(), 1);
+        assert_eq!(
+            statuses1[0].0, *status_id,
+            "path_copy_row status NodeId must stay stable across copied transitions"
+        );
+        assert_eq!(statuses1[0].1.live(), Some(Live::Polite));
+        assert!(statuses1[0].1.is_live_atomic());
+        assert_eq!(statuses1[0].1.label(), Some("Copied"));
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "copy confirmation must not steal focus"
+        );
+
+        // Returning to uncopied clears the status label on the same NodeId.
+        let u2 = run_a11y_panel(&ctx, Vec2::new(600.0, 120.0), 3.0, |ui| {
+            path_copy_row(ui, sample_path, false);
+        });
+        let statuses2: Vec<_> = u2
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Status)
+            .collect();
+        assert_eq!(statuses2.len(), 1);
+        assert_eq!(statuses2[0].0, *status_id);
+        assert!(statuses2[0].1.label().unwrap_or_default().is_empty());
     }
 }
