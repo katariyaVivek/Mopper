@@ -14,6 +14,13 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test
 ```
 
+To run the formatting and Clippy checks automatically on `git commit`, enable
+the tracked pre-commit hook once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
 If `rustfmt` or `clippy` are not installed in your toolchain, install them with:
 
 ```bash

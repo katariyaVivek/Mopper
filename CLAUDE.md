@@ -46,6 +46,7 @@ decision from the user first.
 Requires Rust 1.95 or newer (`rust-version = "1.95"` in `Cargo.toml`); `rustup` automatically uses the toolchain pinned in `rust-toolchain.toml`.
 
 ```bash
+git config core.hooksPath .githooks                                               # enable tracked pre-commit hook (runs fmt + clippy on Rust changes)
 cargo metadata --locked --format-version 1 > /dev/null                            # verify Cargo.lock matches Cargo.toml
 cargo fmt --all -- --check                                                        # formatting check (enforced by CI lint job)
 cargo clippy --locked --all-targets -- -D warnings                                # strict Clippy check (enforced by CI lint job)

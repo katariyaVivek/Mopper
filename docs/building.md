@@ -182,6 +182,13 @@ cargo clippy --locked --all-targets -- -D warnings
 Run `cargo fmt --all` to format source files before pushing. If the components
 aren't installed yet, add them with `rustup component add rustfmt clippy`.
 
+To run these checks automatically before each commit when Rust or Cargo files
+are staged, enable the tracked pre-commit hook once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
 CI (`.github/workflows/windows.yml`) installs the exact toolchain pinned in
 `rust-toolchain.toml` in every job and runs every Cargo build, test and Clippy
 command with `--locked`. It runs `lint` and `build` in parallel on

@@ -1,0 +1,39 @@
+#!/usr/bin/env sh
+set -eu
+
+staged_files=$(git diff --cached --name-only)
+rust_change=0
+
+while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    case "$path" in
+        *.rs | Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock | rustfmt.toml | */rustfmt.toml)
+            rust_change=1
+            break
+            ;;
+    esac
+done <<EOF
+$staged_files
+EOF
+
+if [ "$rust_change" -eq 0 ]; then
+    exit 0
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+    printf '%s\n' "pre-commit: 'cargo' not found on PATH. Install Rust (matching rust-toolchain.toml) and try again." >&2
+    exit 1
+fi
+
+if ! cargo fmt --version >/dev/null 2>&1; then
+    printf '%s\n' "pre-commit: 'rustfmt' component is not installed. Run: rustup component add rustfmt" >&2
+    exit 1
+fi
+
+if ! cargo clippy --version >/dev/null 2>&1; then
+    printf '%s\n' "pre-commit: 'clippy' component is not installed. Run: rustup component add clippy" >&2
+    exit 1
+fi
+
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
