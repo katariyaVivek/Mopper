@@ -44,10 +44,12 @@ decision from the user first.
 ## Commands
 
 ```bash
-cargo test                                         # unit tests (run on Linux too)
-cargo build --release --target x86_64-pc-windows-gnu   # Windows .exe from Linux (needs mingw-w64)
-cargo run                                          # run the UI locally (Linux dev only)
-mopper --report out.txt                            # headless scan: timings + findings
+cargo test -- --test-threads=1                       # unit tests (run on Linux too)
+cargo test --release -- --nocapture --test-threads=1 # release tests (matches CI)
+cargo build --release                                # release build (matches CI on Windows)
+cargo build --release --target x86_64-pc-windows-gnu # Windows .exe from Linux (needs mingw-w64)
+cargo run                                            # run the UI locally (Linux dev only)
+mopper --report mopper-report.txt                    # headless scan smoke test: timings + findings
 ```
 
 ## Conventions

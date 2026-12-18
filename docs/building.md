@@ -129,22 +129,30 @@ was created, tests can't set it, so there the age test expects no temp file
 to count as old; Windows can set it, and the test expects the old ones
 recycled (its log line `TEMP AGE` says which case ran).
 
-CI (`.github/workflows/windows.yml`) runs every test on `windows-latest`
-with `--nocapture`, so each test's observed result is in the log, along with
-the `rustc` version and the `.exe` size in bytes. Test output names temporary
-folders relative to `%TEMP%`; the test step also redacts the runner's user
-folder name on the way to the log and fails if the raw output contained it.
-A second job, `size`, builds the build-1 commit (2857afb), this commit with
-`panic = "abort"`, this commit as shipped (OpenGL only, `panic = "unwind"`)
-and this commit with the `wgpu` renderer both ways (`--features wgpu`) on
-the same runner, and prints each `.exe` size. It uploads the wgpu build with
-`panic = "unwind"` as *Mopper-windows-wgpu-experiment*, for
-`docs/memory-test-prompt.md` only.
-CI uploads `mopper.exe` and `packaging/README.txt`, which tells whoever
-downloads it what the build deletes and that cleanup hasn't yet been run on
-a real PC (kept 14 days). The runner's scan report stays on the runner and
-only its timing lines are printed, because this repository's logs are
-public.
+CI is split across two workflows on `windows-latest`:
+
+- `.github/workflows/windows.yml` runs on `pull_request`, `push`, and
+  `workflow_dispatch`, cancelling superseded runs on pull requests and
+  non-default branches. Its `build` job runs every test with
+  `cargo test --release -- --nocapture --test-threads=1`, so each test's
+  observed result is in the log, along with the `rustc` version and the `.exe`
+  size in bytes. Test output names temporary folders relative to `%TEMP%`; the
+  test step also redacts the runner's user folder name on the way to the log
+  and fails if the raw output contained it. After `cargo build --release`, a
+  headless smoke test runs `mopper.exe --report mopper-report.txt` — the scan
+  report stays on the runner and only its first 7 timing lines are printed,
+  because this repository's logs are public. The job uploads `mopper.exe` and
+  `packaging/README.txt` as *Mopper-windows* (kept 14 days), which tells
+  whoever downloads it what the build deletes and that cleanup hasn't yet been
+  run on a real PC.
+- `.github/workflows/windows-size.yml` runs on `push` and `workflow_dispatch`
+  (not on pull requests), cancelling superseded runs on non-default branches.
+  Its `size` job builds the build-1 commit (2857afb), this commit with
+  `panic = "abort"`, this commit as shipped (OpenGL only, `panic = "unwind"`),
+  and this commit with the `wgpu` renderer both ways (`--features wgpu`) on
+  the same runner, and prints each `.exe` size. It uploads the wgpu build with
+  `panic = "unwind"` as *Mopper-windows-wgpu-experiment* (kept 14 days), for
+  `docs/memory-test-prompt.md` only.
 
 ## Developing on Linux
 
