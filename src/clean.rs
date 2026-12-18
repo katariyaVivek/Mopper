@@ -4301,6 +4301,210 @@ pub(crate) mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    #[test]
+    fn recycles_whole_requires_leftover_without_personal_or_excluded_paths() {
+        let root = PathBuf::from("QzxWholeCheck");
+        let mut f = finding(vec![root.clone()], "leftover");
+        assert!(recycles_whole(&f));
+
+        f.exclude.push(root.join("Cache"));
+        assert!(!recycles_whole(&f));
+
+        f.exclude.clear();
+        f.personal.push(crate::model::PersonalData {
+            label: "Saved progress".into(),
+            path: root.join("Saves"),
+            bytes: 40,
+        });
+        assert!(!recycles_whole(&f));
+
+        f.personal.clear();
+        assert!(recycles_whole(&f));
+
+        f.rule = Some("crash-dumps");
+        assert!(!recycles_whole(&f));
+
+        f.rule = None;
+        assert!(!recycles_whole(&f));
+    }
+
+    #[test]
+    fn recycles_around_excluded_nested_dir_and_file_in_a_leftover() {
+        let (base, dirs, roaming) = leftover_setup("lo-exclude");
+        let lo = roaming.join("QzxExclude");
+        write(&lo.join("nested").join("cache").join("c.bin"), 40);
+        write(&lo.join("nested").join("trash.tmp"), 25);
+        write(&lo.join("nested").join("old_sub").join("x.bin"), 35);
+        write(&lo.join("keep.ini"), 15);
+        write(&lo.join("top.log"), 20);
+        write(&lo.join("junk").join("j.bin"), 60);
+        settle();
+        let mut f = leftover(&lo, vec![]);
+        f.exclude = vec![lo.join("nested").join("cache"), lo.join("keep.ini")];
+        assert!(!recycles_whole(&f));
+        let r = clean(&f, &dirs, &base).unwrap();
+        let after = tree(&lo);
+        eprintln!(
+            "LEFTOVER EXCLUDE: recycled {:?}; kept {:?}; problems {}; after {after:?}",
+            r.recycled,
+            r.kept,
+            rel_text(&format!("{:?}", r.problems))
+        );
+        assert!(lo.exists(), "root folder must not be recycled whole");
+        assert_eq!(
+            (r.recycled.count, r.recycled.files, r.recycled.bytes),
+            (4, 4, 140)
+        );
+        assert!(r.recycled.has("top.log"));
+        assert!(r.recycled.has("junk"));
+        assert!(r.recycled.has(&sep("nested/trash.tmp")));
+        assert!(r.recycled.has(&sep("nested/old_sub")));
+        assert!(r.kept.is_empty(), "excluded paths should stay silently");
+        assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(
+            after,
+            vec![
+                ("keep.ini".into(), 15),
+                ("nested/".into(), 0),
+                ("nested/cache/".into(), 0),
+                ("nested/cache/c.bin".into(), 40),
+            ]
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn recycles_prefix_similar_siblings_around_personal_and_excluded_paths() {
+        let (base, dirs, roaming) = leftover_setup("lo-prefix-siblings");
+        let lo = roaming.join("QzxPrefixSiblings");
+        write(&lo.join("Saves").join("slot1.sav"), 40);
+        write(&lo.join("Saves2").join("old.sav"), 50);
+        write(&lo.join("Cache").join("c.bin"), 30);
+        write(&lo.join("Cache2").join("stale.bin"), 70);
+        write(&lo.join("keep.dat"), 15);
+        write(&lo.join("keep.dat.bak"), 25);
+        settle();
+        let saves = crate::model::PersonalData {
+            label: "Saved progress".into(),
+            path: lo.join("Saves"),
+            bytes: 40,
+        };
+        let mut f = leftover(&lo, vec![saves]);
+        f.exclude = vec![lo.join("Cache"), lo.join("keep.dat")];
+        let r = clean(&f, &dirs, &base).unwrap();
+        let after = tree(&lo);
+        eprintln!(
+            "LEFTOVER PREFIX SIBLINGS: recycled {:?}; kept {:?}; problems {}; after {after:?}",
+            r.recycled,
+            r.kept,
+            rel_text(&format!("{:?}", r.problems))
+        );
+        assert!(lo.exists());
+        assert_eq!(
+            (r.recycled.count, r.recycled.files, r.recycled.bytes),
+            (3, 3, 145)
+        );
+        assert!(r.recycled.has("Saves2"));
+        assert!(r.recycled.has("Cache2"));
+        assert!(r.recycled.has("keep.dat.bak"));
+        assert_eq!((r.kept.count, r.kept.bytes), (1, 40));
+        assert_eq!(r.kept.names, vec![("Saves".to_string(), 40)]);
+        assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(
+            after,
+            vec![
+                ("Cache/".into(), 0),
+                ("Cache/c.bin".into(), 30),
+                ("Saves/".into(), 0),
+                ("Saves/slot1.sav".into(), 40),
+                ("keep.dat".into(), 15),
+            ]
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn recycles_around_excluded_paths_for_non_leftover_rule() {
+        let (base, dirs, _) = leftover_setup("rule-exclude");
+        let dumps = dirs.local_appdata.as_ref().unwrap().join("CrashDumps");
+        write(&dumps.join("keep_sub").join("nested.dmp"), 35);
+        write(&dumps.join("keep.dmp"), 20);
+        write(&dumps.join("old.dmp"), 50);
+        write(&dumps.join("stale_dir").join("a.dmp"), 80);
+        settle();
+        let mut f = finding(vec![dumps.clone()], "crash-dumps");
+        scan(&mut f);
+        f.exclude = vec![dumps.join("keep_sub"), dumps.join("keep.dmp")];
+        assert_eq!(f.action, Action::Recycle);
+        assert_eq!(f.scope.min_age_days, 0);
+        let r = clean(&f, &dirs, &base).unwrap();
+        let after = tree(&dumps);
+        eprintln!(
+            "RULE EXCLUDE: recycled {:?}; kept {:?}; problems {}; after {after:?}",
+            r.recycled,
+            r.kept,
+            rel_text(&format!("{:?}", r.problems))
+        );
+        assert!(dumps.exists(), "rule root folder must stay on disk");
+        assert_eq!(
+            (r.recycled.count, r.recycled.files, r.recycled.bytes),
+            (2, 2, 130)
+        );
+        assert!(r.recycled.has("old.dmp"));
+        assert!(r.recycled.has("stale_dir"));
+        assert!(r.kept.is_empty());
+        assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(
+            after,
+            vec![
+                ("keep.dmp".into(), 20),
+                ("keep_sub/".into(), 0),
+                ("keep_sub/nested.dmp".into(), 35),
+            ]
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn recycles_around_case_variant_excluded_paths() {
+        let (base, dirs, roaming) = leftover_setup("lo-case-exclude");
+        let lo = roaming.join("QzxCaseExclude");
+        write(&lo.join("Nested").join("KeepCache").join("c.bin"), 40);
+        write(&lo.join("Nested").join("drop.bin"), 25);
+        write(&lo.join("KeepFile.DAT"), 15);
+        write(&lo.join("other.bin"), 50);
+        settle();
+        let mut f = leftover(&lo, vec![]);
+        f.exclude = vec![lo.join("nested").join("keepcache"), lo.join("KEEPFILE.DAT")];
+        let r = clean(&f, &dirs, &base).unwrap();
+        let after = tree(&lo);
+        eprintln!(
+            "CASE EXCLUDE: recycled {:?}; kept {:?}; problems {}; after {after:?}",
+            r.recycled,
+            r.kept,
+            rel_text(&format!("{:?}", r.problems))
+        );
+        assert!(lo.exists());
+        assert_eq!(
+            (r.recycled.count, r.recycled.files, r.recycled.bytes),
+            (2, 2, 75)
+        );
+        assert!(r.recycled.has(&sep("Nested/drop.bin")));
+        assert!(r.recycled.has("other.bin"));
+        assert!(r.kept.is_empty());
+        assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(
+            after,
+            vec![
+                ("KeepFile.DAT".into(), 15),
+                ("Nested/".into(), 0),
+                ("Nested/KeepCache/".into(), 0),
+                ("Nested/KeepCache/c.bin".into(), 40),
+            ]
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     // ---- End-to-end authorization boundary tests ----
 
     fn assert_log_empty(log: &Mutex<Log>) {
