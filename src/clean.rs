@@ -876,6 +876,7 @@ impl Run<'_> {
         let pin = if depth == 0 {
             None // the folder itself was held before cleaning began
         } else {
+            hook("before pin", dir, "");
             match pin(dir) {
                 Ok(p) => Some(p),
                 Err(PinError::Open(e)) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -2818,6 +2819,166 @@ pub(crate) mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    /// A nested subfolder inside a whole-folder cache is swapped for a link
+    /// after the parent folder is listed and just before `open_folder` pins
+    /// it: `pin()` catches the redirect, records a problem, and never descends.
+    #[test]
+    fn delete_tree_leaves_a_subfolder_swapped_for_a_link_before_pin() {
+        let (base, dirs, _) = setup("tree-swap-sub");
+        let cache = dirs.local_appdata.as_ref().unwrap().join("D3DSCache");
+        let sub = cache.join("game");
+        write(&cache.join("top.bin"), 100);
+        write(&sub.join("shader.bin"), 200);
+        settle();
+        let mut f = finding(vec![cache.clone()], "d3d-shaders");
+        scan(&mut f);
+        let moved = base.join("elsewhere").join("game");
+        let (a, b) = (sub.clone(), moved.clone());
+        let mut once = false;
+        set_hook(move |stage, dir, _| {
+            if stage == "before pin" && dir == a && !once {
+                once = true;
+                redirect(&a, &b);
+            }
+        });
+        let r = clean(&f, &dirs, &base).unwrap();
+        clear_faults();
+        let target = moved.join("shader.bin");
+        let link_still_there = fs::symlink_metadata(&sub).is_ok();
+        eprintln!(
+            "TREE SWAP SUBFOLDER: deleted {:?}; problems {:?}; target survived: {}; link still there: {link_still_there}",
+            r.deleted,
+            r.problems,
+            target.exists()
+        );
+        unlink(&sub);
+        assert!(link_still_there);
+        assert!(
+            target.exists(),
+            "a file behind the redirected subfolder was deleted"
+        );
+        assert_eq!(fs::metadata(&target).unwrap().len(), 200);
+        assert_eq!((r.deleted.files, r.deleted.bytes), (1, 100));
+        assert_eq!(
+            r.problems,
+            vec!["game changed while Mopper was cleaning, so it was left.".to_string()]
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A nested file in a whole-folder cache is changed after it was listed
+    /// and before it is opened for deletion inside `delete_tree`.
+    fn swap_after_listing_in_tree(
+        tag: &str,
+        swap: impl Fn(&Path, &Path) -> String + 'static,
+    ) -> (Result<Receipt, Refused>, PathBuf, PathBuf, PathBuf) {
+        let (base, dirs, _) = setup(tag);
+        let cache = dirs.local_appdata.as_ref().unwrap().join("D3DSCache");
+        let nested = cache.join("game").join("shader.bin");
+        write(&nested, 300);
+        let outside = base.join("precious.bin");
+        fs::write(&outside, vec![7u8; 100]).unwrap();
+        settle();
+        let mut f = finding(vec![cache.clone()], "d3d-shaders");
+        scan(&mut f);
+        let mut once = false;
+        let out = outside.clone();
+        set_hook(move |stage, dir, name| {
+            if stage == "listed" && name == "shader.bin" && !once {
+                once = true;
+                let what = swap(&dir.join(name), &out);
+                eprintln!("TREE SWAP AFTER LISTING {}: {what}", name);
+            }
+        });
+        let r = clean(&f, &dirs, &base);
+        clear_faults();
+        (r, base, nested, outside)
+    }
+
+    #[test]
+    fn delete_tree_leaves_a_nested_file_that_grew_after_listing() {
+        let (r, base, nested, outside) = swap_after_listing_in_tree("tree-swap-bigger", |p, _| {
+            fs::write(p, vec![2u8; 900]).unwrap();
+            "rewritten at 900 B (measured 300 B)".into()
+        });
+        let r = r.unwrap();
+        eprintln!(
+            "TREE SWAP BIGGER: deleted {} B; changed {:?}; problems {:?}",
+            r.deleted.bytes, r.changed, r.problems
+        );
+        assert_eq!(r.deleted.files, 0);
+        assert_eq!(r.deleted.bytes, 0);
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        assert_eq!(r.changed.names, vec![(sep("game/shader.bin"), 900)]);
+        assert_eq!(fs::metadata(&nested).unwrap().len(), 900);
+        assert_eq!(fs::read(&outside).unwrap(), vec![7u8; 100]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn delete_tree_leaves_a_nested_hard_link_to_an_outside_file() {
+        let (r, base, nested, outside) =
+            swap_after_listing_in_tree("tree-swap-hardlink", |p, out| {
+                fs::remove_file(p).unwrap();
+                fs::hard_link(out, p).unwrap();
+                "replaced by a hard link to precious.bin (100 B) outside the cache".into()
+            });
+        let r = r.unwrap();
+        eprintln!(
+            "TREE SWAP HARD LINK: deleted {} B; problems {:?}; precious.bin intact: {}; link still there: {}",
+            r.deleted.bytes,
+            r.problems,
+            fs::read(&outside).unwrap() == vec![7u8; 100],
+            nested.exists()
+        );
+        assert_eq!(r.deleted.files, 0);
+        assert_eq!(fs::read(&outside).unwrap(), vec![7u8; 100]);
+        assert!(nested.exists());
+        assert_eq!(r.problems.len(), 1);
+        assert!(
+            r.problems[0].contains(&sep("game/shader.bin")),
+            "{:?}",
+            r.problems
+        );
+        assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn delete_tree_leaves_a_nested_symbolic_link_to_an_outside_file() {
+        let (r, base, nested, outside) =
+            swap_after_listing_in_tree("tree-swap-symlink", |p, out| {
+                fs::remove_file(p).unwrap();
+                #[cfg(unix)]
+                let made = std::os::unix::fs::symlink(out, p);
+                #[cfg(windows)]
+                let made = std::os::windows::fs::symlink_file(out, p);
+                match made {
+                    Ok(()) => {
+                        "replaced by a symbolic link to precious.bin outside the cache".into()
+                    }
+                    Err(e) => format!("couldn't make a symbolic link here ({e})"),
+                }
+            });
+        let r = r.unwrap();
+        let link = fs::symlink_metadata(&nested).is_ok();
+        eprintln!(
+            "TREE SWAP SYMLINK: deleted {} B; changed {:?}; precious.bin intact: {}; link still there: {link}",
+            r.deleted.bytes,
+            r.changed,
+            fs::read(&outside).unwrap() == vec![7u8; 100]
+        );
+        assert_eq!(r.deleted.files, 0);
+        assert_eq!(fs::read(&outside).unwrap(), vec![7u8; 100]);
+        #[cfg(unix)]
+        assert!(link);
+        if link {
+            assert_eq!(r.changed.names.len(), 1);
+            assert_eq!(r.changed.names[0].0, sep("game/shader.bin"));
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn recycles_a_leftover_folder_as_one_item() {
         let (base, dirs, roaming) = leftover_setup("lo-whole");
@@ -4502,6 +4663,568 @@ pub(crate) mod tests {
                 ("Nested/KeepCache/c.bin".into(), 40),
             ]
         );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    // ---- End-to-end authorization boundary tests ----
+
+    fn assert_log_empty(log: &Mutex<Log>) {
+        let g = log.lock().unwrap();
+        assert!(
+            g.deleted.is_empty(),
+            "expected empty deleted log, got {:?}",
+            g.deleted
+        );
+        assert!(
+            g.recycled.is_empty(),
+            "expected empty recycled log, got {:?}",
+            g.recycled
+        );
+    }
+
+    fn chromium_findings_for(dirs: &KnownDirs) -> Vec<Finding> {
+        rules::find_chromium_caches(dirs)
+            .into_iter()
+            .map(|c| {
+                let mut f = finding(
+                    c.dirs,
+                    if c.known {
+                        "chromium"
+                    } else {
+                        "chromium-layout"
+                    },
+                );
+                f.app = c.app;
+                if !c.known {
+                    f.confidence = Confidence::Possible;
+                }
+                scan(&mut f);
+                f
+            })
+            .collect()
+    }
+
+    #[test]
+    fn refuses_multi_path_findings_atomically_for_pattern_and_chromium_rules() {
+        let (base, dirs, ex) = setup("auth-multipath");
+        let local = dirs.local_appdata.as_ref().unwrap().clone();
+
+        // Pattern rule (thumbnails) fixture: valid folder + outside folder.
+        let thumb_file = ex.join("thumbcache_32.db");
+        write(&thumb_file, 128);
+        let outside = base.join("outside");
+        let outside_thumb = outside.join("thumbcache_32.db");
+        let outside_cache = outside.join("c.bin");
+        write(&outside_thumb, 64);
+        write(&outside_cache, 64);
+
+        // Chromium rule fixture (Brave): valid cache dir + outside folder.
+        let brave_profile = local
+            .join("BraveSoftware")
+            .join("Brave-Browser")
+            .join("User Data")
+            .join("Default");
+        let brave_gpu_file = brave_profile.join("GPUCache").join("g.bin");
+        let brave_cache_file = brave_profile.join("Cache").join("c.bin");
+        write(&brave_gpu_file, 40);
+        write(&brave_cache_file, 60);
+
+        settle();
+
+        // Pattern rule: [valid, outside] and [outside, valid] via both clean() and CleanBatch::clean_logged().
+        let cancel = AtomicBool::new(false);
+        let mut batch = CleanBatch::new();
+        for paths in [
+            vec![ex.clone(), outside.clone()],
+            vec![outside.clone(), ex.clone()],
+        ] {
+            let mut f = finding(paths, "thumbnails");
+            scan(&mut f);
+            assert!(f.bytes > 0);
+            assert_eq!(
+                clean(&f, &dirs, &base).unwrap_err(),
+                Refused::FolderChanged(outside.clone())
+            );
+
+            let log = Mutex::new(Log::default());
+            assert_eq!(
+                batch
+                    .clean_logged(&f, &dirs, &base, &log, &cancel)
+                    .unwrap_err(),
+                Refused::FolderChanged(outside.clone())
+            );
+            assert_log_empty(&log);
+            assert!(thumb_file.exists(), "valid pattern folder must stay intact");
+            assert!(outside_thumb.exists(), "outside folder must stay intact");
+        }
+
+        // Chromium rule: [valid, outside] and [outside, valid] via both clean() and CleanBatch::clean_logged().
+        let brave = chromium_findings_for(&dirs)
+            .into_iter()
+            .find(|f| f.rule == Some("chromium") && f.app == "Brave")
+            .expect("expected Brave chromium finding");
+        let valid_brave_dir = brave.paths[0].clone();
+        for paths in [
+            vec![valid_brave_dir.clone(), outside.clone()],
+            vec![outside.clone(), valid_brave_dir.clone()],
+        ] {
+            let mut f = brave.clone();
+            f.paths = paths;
+            scan(&mut f);
+            assert!(f.bytes > 0);
+            assert_eq!(
+                clean(&f, &dirs, &base).unwrap_err(),
+                Refused::FolderChanged(outside.clone())
+            );
+
+            let log = Mutex::new(Log::default());
+            assert_eq!(
+                batch
+                    .clean_logged(&f, &dirs, &base, &log, &cancel)
+                    .unwrap_err(),
+                Refused::FolderChanged(outside.clone())
+            );
+            assert_log_empty(&log);
+            assert!(brave_gpu_file.exists(), "Brave GPUCache must stay intact");
+            assert!(brave_cache_file.exists(), "Brave Cache must stay intact");
+            assert!(outside_cache.exists(), "outside folder must stay intact");
+        }
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn refuses_cross_app_and_cross_rule_chromium_findings() {
+        let (base, dirs, roaming) = leftover_setup("auth-chromium-cross");
+        let local = dirs.local_appdata.as_ref().unwrap().clone();
+
+        let brave_profile = local
+            .join("BraveSoftware")
+            .join("Brave-Browser")
+            .join("User Data")
+            .join("Default");
+        let brave_gpu = brave_profile.join("GPUCache").join("g.bin");
+        let brave_cache = brave_profile.join("Cache").join("c.bin");
+        write(&brave_gpu, 40);
+        write(&brave_cache, 60);
+
+        let vivaldi_profile = local.join("Vivaldi").join("User Data").join("Default");
+        let vivaldi_gpu = vivaldi_profile.join("GPUCache").join("g.bin");
+        let vivaldi_code = vivaldi_profile.join("Code Cache").join("c.bin");
+        write(&vivaldi_gpu, 30);
+        write(&vivaldi_code, 50);
+
+        let custom_profile = roaming.join("QzxElectronApp");
+        let custom_gpu = custom_profile.join("GPUCache").join("g.bin");
+        let custom_cache = custom_profile.join("Cache").join("c.bin");
+        write(&custom_gpu, 25);
+        write(&custom_cache, 35);
+
+        settle();
+
+        let findings = chromium_findings_for(&dirs);
+        assert_eq!(
+            findings.len(),
+            3,
+            "expected Brave, Vivaldi, and custom Chromium findings"
+        );
+        let brave = findings
+            .iter()
+            .find(|f| f.rule == Some("chromium") && f.app == "Brave")
+            .unwrap()
+            .clone();
+        let vivaldi = findings
+            .iter()
+            .find(|f| f.rule == Some("chromium") && f.app == "Vivaldi")
+            .unwrap()
+            .clone();
+        let custom = findings
+            .iter()
+            .find(|f| f.rule == Some("chromium-layout"))
+            .unwrap()
+            .clone();
+
+        let cancel = AtomicBool::new(false);
+        let mut batch = CleanBatch::new();
+
+        // Mixing Brave and Vivaldi cache paths in either order.
+        let brave_dir = brave.paths[0].clone();
+        let vivaldi_dir = vivaldi.paths[0].clone();
+        for paths in [
+            vec![brave_dir.clone(), vivaldi_dir.clone()],
+            vec![vivaldi_dir.clone(), brave_dir.clone()],
+        ] {
+            let mut mixed = brave.clone();
+            mixed.paths = paths;
+            scan(&mut mixed);
+            let log = Mutex::new(Log::default());
+            assert_eq!(
+                batch
+                    .clean_logged(&mixed, &dirs, &base, &log, &cancel)
+                    .unwrap_err(),
+                Refused::FolderChanged(vivaldi_dir.clone())
+            );
+            assert_log_empty(&log);
+        }
+
+        // Vivaldi finding poisoned with a Brave cache path.
+        let mut vivaldi_mixed = vivaldi.clone();
+        vivaldi_mixed.paths = vec![vivaldi_dir.clone(), brave_dir.clone()];
+        scan(&mut vivaldi_mixed);
+        assert_eq!(
+            clean(&vivaldi_mixed, &dirs, &base).unwrap_err(),
+            Refused::FolderChanged(brave_dir.clone())
+        );
+
+        // Swapping rule IDs between `chromium` and `chromium-layout` (with matching rule action).
+        let mut brave_as_layout = brave.clone();
+        brave_as_layout.rule = Some("chromium-layout");
+        brave_as_layout.action = Action::Recycle;
+        assert!(matches!(
+            clean(&brave_as_layout, &dirs, &base),
+            Err(Refused::FolderChanged(_))
+        ));
+
+        let mut custom_as_known = custom.clone();
+        custom_as_known.rule = Some("chromium");
+        custom_as_known.action = Action::DeleteNow;
+        assert!(matches!(
+            clean(&custom_as_known, &dirs, &base),
+            Err(Refused::FolderChanged(_))
+        ));
+
+        // Changing `f.app` on known and layout-only Chromium findings.
+        let mut brave_wrong_known_app = brave.clone();
+        brave_wrong_known_app.app = "Vivaldi".into();
+        assert!(matches!(
+            clean(&brave_wrong_known_app, &dirs, &base),
+            Err(Refused::FolderChanged(_))
+        ));
+
+        let mut brave_unknown_app = brave.clone();
+        brave_unknown_app.app = "NotABrowser".into();
+        assert!(matches!(
+            clean(&brave_unknown_app, &dirs, &base),
+            Err(Refused::FolderChanged(_))
+        ));
+
+        let mut custom_wrong_app = custom.clone();
+        custom_wrong_app.app = "OtherElectronApp".into();
+        assert!(matches!(
+            clean(&custom_wrong_app, &dirs, &base),
+            Err(Refused::FolderChanged(_))
+        ));
+
+        // Confirm zero deletions or recycles across all three apps.
+        for p in [
+            &brave_gpu,
+            &brave_cache,
+            &vivaldi_gpu,
+            &vivaldi_code,
+            &custom_gpu,
+            &custom_cache,
+        ] {
+            assert!(p.exists(), "expected file to remain intact after refusal");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn refuses_forged_action_scope_and_empty_paths() {
+        let (base, mut dirs, roaming) = leftover_setup("auth-forge");
+        let local = dirs.local_appdata.as_ref().unwrap().clone();
+        let ex = local.join("Microsoft").join("Windows").join("Explorer");
+        let temp = base.join("Temp");
+        fs::create_dir_all(&temp).unwrap();
+        dirs.temp = Some(temp.clone());
+
+        let thumb_file = ex.join("thumbcache_32.db");
+        write(&thumb_file, 100);
+        let old_tmp = temp.join("old.tmp");
+        write(&old_tmp, 120);
+        make_old(&old_tmp);
+
+        let lo = roaming.join("QzxForgeLeftover");
+        let lo_file = lo.join("data.bin");
+        write(&lo_file, 80);
+
+        let custom_profile = roaming.join("QzxForgeElectron");
+        let custom_gpu = custom_profile.join("GPUCache").join("g.bin");
+        let custom_cache = custom_profile.join("Cache").join("c.bin");
+        write(&custom_gpu, 30);
+        write(&custom_cache, 40);
+
+        settle();
+
+        let cancel = AtomicBool::new(false);
+        let mut batch = CleanBatch::new();
+
+        // Forge Action::DeleteNow on recycle-only `leftover`.
+        let mut lo_forged = leftover(&lo, vec![]);
+        lo_forged.action = Action::DeleteNow;
+        let log = Mutex::new(Log::default());
+        assert_eq!(
+            batch
+                .clean_logged(&lo_forged, &dirs, &base, &log, &cancel)
+                .unwrap_err(),
+            Refused::NotCleanable
+        );
+        assert_log_empty(&log);
+        assert!(lo_file.exists());
+
+        // Forge Action::DeleteNow on recycle-only `chromium-layout`.
+        let mut layout_forged = chromium_findings_for(&dirs)
+            .into_iter()
+            .find(|f| f.rule == Some("chromium-layout"))
+            .expect("expected chromium-layout finding");
+        layout_forged.action = Action::DeleteNow;
+        let log = Mutex::new(Log::default());
+        assert_eq!(
+            batch
+                .clean_logged(&layout_forged, &dirs, &base, &log, &cancel)
+                .unwrap_err(),
+            Refused::NotCleanable
+        );
+        assert_log_empty(&log);
+        assert!(custom_gpu.exists() && custom_cache.exists());
+
+        // Forge Action::Recycle on DeleteNow `thumbnails`.
+        let mut thumb_forged_action = scanned(vec![ex.clone()]);
+        thumb_forged_action.action = Action::Recycle;
+        assert_eq!(
+            clean(&thumb_forged_action, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
+        assert!(thumb_file.exists());
+
+        // Alter f.scope.min_age_days on both `thumbnails` (0 -> 7) and `user-temp` (7 -> 0).
+        let mut thumb_forged_age = scanned(vec![ex.clone()]);
+        thumb_forged_age.scope.min_age_days = 7;
+        assert_eq!(
+            clean(&thumb_forged_age, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
+        assert!(thumb_file.exists());
+
+        let mut temp_forged_age = finding(vec![temp.clone()], "user-temp");
+        scan(&mut temp_forged_age);
+        temp_forged_age.scope.min_age_days = 0;
+        assert_eq!(
+            clean(&temp_forged_age, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
+        assert!(old_tmp.exists());
+
+        // Empty f.paths vector on pattern, chromium-layout, and leftover rules.
+        let mut empty_thumb = scanned(vec![ex.clone()]);
+        empty_thumb.paths.clear();
+        assert_eq!(
+            clean(&empty_thumb, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
+
+        let mut empty_layout = chromium_findings_for(&dirs)
+            .into_iter()
+            .find(|f| f.rule == Some("chromium-layout"))
+            .unwrap();
+        empty_layout.paths.clear();
+        assert_eq!(
+            clean(&empty_layout, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
+
+        let mut empty_lo = leftover(&lo, vec![]);
+        empty_lo.paths.clear();
+        assert_eq!(
+            clean(&empty_lo, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
+
+        // Confirm zero filesystem changes across all fixtures.
+        assert!(thumb_file.exists());
+        assert!(old_tmp.exists());
+        assert!(lo_file.exists());
+        assert!(custom_gpu.exists() && custom_cache.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn refuses_leftover_arity_group_and_non_candidate_violations() {
+        let (base, dirs, roaming) = leftover_setup("auth-leftover-bounds");
+        let lo1 = roaming.join("QzxLeftoverOne");
+        let lo2 = roaming.join("QzxLeftoverTwo");
+        let short_lo = roaming.join("Ab");
+        let outside = base.join("NotARoamingLeftover");
+
+        write(&lo1.join("a.bin"), 70);
+        write(&lo2.join("b.bin"), 90);
+        write(&short_lo.join("s.bin"), 20);
+        write(&outside.join("o.bin"), 30);
+        settle();
+
+        let cancel = AtomicBool::new(false);
+        let mut batch = CleanBatch::new();
+
+        // Two valid leftover folders (f.paths.len() == 2) must be refused as NotCleanable.
+        let mut two_paths = leftover(&lo1, vec![]);
+        two_paths.paths.push(lo2.clone());
+        scan(&mut two_paths);
+        let log = Mutex::new(Log::default());
+        assert_eq!(
+            batch
+                .clean_logged(&two_paths, &dirs, &base, &log, &cancel)
+                .unwrap_err(),
+            Refused::NotCleanable
+        );
+        assert_log_empty(&log);
+        assert_eq!(
+            clean(&two_paths, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
+
+        // Non-Group::Leftovers group on the `leftover` rule must be refused as NotCleanable.
+        let mut wrong_group = leftover(&lo1, vec![]);
+        wrong_group.group = Group::CachesTemp;
+        assert_eq!(
+            clean(&wrong_group, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
+
+        // Path outside candidate roots and short (< 3 squashed chars) folder name must be refused as FolderChanged.
+        let outside_lo = leftover(&outside, vec![]);
+        assert_eq!(
+            clean(&outside_lo, &dirs, &base).unwrap_err(),
+            Refused::FolderChanged(outside.clone())
+        );
+
+        let short_finding = leftover(&short_lo, vec![]);
+        assert_eq!(
+            clean(&short_finding, &dirs, &base).unwrap_err(),
+            Refused::FolderChanged(short_lo.clone())
+        );
+
+        // Confirm all folders and files remain completely intact.
+        assert!(lo1.join("a.bin").exists());
+        assert!(lo2.join("b.bin").exists());
+        assert!(short_lo.join("s.bin").exists());
+        assert!(outside.join("o.bin").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn batch_isolates_refused_poisoned_finding_from_subsequent_valid_findings() {
+        let (base, dirs, roaming) = leftover_setup("auth-batch-iso");
+        let local = dirs.local_appdata.as_ref().unwrap().clone();
+
+        // Brave (will be poisoned) and Vivaldi (will remain valid).
+        let brave_profile = local
+            .join("BraveSoftware")
+            .join("Brave-Browser")
+            .join("User Data")
+            .join("Default");
+        let brave_gpu = brave_profile.join("GPUCache").join("g.bin");
+        let brave_cache = brave_profile.join("Cache").join("c.bin");
+        write(&brave_gpu, 40);
+        write(&brave_cache, 60);
+
+        let vivaldi_profile = local.join("Vivaldi").join("User Data").join("Default");
+        let vivaldi_gpu = vivaldi_profile.join("GPUCache").join("g.bin");
+        let vivaldi_code = vivaldi_profile.join("Code Cache").join("c.bin");
+        write(&vivaldi_gpu, 30);
+        write(&vivaldi_code, 50);
+
+        // Outside folder used to poison Brave.
+        let outside = base.join("outside");
+        let outside_file = outside.join("keep.bin");
+        write(&outside_file, 25);
+
+        // Two leftover folders for a poisoned multi-path leftover, plus one valid leftover.
+        let lo_poison_a = roaming.join("QzxIsoPoisonA");
+        let lo_poison_b = roaming.join("QzxIsoPoisonB");
+        let lo_valid = roaming.join("QzxIsoValid");
+        write(&lo_poison_a.join("a.bin"), 45);
+        write(&lo_poison_b.join("b.bin"), 55);
+        write(&lo_valid.join("v.bin"), 85);
+
+        settle();
+
+        let findings = chromium_findings_for(&dirs);
+        let mut brave_poisoned = findings
+            .iter()
+            .find(|f| f.rule == Some("chromium") && f.app == "Brave")
+            .unwrap()
+            .clone();
+        brave_poisoned.paths.push(outside.clone());
+        scan(&mut brave_poisoned);
+
+        let vivaldi_valid = findings
+            .iter()
+            .find(|f| f.rule == Some("chromium") && f.app == "Vivaldi")
+            .unwrap()
+            .clone();
+
+        let mut lo_poisoned = leftover(&lo_poison_a, vec![]);
+        lo_poisoned.paths.push(lo_poison_b.clone());
+        scan(&mut lo_poisoned);
+        let lo_valid_finding = leftover(&lo_valid, vec![]);
+
+        let cancel = AtomicBool::new(false);
+        let mut batch = CleanBatch::new();
+
+        // 1. Poisoned Brave finding is refused with an empty log.
+        let log1 = Mutex::new(Log::default());
+        assert_eq!(
+            batch
+                .clean_logged(&brave_poisoned, &dirs, &base, &log1, &cancel)
+                .unwrap_err(),
+            Refused::FolderChanged(outside.clone())
+        );
+        assert_log_empty(&log1);
+
+        // 2. Poisoned multi-path leftover finding is refused with an empty log.
+        let log2 = Mutex::new(Log::default());
+        assert_eq!(
+            batch
+                .clean_logged(&lo_poisoned, &dirs, &base, &log2, &cancel)
+                .unwrap_err(),
+            Refused::NotCleanable
+        );
+        assert_log_empty(&log2);
+
+        // 3. Subsequent valid Vivaldi finding cleans normally in the same batch.
+        let r_vivaldi = batch
+            .clean_logged(
+                &vivaldi_valid,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &cancel,
+            )
+            .unwrap();
+        assert!(r_vivaldi.problems.is_empty(), "{:?}", r_vivaldi.problems);
+        assert_eq!(r_vivaldi.deleted.bytes, vivaldi_valid.bytes);
+        assert!(!vivaldi_gpu.exists() && !vivaldi_code.exists());
+
+        // 4. Subsequent valid leftover finding recycles normally in the same batch.
+        let r_lo = batch
+            .clean_logged(
+                &lo_valid_finding,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &cancel,
+            )
+            .unwrap();
+        assert!(r_lo.problems.is_empty(), "{:?}", r_lo.problems);
+        assert_eq!(r_lo.recycled.bytes, 85);
+        assert!(!lo_valid.exists());
+
+        // Poisoned findings' valid folders and outside folder remain untouched.
+        assert!(brave_gpu.exists() && brave_cache.exists());
+        assert!(outside_file.exists());
+        assert!(lo_poison_a.join("a.bin").exists());
+        assert!(lo_poison_b.join("b.bin").exists());
+
         fs::remove_dir_all(&base).unwrap();
     }
 
