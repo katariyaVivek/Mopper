@@ -585,6 +585,31 @@ impl Sel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveKind {
+    TurnOn,
+    Scan,
+    Cleaned,
+    Retry,
+}
+
+struct PendingSave {
+    snapshot: history::History,
+    from_off: bool,
+    kind: SaveKind,
+    keys: Vec<String>,
+    changes: Vec<history::Change>,
+    cleaned: Vec<(u64, history::Cleaned)>,
+    note_on_ok: Option<String>,
+}
+
+enum PendingOp {
+    Save(PendingSave),
+    Forget,
+    Load { was_unreadable: bool },
+    RetryOn(PendingSave),
+}
+
 /// Opt-in history (decision 19): where its file lives, what is in it, and
 /// what this scan found changed.
 struct HistoryState {
@@ -610,6 +635,12 @@ struct HistoryState {
     note: Option<String>,
     /// *What grew* is open.
     open: bool,
+    /// Single-writer background worker for history disk I/O.
+    worker: history::HistoryWorker,
+    /// Monotonic generation of the latest dispatched history job.
+    op_gen: u64,
+    /// Metadata for the in-flight/queued job matching `op_gen`.
+    pending: Option<PendingOp>,
 }
 
 /// The last cleaning, for the dock.
@@ -802,6 +833,9 @@ impl MopperApp {
                 forget_pending: false,
                 note: None,
                 open: false,
+                worker: history::HistoryWorker::new(repaint_window()),
+                op_gen: 0,
+                pending: None,
             },
             clock: now_unix,
             cal: history::local_date,
@@ -1442,6 +1476,10 @@ impl MopperApp {
         self.history.open = false;
         self.history.save_error = None;
         self.history.note = None;
+        if let Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) = &mut self.history.pending {
+            p.keys.clear();
+            p.changes.clear();
+        }
         self.apps_open = false;
         self.apps_all = false;
         self.apps_view.clear();
@@ -1945,19 +1983,13 @@ impl MopperApp {
 
     // ----------------------------------------------------------- history --
 
-    /// Puts this scan's complete sizes in the history, tracking recorded keys
-    /// per scan session so *Retry as administrator* or scanning another drive
-    /// can add newly complete measurements without duplicating comparisons.
-    fn remember(&mut self) {
-        if self.history.forget_pending {
-            return;
-        }
-        let (Some(dir), history::Loaded::On(h)) = (&self.history.dir, &mut self.history.state)
-        else {
-            return;
-        };
+    fn prepare_scan_measurements(
+        &mut self,
+        base: &history::History,
+        extra_kept: &[String],
+    ) -> Option<(history::History, Vec<String>, Vec<history::Change>)> {
         if !self.auto_done || self.scan_stopped {
-            return;
+            return None;
         }
         let now = (self.clock)();
         let scanned_drives: Vec<usize> = (0..self.drives.len())
@@ -1989,37 +2021,80 @@ impl MopperApp {
         let new_current: Vec<history::Current> = measured
             .current
             .into_iter()
-            .filter(|c| !self.history.kept_keys.contains(&c.size.key))
+            .filter(|c| {
+                !self.history.kept_keys.contains(&c.size.key)
+                    && !extra_kept.iter().any(|k| k == &c.size.key)
+            })
             .collect();
         if new_current.is_empty() {
+            return Some((base.clone(), Vec::new(), Vec::new()));
+        }
+        let new_changes = base.changes(&new_current, now, self.cal);
+        let mut next = base.clone();
+        next.record(now, self.cal, new_current.iter().map(|c| c.size.clone()));
+        let keys = new_current.into_iter().map(|c| c.size.key).collect();
+        Some((next, keys, new_changes))
+    }
+
+    fn take_pending_save(&mut self) -> Option<PendingSave> {
+        match self.history.pending.take() {
+            Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => Some(p),
+            other => {
+                self.history.pending = other;
+                None
+            }
+        }
+    }
+
+    /// Puts this scan's complete sizes in the history, tracking recorded keys
+    /// per scan session so *Retry as administrator* or scanning another drive
+    /// can add newly complete measurements without duplicating comparisons.
+    fn remember(&mut self) {
+        if self.history.forget_pending {
             return;
         }
-        let new_changes = h.changes(&new_current, now, self.cal);
-        let mut next = h.clone();
-        next.record(now, self.cal, new_current.iter().map(|c| c.size.clone()));
-        match history::save(dir, &next) {
-            Ok(()) => {
-                *h = next;
-                for c in &new_current {
-                    self.history.kept_keys.insert(c.size.key.clone());
-                }
-                for ch in new_changes {
-                    self.history
-                        .changes
-                        .retain(|existing| existing.key != ch.key);
-                    self.history.changes.push(ch);
-                }
-                self.history
-                    .changes
-                    .sort_by(|a, b| b.grew().cmp(&a.grew()).then(b.now.cmp(&a.now)));
-                self.history.save_error = None;
+        let Some(dir) = self.history.dir.clone() else {
+            return;
+        };
+        let history::Loaded::On(committed) = &self.history.state else {
+            return;
+        };
+        let (base, extra_kept) = match &self.history.pending {
+            Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => {
+                (p.snapshot.clone(), p.keys.clone())
             }
-            Err(e) => {
-                self.history.save_error = Some(format!(
-                    "Mopper couldn't save this scan to its history: {e}."
-                ));
-            }
+            _ => (committed.clone(), Vec::new()),
+        };
+        let Some((next, keys, new_changes)) = self.prepare_scan_measurements(&base, &extra_kept)
+        else {
+            return;
+        };
+        if keys.is_empty() {
+            return;
         }
+        let mut pending = self.take_pending_save().unwrap_or(PendingSave {
+            snapshot: next.clone(),
+            from_off: false,
+            kind: SaveKind::Scan,
+            keys: Vec::new(),
+            changes: Vec::new(),
+            cleaned: Vec::new(),
+            note_on_ok: None,
+        });
+        pending.snapshot = next.clone();
+        if !pending.from_off {
+            pending.kind = SaveKind::Scan;
+        }
+        pending.keys.extend(keys);
+        pending.changes.extend(new_changes);
+        self.history.op_gen += 1;
+        let op_gen = self.history.op_gen;
+        self.history.pending = Some(PendingOp::Save(pending));
+        self.history.worker.enqueue(history::HistoryJob::Save {
+            op_gen,
+            dir,
+            history: next,
+        });
     }
 
     /// Notes what each cleaned finding had before and has left, so a later
@@ -2028,12 +2103,18 @@ impl MopperApp {
         if self.history.forget_pending {
             return;
         }
-        let (Some(dir), history::Loaded::On(h)) = (&self.history.dir, &mut self.history.state)
-        else {
+        let Some(dir) = self.history.dir.clone() else {
             return;
         };
+        let history::Loaded::On(committed) = &self.history.state else {
+            return;
+        };
+        let mut next = match &self.history.pending {
+            Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => p.snapshot.clone(),
+            _ => committed.clone(),
+        };
         let now = (self.clock)();
-        let mut any = false;
+        let mut recorded = Vec::new();
         let mut skipped = 0usize;
         for &(i, before) in cleaned {
             let f = &self.findings[i];
@@ -2045,36 +2126,50 @@ impl MopperApp {
                 skipped += 1;
                 continue;
             }
-            h.record_cleaned(
-                now,
-                self.cal,
-                history::Cleaned {
-                    at: now,
-                    key,
-                    basis,
-                    before,
-                    left: f.bytes,
-                },
-            );
-            any = true;
+            let entry = history::Cleaned {
+                at: now,
+                key,
+                basis,
+                before,
+                left: f.bytes,
+            };
+            next.record_cleaned(now, self.cal, entry.clone());
+            recorded.push((now, entry));
         }
-        if any {
-            match history::save(dir, h) {
-                Ok(()) => self.history.save_error = None,
-                Err(e) => {
-                    self.history.save_error = Some(format!(
-                        "Mopper couldn't save this cleaning to its history: {e}."
-                    ));
-                    return;
-                }
-            }
-        }
-        if skipped > 0 {
-            let msg = if skipped == 1 {
+        let skip_note = (skipped > 0).then(|| {
+            if skipped == 1 {
                 "1 cleaned item wasn't saved to history because Windows refused some subfolders inside it.".to_string()
             } else {
                 format!("{skipped} cleaned items weren't saved to history because Windows refused some subfolders inside them.")
-            };
+            }
+        });
+        if !recorded.is_empty() {
+            let mut pending = self.take_pending_save().unwrap_or(PendingSave {
+                snapshot: next.clone(),
+                from_off: false,
+                kind: SaveKind::Cleaned,
+                keys: Vec::new(),
+                changes: Vec::new(),
+                cleaned: Vec::new(),
+                note_on_ok: None,
+            });
+            pending.snapshot = next.clone();
+            if !pending.from_off {
+                pending.kind = SaveKind::Cleaned;
+            }
+            pending.cleaned.extend(recorded);
+            if skip_note.is_some() {
+                pending.note_on_ok = skip_note;
+            }
+            self.history.op_gen += 1;
+            let op_gen = self.history.op_gen;
+            self.history.pending = Some(PendingOp::Save(pending));
+            self.history.worker.enqueue(history::HistoryJob::Save {
+                op_gen,
+                dir,
+                history: next,
+            });
+        } else if let Some(msg) = skip_note {
             self.history.note = Some(msg);
         }
     }
@@ -2092,19 +2187,28 @@ impl MopperApp {
             return;
         }
         let h = history::History::new((self.clock)());
-        match history::save(&dir, &h) {
-            Ok(()) => {
-                self.history.state = history::Loaded::On(h);
-                self.history.save_error = None;
-                self.history.note = None;
-                self.remember();
-            }
-            Err(e) => {
-                self.history.save_error = Some(format!(
-                    "Mopper couldn't turn history on: {e}. History stays off."
-                ))
-            }
-        }
+        let (next, keys, changes) =
+            self.prepare_scan_measurements(&h, &[])
+                .unwrap_or((h, Vec::new(), Vec::new()));
+        self.history.state = history::Loaded::On(next.clone());
+        self.history.save_error = None;
+        self.history.note = None;
+        self.history.op_gen += 1;
+        let op_gen = self.history.op_gen;
+        self.history.pending = Some(PendingOp::Save(PendingSave {
+            snapshot: next.clone(),
+            from_off: true,
+            kind: SaveKind::TurnOn,
+            keys,
+            changes,
+            cleaned: Vec::new(),
+            note_on_ok: None,
+        }));
+        self.history.worker.enqueue(history::HistoryJob::Save {
+            op_gen,
+            dir,
+            history: next,
+        });
     }
 
     /// *Try again*: reloads `history.txt` and records the current scan if
@@ -2120,52 +2224,69 @@ impl MopperApp {
         };
         match &self.history.state {
             history::Loaded::Unreadable(_) => {
-                self.history.state = history::load(&dir);
-                self.history.save_error = None;
-                self.history.note = None;
-                self.history.changes.clear();
-                self.history.kept_keys.clear();
-                self.history.recorded_once = false;
-                self.history.skipped.clear();
-                if matches!(self.history.state, history::Loaded::On(_)) {
-                    self.remember();
-                }
+                self.history.op_gen += 1;
+                let op_gen = self.history.op_gen;
+                self.history.pending = Some(PendingOp::Load {
+                    was_unreadable: true,
+                });
+                self.history
+                    .worker
+                    .enqueue(history::HistoryJob::LoadOrRetrySave {
+                        op_gen,
+                        dir,
+                        pending_save: None,
+                    });
             }
-            history::Loaded::On(h) => {
-                if let history::Loaded::Unreadable(why) = history::load(&dir) {
-                    self.history.state = history::Loaded::Unreadable(why);
-                    self.history.save_error = None;
-                    return;
-                }
-                match history::save(&dir, h) {
-                    Ok(()) => {
-                        self.history.save_error = None;
-                        self.remember();
+            history::Loaded::On(committed) => {
+                let (base, extra_kept) = match &self.history.pending {
+                    Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => {
+                        (p.snapshot.clone(), p.keys.clone())
                     }
-                    Err(e) => {
-                        self.history.save_error = Some(format!(
-                            "Mopper couldn't save this scan to its history: {e}."
-                        ));
-                    }
+                    _ => (committed.clone(), Vec::new()),
+                };
+                let (next, keys, new_changes) = self
+                    .prepare_scan_measurements(&base, &extra_kept)
+                    .unwrap_or((base, Vec::new(), Vec::new()));
+                let mut pending = self.take_pending_save().unwrap_or(PendingSave {
+                    snapshot: next.clone(),
+                    from_off: false,
+                    kind: SaveKind::Retry,
+                    keys: Vec::new(),
+                    changes: Vec::new(),
+                    cleaned: Vec::new(),
+                    note_on_ok: None,
+                });
+                pending.snapshot = next.clone();
+                if !pending.from_off {
+                    pending.kind = SaveKind::Retry;
                 }
+                pending.keys.extend(keys);
+                pending.changes.extend(new_changes);
+                self.history.op_gen += 1;
+                let op_gen = self.history.op_gen;
+                self.history.pending = Some(PendingOp::RetryOn(pending));
+                self.history
+                    .worker
+                    .enqueue(history::HistoryJob::LoadOrRetrySave {
+                        op_gen,
+                        dir,
+                        pending_save: Some(next),
+                    });
             }
-            history::Loaded::Off => match history::load(&dir) {
-                history::Loaded::On(h) => {
-                    self.history.state = history::Loaded::On(h);
-                    self.history.save_error = None;
-                    self.history.note = None;
-                    self.remember();
-                }
-                history::Loaded::Unreadable(why) => {
-                    self.history.state = history::Loaded::Unreadable(why);
-                    self.history.save_error = None;
-                }
-                history::Loaded::Off => {
-                    if self.history.save_error.is_some() {
-                        self.turn_history_on();
-                    }
-                }
-            },
+            history::Loaded::Off => {
+                self.history.op_gen += 1;
+                let op_gen = self.history.op_gen;
+                self.history.pending = Some(PendingOp::Load {
+                    was_unreadable: false,
+                });
+                self.history
+                    .worker
+                    .enqueue(history::HistoryJob::LoadOrRetrySave {
+                        op_gen,
+                        dir,
+                        pending_save: None,
+                    });
+            }
         }
     }
 
@@ -2174,30 +2295,181 @@ impl MopperApp {
         let Some(dir) = self.history.dir.clone() else {
             return;
         };
-        let result = history::forget(&dir);
-        self.history.forget_pending = result.is_err();
-        match result {
-            Ok(()) => {
-                self.history.state = history::Loaded::Off;
-                self.history.save_error = None;
-                self.history.note = Some(
-                    "History forgotten: Mopper deleted its history file, and history is off."
-                        .into(),
-                );
-            }
-            Err(e) => {
-                // Say what is there now, whatever got deleted before the error.
-                self.history.state = history::load(&dir);
-                self.history.save_error =
-                    Some(format!("Mopper couldn't delete its history file: {e}."));
-                self.history.note = None;
-            }
-        }
+        self.history.forget_pending = true;
         self.history.changes.clear();
         self.history.kept_keys.clear();
         self.history.recorded_once = false;
         self.history.skipped.clear();
         self.history.open = false;
+        self.history.op_gen += 1;
+        let op_gen = self.history.op_gen;
+        self.history.pending = Some(PendingOp::Forget);
+        self.history
+            .worker
+            .enqueue(history::HistoryJob::Forget { op_gen, dir });
+    }
+
+    /// An older save of a "Turn on" that a newer save merged into already
+    /// created history.txt. History is on from here, even if the newer save
+    /// fails, so the screen matches the disk.
+    fn apply_stale_history_result(&mut self, res: history::HistoryResult) {
+        if let (
+            history::HistoryResult::Saved {
+                saved: Some(on_disk),
+                ..
+            },
+            Some(PendingOp::Save(p) | PendingOp::RetryOn(p)),
+        ) = (res, self.history.pending.as_mut())
+        {
+            if p.from_off {
+                p.from_off = false;
+                if p.kind == SaveKind::TurnOn {
+                    p.kind = SaveKind::Scan;
+                }
+                self.history.state = history::Loaded::On(on_disk);
+            }
+        }
+    }
+
+    /// Drains completed results from the background history worker, ignoring
+    /// any superseded generations.
+    fn poll_history(&mut self) {
+        while let Some(res) = self.history.worker.try_recv() {
+            if res.op_gen() != self.history.op_gen {
+                self.apply_stale_history_result(res);
+                continue;
+            }
+            let Some(pending) = self.history.pending.take() else {
+                continue;
+            };
+            match (pending, res) {
+                (
+                    PendingOp::Save(p) | PendingOp::RetryOn(p),
+                    history::HistoryResult::Saved { result, .. },
+                ) => match result {
+                    Ok(()) => {
+                        self.history.state = history::Loaded::On(p.snapshot);
+                        for key in p.keys {
+                            self.history.kept_keys.insert(key);
+                        }
+                        if !p.changes.is_empty() {
+                            for ch in p.changes {
+                                self.history
+                                    .changes
+                                    .retain(|existing| existing.key != ch.key);
+                                self.history.changes.push(ch);
+                            }
+                            self.history
+                                .changes
+                                .sort_by(|a, b| b.grew().cmp(&a.grew()).then(b.now.cmp(&a.now)));
+                        }
+                        self.history.save_error = None;
+                        if let Some(note) = p.note_on_ok {
+                            self.history.note = Some(note);
+                        }
+                    }
+                    Err(e) => {
+                        if p.from_off {
+                            self.history.state = history::Loaded::Off;
+                            self.history.recorded_once = false;
+                            self.history.skipped.clear();
+                            self.history.save_error = Some(format!(
+                                "Mopper couldn't turn history on: {e}. History stays off."
+                            ));
+                        } else {
+                            if !p.cleaned.is_empty() {
+                                if let history::Loaded::On(h) = &mut self.history.state {
+                                    for (at, c) in p.cleaned {
+                                        h.record_cleaned(at, self.cal, c);
+                                    }
+                                }
+                            }
+                            let msg = match p.kind {
+                                SaveKind::Cleaned => format!(
+                                    "Mopper couldn't save this cleaning to its history: {e}."
+                                ),
+                                SaveKind::TurnOn => format!(
+                                    "Mopper couldn't turn history on: {e}. History stays off."
+                                ),
+                                SaveKind::Scan | SaveKind::Retry => {
+                                    format!("Mopper couldn't save this scan to its history: {e}.")
+                                }
+                            };
+                            self.history.save_error = Some(msg);
+                        }
+                    }
+                },
+                (PendingOp::RetryOn(_), history::HistoryResult::RetryUnreadable { why, .. }) => {
+                    self.history.state = history::Loaded::Unreadable(why);
+                    self.history.save_error = None;
+                }
+                (
+                    PendingOp::Load { was_unreadable },
+                    history::HistoryResult::Loaded { loaded, .. },
+                ) => {
+                    if was_unreadable {
+                        self.history.state = loaded;
+                        self.history.save_error = None;
+                        self.history.note = None;
+                        self.history.changes.clear();
+                        self.history.kept_keys.clear();
+                        self.history.recorded_once = false;
+                        self.history.skipped.clear();
+                        if matches!(self.history.state, history::Loaded::On(_)) {
+                            self.remember();
+                        }
+                    } else {
+                        match loaded {
+                            history::Loaded::On(h) => {
+                                self.history.state = history::Loaded::On(h);
+                                self.history.save_error = None;
+                                self.history.note = None;
+                                self.remember();
+                            }
+                            history::Loaded::Unreadable(why) => {
+                                self.history.state = history::Loaded::Unreadable(why);
+                                self.history.save_error = None;
+                            }
+                            history::Loaded::Off => {
+                                if self.history.save_error.is_some() {
+                                    self.turn_history_on();
+                                }
+                            }
+                        }
+                    }
+                }
+                (PendingOp::Forget, history::HistoryResult::Forgotten { result, .. }) => {
+                    self.history.forget_pending = result.is_err();
+                    match result {
+                        Ok(()) => {
+                            self.history.state = history::Loaded::Off;
+                            self.history.save_error = None;
+                            self.history.note = Some(
+                                "History forgotten: Mopper deleted its history file, and history is off."
+                                    .into(),
+                            );
+                        }
+                        Err((e, reloaded)) => {
+                            self.history.state = reloaded;
+                            self.history.save_error =
+                                Some(format!("Mopper couldn't delete its history file: {e}."));
+                            self.history.note = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn flush_history(&mut self) {
+        self.history.worker.flush();
+        self.poll_history();
+        while self.history.pending.is_some() {
+            self.history.worker.flush();
+            self.poll_history();
+        }
     }
 
     // --------------------------------------------------------- uninstall --
@@ -2656,6 +2928,10 @@ impl eframe::App for MopperApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.history.worker.shutdown();
+    }
 }
 
 impl MopperApp {
@@ -2672,6 +2948,7 @@ impl MopperApp {
         }
         update_keyboard_focus_mode(ui.ctx());
         self.drain_events();
+        self.poll_history();
         if let CleanState::Running { handle, .. } = &self.clean_state {
             if handle.is_finished() {
                 self.finish_cleaning();
@@ -12975,6 +13252,7 @@ mod tests {
             history_on: true,
             ..Default::default()
         });
+        app.flush_history();
         let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
         assert!(file.contains("\trule:thumbnails\n"), "{file}");
         assert!(
@@ -12989,6 +13267,7 @@ mod tests {
         assert!(matches!(later.history.state, history::Loaded::On(_)));
         later.drain_events();
         later.remember();
+        later.flush_history();
         let ch = &later.history.changes;
         assert_eq!(
             (ch.len(), ch[0].then, ch[0].grew()),
@@ -13008,6 +13287,7 @@ mod tests {
             history_forget: true,
             ..Default::default()
         });
+        later.flush_history();
         assert!(!mopper.exists());
         assert!(
             matches!(later.history.state, history::Loaded::Off) && later.history.changes.is_empty()
@@ -13028,7 +13308,9 @@ mod tests {
             history_on: true,
             ..Default::default()
         });
+        app.flush_history();
         clean_now(&mut app);
+        app.flush_history();
         assert!(!ex.join("thumbcache_32.db").exists());
         let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
         assert!(file.contains("\t3000\t0\trule:thumbnails\n"), "{file}");
@@ -13039,6 +13321,7 @@ mod tests {
         (later.clock, later.cal, later.auto_done) =
             (|| 1_765_000_000 + 2 * 86_400, history::utc_date, true);
         later.remember();
+        later.flush_history();
         let ch = &later.history.changes[0];
         assert_eq!((ch.cleaned_from, ch.then, ch.now), (Some(3000), 0, 5000));
         // Under 100 MB: the row is behind "Show 1 more".
@@ -13145,6 +13428,7 @@ mod tests {
 
         // Initial remember(): records thumbnails and used:C:, skips ProgramData, Windows, and windows-temp.
         app.remember();
+        app.flush_history();
         assert_eq!(app.history.changes.len(), 1);
         assert_eq!(app.history.changes[0].key, thumb_key);
         assert_eq!(
@@ -13184,6 +13468,7 @@ mod tests {
             ..Default::default()
         });
         finish(&mut app);
+        app.flush_history();
 
         // Newly complete sizes are now saved to history.txt, changes are merged & sorted by growth, no duplicates.
         let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
@@ -13209,6 +13494,7 @@ mod tests {
 
         // Calling remember() again does not duplicate comparisons.
         app.remember();
+        app.flush_history();
         assert_eq!(app.history.changes.len(), 4);
 
         let after_ui = painted(|ui| app.draw(ui)).join("\n");
@@ -13232,7 +13518,9 @@ mod tests {
             history_on: true,
             ..Default::default()
         });
+        app.flush_history();
         app.remember_cleaned(&[(0, 5000)]);
+        app.flush_history();
         assert_eq!(
             app.history.note.as_deref(),
             Some("1 cleaned item wasn't saved to history because Windows refused some subfolders inside it.")
@@ -13248,12 +13536,15 @@ mod tests {
         let f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
         let mut app = app_with(dirs, base.clone(), f);
         app.turn_history_on();
+        app.flush_history();
         assert!(dir.join(history::FILE).is_file());
         std::fs::create_dir(dir.join("history.tmp")).unwrap();
         app.forget_history();
+        app.flush_history();
         assert!(app.history.forget_pending);
         std::fs::remove_dir(dir.join("history.tmp")).unwrap();
         app.retry_history();
+        app.flush_history();
         assert!(!app.history.forget_pending);
         assert!(matches!(app.history.state, history::Loaded::Off));
         assert!(!dir.join(history::FILE).exists());
@@ -13304,6 +13595,7 @@ mod tests {
             history_retry: true,
             ..Default::default()
         });
+        app.flush_history();
         assert!(matches!(app.history.state, history::Loaded::On(_)));
         assert_eq!(app.history.changes.len(), 1);
         assert_eq!(app.history.changes[0].grew(), 300 * MB_);
@@ -13326,6 +13618,7 @@ mod tests {
             history_on: true,
             ..Default::default()
         });
+        app.flush_history();
         app.history.save_error =
             Some("Mopper couldn't save this scan to its history: access denied.".into());
         app.history.kept_keys.clear();
@@ -13343,9 +13636,233 @@ mod tests {
             history_retry: true,
             ..Default::default()
         });
+        app.flush_history();
         assert!(app.history.save_error.is_none());
         assert!(app.history.kept_keys.contains("rule:thumbnails"));
         assert!(mopper.join(history::FILE).exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn turn_history_on_and_retry_history_execute_single_save() {
+        let (base, dirs, ex) = setup("history-single-save");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 200 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        app.turn_history_on();
+        app.flush_history();
+        assert_eq!(
+            app.history.worker.save_count(),
+            1,
+            "turn_history_on with a finished scan must perform exactly 1 save"
+        );
+        let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+        assert!(file.contains("\trule:thumbnails\n"), "{file}");
+
+        // Simulate a failed scan save followed by retry_history in Loaded::On.
+        app.history.kept_keys.clear();
+        app.retry_history();
+        app.flush_history();
+        assert_eq!(
+            app.history.worker.save_count(),
+            2,
+            "retry_history in Loaded::On must perform exactly 1 additional save"
+        );
+        assert!(app.history.kept_keys.contains("rule:thumbnails"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_turn_history_on_restores_off_and_retries_cleanly() {
+        let (base, dirs, ex) = setup("history-turn-on-fail");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 150 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+        // Put a plain file where the Mopper directory would be so save fails.
+        std::fs::write(&mopper, b"blocker").unwrap();
+
+        app.turn_history_on();
+        app.flush_history();
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        assert!(app.history.kept_keys.is_empty());
+        assert!(app
+            .history
+            .save_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Mopper couldn't turn history on:")));
+
+        // Remove the blocker and click Try again.
+        std::fs::remove_file(&mopper).unwrap();
+        app.retry_history();
+        app.flush_history();
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert!(app.history.save_error.is_none());
+        assert!(app.history.kept_keys.contains("rule:thumbnails"));
+        assert!(mopper.join(history::FILE).is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_turn_on_save_that_created_the_file_switches_history_on() {
+        let (base, dirs, ex) = setup("history-stale-turn-on");
+        let f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        let mut app = app_with(dirs, base.clone(), f);
+        let pending = |snapshot| PendingSave {
+            snapshot,
+            from_off: true,
+            kind: SaveKind::TurnOn,
+            keys: Vec::new(),
+            changes: Vec::new(),
+            cleaned: Vec::new(),
+            note_on_ok: None,
+        };
+        app.history.state = history::Loaded::Off;
+        app.history.op_gen = 2;
+        app.history.pending = Some(PendingOp::Save(pending(history::History::default())));
+
+        // A failed older save changes nothing.
+        app.apply_stale_history_result(history::HistoryResult::Saved {
+            op_gen: 1,
+            result: Err("disk full".into()),
+            saved: None,
+        });
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        assert!(matches!(&app.history.pending, Some(PendingOp::Save(p)) if p.from_off));
+
+        // A successful older save means history.txt exists: history is on,
+        // and a later failure of the merged save must not say it stays off.
+        app.apply_stale_history_result(history::HistoryResult::Saved {
+            op_gen: 1,
+            result: Ok(()),
+            saved: Some(history::History::default()),
+        });
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert!(matches!(
+            &app.history.pending,
+            Some(PendingOp::Save(p)) if !p.from_off && p.kind == SaveKind::Scan
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forget_while_save_queued_leaves_no_file_and_discards_superseded_save() {
+        let (base, dirs, ex) = setup("history-save-then-forget");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 180 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        app.history.worker.set_paused(true);
+        app.turn_history_on();
+        app.forget_history();
+        app.history.worker.set_paused(false);
+        app.flush_history();
+
+        assert!(!mopper.exists());
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        assert!(!app.history.forget_pending);
+        assert!(app.history.kept_keys.is_empty());
+        assert_eq!(
+            app.history.note.as_deref(),
+            Some("History forgotten: Mopper deleted its history file, and history is off.")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_forget_blocks_later_remember_until_retry_succeeds() {
+        let (base, dirs, ex) = setup("history-forget-blocks-remember");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 180 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        app.turn_history_on();
+        app.flush_history();
+        let saves_before = app.history.worker.save_count();
+
+        std::fs::create_dir(mopper.join("history.tmp")).unwrap();
+        app.forget_history();
+        app.flush_history();
+        assert!(app.history.forget_pending);
+        assert!(app
+            .history
+            .save_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Mopper couldn't delete its history file:")));
+
+        // remember() must be blocked while forget_pending is true.
+        app.remember();
+        app.flush_history();
+        assert_eq!(app.history.worker.save_count(), saves_before);
+
+        std::fs::remove_dir(mopper.join("history.tmp")).unwrap();
+        app.retry_history();
+        app.flush_history();
+        assert!(!app.history.forget_pending);
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        assert!(!mopper.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn history_ui_dispatch_stays_nonblocking() {
+        let (base, dirs, ex) = setup("history-dispatch-latency");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 250 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        // Warm up thread spawn once before timing steady-state dispatch.
+        app.turn_history_on();
+        app.flush_history();
+        app.forget_history();
+        app.flush_history();
+
+        let t0 = Instant::now();
+        app.turn_history_on();
+        let turn_on_us = t0.elapsed().as_micros();
+        app.flush_history();
+
+        app.history.kept_keys.clear();
+        let t1 = Instant::now();
+        app.remember();
+        let remember_us = t1.elapsed().as_micros();
+        app.flush_history();
+
+        app.history.kept_keys.clear();
+        let t2 = Instant::now();
+        app.retry_history();
+        let retry_us = t2.elapsed().as_micros();
+        app.flush_history();
+
+        let t3 = Instant::now();
+        app.forget_history();
+        let forget_us = t3.elapsed().as_micros();
+        app.flush_history();
+
+        eprintln!(
+            "HISTORY DISPATCH LATENCY (us): turn_history_on={turn_on_us}, remember={remember_us}, retry_history={retry_us}, forget_history={forget_us}"
+        );
+        // Even in debug builds on a busy CI host, UI-thread dispatch should be well under 5 ms
+        // (and < 1 ms in release mode).
+        let max_us = if cfg!(debug_assertions) { 5_000 } else { 1_000 };
+        assert!(turn_on_us < max_us, "turn_history_on took {turn_on_us} us");
+        assert!(remember_us < max_us, "remember took {remember_us} us");
+        assert!(retry_us < max_us, "retry_history took {retry_us} us");
+        assert!(forget_us < max_us, "forget_history took {forget_us} us");
         let _ = std::fs::remove_dir_all(&base);
     }
 

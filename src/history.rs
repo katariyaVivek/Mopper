@@ -18,9 +18,13 @@ use crate::model::{DirNode, Finding};
 use crate::platform::{
     self, check_chain, is_reparse, is_within, pin, rel_comps, ChainError, Held, KnownDirs, PinError,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 /// The file, in [`folder`].
 pub const FILE: &str = "history.txt";
@@ -223,6 +227,299 @@ pub fn save(dir: &Path, h: &History) -> io::Result<()> {
         return Err(e);
     }
     std::fs::rename(&tmp, dir.join(FILE))
+}
+
+/// Serialized disk job sent to [`HistoryWorker`].
+#[derive(Debug)]
+pub enum HistoryJob {
+    Save {
+        op_gen: u64,
+        dir: PathBuf,
+        history: History,
+    },
+    Forget {
+        op_gen: u64,
+        dir: PathBuf,
+    },
+    LoadOrRetrySave {
+        op_gen: u64,
+        dir: PathBuf,
+        pending_save: Option<History>,
+    },
+}
+
+/// Completed result returned by [`HistoryWorker`].
+#[derive(Debug)]
+pub enum HistoryResult {
+    Saved {
+        op_gen: u64,
+        result: Result<(), String>,
+        /// What is now on disk, when the save worked. Lets the UI show
+        /// history as on when a newer, merged save of the same "Turn on"
+        /// later fails after this one already created the file.
+        saved: Option<History>,
+    },
+    Forgotten {
+        op_gen: u64,
+        result: Result<(), (String, Loaded)>,
+    },
+    Loaded {
+        op_gen: u64,
+        loaded: Loaded,
+    },
+    RetryUnreadable {
+        op_gen: u64,
+        why: String,
+    },
+}
+
+impl HistoryResult {
+    pub fn op_gen(&self) -> u64 {
+        match self {
+            HistoryResult::Saved { op_gen, .. }
+            | HistoryResult::Forgotten { op_gen, .. }
+            | HistoryResult::Loaded { op_gen, .. }
+            | HistoryResult::RetryUnreadable { op_gen, .. } => *op_gen,
+        }
+    }
+}
+
+struct QueueState {
+    queue: VecDeque<HistoryJob>,
+    in_flight: bool,
+    shutdown: bool,
+    #[cfg(test)]
+    paused: bool,
+}
+
+struct WorkerShared {
+    state: Mutex<QueueState>,
+    work_cv: Condvar,
+    idle_cv: Condvar,
+    #[cfg(test)]
+    save_count: AtomicUsize,
+}
+
+/// Single-writer background thread for history persistence (`mopper-history`).
+/// Lazily spawns on first job submission, coalesces consecutive queued `Save`
+/// jobs, drops older queued `Save` jobs on `Forget`/`LoadOrRetrySave`, and
+/// flushes the latest queued job on shutdown / `Drop`.
+pub struct HistoryWorker {
+    shared: Arc<WorkerShared>,
+    tx: mpsc::Sender<HistoryResult>,
+    rx: mpsc::Receiver<HistoryResult>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl HistoryWorker {
+    pub fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            shared: Arc::new(WorkerShared {
+                state: Mutex::new(QueueState {
+                    queue: VecDeque::new(),
+                    in_flight: false,
+                    shutdown: false,
+                    #[cfg(test)]
+                    paused: false,
+                }),
+                work_cv: Condvar::new(),
+                idle_cv: Condvar::new(),
+                #[cfg(test)]
+                save_count: AtomicUsize::new(0),
+            }),
+            tx,
+            rx,
+            repaint,
+            handle: None,
+        }
+    }
+
+    fn ensure_started(&mut self) -> bool {
+        if self.handle.is_some() {
+            return true;
+        }
+        let shared = Arc::clone(&self.shared);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint);
+        match std::thread::Builder::new()
+            .name("mopper-history".into())
+            .spawn(move || worker_loop(shared, tx, repaint))
+        {
+            Ok(h) => {
+                self.handle = Some(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn enqueue(&mut self, job: HistoryJob) {
+        if !self.ensure_started() {
+            let outcome = execute_job(job, &self.shared);
+            let _ = self.tx.send(outcome);
+            (self.repaint)();
+            return;
+        }
+        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &job {
+            HistoryJob::Save { .. } => {
+                if matches!(st.queue.back(), Some(HistoryJob::Save { .. })) {
+                    st.queue.pop_back();
+                }
+                st.queue.push_back(job);
+            }
+            HistoryJob::Forget { .. } | HistoryJob::LoadOrRetrySave { .. } => {
+                st.queue.retain(|j| !matches!(j, HistoryJob::Save { .. }));
+                st.queue.push_back(job);
+            }
+        }
+        self.shared.work_cv.notify_one();
+    }
+
+    pub fn try_recv(&self) -> Option<HistoryResult> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Signals shutdown, drains any in-flight and queued jobs, and joins the
+    /// worker thread. Safe to call multiple times.
+    pub fn shutdown(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            {
+                let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                #[cfg(test)]
+                {
+                    st.paused = false;
+                }
+                st.shutdown = true;
+                self.shared.work_cv.notify_all();
+            }
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn flush(&self) {
+        if self.handle.is_none() {
+            return;
+        }
+        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        while !st.queue.is_empty() || st.in_flight {
+            st = self
+                .shared
+                .idle_cv
+                .wait(st)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn save_count(&self) -> usize {
+        self.shared.save_count.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn set_paused(&self, paused: bool) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.paused = paused;
+        if !paused {
+            self.shared.work_cv.notify_all();
+        }
+    }
+}
+
+impl Drop for HistoryWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn worker_loop(
+    shared: Arc<WorkerShared>,
+    tx: mpsc::Sender<HistoryResult>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    loop {
+        let job = {
+            let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                #[cfg(test)]
+                if st.paused && !st.shutdown {
+                    st = shared.work_cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                    continue;
+                }
+                if let Some(j) = st.queue.pop_front() {
+                    st.in_flight = true;
+                    break j;
+                }
+                if st.shutdown {
+                    return;
+                }
+                st = shared.work_cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+        };
+        let outcome = execute_job(job, &shared);
+        let _ = tx.send(outcome);
+        (repaint)();
+        {
+            let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.in_flight = false;
+            if st.queue.is_empty() {
+                shared.idle_cv.notify_all();
+            }
+        }
+    }
+}
+
+fn execute_job(job: HistoryJob, shared: &WorkerShared) -> HistoryResult {
+    let _ = shared;
+    match job {
+        HistoryJob::Save {
+            op_gen,
+            dir,
+            history,
+        } => {
+            #[cfg(test)]
+            shared.save_count.fetch_add(1, Ordering::SeqCst);
+            let result = save(&dir, &history).map_err(|e| e.to_string());
+            HistoryResult::Saved {
+                op_gen,
+                saved: result.is_ok().then_some(history),
+                result,
+            }
+        }
+        HistoryJob::Forget { op_gen, dir } => {
+            let result = match forget(&dir) {
+                Ok(()) => Ok(()),
+                Err(e) => Err((e.to_string(), load(&dir))),
+            };
+            HistoryResult::Forgotten { op_gen, result }
+        }
+        HistoryJob::LoadOrRetrySave {
+            op_gen,
+            dir,
+            pending_save,
+        } => {
+            let loaded = load(&dir);
+            if let Some(history) = pending_save {
+                if let Loaded::Unreadable(why) = loaded {
+                    HistoryResult::RetryUnreadable { op_gen, why }
+                } else {
+                    #[cfg(test)]
+                    shared.save_count.fetch_add(1, Ordering::SeqCst);
+                    let result = save(&dir, &history).map_err(|e| e.to_string());
+                    HistoryResult::Saved {
+                        op_gen,
+                        saved: result.is_ok().then_some(history),
+                        result,
+                    }
+                }
+            } else {
+                HistoryResult::Loaded { op_gen, loaded }
+            }
+        }
+    }
 }
 
 /// *Forget history*: deletes the file (and Mopper's folder, if nothing else
@@ -1439,5 +1736,112 @@ mod tests {
                 findings: 1,
             }]
         );
+    }
+
+    fn test_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mopper-hist-worker-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn worker_save_then_forget_leaves_no_file() {
+        let base = test_temp_dir("save-forget");
+        let dir = base.join("Mopper");
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        let mut worker = HistoryWorker::new(Arc::new(move || {
+            repaints_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        let mut h = History::new(NOW);
+        h.record(NOW, utc_date, [size(NOW, "rule:thumbnails", 1024)]);
+        worker.enqueue(HistoryJob::Save {
+            op_gen: 1,
+            dir: dir.clone(),
+            history: h,
+        });
+        worker.enqueue(HistoryJob::Forget {
+            op_gen: 2,
+            dir: dir.clone(),
+        });
+        worker.flush();
+        assert!(!dir.join(FILE).exists());
+        assert!(!dir.exists());
+        assert!(repaints.load(Ordering::SeqCst) >= 1);
+        let mut saw_forget = false;
+        while let Some(res) = worker.try_recv() {
+            if let HistoryResult::Forgotten { op_gen: 2, result } = res {
+                assert!(result.is_ok());
+                saw_forget = true;
+            }
+        }
+        assert!(saw_forget);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worker_coalesces_consecutive_saves_under_backpressure() {
+        let base = test_temp_dir("coalesce");
+        let dir = base.join("Mopper");
+        let mut worker = HistoryWorker::new(Arc::new(|| {}));
+        worker.set_paused(true);
+        for i in 1..=5u64 {
+            let mut h = History::new(NOW);
+            h.record(NOW, utc_date, [size(NOW, "rule:thumbnails", i * 1000)]);
+            worker.enqueue(HistoryJob::Save {
+                op_gen: i,
+                dir: dir.clone(),
+                history: h,
+            });
+        }
+        worker.set_paused(false);
+        worker.flush();
+        assert_eq!(
+            worker.save_count(),
+            1,
+            "5 queued saves should coalesce into 1 disk write"
+        );
+        match load(&dir) {
+            Loaded::On(h) => {
+                assert_eq!(h.sizes.len(), 1);
+                assert_eq!(h.sizes[0].bytes, 5000);
+            }
+            other => panic!("expected Loaded::On, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worker_drop_flushes_pending_save_cleanly() {
+        let base = test_temp_dir("drop-flush");
+        let dir = base.join("Mopper");
+        {
+            let mut worker = HistoryWorker::new(Arc::new(|| {}));
+            worker.set_paused(true);
+            let mut h = History::new(NOW);
+            h.record(NOW, utc_date, [size(NOW, "rule:thumbnails", 42_000)]);
+            worker.enqueue(HistoryJob::Save {
+                op_gen: 1,
+                dir: dir.clone(),
+                history: h,
+            });
+            // Drop unpauses, drains the queued save, and joins before returning.
+        }
+        match load(&dir) {
+            Loaded::On(h) => {
+                assert_eq!(h.sizes.len(), 1);
+                assert_eq!(h.sizes[0].bytes, 42_000);
+            }
+            other => panic!("expected Loaded::On after Drop flush, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
