@@ -4462,6 +4462,256 @@ pub(crate) mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    mod link_redirection_tests {
+        use super::*;
+
+        #[test]
+        fn whole_folder_swapped_for_link_before_pin_is_refused() {
+            let (base, dirs, roaming) = leftover_setup("whole-before-pin");
+            let lo = roaming.join("QzxBeforePin");
+            write(&lo.join("a.bin"), 40);
+            settle();
+            let f = leftover(&lo, vec![]);
+            assert!(recycles_whole(&f));
+
+            let moved = base.join("elsewhere").join("QzxBeforePin");
+            let (a, b) = (lo.clone(), moved.clone());
+            let mut once = false;
+            set_hook(move |stage, dir, _| {
+                if stage == "before pin" && dir == a && !once {
+                    once = true;
+                    redirect(&a, &b);
+                }
+            });
+            let r = clean(&f, &dirs, &base);
+            clear_faults();
+
+            let survived = moved.join("a.bin").exists();
+            eprintln!(
+                "WHOLE BEFORE PIN: {}; target survived: {survived}",
+                outcome(&r)
+            );
+            unlink(&lo);
+            assert!(
+                matches!(r, Err(Refused::Linked(_))),
+                "expected Refused::Linked, got {}",
+                outcome(&r)
+            );
+            assert!(survived, "outside target must survive");
+            assert_eq!(fs::read(moved.join("a.bin")).unwrap(), vec![7u8; 40]);
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn whole_folder_swapped_for_link_before_recycle_is_left() {
+            let (base, dirs, roaming) = leftover_setup("whole-before-recycle-swap");
+            let lo = roaming.join("QzxBeforeRecycleSwap");
+            write(&lo.join("a.bin"), 40);
+            settle();
+            let f = leftover(&lo, vec![]);
+            assert!(recycles_whole(&f));
+
+            let moved = base.join("elsewhere").join("QzxBeforeRecycleSwap");
+            let (a, b) = (lo.clone(), moved.clone());
+            let mut once = false;
+            set_hook(move |stage, _, shown| {
+                if stage == "before recycle" && shown == "QzxBeforeRecycleSwap" && !once {
+                    once = true;
+                    redirect(&a, &b);
+                }
+            });
+            let r = clean(&f, &dirs, &base).unwrap();
+            clear_faults();
+
+            let survived = moved.join("a.bin").exists();
+            eprintln!(
+                "WHOLE BEFORE RECYCLE SWAP: recycled {:?}; changed {:?}; problems {}; target survived: {survived}",
+                r.recycled,
+                r.changed,
+                rel_text(&format!("{:?}", r.problems))
+            );
+            unlink(&lo);
+            assert_eq!(r.recycled.files, 0);
+            assert!(!r.changed.is_empty(), "expected changed receipt entry");
+            assert!(survived, "outside target must survive");
+            assert_eq!(fs::read(moved.join("a.bin")).unwrap(), vec![7u8; 40]);
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn whole_folder_with_inner_link_planted_before_recycle_is_left() {
+            let (base, dirs, roaming) = leftover_setup("whole-before-recycle-inner");
+            let lo = roaming.join("QzxBeforeRecycleInner");
+            write(&lo.join("a.bin"), 40);
+            settle();
+            let f = leftover(&lo, vec![]);
+            assert!(recycles_whole(&f));
+
+            let outside = base.join("elsewhere").join("secret");
+            let lo_clone = lo.clone();
+            let out_clone = outside.clone();
+            let mut once = false;
+            set_hook(move |stage, _, shown| {
+                if stage == "before recycle" && shown == "QzxBeforeRecycleInner" && !once {
+                    once = true;
+                    let inner = lo_clone.join("sneaky");
+                    write(&inner.join("precious.txt"), 25);
+                    redirect(&inner, &out_clone);
+                }
+            });
+            let r = clean(&f, &dirs, &base).unwrap();
+            clear_faults();
+
+            let original_survived = lo.join("a.bin").exists();
+            let outside_survived = outside.join("precious.txt").exists();
+            eprintln!(
+                "WHOLE BEFORE RECYCLE INNER LINK: recycled {:?}; changed {:?}; problems {}; original={original_survived}; outside={outside_survived}",
+                r.recycled,
+                r.changed,
+                rel_text(&format!("{:?}", r.problems))
+            );
+            unlink(&lo.join("sneaky"));
+            assert_eq!(r.recycled.files, 0);
+            assert!(!r.changed.is_empty(), "expected changed receipt entry");
+            assert!(original_survived, "original file must remain");
+            assert_eq!(fs::read(lo.join("a.bin")).unwrap(), vec![7u8; 40]);
+            assert!(outside_survived, "outside target must survive");
+            assert_eq!(
+                fs::read(outside.join("precious.txt")).unwrap(),
+                vec![7u8; 25]
+            );
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn user_temp_subfolder_with_hard_link_is_left() {
+            let (base, mut dirs, _) = leftover_setup("temp-hardlink");
+            let temp = base.join("Temp");
+            dirs.temp = Some(temp.clone());
+            let outside = base.join("precious.bin");
+            fs::write(&outside, vec![9u8; 60]).unwrap();
+            fs::create_dir_all(temp.join("olddir")).unwrap();
+            fs::hard_link(&outside, temp.join("olddir").join("linked.tmp")).unwrap();
+            write(&temp.join("olddir").join("normal.tmp"), 40);
+            make_old(&temp.join("olddir").join("linked.tmp"));
+            make_old(&temp.join("olddir").join("normal.tmp"));
+            let ages_settable =
+                cfg!(windows) || !birth_known(&temp.join("olddir").join("normal.tmp"));
+            settle();
+
+            let mut f = finding(vec![temp.clone()], "user-temp");
+            if ages_settable {
+                scan(&mut f);
+            } else {
+                f.measured_at = now_unix();
+                f.bytes = 100;
+                f.files = 2;
+            }
+            let r = if ages_settable {
+                clean(&f, &dirs, &base).unwrap()
+            } else {
+                let log = Mutex::new(Log::default());
+                let cancel = AtomicBool::new(false);
+                let mut run = Run {
+                    f: &f,
+                    r: Receipt {
+                        measured: f.bytes,
+                        ..Default::default()
+                    },
+                    budget: f.reclaimable(),
+                    cutoff: f.measured_at,
+                    log: &log,
+                    cancel: &cancel,
+                    at: temp.clone(),
+                    busy: Vec::new(),
+                    recycler: None,
+                };
+                run.recycle();
+                run.r
+            };
+
+            eprintln!(
+                "TEMP HARDLINK: ages_settable={ages_settable}; recycled {:?}; problems {}",
+                r.recycled,
+                rel_text(&format!("{:?}", r.problems))
+            );
+            assert_eq!(r.recycled.files, 0);
+            assert_eq!(
+                r.problems.len(),
+                1,
+                "{}",
+                rel_text(&format!("{:?}", r.problems))
+            );
+            assert!(
+                r.problems[0].contains("hard link"),
+                "{}",
+                rel_text(&format!("{:?}", r.problems))
+            );
+            assert!(temp.join("olddir").join("linked.tmp").exists());
+            assert!(temp.join("olddir").join("normal.tmp").exists());
+            assert_eq!(fs::read(&outside).unwrap(), vec![9u8; 60]);
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn delete_tree_skips_static_file_symlink_and_leaves_hard_link() {
+            let (base, dirs, _) = setup("d3d-static-links");
+            let cache = dirs.local_appdata.as_ref().unwrap().join("D3DSCache");
+            let sub = cache.join("game");
+            write(&sub.join("regular.bin"), 80);
+
+            let outside_sym = base.join("outside_sym.bin");
+            fs::write(&outside_sym, vec![3u8; 50]).unwrap();
+            let outside_hl = base.join("outside_hl.bin");
+            fs::write(&outside_hl, vec![5u8; 64]).unwrap();
+
+            fs::hard_link(&outside_hl, sub.join("hardlinked.bin")).unwrap();
+            let sym_path = sub.join("symlinked.bin");
+            #[cfg(unix)]
+            let sym_made = {
+                std::os::unix::fs::symlink(&outside_sym, &sym_path).unwrap();
+                true
+            };
+            #[cfg(windows)]
+            let sym_made = std::os::windows::fs::symlink_file(&outside_sym, &sym_path).is_ok();
+
+            settle();
+            let mut f = finding(vec![cache.clone()], "d3d-shaders");
+            scan(&mut f);
+            let r = clean(&f, &dirs, &base).unwrap();
+            let after = tree(&cache);
+
+            eprintln!(
+                "D3D STATIC LINKS: sym_made={sym_made}; deleted {:?}; problems {}; after {after:?}",
+                r.deleted,
+                rel_text(&format!("{:?}", r.problems))
+            );
+            assert_eq!(f.action, Action::DeleteNow);
+            assert_eq!((r.deleted.files, r.deleted.bytes), (1, 80));
+            assert!(r.recycled.is_empty());
+            assert_eq!(
+                r.problems.len(),
+                1,
+                "{}",
+                rel_text(&format!("{:?}", r.problems))
+            );
+            assert!(
+                r.problems[0].contains(&sep("game/hardlinked.bin"))
+                    && r.problems[0].contains("hard link"),
+                "{}",
+                rel_text(&format!("{:?}", r.problems))
+            );
+            let mut expected = vec![("game/".into(), 0), ("game/hardlinked.bin".into(), 64)];
+            if sym_made {
+                expected.push(("game/symlinked.bin@".into(), 0));
+            }
+            assert_eq!(after, expected);
+            assert_eq!(fs::read(&outside_sym).unwrap(), vec![3u8; 50]);
+            assert_eq!(fs::read(&outside_hl).unwrap(), vec![5u8; 64]);
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
+
     #[test]
     fn recycles_whole_requires_leftover_without_personal_or_excluded_paths() {
         let root = PathBuf::from("QzxWholeCheck");
