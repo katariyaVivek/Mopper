@@ -740,6 +740,10 @@ pub struct MopperApp {
     close_guard: CloseGuard,
     retry_only: Option<usize>,
     last_clean: Option<Cleaned>,
+    /// Drive roots whose Recycle Bin size a finished clean re-measured since
+    /// the last drive list. The scan's first-pass reading may still be on its
+    /// way and was taken before the clean, so it must not overwrite these.
+    bin_after_clean: Vec<PathBuf>,
     /// Known folders on no listed drive, which Mopper never reads.
     unlisted: Vec<(&'static str, PathBuf)>,
     /// Scans not yet finished: the first pass, then each drive the user
@@ -854,6 +858,7 @@ impl MopperApp {
             close_guard: CloseGuard::Idle,
             retry_only: None,
             last_clean: None,
+            bin_after_clean: Vec::new(),
             unlisted: vec![],
             scans_running: 1,
             scan_stopped: false,
@@ -1625,6 +1630,7 @@ impl MopperApp {
             }
             match e {
                 ScanEvent::Drives(ds) => {
+                    self.bin_after_clean.clear();
                     self.drives = ds
                         .into_iter()
                         .map(|info| DriveState {
@@ -1705,7 +1711,11 @@ impl MopperApp {
                 }
                 ScanEvent::RecycleBin { drive, bytes } => {
                     if let Some(d) = self.drives.get_mut(drive) {
-                        d.info.recycle_bin = bytes;
+                        // A clean's newer reading wins over a first-pass one
+                        // that was started before it.
+                        if !self.bin_after_clean.contains(&d.info.root) {
+                            d.info.recycle_bin = bytes;
+                        }
                     }
                 }
                 ScanEvent::DriveInfo {
@@ -2029,6 +2039,9 @@ impl MopperApp {
         sum.first_issue = first_refused.or(first_problem);
         if let (Some(b), Some(dr)) = (result.bin, self.drives.get_mut(sum.drive)) {
             dr.info.recycle_bin = b;
+            if !self.bin_after_clean.contains(&dr.info.root) {
+                self.bin_after_clean.push(dr.info.root.clone());
+            }
         }
         self.last_clean = Some(sum);
         self.remember_cleaned(&cleaned);
@@ -24517,6 +24530,56 @@ mod tests {
         assert_eq!(app.drives[0].info.label, "NAS");
         assert_eq!(app.drives[0].info.total, 4_000_000_000_000);
         assert_eq!(app.drives[0].info.free, 1_500_000_000_000);
+    }
+
+    #[test]
+    fn late_first_pass_recycle_bin_does_not_overwrite_a_cleans_reading() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let c = Drive {
+            root: PathBuf::from(r"C:\"),
+            label: "Windows".into(),
+            kind: DriveKind::Internal,
+            total: 500_000_000_000,
+            free: 120_000_000_000,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        tx.send(ScanEvent::Drives(vec![c.clone()])).unwrap();
+        app.drain_events();
+
+        // A clean finishes first and re-measures the Bin after recycling.
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(|| CleanResult {
+                outcomes: vec![],
+                bin: Some(9_000),
+                stopped: false,
+            })),
+            logs: vec![],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.finish_cleaning();
+        assert_eq!(app.drives[0].info.recycle_bin, 9_000);
+
+        // The scan's slower first-pass reading, taken before the clean, lands late.
+        tx.send(ScanEvent::RecycleBin {
+            drive: 0,
+            bytes: 1_000,
+        })
+        .unwrap();
+        app.drain_events();
+        assert_eq!(app.drives[0].info.recycle_bin, 9_000);
+
+        // A new drive list (Scan again) starts fresh and takes the scan's reading.
+        tx.send(ScanEvent::Drives(vec![c])).unwrap();
+        tx.send(ScanEvent::RecycleBin {
+            drive: 0,
+            bytes: 2_000,
+        })
+        .unwrap();
+        app.drain_events();
+        assert_eq!(app.drives[0].info.recycle_bin, 2_000);
     }
 
     #[test]
