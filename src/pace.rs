@@ -154,38 +154,40 @@ pub fn start_monitor(mode: Mode) {
 
 fn spawn_monitor(mode: Mode) {
     STATE.store(decide(mode, None, None, &mut DiskHot::default()), Relaxed);
-    let spawned = std::thread::Builder::new().name("mopper-pace".into()).spawn(move || {
-        let mut disk = platform::OtherWrites::open();
-        let mut hot = DiskHot::default();
-        loop {
-            while !ACTIVE.load(Relaxed) {
-                std::thread::park();
-            }
-            let mut last = Instant::now();
-            while ACTIVE.load(Relaxed) {
-                std::thread::park_timeout(TICK);
-                let writes = disk.as_mut().and_then(|d| d.bytes_per_sec());
-                if let Some(w) = writes {
-                    STATS.writes_known.store(true, Relaxed);
-                    STATS.writes_peak.fetch_max(w as u64, Relaxed);
+    let spawned = std::thread::Builder::new()
+        .name("mopper-pace".into())
+        .spawn(move || {
+            let mut disk = platform::OtherWrites::open();
+            let mut hot = DiskHot::default();
+            loop {
+                while !ACTIVE.load(Relaxed) {
+                    std::thread::park();
                 }
-                let now = decide(mode, platform::input_idle_ms(), writes, &mut hot);
-                let ms = last.elapsed().as_millis() as u64;
-                last = Instant::now();
-                let prev = STATE.swap(now, Relaxed);
-                if prev != now {
-                    STATS.switches.fetch_add(1, Relaxed);
+                let mut last = Instant::now();
+                while ACTIVE.load(Relaxed) {
+                    std::thread::park_timeout(TICK);
+                    let writes = disk.as_mut().and_then(|d| d.bytes_per_sec());
+                    if let Some(w) = writes {
+                        STATS.writes_known.store(true, Relaxed);
+                        STATS.writes_peak.fetch_max(w as u64, Relaxed);
+                    }
+                    let now = decide(mode, platform::input_idle_ms(), writes, &mut hot);
+                    let ms = last.elapsed().as_millis() as u64;
+                    last = Instant::now();
+                    let prev = STATE.swap(now, Relaxed);
+                    if prev != now {
+                        STATS.switches.fetch_add(1, Relaxed);
+                    }
+                    let bucket = match prev {
+                        INPUT => &STATS.input_ms,
+                        DISK => &STATS.disk_ms,
+                        FORCED => &STATS.forced_ms,
+                        _ => &STATS.fast_ms,
+                    };
+                    bucket.fetch_add(ms, Relaxed);
                 }
-                let bucket = match prev {
-                    INPUT => &STATS.input_ms,
-                    DISK => &STATS.disk_ms,
-                    FORCED => &STATS.forced_ms,
-                    _ => &STATS.fast_ms,
-                };
-                bucket.fetch_add(ms, Relaxed);
             }
-        }
-    });
+        });
     if let Ok(h) = spawned {
         let _ = MONITOR.set(h.thread().clone());
     }
@@ -201,15 +203,27 @@ mod tests {
         assert_eq!(decide(Mode::Normal, Some(0), Some(1e9), &mut d), FAST);
         assert_eq!(decide(Mode::Background, None, None, &mut d), FORCED);
         // Idle PC, quiet disk: full speed.
-        assert_eq!(decide(Mode::Adaptive, Some(60_000), Some(0.0), &mut d), FAST);
+        assert_eq!(
+            decide(Mode::Adaptive, Some(60_000), Some(0.0), &mut d),
+            FAST
+        );
         assert_eq!(decide(Mode::Adaptive, None, None, &mut d), FAST);
         // The user typed a moment ago.
         assert_eq!(decide(Mode::Adaptive, Some(300), Some(0.0), &mut d), INPUT);
         // Another app writes 50 MB/s; the scan stays slow until 8 quiet ticks pass.
-        assert_eq!(decide(Mode::Adaptive, Some(60_000), Some(50e6), &mut d), DISK);
+        assert_eq!(
+            decide(Mode::Adaptive, Some(60_000), Some(50e6), &mut d),
+            DISK
+        );
         for _ in 0..7 {
-            assert_eq!(decide(Mode::Adaptive, Some(60_000), Some(0.0), &mut d), DISK);
+            assert_eq!(
+                decide(Mode::Adaptive, Some(60_000), Some(0.0), &mut d),
+                DISK
+            );
         }
-        assert_eq!(decide(Mode::Adaptive, Some(60_000), Some(0.0), &mut d), FAST);
+        assert_eq!(
+            decide(Mode::Adaptive, Some(60_000), Some(0.0), &mut d),
+            FAST
+        );
     }
 }

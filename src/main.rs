@@ -41,7 +41,10 @@ fn main() -> eframe::Result<()> {
         std::process::exit(elevated::helper_main(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("--report") {
-        let out = args.get(2).cloned().unwrap_or_else(|| "mopper-report.txt".into());
+        let out = args
+            .get(2)
+            .cloned()
+            .unwrap_or_else(|| "mopper-report.txt".into());
         if let Err(e) = report::run(&out) {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 eprintln!("{out} already exists. Mopper never replaces a file; choose a new name.");
@@ -64,7 +67,11 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     choose_renderer(&mut options);
-    eframe::run_native("Mopper", options, Box::new(move |cc| Ok(Box::new(app::MopperApp::new(cc, scan)))))
+    eframe::run_native(
+        "Mopper",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::MopperApp::new(cc, scan)))),
+    )
 }
 
 /// Memory experiment (docs/performance.md): `MOPPER_RENDERER=wgpu` draws with
@@ -86,13 +93,14 @@ fn choose_renderer(options: &mut eframe::NativeOptions) {
     options.renderer = eframe::Renderer::Wgpu;
     if std::env::var("MOPPER_ADAPTER").is_ok_and(|v| v.eq_ignore_ascii_case("cpu")) {
         let mut setup = WgpuSetupCreateNew::without_display_handle();
-        setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters: &[wgpu::Adapter], _| {
-            adapters
-                .iter()
-                .find(|a| a.get_info().device_type == wgpu::DeviceType::Cpu)
-                .cloned()
-                .ok_or_else(|| "no software adapter".to_string())
-        }));
+        setup.native_adapter_selector =
+            Some(std::sync::Arc::new(|adapters: &[wgpu::Adapter], _| {
+                adapters
+                    .iter()
+                    .find(|a| a.get_info().device_type == wgpu::DeviceType::Cpu)
+                    .cloned()
+                    .ok_or_else(|| "no software adapter".to_string())
+            }));
         options.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(setup);
     }
 }

@@ -46,7 +46,10 @@ const PROTECTED: &[(&str, ProtectedKind)] = &[
     ("packagemanagement", ProtectedKind::WindowsComponent),
     ("microsoft.net", ProtectedKind::WindowsComponent),
     ("microsoft sdks", ProtectedKind::WindowsComponent),
-    ("microsoft update health tools", ProtectedKind::WindowsComponent),
+    (
+        "microsoft update health tools",
+        ProtectedKind::WindowsComponent,
+    ),
     ("common files", ProtectedKind::WindowsComponent),
     ("uninstall information", ProtectedKind::WindowsComponent),
     ("internet explorer", ProtectedKind::WindowsComponent),
@@ -61,7 +64,10 @@ const PROTECTED: &[(&str, ProtectedKind)] = &[
     ("windowspowershell", ProtectedKind::WindowsComponent),
     ("windows sidebar", ProtectedKind::WindowsComponent),
     ("windows defender", ProtectedKind::WindowsComponent),
-    ("windows defender advanced threat protection", ProtectedKind::WindowsComponent),
+    (
+        "windows defender advanced threat protection",
+        ProtectedKind::WindowsComponent,
+    ),
     ("windows kits", ProtectedKind::WindowsComponent),
     ("reference assemblies", ProtectedKind::WindowsComponent),
     ("msbuild", ProtectedKind::WindowsComponent),
@@ -84,7 +90,10 @@ const PROTECTED: &[(&str, ProtectedKind)] = &[
     ("fontconfig", ProtectedKind::WindowsComponent),
     ("identities", ProtectedKind::WindowsComponent),
     ("deviceupdate", ProtectedKind::WindowsComponent),
-    ("regid.1991-06.com.microsoft", ProtectedKind::WindowsComponent),
+    (
+        "regid.1991-06.com.microsoft",
+        ProtectedKind::WindowsComponent,
+    ),
     ("msecache", ProtectedKind::WindowsComponent),
     ("installer", ProtectedKind::WindowsComponent),
     ("system32", ProtectedKind::WindowsComponent),
@@ -182,7 +191,10 @@ const PROTECTED: &[(&str, ProtectedKind)] = &[
 /// treated as an app leftover.
 pub fn protected_kind(name: &str) -> Option<ProtectedKind> {
     let lower = name.to_lowercase();
-    PROTECTED.iter().find(|&&(n, _)| n == lower).map(|&(_, kind)| kind)
+    PROTECTED
+        .iter()
+        .find(|&&(n, _)| n == lower)
+        .map(|&(_, kind)| kind)
 }
 
 #[cfg(test)]
@@ -200,13 +212,19 @@ pub struct Candidate {
 
 /// Alphanumeric lowercase form used for fuzzy name comparison.
 pub fn squash(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn folder_stem(name: &str) -> String {
     // Electron apps keep pending updates in "<app>-updater"; judge it by <app>.
     let lower = name.to_lowercase();
-    let stem = lower.strip_suffix("-updater").or_else(|| lower.strip_suffix("_updater")).unwrap_or(&lower);
+    let stem = lower
+        .strip_suffix("-updater")
+        .or_else(|| lower.strip_suffix("_updater"))
+        .unwrap_or(&lower);
     squash(stem)
 }
 
@@ -300,7 +318,9 @@ pub fn owner<'a>(folder: &Path, name: &str, apps: &'a [InstalledApp]) -> Option<
         return None;
     }
     if f.len() < 3 {
-        return apps.iter().find(|a| first_word(&a.publisher).as_deref() == Some(f.as_str()));
+        return apps
+            .iter()
+            .find(|a| first_word(&a.publisher).as_deref() == Some(f.as_str()));
     }
     let close = |x: &str| !x.is_empty() && (x.contains(&f) || (x.len() >= 4 && f.contains(x)));
     apps.iter().find(|a| {
@@ -314,7 +334,9 @@ pub fn owner<'a>(folder: &Path, name: &str, apps: &'a [InstalledApp]) -> Option<
 }
 
 fn first_word(s: &str) -> Option<String> {
-    s.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).map(squash)
+    s.split(|c: char| !c.is_alphanumeric())
+        .find(|w| !w.is_empty())
+        .map(squash)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -335,10 +357,30 @@ pub fn package_names(full: &str) -> Option<(String, String)> {
 /// Start menu shortcuts, as apps. Portable and per-user apps often have one
 /// even though they are missing from the installed-programs list.
 pub fn shortcuts(dirs: &KnownDirs) -> Vec<InstalledApp> {
-    const NOT_APP_NAMES: &[&str] = &["uninstall", "readme", "help", "website", "manual", "documentation", "license", "release notes", "changelog"];
-    let menu = |p: &Option<PathBuf>| p.as_ref().map(|p| p.join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
+    const NOT_APP_NAMES: &[&str] = &[
+        "uninstall",
+        "readme",
+        "help",
+        "website",
+        "manual",
+        "documentation",
+        "license",
+        "release notes",
+        "changelog",
+    ];
+    let menu = |p: &Option<PathBuf>| {
+        p.as_ref().map(|p| {
+            p.join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+        })
+    };
     let mut out: Vec<InstalledApp> = Vec::new();
-    let visit = |dir: &Path, folder: &str, out: &mut Vec<InstalledApp>, subdirs: &mut Vec<(PathBuf, String)>| {
+    let visit = |dir: &Path,
+                 folder: &str,
+                 out: &mut Vec<InstalledApp>,
+                 subdirs: &mut Vec<(PathBuf, String)>| {
         let _ = list_dir(dir, &mut |e| {
             if e.is_dir {
                 if !e.is_link {
@@ -347,18 +389,31 @@ pub fn shortcuts(dirs: &KnownDirs) -> Vec<InstalledApp> {
                 return;
             }
             e.with_name(|name| {
-                let Some(stem) = name.strip_suffix(".lnk").or_else(|| name.strip_suffix(".LNK")) else { return };
+                let Some(stem) = name
+                    .strip_suffix(".lnk")
+                    .or_else(|| name.strip_suffix(".LNK"))
+                else {
+                    return;
+                };
                 let lower = stem.to_lowercase();
                 if NOT_APP_NAMES.iter().any(|w| lower.contains(w)) || squash(stem).len() < 3 {
                     return;
                 }
                 if !out.iter().any(|a| a.name == stem) {
-                    out.push(InstalledApp { name: stem.into(), publisher: folder.into(), source: AppSource::Shortcut, ..Default::default() });
+                    out.push(InstalledApp {
+                        name: stem.into(),
+                        publisher: folder.into(),
+                        source: AppSource::Shortcut,
+                        ..Default::default()
+                    });
                 }
             });
         });
     };
-    for root in [menu(&dirs.appdata), menu(&dirs.programdata)].into_iter().flatten() {
+    for root in [menu(&dirs.appdata), menu(&dirs.programdata)]
+        .into_iter()
+        .flatten()
+    {
         let mut level1 = Vec::new();
         visit(&root, "", &mut out, &mut level1);
         for (d, name) in level1 {
@@ -402,7 +457,11 @@ pub fn roots(dirs: &KnownDirs) -> Vec<(PathBuf, &'static str)> {
     };
     add(&dirs.appdata, None, "Roaming AppData");
     add(&dirs.local_appdata, None, "Local AppData");
-    add(&dirs.local_appdata, Some("Programs"), "your per-user Programs folder");
+    add(
+        &dirs.local_appdata,
+        Some("Programs"),
+        "your per-user Programs folder",
+    );
     add(&dirs.programdata, None, "ProgramData");
     add(&dirs.program_files, None, "Program Files");
     add(&dirs.program_files_x86, None, "Program Files (x86)");
@@ -417,16 +476,18 @@ pub fn candidates(dirs: &KnownDirs) -> Vec<Candidate> {
                 return;
             }
             let keep = e.with_name(|name| {
-                !name.starts_with('.')
-                    && !name.starts_with('{')
-                    && protected_kind(name).is_none()
+                !name.starts_with('.') && !name.starts_with('{') && protected_kind(name).is_none()
             });
             if !keep {
                 return;
             }
             let path = e.join_to(&base);
             if !out.iter().any(|c| c.path == path) {
-                out.push(Candidate { path, name: e.name_to_string(), place });
+                out.push(Candidate {
+                    path,
+                    name: e.name_to_string(),
+                    place,
+                });
             }
         });
     }
@@ -441,9 +502,13 @@ pub fn personal_label(name: &str) -> Option<&'static str> {
     }
     match l.as_str() {
         "profiles" | "user data" | "userdata" => Some("Profile data"),
-        "projects" | "documents" | "my documents" | "library" | "vault" | "notes" => Some("Your files"),
+        "projects" | "documents" | "my documents" | "library" | "vault" | "notes" => {
+            Some("Your files")
+        }
         "backup" | "backups" => Some("Backups"),
-        "screenshots" | "recordings" | "captures" | "videos" | "photos" => Some("Media you created"),
+        "screenshots" | "recordings" | "captures" | "videos" | "photos" => {
+            Some("Media you created")
+        }
         _ => None,
     }
 }
@@ -453,36 +518,81 @@ mod tests {
     use super::*;
 
     fn app(name: &str, publisher: &str, loc: Option<&str>) -> InstalledApp {
-        InstalledApp { name: name.into(), publisher: publisher.into(), location: loc.map(PathBuf::from), ..Default::default() }
+        InstalledApp {
+            name: name.into(),
+            publisher: publisher.into(),
+            location: loc.map(PathBuf::from),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn store_package_names() {
         // Synthetic package names: the publisher ID after `__` is not read,
         // so it is a placeholder, not a real app's ID.
-        assert_eq!(package_names("ZzqLabs.ZzqTunes_1.2.3.0_x64__aaaaaaaaaaaaa"), Some(("ZzqLabs".into(), "ZzqTunes".into())));
-        assert_eq!(package_names("ZzqCorp.ZzqTerminal_1.21_x64__bbbbbbbbbbbbb"), Some(("ZzqCorp".into(), "ZzqTerminal".into())));
-        assert_eq!(package_names("Clipchamp_2.0_neutral__x"), Some(("".into(), "Clipchamp".into())));
+        assert_eq!(
+            package_names("ZzqLabs.ZzqTunes_1.2.3.0_x64__aaaaaaaaaaaaa"),
+            Some(("ZzqLabs".into(), "ZzqTunes".into()))
+        );
+        assert_eq!(
+            package_names("ZzqCorp.ZzqTerminal_1.21_x64__bbbbbbbbbbbbb"),
+            Some(("ZzqCorp".into(), "ZzqTerminal".into()))
+        );
+        assert_eq!(
+            package_names("Clipchamp_2.0_neutral__x"),
+            Some(("".into(), "Clipchamp".into()))
+        );
         assert_eq!(package_names(""), None);
         // A Store app's own folder is matched, so it is not called a leftover.
-        let apps = vec![InstalledApp { name: "ZzqTunesMusic".into(), publisher: "ZzqTunesAB".into(), source: AppSource::Store, ..Default::default() }];
-        assert!(owner(&PathBuf::from(r"C:\Users\a\AppData\Roaming\ZzqTunes"), "ZzqTunes", &apps).is_some());
+        let apps = vec![InstalledApp {
+            name: "ZzqTunesMusic".into(),
+            publisher: "ZzqTunesAB".into(),
+            source: AppSource::Store,
+            ..Default::default()
+        }];
+        assert!(owner(
+            &PathBuf::from(r"C:\Users\a\AppData\Roaming\ZzqTunes"),
+            "ZzqTunes",
+            &apps
+        )
+        .is_some());
     }
 
     #[test]
     fn start_menu_shortcuts_count_as_apps() {
         let base = std::env::temp_dir().join(format!("mopper-lnk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let menu = base.join("Roaming").join("Microsoft").join("Windows").join("Start Menu").join("Programs");
+        let menu = base
+            .join("Roaming")
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
         std::fs::create_dir_all(menu.join("Obsidian Labs")).unwrap();
         std::fs::write(menu.join("Obsidian Labs").join("Obsidian.lnk"), b"").unwrap();
-        std::fs::write(menu.join("Obsidian Labs").join("Uninstall Obsidian.lnk"), b"").unwrap();
+        std::fs::write(
+            menu.join("Obsidian Labs").join("Uninstall Obsidian.lnk"),
+            b"",
+        )
+        .unwrap();
         std::fs::write(menu.join("Krita.lnk"), b"").unwrap();
         std::fs::write(menu.join("notes.txt"), b"").unwrap();
-        let dirs = KnownDirs { appdata: Some(base.join("Roaming")), ..Default::default() };
-        let mut names: Vec<_> = shortcuts(&dirs).into_iter().map(|a| (a.name, a.publisher)).collect();
+        let dirs = KnownDirs {
+            appdata: Some(base.join("Roaming")),
+            ..Default::default()
+        };
+        let mut names: Vec<_> = shortcuts(&dirs)
+            .into_iter()
+            .map(|a| (a.name, a.publisher))
+            .collect();
         names.sort();
-        assert_eq!(names, [("Krita".to_string(), "".to_string()), ("Obsidian".into(), "Obsidian Labs".into())]);
+        assert_eq!(
+            names,
+            [
+                ("Krita".to_string(), "".to_string()),
+                ("Obsidian".into(), "Obsidian Labs".into())
+            ]
+        );
         let apps = shortcuts(&dirs);
         assert!(owner(&base.join("Roaming").join("obsidian"), "obsidian", &apps).is_some());
         assert!(owner(&base.join("Roaming").join("krita"), "krita", &apps).is_some());
@@ -494,9 +604,18 @@ mod tests {
         for n in ["Data", "Config", "Updates", "Crashpad", "User"] {
             assert_eq!(protected_kind(n), Some(ProtectedKind::GenericName), "{n}");
         }
-        assert_eq!(protected_kind("Programs"), Some(ProtectedKind::PerUserPrograms));
-        assert_eq!(protected_kind("D3DSCache"), Some(ProtectedKind::WindowsComponent));
-        assert_eq!(protected_kind("NVIDIA"), Some(ProtectedKind::HardwareVendor));
+        assert_eq!(
+            protected_kind("Programs"),
+            Some(ProtectedKind::PerUserPrograms)
+        );
+        assert_eq!(
+            protected_kind("D3DSCache"),
+            Some(ProtectedKind::WindowsComponent)
+        );
+        assert_eq!(
+            protected_kind("NVIDIA"),
+            Some(ProtectedKind::HardwareVendor)
+        );
         assert_eq!(protected_kind("pip"), Some(ProtectedKind::DeveloperRuntime));
         assert_eq!(protected_kind("Mopper"), Some(ProtectedKind::Mopper));
         assert_eq!(protected_kind("OldThing"), None);
@@ -506,22 +625,46 @@ mod tests {
     fn matches_installed_apps() {
         let apps = vec![
             app("Visual Studio Code", "Microsoft Corporation", None),
-            app("Steam", "Valve Corporation", Some(r"C:\Program Files (x86)\Steam")),
+            app(
+                "Steam",
+                "Valve Corporation",
+                Some(r"C:\Program Files (x86)\Steam"),
+            ),
             app("Adobe Acrobat (64-bit)", "Adobe", None),
             app("JetBrains Toolbox", "JetBrains s.r.o.", None),
         ];
         let p = |s: &str| PathBuf::from(s);
         assert!(owner(&p(r"C:\Program Files (x86)\Steam"), "Steam", &apps).is_some());
         assert!(owner(&p(r"C:\Users\a\AppData\Roaming\Adobe"), "Adobe", &apps).is_some());
-        assert!(owner(&p(r"C:\Users\a\AppData\Local\JetBrains"), "JetBrains", &apps).is_some());
+        assert!(owner(
+            &p(r"C:\Users\a\AppData\Local\JetBrains"),
+            "JetBrains",
+            &apps
+        )
+        .is_some());
         assert!(owner(&p(r"C:\Users\a\AppData\Roaming\Code"), "Code", &apps).is_some());
         assert!(owner(&p(r"C:\Users\a\AppData\Roaming\Valve"), "Valve", &apps).is_some());
-        assert!(owner(&p(r"C:\Users\a\AppData\Local\Blender Foundation"), "Blender Foundation", &apps).is_none());
+        assert!(owner(
+            &p(r"C:\Users\a\AppData\Local\Blender Foundation"),
+            "Blender Foundation",
+            &apps
+        )
+        .is_none());
         assert!(owner(&p(r"C:\Users\a\AppData\Roaming\Zoom"), "Zoom", &apps).is_none());
         // Updater caches belong to the installed app they update.
         let apps = vec![app("Notion 3.1.0", "Notion Labs, Inc", None)];
-        assert!(owner(&p(r"C:\Users\a\AppData\Local\notion-updater"), "notion-updater", &apps).is_some());
-        assert!(owner(&p(r"C:\Users\a\AppData\Local\figma-updater"), "figma-updater", &apps).is_none());
+        assert!(owner(
+            &p(r"C:\Users\a\AppData\Local\notion-updater"),
+            "notion-updater",
+            &apps
+        )
+        .is_some());
+        assert!(owner(
+            &p(r"C:\Users\a\AppData\Local\figma-updater"),
+            "figma-updater",
+            &apps
+        )
+        .is_none());
     }
 
     #[test]
@@ -548,7 +691,10 @@ mod tests {
             vec![
                 (base.join("Roaming"), "Roaming AppData"),
                 (base.join("Local"), "Local AppData"),
-                (base.join("Local").join("Programs"), "your per-user Programs folder"),
+                (
+                    base.join("Local").join("Programs"),
+                    "your per-user Programs folder"
+                ),
                 (base.join("ProgramData"), "ProgramData"),
                 (base.join("Program Files"), "Program Files"),
                 (base.join("Program Files (x86)"), "Program Files (x86)"),
@@ -574,13 +720,23 @@ mod tests {
     fn known_apps_includes_start_menu_shortcuts() {
         let base = std::env::temp_dir().join(format!("mopper-known-apps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let menu = base.join("Roaming").join("Microsoft").join("Windows").join("Start Menu").join("Programs");
+        let menu = base
+            .join("Roaming")
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
         std::fs::create_dir_all(menu.join("ZzqSuite")).unwrap();
         std::fs::write(menu.join("ZzqSuite").join("ZzqEditor.lnk"), b"").unwrap();
-        let dirs = KnownDirs { appdata: Some(base.join("Roaming")), ..Default::default() };
+        let dirs = KnownDirs {
+            appdata: Some(base.join("Roaming")),
+            ..Default::default()
+        };
         let apps = known_apps(&dirs);
         assert!(
-            apps.iter().any(|a| a.name == "ZzqEditor" && a.publisher == "ZzqSuite" && a.source == AppSource::Shortcut),
+            apps.iter().any(|a| a.name == "ZzqEditor"
+                && a.publisher == "ZzqSuite"
+                && a.source == AppSource::Shortcut),
             "expected Start menu shortcut in known_apps"
         );
         std::fs::remove_dir_all(&base).unwrap();
@@ -591,9 +747,17 @@ mod tests {
         let apps = vec![
             // Appears first and matches by name in Pass 2, to test that a later Pass 1 path match still wins.
             app("Nova Studio", "Nova Labs", None),
-            app("Other Tool", "Other Corp", Some(r"C:\Program Files\Nova\Sub")),
+            app(
+                "Other Tool",
+                "Other Corp",
+                Some(r"C:\Program Files\Nova\Sub"),
+            ),
             app("Visual Studio Code", "Microsoft Corporation", None),
-            app("Steam", "Valve Corporation", Some(r"C:\Program Files (x86)\Steam\")),
+            app(
+                "Steam",
+                "Valve Corporation",
+                Some(r"C:\Program Files (x86)\Steam\"),
+            ),
             app("Adobe Acrobat (64-bit)", "Adobe", None),
             app("JetBrains Toolbox", "JetBrains s.r.o.", None),
             app("Notion 3.1.0", "Notion Labs, Inc", None),
@@ -608,30 +772,82 @@ mod tests {
         let cases: &[(&str, &str, Option<&str>)] = &[
             // Pass 1 path containment (exact, child, parent, trailing slash, drive root, slash/case normalization)
             (r"C:\Program Files (x86)\Steam", "Steam", Some("Steam")),
-            (r"c:/program files (x86)/steam/userdata", "userdata", Some("Steam")),
+            (
+                r"c:/program files (x86)/steam/userdata",
+                "userdata",
+                Some("Steam"),
+            ),
             (r"C:\Program Files\Nova", "Nova", Some("Other Tool")), // Pass 1 beats earlier Pass 2 ("Nova Studio")
-            (r"C:\Program Files\Nova2", "Unrelated", None),          // sibling prefix must not match
-            (r"D:\SomeFolder", "Unrelated", Some("Rooted App")),     // drive root containment
+            (r"C:\Program Files\Nova2", "Unrelated", None),         // sibling prefix must not match
+            (r"D:\SomeFolder", "Unrelated", Some("Rooted App")),    // drive root containment
             // Pass 2 fuzzy name, publisher, first_word, and updater suffixes
-            (r"C:\Users\a\AppData\Roaming\Code", "Code", Some("Visual Studio Code")),
-            (r"C:\Users\a\AppData\Roaming\Adobe", "Adobe", Some("Adobe Acrobat (64-bit)")),
-            (r"C:\Users\a\AppData\Local\JetBrains", "JetBrains", Some("JetBrains Toolbox")),
+            (
+                r"C:\Users\a\AppData\Roaming\Code",
+                "Code",
+                Some("Visual Studio Code"),
+            ),
+            (
+                r"C:\Users\a\AppData\Roaming\Adobe",
+                "Adobe",
+                Some("Adobe Acrobat (64-bit)"),
+            ),
+            (
+                r"C:\Users\a\AppData\Local\JetBrains",
+                "JetBrains",
+                Some("JetBrains Toolbox"),
+            ),
             (r"C:\Users\a\AppData\Roaming\Valve", "Valve", Some("Steam")),
-            (r"C:\Users\a\AppData\Local\notion-updater", "notion-updater", Some("Notion 3.1.0")),
-            (r"C:\Users\a\AppData\Local\NOTION_UPDATER", "NOTION_UPDATER", Some("Notion 3.1.0")),
-            (r"C:\Users\a\AppData\Local\figma-updater", "figma-updater", None),
+            (
+                r"C:\Users\a\AppData\Local\notion-updater",
+                "notion-updater",
+                Some("Notion 3.1.0"),
+            ),
+            (
+                r"C:\Users\a\AppData\Local\NOTION_UPDATER",
+                "NOTION_UPDATER",
+                Some("Notion 3.1.0"),
+            ),
+            (
+                r"C:\Users\a\AppData\Local\figma-updater",
+                "figma-updater",
+                None,
+            ),
             // First-match ordering preserved
-            (r"C:\Users\a\AppData\Roaming\SharedPub", "SharedPub", Some("First Match One")),
+            (
+                r"C:\Users\a\AppData\Roaming\SharedPub",
+                "SharedPub",
+                Some("First Match One"),
+            ),
             // Short squashed names (< 3 bytes)
-            (r"C:\Users\a\AppData\Roaming\EA", "EA", Some("Short Pub App")),
+            (
+                r"C:\Users\a\AppData\Roaming\EA",
+                "EA",
+                Some("Short Pub App"),
+            ),
             (r"C:\Users\a\AppData\Roaming\xy", "xy", None),
             (r"C:\Users\a\AppData\Roaming\---", "---", None),
             // Unicode case folding
-            (r"C:\Users\a\AppData\Roaming\CAFÉ", "CAFÉ", Some("Café Übung")),
-            (r"C:\Users\a\AppData\Roaming\übung", "übung", Some("Café Übung")),
-            (r"C:\Users\a\AppData\Roaming\STRAßE", "STRAßE", Some("Café Übung")),
+            (
+                r"C:\Users\a\AppData\Roaming\CAFÉ",
+                "CAFÉ",
+                Some("Café Übung"),
+            ),
+            (
+                r"C:\Users\a\AppData\Roaming\übung",
+                "übung",
+                Some("Café Übung"),
+            ),
+            (
+                r"C:\Users\a\AppData\Roaming\STRAßE",
+                "STRAßE",
+                Some("Café Übung"),
+            ),
             // Unmatched
-            (r"C:\Users\a\AppData\Local\Blender Foundation", "Blender Foundation", None),
+            (
+                r"C:\Users\a\AppData\Local\Blender Foundation",
+                "Blender Foundation",
+                None,
+            ),
             (r"C:\Users\a\AppData\Roaming\Zoom", "Zoom", None),
         ];
 
@@ -640,7 +856,10 @@ mod tests {
             let got_owner = owner(&p, name, &apps).map(|a| a.name.as_str());
             let got_index = index.owner(&p, name).map(|a| a.name.as_str());
             assert_eq!(got_owner, expected, "owner mismatch for ({path}, {name})");
-            assert_eq!(got_index, got_owner, "OwnerIndex mismatch for ({path}, {name})");
+            assert_eq!(
+                got_index, got_owner,
+                "OwnerIndex mismatch for ({path}, {name})"
+            );
         }
 
         // Empty apps slice
