@@ -7108,6 +7108,40 @@ fn receipt_line(ui: &mut Ui, k: &str, v: &str, strong: bool) {
     a11y::static_text(&resp, &format!("{k}: {v}"));
 }
 
+fn tabular_digit_widths_key(font: &FontId, pixels_per_point: f32) -> Id {
+    Id::unique((
+        "tabular_digit_widths",
+        &font.family,
+        font.size.to_bits(),
+        pixels_per_point.to_bits(),
+    ))
+}
+
+/// Measures and caches the unrounded advance widths of ASCII digits `0`–`9`
+/// plus the widest digit (`cell_w`) per `(font, pixels_per_point)` in the
+/// `egui::Context` temporary store.
+fn tabular_digit_widths(p: &egui::Painter, font: &FontId) -> ([f32; 10], f32) {
+    let ctx = p.ctx();
+    let key = tabular_digit_widths_key(font, ctx.pixels_per_point());
+    if let Some(cached) = ctx.data(|d| d.get_temp::<([f32; 10], f32)>(key)) {
+        return cached;
+    }
+    let fmt = TextFormat {
+        font_id: font.clone(),
+        ..Default::default()
+    };
+    let widths: [f32; 10] = std::array::from_fn(|i| {
+        let ch = (b'0' + i as u8) as char;
+        let mut digit_job = LayoutJob::single_section(ch.to_string(), fmt.clone());
+        digit_job.round_output_to_gui = false;
+        p.layout_job(digit_job).size().x
+    });
+    let cell_w = widths.iter().copied().fold(0.0f32, f32::max);
+    let entry = (widths, cell_w);
+    ctx.data_mut(|d| d.insert_temp(key, entry));
+    entry
+}
+
 /// Lays out `text` with each ASCII digit (`0`–`9`) centered in a fixed advance
 /// cell equal to the widest digit in `font`, keeping punctuation, spaces, and
 /// units at their native widths.
@@ -7125,13 +7159,7 @@ fn layout_tabular(
         color,
         ..Default::default()
     };
-    let widths: [f32; 10] = std::array::from_fn(|i| {
-        let ch = (b'0' + i as u8) as char;
-        let mut digit_job = LayoutJob::single_section(ch.to_string(), fmt.clone());
-        digit_job.round_output_to_gui = false;
-        p.layout_job(digit_job).size().x
-    });
-    let cell_w = widths.iter().copied().fold(0.0f32, f32::max);
+    let (widths, cell_w) = tabular_digit_widths(p, &fmt.font_id);
 
     let mut job = LayoutJob {
         round_output_to_gui: false,
@@ -15817,6 +15845,190 @@ mod tests {
                 .expect("Scan again link painted")
         };
         assert!((scan_again_x(111_111, 11.0) - scan_again_x(888_888, 88.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tabular_digit_widths_cache_reuses_entry_across_repeated_calls() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0))),
+            ..Default::default()
+        };
+        let font15 = FontId::new(15.0, semi());
+        let font13 = FontId::proportional(13.0);
+
+        let mut measured15 = None;
+        let mut repeated15 = None;
+        let mut measured13 = None;
+        let mut baseline_w = 0.0;
+        let mut sentinel_w = 0.0;
+
+        let mut out = ctx.run_ui(input, |ui| {
+            let p = ui.painter();
+            let ppp = ui.ctx().pixels_per_point();
+            let key15 = tabular_digit_widths_key(&font15, ppp);
+            let key13 = tabular_digit_widths_key(&font13, ppp);
+            assert_ne!(key15, key13);
+            assert!(ui
+                .ctx()
+                .data(|d| d.get_temp::<([f32; 10], f32)>(key15))
+                .is_none());
+
+            // First call populates the cache for font15.
+            baseline_w = layout_tabular(p, "12", font15.clone(), FOAM).size().x;
+            let first = ui
+                .ctx()
+                .data(|d| d.get_temp::<([f32; 10], f32)>(key15))
+                .expect("cache populated on first call");
+            assert!(first.0.iter().all(|&w| w > 0.0));
+            assert!((first.1 - first.0.iter().copied().fold(0.0f32, f32::max)).abs() < 1e-6);
+            measured15 = Some(first);
+
+            // Second call returns the exact same cached values.
+            repeated15 = Some(tabular_digit_widths(p, &font15));
+            measured13 = Some(tabular_digit_widths(p, &font13));
+
+            // Mutate the cached entry with a wider cell_w and confirm layout_tabular reads
+            // directly from the cache instead of recomputing.
+            let sentinel = (first.0, first.1 + 10.0);
+            ui.ctx().data_mut(|d| d.insert_temp(key15, sentinel));
+            sentinel_w = layout_tabular(p, "12", font15.clone(), MIST).size().x;
+            assert_eq!(
+                ui.ctx().data(|d| d.get_temp::<([f32; 10], f32)>(key15)),
+                Some(sentinel)
+            );
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(measured15, repeated15);
+        assert!(measured13.is_some());
+        assert!(
+            (sentinel_w - (baseline_w + 20.0)).abs() < 1e-2,
+            "expected cached sentinel cell_w (+10px per digit = +20px for 2 digits), got baseline={baseline_w} sentinel={sentinel_w}"
+        );
+    }
+
+    #[test]
+    fn tabular_digit_widths_cache_invalidates_when_pixels_per_point_changes() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let font = FontId::new(15.0, semi());
+
+        let run_at_ppp = |ppp: f32, f: &mut dyn FnMut(&mut Ui)| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(input, |ui| f(ui));
+            out.textures_delta.clear();
+        };
+
+        let key_1x = tabular_digit_widths_key(&font, 1.0);
+        let key_2x = tabular_digit_widths_key(&font, 2.0);
+        assert_ne!(key_1x, key_2x);
+
+        let sentinel_1x = ([1.0f32; 10], 99.0f32);
+        let mut width_1x = 0.0;
+        let mut width_2x_a = 0.0;
+        let mut width_2x_b = 0.0;
+
+        run_at_ppp(1.0, &mut |ui| {
+            assert!((ui.ctx().pixels_per_point() - 1.0).abs() < 1e-6);
+            ui.ctx().data_mut(|d| d.insert_temp(key_1x, sentinel_1x));
+            width_1x = layout_tabular(ui.painter(), "11.1 GB", font.clone(), FOAM)
+                .size()
+                .x;
+        });
+
+        run_at_ppp(2.0, &mut |ui| {
+            assert!((ui.ctx().pixels_per_point() - 2.0).abs() < 1e-6);
+            assert!(ui
+                .ctx()
+                .data(|d| d.get_temp::<([f32; 10], f32)>(key_2x))
+                .is_none());
+            width_2x_a = layout_tabular(ui.painter(), "11.1 GB", font.clone(), FOAM)
+                .size()
+                .x;
+            width_2x_b = layout_tabular(ui.painter(), "88.8 GB", font.clone(), FOAM)
+                .size()
+                .x;
+            let entry_2x = ui
+                .ctx()
+                .data(|d| d.get_temp::<([f32; 10], f32)>(key_2x))
+                .expect("2.0x DPI populated its own cache entry");
+            assert!(
+                (entry_2x.1 - sentinel_1x.1).abs() > 1.0,
+                "2.0x DPI must not reuse stale 1.0x sentinel width"
+            );
+        });
+
+        assert!(
+            width_1x > width_2x_a + 100.0,
+            "1.0x frame used sentinel width ({width_1x}) while 2.0x recomputed real width ({width_2x_a})"
+        );
+        assert!(
+            (width_2x_a - width_2x_b).abs() < 1e-3,
+            "tabular alignment must stay constant at 2.0x DPI: {width_2x_a} vs {width_2x_b}"
+        );
+    }
+
+    #[test]
+    fn layout_tabular_cached_matches_uncached_over_300_cells() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0))),
+            ..Default::default()
+        };
+        let font = FontId::new(15.0, semi());
+        let cells: Vec<String> = (0..300)
+            .map(|i| format!("{}.{} GB", (i * 7) % 100, i % 10))
+            .collect();
+
+        let mut cached_elapsed = Duration::ZERO;
+        let mut uncached_elapsed = Duration::ZERO;
+
+        let mut out = ctx.run_ui(input, |ui| {
+            let p = ui.painter();
+            // Warm up font atlas and egui's GalleyCache for the 300 cell strings so both
+            // paths measure steady-state per-frame layout work on equal footing.
+            for s in &cells {
+                let _ = layout_tabular(p, s, font.clone(), FOAM);
+            }
+
+            let t0 = Instant::now();
+            let mut cached_sum = 0.0f32;
+            for s in &cells {
+                cached_sum += layout_tabular(p, s, font.clone(), FOAM).size().x;
+            }
+            cached_elapsed = t0.elapsed();
+
+            let key = tabular_digit_widths_key(&font, ui.ctx().pixels_per_point());
+            let t1 = Instant::now();
+            let mut uncached_sum = 0.0f32;
+            for s in &cells {
+                ui.ctx()
+                    .data_mut(|d| d.remove_temp::<([f32; 10], f32)>(key));
+                uncached_sum += layout_tabular(p, s, font.clone(), FOAM).size().x;
+            }
+            uncached_elapsed = t1.elapsed();
+
+            assert!((cached_sum - uncached_sum).abs() < 1e-2);
+        });
+        out.textures_delta.clear();
+
+        let speedup = uncached_elapsed.as_secs_f64() / cached_elapsed.as_secs_f64().max(1e-9);
+        eprintln!(
+            "TABULAR CACHE (300 cells): cached={cached_elapsed:?} uncached={uncached_elapsed:?} speedup={speedup:.1}x"
+        );
+        // Timing is printed, not asserted: wall-clock comparisons are flaky on
+        // shared CI runners. The width check above guards correctness.
     }
 
     /// Like `painted`, but at a specific viewport width.
