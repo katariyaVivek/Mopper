@@ -44,6 +44,8 @@ decision from the user first.
 ## Commands
 
 ```bash
+cargo fmt --all -- --check                         # formatting check (enforced by CI lint job)
+cargo clippy --all-targets -- -D warnings          # strict Clippy check (enforced by CI lint job)
 cargo test                                         # unit tests (run on Linux too)
 cargo build --release --target x86_64-pc-windows-gnu   # Windows .exe from Linux (needs mingw-w64)
 cargo run                                          # run the UI locally (Linux dev only)

@@ -26,7 +26,12 @@ pub struct Explanation {
     pub evidence: Vec<String>,
 }
 
-fn ex(verdict: Verdict, badge: &str, consequence: impl Into<String>, evidence: &[&str]) -> Explanation {
+fn ex(
+    verdict: Verdict,
+    badge: &str,
+    consequence: impl Into<String>,
+    evidence: &[&str],
+) -> Explanation {
     Explanation {
         verdict,
         badge: badge.into(),
@@ -94,10 +99,22 @@ fn explain_protected(kind: ProtectedKind, top: &str, place: &str) -> Explanation
 }
 
 fn app_evidence(top: &str, app: &InstalledApp, place: Option<&str>) -> String {
-    let pub_part = if app.publisher.is_empty() { String::new() } else { format!(" by {}", app.publisher) };
+    let pub_part = if app.publisher.is_empty() {
+        String::new()
+    } else {
+        format!(" by {}", app.publisher)
+    };
     match place {
-        Some(p) => format!("The folder name “{top}” in {p} matches {}{pub_part} {}.", app.name, app.source.place()),
-        None => format!("The folder name “{top}” matches {}{pub_part} {}.", app.name, app.source.place()),
+        Some(p) => format!(
+            "The folder name “{top}” in {p} matches {}{pub_part} {}.",
+            app.name,
+            app.source.place()
+        ),
+        None => format!(
+            "The folder name “{top}” matches {}{pub_part} {}.",
+            app.name,
+            app.source.place()
+        ),
     }
 }
 
@@ -136,7 +153,10 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
             Verdict::Review,
             rule.title,
             consequence,
-            &[rule.evidence, &format!("Matches Mopper's “{}” rule for {}.", rule.title, rule.app)],
+            &[
+                rule.evidence,
+                &format!("Matches Mopper's “{}” rule for {}.", rule.title, rule.app),
+            ],
         );
     }
 
@@ -185,7 +205,10 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
         }
     }
 
-    for (pf, label) in [(&d.program_files, "Program Files"), (&d.program_files_x86, "Program Files (x86)")] {
+    for (pf, label) in [
+        (&d.program_files, "Program Files"),
+        (&d.program_files_x86, "Program Files (x86)"),
+    ] {
         if let Some(pf) = pf {
             if norm(path) == norm(pf) {
                 return ex(Verdict::Keep, "Installed apps",
@@ -211,17 +234,27 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
     }
 
     // Installed apps (exact install location match).
-    if let Some(app) = cx.apps.iter().find(|a| a.location.as_deref().is_some_and(|l| is_within(path, l))) {
+    if let Some(app) = cx
+        .apps
+        .iter()
+        .find(|a| a.location.as_deref().is_some_and(|l| is_within(path, l)))
+    {
         return ex(Verdict::AppData, &format!("Part of {}", app.name),
             format!("This is part of {}. Deleting files here can break it. To remove it, uninstall {} — Mopper will look for its leftovers afterwards.", app.name, app.name),
             &[&format!("Windows lists {} as installed at {}.", app.name, app.location.as_deref().unwrap().display())]);
     }
 
     // Subfolders inside Program Files / Program Files (x86).
-    for (pf, label) in [(&d.program_files, "Program Files"), (&d.program_files_x86, "Program Files (x86)")] {
+    for (pf, label) in [
+        (&d.program_files, "Program Files"),
+        (&d.program_files_x86, "Program Files (x86)"),
+    ] {
         let Some(pf) = pf else { continue };
         if is_within(path, pf) {
-            let top = rel_comps(path, pf).into_iter().next().unwrap_or_else(|| name.clone());
+            let top = rel_comps(path, pf)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| name.clone());
             let top_lower = top.to_lowercase();
             match top_lower.as_str() {
                 "common files" => {
@@ -281,7 +314,10 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
     if let Some(local) = &d.local_appdata {
         let programs = local.join("Programs");
         if is_within(path, &programs) {
-            let top = rel_comps(path, &programs).into_iter().next().unwrap_or_else(|| name.clone());
+            let top = rel_comps(path, &programs)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| name.clone());
             let place = "your per-user Programs folder";
             if let Some(kind) = protected_kind(&top) {
                 return explain_protected(kind, &top, place);
@@ -326,9 +362,11 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
                     &["AppData holds per-user app data (Local, LocalLow and Roaming)."]);
             }
             if first != "appdata" {
-                let personal = |what: &str| ex(Verdict::Personal, "Your files",
+                let personal = |what: &str| {
+                    ex(Verdict::Personal, "Your files",
                     format!("{what} Mopper never recommends removing them. Deleted files are gone for good unless you have a backup."),
-                    &["It's one of the standard personal folders in your user profile."]);
+                    &["It's one of the standard personal folders in your user profile."])
+                };
                 match first.as_str() {
                     "documents" => return personal("Your documents."),
                     "desktop" => return personal("Files on your desktop."),
@@ -368,10 +406,11 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
     }
 
     // App data folders under AppData / ProgramData.
-    let locallow = d
-        .locallow_appdata
-        .clone()
-        .or_else(|| d.userprofile.as_ref().map(|h| h.join("AppData").join("LocalLow")));
+    let locallow = d.locallow_appdata.clone().or_else(|| {
+        d.userprofile
+            .as_ref()
+            .map(|h| h.join("AppData").join("LocalLow"))
+    });
     let app_roots = [
         (d.appdata.as_deref(), "Roaming AppData"),
         (d.local_appdata.as_deref(), "Local AppData"),
@@ -387,7 +426,10 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
         }
         if is_within(path, root) {
             // The app folder is the first component below the root.
-            let top = rel_comps(path, root).into_iter().next().unwrap_or_else(|| name.clone());
+            let top = rel_comps(path, root)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| name.clone());
             if let Some(kind) = protected_kind(&top) {
                 return explain_protected(kind, &top, place);
             }
@@ -409,9 +451,15 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
         }
     }
 
-    let mut evidence = vec!["No Mopper cleanup rule, Windows folder or protected category matches this location.".to_string()];
+    let mut evidence = vec![
+        "No Mopper cleanup rule, Windows folder or protected category matches this location."
+            .to_string(),
+    ];
     if cx.apps_loaded {
-        evidence.push(format!("Matched none of the {}.", crate::leftovers::compared_with(cx.apps)));
+        evidence.push(format!(
+            "Matched none of the {}.",
+            crate::leftovers::compared_with(cx.apps)
+        ));
     } else {
         evidence.push("Mopper is still reading your installed apps.".to_string());
     }
@@ -451,30 +499,64 @@ mod tests {
             location: Some(r"C:\Program Files\Blender Foundation".into()),
             ..Default::default()
         }];
-        let cx = Context { dirs: &dirs, apps: &apps, apps_loaded: true };
+        let cx = Context {
+            dirs: &dirs,
+            apps: &apps,
+            apps_loaded: true,
+        };
         let v = |p: &str| explain(&PathBuf::from(p), false, &cx).verdict;
         assert_eq!(v(r"C:\Windows\WinSxS"), Verdict::Keep);
         assert_eq!(v(r"C:\Users\a\Documents"), Verdict::Personal);
-        assert_eq!(v(r"C:\Program Files\Blender Foundation\Blender 4.2"), Verdict::AppData);
-        assert_eq!(v(r"C:\Users\a\AppData\Roaming\Blender Foundation\Blender"), Verdict::AppData);
+        assert_eq!(
+            v(r"C:\Program Files\Blender Foundation\Blender 4.2"),
+            Verdict::AppData
+        );
+        assert_eq!(
+            v(r"C:\Users\a\AppData\Roaming\Blender Foundation\Blender"),
+            Verdict::AppData
+        );
         assert_eq!(v(r"C:\Users\a\AppData\Roaming\OldThing"), Verdict::Review);
     }
 
     #[test]
     fn protected_folders_never_return_possibly_left_behind() {
         let dirs = sample_dirs();
-        let cx = Context { dirs: &dirs, apps: &[], apps_loaded: true };
-        for folder in ["Temp", "Programs", "D3DSCache", "CrashDumps", "NVIDIA", "AMD", "pip", "cargo", "mopper", "Data"] {
+        let cx = Context {
+            dirs: &dirs,
+            apps: &[],
+            apps_loaded: true,
+        };
+        for folder in [
+            "Temp",
+            "Programs",
+            "D3DSCache",
+            "CrashDumps",
+            "NVIDIA",
+            "AMD",
+            "pip",
+            "cargo",
+            "mopper",
+            "Data",
+        ] {
             let p = PathBuf::from(format!(r"C:\Users\a\AppData\Local\{folder}"));
             let res = explain(&p, false, &cx);
-            assert_ne!(res.badge, "Possibly left behind", "{folder} was mislabeled: {res:?}");
-            assert_ne!(res.badge, "Not identified", "{folder} was not identified: {res:?}");
+            assert_ne!(
+                res.badge, "Possibly left behind",
+                "{folder} was mislabeled: {res:?}"
+            );
+            assert_ne!(
+                res.badge, "Not identified",
+                "{folder} was not identified: {res:?}"
+            );
         }
         // Exhaustively verify every entry in leftovers::PROTECTED.
         for &(name, _) in crate::leftovers::protected_entries() {
             let p = PathBuf::from(format!(r"C:\Users\a\AppData\Local\{name}"));
             let res = explain(&p, false, &cx);
-            assert_ne!(res.badge, "Possibly left behind", "protected entry '{name}' was mislabeled: {res:?}");
+            assert_ne!(
+                res.badge, "Possibly left behind",
+                "protected entry '{name}' was mislabeled: {res:?}"
+            );
         }
     }
 
@@ -495,7 +577,11 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let cx = Context { dirs: &dirs, apps: &apps, apps_loaded: true };
+        let cx = Context {
+            dirs: &dirs,
+            apps: &apps,
+            apps_loaded: true,
+        };
 
         let container = explain(Path::new(r"C:\Users\a\AppData\Local\Programs"), false, &cx);
         assert_eq!(container.verdict, Verdict::Keep);
@@ -503,11 +589,19 @@ mod tests {
         assert!(!container.badge.contains("SomeApp"), "{container:?}");
         assert!(!container.consequence.contains("SomeApp"), "{container:?}");
 
-        let child_loc = explain(Path::new(r"C:\Users\a\AppData\Local\Programs\SomeApp"), false, &cx);
+        let child_loc = explain(
+            Path::new(r"C:\Users\a\AppData\Local\Programs\SomeApp"),
+            false,
+            &cx,
+        );
         assert_eq!(child_loc.verdict, Verdict::AppData);
         assert_eq!(child_loc.badge, "Part of SomeApp");
 
-        let child_name = explain(Path::new(r"C:\Users\a\AppData\Local\Programs\NameOnlyApp"), false, &cx);
+        let child_name = explain(
+            Path::new(r"C:\Users\a\AppData\Local\Programs\NameOnlyApp"),
+            false,
+            &cx,
+        );
         assert_eq!(child_name.verdict, Verdict::AppData);
         assert_eq!(child_name.badge, "Part of NameOnlyApp");
     }
@@ -515,11 +609,17 @@ mod tests {
     #[test]
     fn rule_matched_paths_return_rule_backed_text() {
         let dirs = sample_dirs();
-        let cx = Context { dirs: &dirs, apps: &[], apps_loaded: true };
+        let cx = Context {
+            dirs: &dirs,
+            apps: &[],
+            apps_loaded: true,
+        };
 
         let temp = explain(Path::new(r"C:\Users\a\AppData\Local\Temp"), false, &cx);
         assert_eq!(temp.badge, "Your temporary files");
-        assert!(temp.consequence.contains("Only files older than 7 days are counted"));
+        assert!(temp
+            .consequence
+            .contains("Only files older than 7 days are counted"));
         assert!(temp.consequence.contains("Caches & temporary files"));
         assert!(temp.evidence.iter().any(|e| e.contains("user TEMP folder")));
 
@@ -528,12 +628,22 @@ mod tests {
         assert!(!d3d.consequence.contains("Mopper lists this"));
         assert!(d3d.consequence.contains("Games and apps rebuild shaders"));
         assert!(d3d.consequence.contains("Caches & temporary files"));
-        assert!(d3d.evidence.iter().any(|e| e.contains("DirectX stores compiled shaders")));
+        assert!(d3d
+            .evidence
+            .iter()
+            .any(|e| e.contains("DirectX stores compiled shaders")));
 
-        let nv = explain(Path::new(r"C:\Users\a\AppData\Local\NVIDIA\DXCache"), false, &cx);
+        let nv = explain(
+            Path::new(r"C:\Users\a\AppData\Local\NVIDIA\DXCache"),
+            false,
+            &cx,
+        );
         assert_eq!(nv.badge, "NVIDIA shader cache");
         assert!(nv.consequence.contains("Games rebuild these shaders"));
-        assert!(nv.evidence.iter().any(|e| e.contains("NVIDIA driver keeps compiled shaders")));
+        assert!(nv
+            .evidence
+            .iter()
+            .any(|e| e.contains("NVIDIA driver keeps compiled shaders")));
     }
 
     #[test]
@@ -545,14 +655,22 @@ mod tests {
             location: None,
             ..Default::default()
         }];
-        let cx = Context { dirs: &dirs, apps: &apps, apps_loaded: true };
+        let cx = Context {
+            dirs: &dirs,
+            apps: &apps,
+            apps_loaded: true,
+        };
 
         let locallow = explain(Path::new(r"C:\Users\a\AppData\LocalLow"), false, &cx);
         assert_eq!(locallow.verdict, Verdict::AppData);
         assert_ne!(locallow.badge, "Not identified");
         assert!(locallow.consequence.contains("LocalLow AppData"));
 
-        let locallow_app = explain(Path::new(r"C:\Users\a\AppData\LocalLow\Blender Foundation"), false, &cx);
+        let locallow_app = explain(
+            Path::new(r"C:\Users\a\AppData\LocalLow\Blender Foundation"),
+            false,
+            &cx,
+        );
         assert_eq!(locallow_app.verdict, Verdict::AppData);
         assert_eq!(locallow_app.badge, "Blender data");
 

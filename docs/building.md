@@ -129,17 +129,32 @@ was created, tests can't set it, so there the age test expects no temp file
 to count as old; Windows can set it, and the test expects the old ones
 recycled (its log line `TEMP AGE` says which case ran).
 
-CI (`.github/workflows/windows.yml`) runs every test on `windows-latest`
-with `--nocapture`, so each test's observed result is in the log, along with
-the `rustc` version and the `.exe` size in bytes. Test output names temporary
-folders relative to `%TEMP%`; the test step also redacts the runner's user
-folder name on the way to the log and fails if the raw output contained it.
-A second job, `size`, builds the build-1 commit (2857afb), this commit with
-`panic = "abort"`, this commit as shipped (OpenGL only, `panic = "unwind"`)
-and this commit with the `wgpu` renderer both ways (`--features wgpu`) on
-the same runner, and prints each `.exe` size. It uploads the wgpu build with
-`panic = "unwind"` as *Mopper-windows-wgpu-experiment*, for
-`docs/memory-test-prompt.md` only.
+## Formatting and linting
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+```
+
+Run `cargo fmt --all` to format source files before pushing. If the components
+aren't installed yet, add them with `rustup component add rustfmt clippy`.
+
+CI (`.github/workflows/windows.yml`) runs three jobs in parallel on
+`windows-latest`:
+
+- `lint` checks formatting (`cargo fmt --all -- --check`) and runs Clippy in
+  strict mode (`cargo clippy --all-targets -- -D warnings`).
+- `build` runs every test on `windows-latest`
+  with `--nocapture`, so each test's observed result is in the log, along with
+  the `rustc` version and the `.exe` size in bytes. Test output names temporary
+  folders relative to `%TEMP%`; the test step also redacts the runner's user
+  folder name on the way to the log and fails if the raw output contained it.
+- `size` builds the build-1 commit (2857afb), this commit with
+  `panic = "abort"`, this commit as shipped (OpenGL only, `panic = "unwind"`)
+  and this commit with the `wgpu` renderer both ways (`--features wgpu`) on
+  the same runner, and prints each `.exe` size. It uploads the wgpu build with
+  `panic = "unwind"` as *Mopper-windows-wgpu-experiment*, for
+  `docs/memory-test-prompt.md` only.
 CI uploads `mopper.exe` and `packaging/README.txt`, which tells whoever
 downloads it what the build deletes and that cleanup hasn't yet been run on
 a real PC (kept 14 days). The runner's scan report stays on the runner and
