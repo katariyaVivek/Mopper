@@ -118,7 +118,6 @@ pub fn live_status(resp: &Response, text: &str) {
 }
 
 /// Expose an assertive live alert region (`Role::Alert`, `Live::Assertive`, atomic).
-#[allow(dead_code)]
 pub fn live_alert(resp: &Response, text: &str) {
     live_region(resp, Role::Alert, Live::Assertive, text);
 }

@@ -5051,6 +5051,8 @@ impl MopperApp {
             ),
             _ => return,
         };
+        let is_failed = matches!(d.status, DriveStatus::Failed(_));
+        let mut text_rect = Rect::NOTHING;
         Frame::new()
             .fill(DEEP)
             .stroke(Stroke::new(1.0, SHORE))
@@ -5068,7 +5070,7 @@ impl MopperApp {
                 if avail >= btn_w + 220.0 {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 16.0;
-                        ui.vertical(|ui| {
+                        let text_col = ui.vertical(|ui| {
                             ui.set_width((avail - btn_w - 16.0).max(160.0));
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.label(
@@ -5081,6 +5083,7 @@ impl MopperApp {
                                 egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
                             );
                         });
+                        text_rect = text_col.response.rect;
                         if button(ui, &cta, true, true) {
                             c.scan_drive = Some(self.drive_sel);
                         }
@@ -5088,13 +5091,16 @@ impl MopperApp {
                 } else {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.label(
+                        let h_resp = ui.label(
                             RichText::new(&heading)
                                 .size(15.0)
                                 .family(semi())
                                 .color(heading_color),
                         );
-                        ui.add(egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap());
+                        let b_resp = ui.add(
+                            egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
+                        );
+                        text_rect = h_resp.rect.union(b_resp.rect);
                         ui.add_space(6.0);
                         if button(ui, &cta, true, true) {
                             c.scan_drive = Some(self.drive_sel);
@@ -5102,26 +5108,48 @@ impl MopperApp {
                     });
                 }
             });
+        if is_failed {
+            let alert_text = if body.is_empty() {
+                heading
+            } else {
+                format!("{heading}. {body}")
+            };
+            let alert_resp = ui.interact(
+                text_rect,
+                ui.scope_id().with("drive-prompt-alert"),
+                Sense::hover(),
+            );
+            a11y::live_alert(&alert_resp, &alert_text);
+        }
     }
 
     /// Inline Caution-accented warning card at the top of the checklist when
     /// `history.txt` can't be read or a history write failed.
     fn history_warning_card(&self, ui: &mut Ui, c: &mut Clicks) {
-        let (title, body, show_forget) = match (&self.history.state, &self.history.save_error) {
-            (history::Loaded::Unreadable(why), _) => (
-                "History · can't be read",
-                format!(
+        let (title, body, show_forget, secondary_err, alert_phase) =
+            match (&self.history.state, &self.history.save_error) {
+                (history::Loaded::Unreadable(why), err) => {
+                    let body = format!(
                     "Mopper found a history file it can't use: {why}. The file was left as it is."
+                );
+                    (
+                        "History · can't be read",
+                        body,
+                        true,
+                        err.as_deref(),
+                        if err.is_some() { 2 } else { 1 },
+                    )
+                }
+                (_, Some(err)) => (
+                    "History · couldn't be saved",
+                    err.clone(),
+                    matches!(self.history.state, history::Loaded::On(_)),
+                    None,
+                    3,
                 ),
-                true,
-            ),
-            (_, Some(err)) => (
-                "History · couldn't be saved",
-                err.clone(),
-                matches!(self.history.state, history::Loaded::On(_)),
-            ),
-            _ => return,
-        };
+                _ => return,
+            };
+        let mut text_rect = Rect::NOTHING;
         let resp = Frame::new()
             .fill(DEEP)
             .stroke(Stroke::new(1.0, SHORE))
@@ -5134,14 +5162,16 @@ impl MopperApp {
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(title).size(15.0).family(semi()).color(FOAM));
+                let title_r = ui.label(RichText::new(title).size(15.0).family(semi()).color(FOAM));
                 ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
-                if let (history::Loaded::Unreadable(_), Some(err)) =
-                    (&self.history.state, &self.history.save_error)
-                {
+                let body_r =
+                    ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
+                text_rect = title_r.rect.union(body_r.rect);
+                if let Some(err) = secondary_err {
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(err).size(12.0).color(MIST)).wrap());
+                    let err_r =
+                        ui.add(egui::Label::new(RichText::new(err).size(12.0).color(MIST)).wrap());
+                    text_rect = text_rect.union(err_r.rect);
                 }
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
@@ -5157,6 +5187,21 @@ impl MopperApp {
                     }
                 });
             });
+        let mut alert_text = format!("{title}. {body}");
+        if let Some(err) = secondary_err.filter(|s| !s.is_empty()) {
+            if alert_text.ends_with('.') {
+                alert_text.push(' ');
+            } else {
+                alert_text.push_str(". ");
+            }
+            alert_text.push_str(err);
+        }
+        let alert_resp = ui.interact(
+            text_rect,
+            ui.scope_id().with("history-warning-alert"),
+            Sense::hover(),
+        );
+        a11y::live_alert_throttled(&alert_resp, alert_phase, &alert_text, 0.0);
         let r = resp.response.rect;
         ui.painter().rect_filled(
             Rect::from_min_size(r.min, Vec2::new(3.0, r.height())),
@@ -6791,16 +6836,22 @@ fn what_happened(
     can_scan_again: bool,
     c: &mut Clicks,
 ) {
+    let live_id = ui.scope_id().with(("what-happened-live", i));
     let r = match o {
         Ok(r) => r,
         Err(why) => {
-            ui.label(
+            let title_r = ui.label(
                 RichText::new("Nothing was cleaned")
                     .size(12.0)
                     .color(CAUTION),
             );
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(why.text()).size(12.0).color(FOAM)).wrap());
+            let why_text = why.text();
+            let body_r =
+                ui.add(egui::Label::new(RichText::new(&*why_text).size(12.0).color(FOAM)).wrap());
+            let alert_text = format!("Nothing was cleaned. {why_text}");
+            let alert_resp = ui.interact(title_r.rect.union(body_r.rect), live_id, Sense::hover());
+            a11y::live_alert(&alert_resp, &alert_text);
             if why.can_retry_inline() {
                 ui.add_space(8.0);
                 if button(ui, "Try again", true, can_retry) {
@@ -6811,13 +6862,17 @@ fn what_happened(
         }
     };
     if r.stopped {
-        ui.label(
+        let heading_r = ui.label(
             RichText::new("Cleaning stopped partway")
                 .size(12.0)
                 .color(CAUTION),
         );
+        let alert_resp = ui.interact(heading_r.rect, live_id, Sense::hover());
+        a11y::live_alert(&alert_resp, "Cleaning stopped partway");
     } else {
-        ui.label(RichText::new("What happened").size(12.0).color(MIST));
+        let heading_r = ui.label(RichText::new("What happened").size(12.0).color(MIST));
+        let status_resp = ui.interact(heading_r.rect, live_id, Sense::hover());
+        a11y::live_status(&status_resp, "What happened");
     }
     ui.add_space(4.0);
     if !r.deleted.is_empty() || r.recycled.is_empty() {
@@ -8546,7 +8601,7 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
     let label = if copied { "Copied" } else { "Copy" };
     let color = if copied { SAFE } else { SHALLOWS };
     let mut clicked = false;
-    Frame::new()
+    let frame_resp = Frame::new()
         .fill(ABYSS)
         .stroke(Stroke::new(1.0, SHORE))
         .corner_radius(4.0)
@@ -8581,6 +8636,12 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
                 });
             });
         });
+    let status_resp = ui.interact(
+        Rect::from_min_size(frame_resp.response.rect.min, Vec2::ZERO),
+        ui.scope_id().with(("path-copy-status", text)),
+        Sense::hover(),
+    );
+    a11y::live_status(&status_resp, if copied { "Copied" } else { "" });
     clicked
 }
 
@@ -21511,5 +21572,375 @@ mod tests {
         assert_eq!(app.retry_only, Some(0));
         assert_eq!(app.cleanable_selection(), vec![0]);
         assert_eq!(app.selection().can_now, 185 * 1024 * 1024);
+    }
+
+    fn run_a11y_panel(
+        ctx: &egui::Context,
+        size: Vec2,
+        time: f64,
+        draw: impl FnMut(&mut Ui),
+    ) -> egui::accesskit::TreeUpdate {
+        ctx.enable_accesskit();
+        let mut input = idle_input(size);
+        input.time = Some(time);
+        let out = run_frame(ctx, input, draw);
+        out.platform_output
+            .accesskit_update
+            .expect("AccessKit tree update should be emitted")
+    }
+
+    #[test]
+    fn history_warning_card_emits_assertive_live_alert_for_unreadable_and_save_error_states() {
+        use egui::accesskit::{Live, Role};
+
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.history.state = history::Loaded::Unreadable("corrupt header".into());
+        app.history.save_error = None;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let u1 = run_a11y_panel(&ctx, Vec2::new(720.0, 240.0), 0.0, |ui| {
+            app.history_warning_card(ui, &mut Clicks::default());
+        });
+        let alerts1: Vec<_> = u1
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(
+            alerts1.len(),
+            1,
+            "unreadable history card should emit one Role::Alert"
+        );
+        let (id1, n1) = alerts1[0];
+        assert_eq!(n1.live(), Some(Live::Assertive));
+        assert!(n1.is_live_atomic());
+        let label1 = n1.label().expect("alert should have label");
+        assert!(
+            label1.contains("History · can't be read") && label1.contains("corrupt header"),
+            "unexpected unreadable alert label: {label1:?}"
+        );
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "showing history alert must not steal focus"
+        );
+
+        // Repaint with unchanged error: stable NodeId and identical label.
+        let u2 = run_a11y_panel(&ctx, Vec2::new(720.0, 240.0), 0.5, |ui| {
+            app.history_warning_card(ui, &mut Clicks::default());
+        });
+        let alerts2: Vec<_> = u2
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(alerts2.len(), 1);
+        assert_eq!(
+            alerts2[0].0, *id1,
+            "alert NodeId must stay stable on repaint"
+        );
+        assert_eq!(alerts2[0].1.label(), Some(label1));
+
+        // Add secondary save error while still unreadable: same NodeId, combined text.
+        app.history.save_error = Some("disk full".into());
+        let u3 = run_a11y_panel(&ctx, Vec2::new(720.0, 240.0), 1.0, |ui| {
+            app.history_warning_card(ui, &mut Clicks::default());
+        });
+        let alerts3: Vec<_> = u3
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(alerts3.len(), 1);
+        assert_eq!(alerts3[0].0, *id1);
+        assert_eq!(alerts3[0].1.live(), Some(Live::Assertive));
+        assert!(alerts3[0].1.is_live_atomic());
+        let label3 = alerts3[0].1.label().unwrap();
+        assert!(
+            label3.contains("History · can't be read")
+                && label3.contains("corrupt header")
+                && label3.contains("disk full"),
+            "combined unreadable + save error label missing parts: {label3:?}"
+        );
+
+        // Save-error-only state: same NodeId, save-error heading and reason.
+        app.history.state = history::Loaded::Off;
+        app.history.save_error = Some("permission denied".into());
+        let u4 = run_a11y_panel(&ctx, Vec2::new(720.0, 240.0), 1.5, |ui| {
+            app.history_warning_card(ui, &mut Clicks::default());
+        });
+        let alerts4: Vec<_> = u4
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(alerts4.len(), 1);
+        assert_eq!(alerts4[0].0, *id1);
+        assert_eq!(alerts4[0].1.live(), Some(Live::Assertive));
+        assert!(alerts4[0].1.is_live_atomic());
+        assert_eq!(
+            alerts4[0].1.label(),
+            Some("History · couldn't be saved. permission denied")
+        );
+    }
+
+    #[test]
+    fn drive_prompt_card_emits_assertive_alert_only_for_failed_drives_across_layouts() {
+        use egui::accesskit::{Live, Role};
+
+        let root = PathBuf::from(r"D:\");
+        let (app, _tx) = bare_app(KnownDirs::default());
+        let mut drive = DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::NotScanned,
+            denied: vec![],
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // DriveStatus::NotScanned must NOT emit an alert in either wide or narrow layouts.
+        for size in [Vec2::new(800.0, 240.0), Vec2::new(300.0, 240.0)] {
+            let u = run_a11y_panel(&ctx, size, 0.0, |ui| {
+                app.drive_prompt_card(ui, &drive, &mut Clicks::default());
+            });
+            assert!(
+                !u.nodes.iter().any(|(_, n)| n.role() == Role::Alert),
+                "NotScanned drive card must not emit Role::Alert at {size:?}"
+            );
+        }
+
+        // DriveStatus::Failed emits Role::Alert + Live::Assertive + atomic in wide layout.
+        drive.status = DriveStatus::Failed("The device is not ready.".into());
+        let u_wide = run_a11y_panel(&ctx, Vec2::new(800.0, 240.0), 1.0, |ui| {
+            app.drive_prompt_card(ui, &drive, &mut Clicks::default());
+        });
+        let wide_alerts: Vec<_> = u_wide
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(wide_alerts.len(), 1);
+        let (wide_id, wide_node) = wide_alerts[0];
+        assert_eq!(wide_node.live(), Some(Live::Assertive));
+        assert!(wide_node.is_live_atomic());
+        assert_eq!(
+            wide_node.label(),
+            Some("D: couldn't be read. The device is not ready.")
+        );
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "drive failure alert must not steal focus"
+        );
+
+        // Narrow (vertical) layout keeps the exact same NodeId and label.
+        let u_narrow = run_a11y_panel(&ctx, Vec2::new(300.0, 240.0), 1.5, |ui| {
+            app.drive_prompt_card(ui, &drive, &mut Clicks::default());
+        });
+        let narrow_alerts: Vec<_> = u_narrow
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(narrow_alerts.len(), 1);
+        assert_eq!(
+            narrow_alerts[0].0, *wide_id,
+            "drive failure alert NodeId must remain stable across wide and narrow layouts"
+        );
+        assert_eq!(narrow_alerts[0].1.live(), Some(Live::Assertive));
+        assert!(narrow_alerts[0].1.is_live_atomic());
+        assert_eq!(
+            narrow_alerts[0].1.label(),
+            Some("D: couldn't be read. The device is not ready.")
+        );
+    }
+
+    #[test]
+    fn what_happened_emits_assertive_alerts_for_errors_and_stops_and_polite_status_for_ok() {
+        use egui::accesskit::{Live, Role};
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let err = CleanError::Refused(crate::clean::Refused::AppRunning {
+            app: "Chrome".into(),
+            exe: "chrome.exe".into(),
+        });
+        let expected_err_label = format!("Nothing was cleaned. {}", err.text());
+        let outcome_err: Result<Receipt, CleanError> = Err(err);
+
+        let u_err1 = run_a11y_panel(&ctx, Vec2::new(400.0, 300.0), 0.0, |ui| {
+            what_happened(
+                ui,
+                0,
+                &outcome_err,
+                "C:",
+                true,
+                true,
+                &mut Clicks::default(),
+            );
+        });
+        let err_alerts1: Vec<_> = u_err1
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(err_alerts1.len(), 1);
+        let (live_id, err_node) = err_alerts1[0];
+        assert_eq!(err_node.live(), Some(Live::Assertive));
+        assert!(err_node.is_live_atomic());
+        assert_eq!(err_node.label(), Some(expected_err_label.as_str()));
+        assert!(ctx.memory(|m| m.focused()).is_none());
+
+        // Repaint of same Err keeps stable NodeId and label.
+        let u_err2 = run_a11y_panel(&ctx, Vec2::new(400.0, 300.0), 0.5, |ui| {
+            what_happened(
+                ui,
+                0,
+                &outcome_err,
+                "C:",
+                true,
+                true,
+                &mut Clicks::default(),
+            );
+        });
+        let err_alerts2: Vec<_> = u_err2
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(err_alerts2.len(), 1);
+        assert_eq!(err_alerts2[0].0, *live_id);
+        assert_eq!(err_alerts2[0].1.label(), Some(expected_err_label.as_str()));
+
+        // Partial stop emits assertive Role::Alert on the same stable NodeId.
+        let outcome_stopped: Result<Receipt, CleanError> = Ok(Receipt {
+            stopped: true,
+            measured: 1024,
+            ..Default::default()
+        });
+        let u_stopped = run_a11y_panel(&ctx, Vec2::new(400.0, 300.0), 1.0, |ui| {
+            what_happened(
+                ui,
+                0,
+                &outcome_stopped,
+                "C:",
+                true,
+                true,
+                &mut Clicks::default(),
+            );
+        });
+        let stopped_alerts: Vec<_> = u_stopped
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(stopped_alerts.len(), 1);
+        assert_eq!(stopped_alerts[0].0, *live_id);
+        assert_eq!(stopped_alerts[0].1.live(), Some(Live::Assertive));
+        assert!(stopped_alerts[0].1.is_live_atomic());
+        assert_eq!(
+            stopped_alerts[0].1.label(),
+            Some("Cleaning stopped partway")
+        );
+
+        // Normal completion receipt emits polite Role::Status and no Role::Alert.
+        let outcome_ok: Result<Receipt, CleanError> = Ok(Receipt {
+            stopped: false,
+            measured: 1024,
+            ..Default::default()
+        });
+        let u_ok = run_a11y_panel(&ctx, Vec2::new(400.0, 300.0), 1.5, |ui| {
+            what_happened(ui, 0, &outcome_ok, "C:", true, true, &mut Clicks::default());
+        });
+        assert!(!u_ok.nodes.iter().any(|(_, n)| n.role() == Role::Alert));
+        let ok_statuses: Vec<_> = u_ok
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Status)
+            .collect();
+        assert_eq!(ok_statuses.len(), 1);
+        assert_eq!(ok_statuses[0].0, *live_id);
+        assert_eq!(ok_statuses[0].1.live(), Some(Live::Polite));
+        assert!(ok_statuses[0].1.is_live_atomic());
+        assert_eq!(ok_statuses[0].1.label(), Some("What happened"));
+    }
+
+    #[test]
+    fn path_copy_row_keeps_link_role_and_emits_polite_live_status() {
+        use egui::accesskit::{Live, Role};
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let sample_path = r"C:\Users\Demo\AppData\Local\Temp\Cache";
+
+        // Initial uncopied state: Role::Link("Copy") + Role::Status with empty label.
+        let u0 = run_a11y_panel(&ctx, Vec2::new(600.0, 120.0), 0.0, |ui| {
+            path_copy_row(ui, sample_path, false);
+        });
+        assert!(
+            u0.nodes
+                .iter()
+                .any(|(_, n)| n.role() == Role::Link && n.label() == Some("Copy")),
+            "uncopied path_copy_row should expose Role::Link labeled Copy"
+        );
+        let statuses0: Vec<_> = u0
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Status)
+            .collect();
+        assert_eq!(statuses0.len(), 1);
+        let (status_id, s0) = statuses0[0];
+        assert_eq!(s0.live(), Some(Live::Polite));
+        assert!(s0.is_live_atomic());
+        assert!(
+            s0.label().unwrap_or_default().is_empty(),
+            "uncopied status node should have empty label, got {:?}",
+            s0.label()
+        );
+
+        // Copied state: control remains Role::Link, companion Role::Status publishes "Copied".
+        let u1 = run_a11y_panel(&ctx, Vec2::new(600.0, 120.0), 0.5, |ui| {
+            path_copy_row(ui, sample_path, true);
+        });
+        assert!(
+            u1.nodes
+                .iter()
+                .any(|(_, n)| n.role() == Role::Link && n.label() == Some("Copied")),
+            "copied path_copy_row must keep Role::Link on the Copy control"
+        );
+        let statuses1: Vec<_> = u1
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Status)
+            .collect();
+        assert_eq!(statuses1.len(), 1);
+        assert_eq!(
+            statuses1[0].0, *status_id,
+            "path_copy_row status NodeId must stay stable across copied transitions"
+        );
+        assert_eq!(statuses1[0].1.live(), Some(Live::Polite));
+        assert!(statuses1[0].1.is_live_atomic());
+        assert_eq!(statuses1[0].1.label(), Some("Copied"));
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "copy confirmation must not steal focus"
+        );
+
+        // Returning to uncopied clears the status label on the same NodeId.
+        let u2 = run_a11y_panel(&ctx, Vec2::new(600.0, 120.0), 3.0, |ui| {
+            path_copy_row(ui, sample_path, false);
+        });
+        let statuses2: Vec<_> = u2
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Status)
+            .collect();
+        assert_eq!(statuses2.len(), 1);
+        assert_eq!(statuses2[0].0, *status_id);
+        assert!(statuses2[0].1.label().unwrap_or_default().is_empty());
     }
 }
