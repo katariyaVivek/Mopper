@@ -1609,7 +1609,7 @@ mod win {
         pub fn recycle(
             &self,
             path: &Path,
-            check: impl Fn(&Path) -> RecycleCheck + Send + 'static,
+            check: impl Fn(&Path) -> RecycleCheck + Send + Sync + 'static,
         ) -> Recycled {
             use std::os::windows::ffi::OsStringExt;
             use std::sync::{Arc, Mutex};
@@ -1632,7 +1632,7 @@ mod win {
             #[implement(IFileOperationProgressSink)]
             struct Sink {
                 state: Arc<Mutex<State>>,
-                check: Box<dyn Fn(&Path) -> RecycleCheck + Send>,
+                check: Box<dyn Fn(&Path) -> RecycleCheck + Send + Sync>,
             }
 
             #[allow(non_snake_case)]
@@ -2209,7 +2209,7 @@ impl Recycler {
     pub fn recycle(
         &self,
         path: &Path,
-        check: impl Fn(&Path) -> RecycleCheck + Send + 'static,
+        check: impl Fn(&Path) -> RecycleCheck + Send + Sync + 'static,
     ) -> Recycled {
         #[cfg(test)]
         {
