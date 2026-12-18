@@ -47,6 +47,8 @@ Requires Rust 1.95 or newer (`rust-version = "1.95"` in `Cargo.toml`); `rustup` 
 
 ```bash
 cargo metadata --locked --format-version 1 > /dev/null                            # verify Cargo.lock matches Cargo.toml
+cargo fmt --all -- --check                                                        # formatting check (enforced by CI lint job)
+cargo clippy --locked --all-targets -- -D warnings                                # strict Clippy check (enforced by CI lint job)
 cargo test --locked                                                               # unit tests (run on Linux too; matches CI)
 cargo audit                                                                       # check Cargo.lock for RustSec advisories (needs `cargo install cargo-audit --locked`)
 cargo build --locked --release --target x86_64-pc-windows-gnu                     # Windows .exe from Linux (needs mingw-w64)
@@ -58,7 +60,7 @@ mopper --report out.txt                                                         
 ```
 
 CI's `size` job in `.github/workflows/windows.yml` runs only on manual
-`workflow_dispatch` (routine pushes run only `build`) and pairs
+`workflow_dispatch` (routine pushes run `lint` and `build`) and pairs
 *Mopper-windows* with *Mopper-windows-wgpu-experiment* in the same run.
 
 ## Conventions

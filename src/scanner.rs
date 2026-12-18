@@ -93,7 +93,10 @@ pub fn start(repaint: Repaint) -> Scan {
     let (commands, cmd_rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
-    let progress = Arc::new(Progress { drive: AtomicUsize::new(usize::MAX), ..Default::default() });
+    let progress = Arc::new(Progress {
+        drive: AtomicUsize::new(usize::MAX),
+        ..Default::default()
+    });
     let cx = Ctx {
         tx: Mutex::new(tx),
         repaint,
@@ -106,7 +109,13 @@ pub fn start(repaint: Repaint) -> Scan {
         .name("mopper-scan".into())
         .spawn(move || run(cx, cmd_rx))
         .expect("spawn scanner");
-    Scan { events, commands, cancel, shutdown, progress }
+    Scan {
+        events,
+        commands,
+        cancel,
+        shutdown,
+        progress,
+    }
 }
 
 /// Scan settings. Defaults are the product's; the `MOPPER_*` variables exist
@@ -120,24 +129,44 @@ pub struct Tuning {
 
 impl Tuning {
     pub fn from_env() -> Self {
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let threads = std::env::var("MOPPER_THREADS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| (1..=64).contains(&n));
-        let mode = match std::env::var("MOPPER_PRIORITY").unwrap_or_default().to_lowercase().as_str() {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let threads = std::env::var("MOPPER_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| (1..=64).contains(&n));
+        let mode = match std::env::var("MOPPER_PRIORITY")
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str()
+        {
             "normal" => pace::Mode::Normal,
             "background" => pace::Mode::Background,
             _ => pace::Mode::Adaptive,
         };
         let drives = std::env::var("MOPPER_DRIVES")
-            .map(|v| v.split(',').map(|d| d.trim().trim_end_matches([':', '\\']).to_uppercase()).filter(|d| !d.is_empty()).collect())
+            .map(|v| {
+                v.split(',')
+                    .map(|d| d.trim().trim_end_matches([':', '\\']).to_uppercase())
+                    .filter(|d| !d.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
-        Tuning { threads: threads.unwrap_or((cores / 2).clamp(2, 6)), mode, drives }
+        Tuning {
+            threads: threads.unwrap_or((cores / 2).clamp(2, 6)),
+            mode,
+            drives,
+        }
     }
     fn wants(&self, d: &Drive) -> bool {
         if self.drives.is_empty() {
             return true;
         }
         let root = d.root.display().to_string().to_uppercase();
-        self.drives.iter().any(|l| root.trim_end_matches(['\\', '/', ':']) == l)
+        self.drives
+            .iter()
+            .any(|l| root.trim_end_matches(['\\', '/', ':']) == l)
     }
 }
 
@@ -148,7 +177,12 @@ fn run(cx: Ctx, commands: Receiver<Command>) {
 /// Scans, then does what the window asks until Mopper closes. `list_drives`
 /// and `known` are read afresh for every scan, the first and each *Scan
 /// again*; tests pass their own.
-pub(crate) fn serve(mut cx: Ctx, commands: Receiver<Command>, list_drives: impl Fn() -> Vec<Drive>, known: impl Fn() -> KnownDirs) {
+pub(crate) fn serve(
+    mut cx: Ctx,
+    commands: Receiver<Command>,
+    list_drives: impl Fn() -> Vec<Drive>,
+    known: impl Fn() -> KnownDirs,
+) {
     let tune = Tuning::from_env();
     pace::init_thread();
     pace::start_monitor(tune.mode);
@@ -202,7 +236,13 @@ pub(crate) fn serve(mut cx: Ctx, commands: Receiver<Command>, list_drives: impl 
 /// What every scan does without being asked: caches and leftovers in the
 /// known folders on internal drives, then each internal drive. Returns the
 /// drives and all known folders, for drives the user opts in to later.
-fn first_pass(cx: &mut Ctx, pool: &rayon::ThreadPool, tune: &Tuning, drives: Vec<Drive>, known: KnownDirs) -> (Vec<Drive>, KnownDirs) {
+fn first_pass(
+    cx: &mut Ctx,
+    pool: &rayon::ThreadPool,
+    tune: &Tuning,
+    drives: Vec<Drive>,
+    known: KnownDirs,
+) -> (Vec<Drive>, KnownDirs) {
     cx.dirs = known;
     cx.send(ScanEvent::Drives(drives.clone()));
     // Known folders on a USB or network drive, or on a \\server\share
@@ -236,7 +276,11 @@ fn first_pass(cx: &mut Ctx, pool: &rayon::ThreadPool, tune: &Tuning, drives: Vec
 /// Folders on no listed drive can never be opted in to, so the user is told
 /// they aren't read rather than left to wonder (no folder is opened here).
 pub(crate) fn before_consent(cx: &mut Ctx, drives: &[Drive]) -> KnownDirs {
-    let internal: Vec<PathBuf> = drives.iter().filter(|d| d.kind == DriveKind::Internal).map(|d| d.root.clone()).collect();
+    let internal: Vec<PathBuf> = drives
+        .iter()
+        .filter(|d| d.kind == DriveKind::Internal)
+        .map(|d| d.root.clone())
+        .collect();
     let all = std::mem::take(&mut cx.dirs);
     cx.dirs = all.only_on(&internal);
     let roots: Vec<PathBuf> = drives.iter().map(|d| d.root.clone()).collect();
@@ -249,12 +293,16 @@ pub(crate) fn before_consent(cx: &mut Ctx, drives: &[Drive]) -> KnownDirs {
 
 /// Caches and app leftovers in the known folders `cx.dirs` holds.
 fn targeted(cx: &Ctx) {
-    cx.send(ScanEvent::Phase("Looking for caches and temporary files".into()));
+    cx.send(ScanEvent::Phase(
+        "Looking for caches and temporary files".into(),
+    ));
     let claimed = caches(cx);
     if cx.cancelled() {
         return;
     }
-    cx.send(ScanEvent::Phase("Comparing app folders with installed programs".into()));
+    cx.send(ScanEvent::Phase(
+        "Comparing app folders with installed programs".into(),
+    ));
     app_leftovers(cx, &claimed);
 }
 
@@ -267,7 +315,10 @@ fn opted_in(cx: &mut Ctx, all: &KnownDirs, i: usize, d: &Drive) {
     }
     if d.kind != DriveKind::Internal {
         if d.kind != DriveKind::Network {
-            cx.send(ScanEvent::RecycleBin { drive: i, bytes: platform::recycle_bin(&d.root) });
+            cx.send(ScanEvent::RecycleBin {
+                drive: i,
+                bytes: platform::recycle_bin(&d.root),
+            });
         }
         if cx.cancelled() {
             return;
@@ -306,17 +357,39 @@ struct Measure {
     scope: Scope,
 }
 
-const WHOLE_FOLDER: Measure = Measure { preselect: true, rebuilt: true, scope: Scope { min_age_days: 0, only_files: &[] } };
+const WHOLE_FOLDER: Measure = Measure {
+    preselect: true,
+    rebuilt: true,
+    scope: Scope {
+        min_age_days: 0,
+        only_files: &[],
+    },
+};
 
 /// Count only the named files directly inside each folder (e.g. Explorer's
 /// thumbcache_*.db), never the rest of the folder.
 pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
-    let mut s = Sized { bytes: 0, files: 0, newest: 0, inside: Vec::new(), per_path: Vec::new(), too_new: 0, seen: Vec::new(), unreadable: 0, denied: Vec::new() };
+    let mut s = Sized {
+        bytes: 0,
+        files: 0,
+        newest: 0,
+        inside: Vec::new(),
+        per_path: Vec::new(),
+        too_new: 0,
+        seen: Vec::new(),
+        unreadable: 0,
+        denied: Vec::new(),
+    };
     let cutoff = scope.cutoff();
     for p in paths {
         let mut here = 0;
         let listed = list_dir(p, &mut |e| {
-            if !e.is_dir && !e.is_link && e.with_name(|name| rules::covers(scope.only_files, cutoff, name, e.mtime, e.ctime)) {
+            if !e.is_dir
+                && !e.is_link
+                && e.with_name(|name| {
+                    rules::covers(scope.only_files, cutoff, name, e.mtime, e.ctime)
+                })
+            {
                 here += e.size;
                 s.files += 1;
                 s.newest = s.newest.max(e.mtime);
@@ -344,17 +417,35 @@ fn size_paths(cx: &Ctx, paths: &[PathBuf], m: Measure) -> Sized {
 /// How the scan measures a rule's folders: only the named files directly
 /// inside (`only_files`), or everything below, within the rule's age limit.
 /// Cleanup's tests measure with this same function.
-pub(crate) fn measure_paths(paths: &[PathBuf], scope: Scope, cancel: &std::sync::atomic::AtomicBool) -> Sized {
+pub(crate) fn measure_paths(
+    paths: &[PathBuf],
+    scope: Scope,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Sized {
     if !scope.only_files.is_empty() {
         return size_files(paths, scope);
     }
     let scratch = Counters::default();
     let denied = Mutex::new(Vec::new());
-    let w = Walker { cancel, counters: &scratch, keep_min: MB, max_depth: usize::MAX, older_than: scope.cutoff(), denied: Some(&denied) };
-    let nodes: Vec<DirNode> = paths.par_iter().map(|p| w.walk(p, short_label(p))).collect();
+    let w = Walker {
+        cancel,
+        counters: &scratch,
+        keep_min: MB,
+        max_depth: usize::MAX,
+        older_than: scope.cutoff(),
+        denied: Some(&denied),
+    };
+    let nodes: Vec<DirNode> = paths
+        .par_iter()
+        .map(|p| w.walk(p, short_label(p)))
+        .collect();
     let mut inside: Vec<(String, u64)> = if nodes.len() == 1 {
         let n = &nodes[0];
-        let mut v: Vec<_> = n.children.iter().map(|c| (c.name.clone(), c.bytes)).collect();
+        let mut v: Vec<_> = n
+            .children
+            .iter()
+            .map(|c| (c.name.clone(), c.bytes))
+            .collect();
         if n.other_bytes > 0 {
             v.push(("Files and small folders".into(), n.other_bytes));
         }
@@ -380,7 +471,11 @@ pub(crate) fn measure_paths(paths: &[PathBuf], scope: Scope, cancel: &std::sync:
 fn short_label(p: &Path) -> String {
     let c = platform::comps(p);
     let n = c.len();
-    if n >= 2 { format!("{} › {}", c[n - 2], c[n - 1]) } else { c.join("") }
+    if n >= 2 {
+        format!("{} › {}", c[n - 2], c[n - 1])
+    } else {
+        c.join("")
+    }
 }
 
 /// What a cache finding is, apart from its paths and sizes.
@@ -426,8 +521,19 @@ fn caches(cx: &Ctx) -> Claimed {
         if cx.cancelled() {
             return Vec::new();
         }
-        let paths: Vec<PathBuf> = r.patterns.iter().flat_map(|p| rules::expand(p, &cx.dirs)).collect();
-        let m = Measure { preselect: r.preselect, rebuilt: r.rebuilt, scope: Scope { min_age_days: r.min_age_days, only_files: r.only_files } };
+        let paths: Vec<PathBuf> = r
+            .patterns
+            .iter()
+            .flat_map(|p| rules::expand(p, &cx.dirs))
+            .collect();
+        let m = Measure {
+            preselect: r.preselect,
+            rebuilt: r.rebuilt,
+            scope: Scope {
+                min_age_days: r.min_age_days,
+                only_files: r.only_files,
+            },
+        };
         let k = Kind {
             title: r.title.into(),
             app: r.app.into(),
@@ -449,7 +555,11 @@ fn caches(cx: &Ctx) -> Claimed {
             return Vec::new();
         }
         let names: Vec<String> = {
-            let mut v: Vec<String> = c.dirs.iter().filter_map(|d| platform::comps(d).last().cloned()).collect();
+            let mut v: Vec<String> = c
+                .dirs
+                .iter()
+                .filter_map(|d| platform::comps(d).last().cloned())
+                .collect();
             v.sort();
             v.dedup();
             v
@@ -466,76 +576,104 @@ fn caches(cx: &Ctx) -> Claimed {
         // Only the layout says this is Chromium for apps Mopper doesn't know:
         // never pre-selected, not promised to be rebuilt, and recycled rather
         // than deleted (decision 24).
-        let rule = if c.known { "chromium" } else { "chromium-layout" };
+        let rule = if c.known {
+            "chromium"
+        } else {
+            "chromium-layout"
+        };
         let (confidence, m) = if c.known {
             (Confidence::Verified, WHOLE_FOLDER)
         } else {
             evidence.push(format!("Mopper doesn't know {} by name, so it can't confirm the app rebuilds these. It would send them to the Recycle Bin.", c.app));
-            (Confidence::Possible, Measure { preselect: false, rebuilt: false, ..WHOLE_FOLDER })
+            (
+                Confidence::Possible,
+                Measure {
+                    preselect: false,
+                    rebuilt: false,
+                    ..WHOLE_FOLDER
+                },
+            )
         };
         let action = rules::by_id(rule).map_or(Action::Recycle, |r| r.action());
-        let k = Kind { title: format!("{} cache", c.app), app: c.app, consequence, evidence, rule: Some(rule), confidence, action, m };
+        let k = Kind {
+            title: format!("{} cache", c.app),
+            app: c.app,
+            consequence,
+            evidence,
+            rule: Some(rule),
+            confidence,
+            action,
+            m,
+        };
         reserve(c.dirs, k);
     }
 
     // A sorted parallel iterator can still finish out of order. Complete
     // the cheap named-file checks before starting recursive walks.
-    let (fast, recursive): (Vec<_>, Vec<_>) =
-        tasks.into_iter().partition(|t| !t.kind.m.scope.only_files.is_empty());
-    let run = |tasks: Vec<CacheTask>| -> Claimed { tasks
-        .into_par_iter()
-        .flat_map_iter(|task| {
-            if cx.cancelled() {
-                return Vec::new();
-            }
-            let measured_at = now_unix();
-            let s = size_paths(cx, &task.paths, task.kind.m);
-            if cx.cancelled() {
-                return Vec::new();
-            }
-            // Record each path with exactly the bytes counted for it, so a
-            // leftover folder around it can subtract them (no double counting).
-            let listed = s.bytes >= MB;
-            let claimed: Claimed = task.paths.iter().cloned().zip(s.per_path.iter().copied()).map(|(p, b)| (p, b, listed)).collect();
-            if listed {
-                let k = task.kind;
-                let mut evidence = k.evidence;
-                if k.m.scope.min_age_days > 0 && s.too_new > 0 {
-                    evidence.push(format!(
+    let (fast, recursive): (Vec<_>, Vec<_>) = tasks
+        .into_iter()
+        .partition(|t| !t.kind.m.scope.only_files.is_empty());
+    let run = |tasks: Vec<CacheTask>| -> Claimed {
+        tasks
+            .into_par_iter()
+            .flat_map_iter(|task| {
+                if cx.cancelled() {
+                    return Vec::new();
+                }
+                let measured_at = now_unix();
+                let s = size_paths(cx, &task.paths, task.kind.m);
+                if cx.cancelled() {
+                    return Vec::new();
+                }
+                // Record each path with exactly the bytes counted for it, so a
+                // leftover folder around it can subtract them (no double counting).
+                let listed = s.bytes >= MB;
+                let claimed: Claimed = task
+                    .paths
+                    .iter()
+                    .cloned()
+                    .zip(s.per_path.iter().copied())
+                    .map(|(p, b)| (p, b, listed))
+                    .collect();
+                if listed {
+                    let k = task.kind;
+                    let mut evidence = k.evidence;
+                    if k.m.scope.min_age_days > 0 && s.too_new > 0 {
+                        evidence.push(format!(
                         "Files changed in the last {} days are left alone: {} of them right now.",
                         k.m.scope.min_age_days,
                         amount(s.too_new)
                     ));
+                    }
+                    cx.send(ScanEvent::Finding(Box::new(Finding {
+                        group: Group::CachesTemp,
+                        title: k.title,
+                        app: k.app,
+                        paths: task.paths,
+                        bytes: s.bytes,
+                        files: s.files,
+                        newest: s.newest,
+                        confidence: k.confidence,
+                        action: k.action,
+                        consequence: k.consequence,
+                        evidence,
+                        personal: vec![],
+                        inside: s.inside,
+                        preselect: k.m.preselect,
+                        rebuilt: k.m.rebuilt,
+                        rule: k.rule,
+                        scope: k.m.scope,
+                        seen: s.seen,
+                        measured_at,
+                        unreadable: s.unreadable,
+                        exclude: vec![],
+                        denied: s.denied,
+                        left_by: None,
+                    })));
                 }
-                cx.send(ScanEvent::Finding(Box::new(Finding {
-                    group: Group::CachesTemp,
-                    title: k.title,
-                    app: k.app,
-                    paths: task.paths,
-                    bytes: s.bytes,
-                    files: s.files,
-                    newest: s.newest,
-                    confidence: k.confidence,
-                    action: k.action,
-                    consequence: k.consequence,
-                    evidence,
-                    personal: vec![],
-                    inside: s.inside,
-                    preselect: k.m.preselect,
-                    rebuilt: k.m.rebuilt,
-                    rule: k.rule,
-                    scope: k.m.scope,
-                    seen: s.seen,
-                    measured_at,
-                    unreadable: s.unreadable,
-                    exclude: vec![],
-                    denied: s.denied,
-                    left_by: None,
-                })));
-            }
-            claimed
-        })
-        .collect()
+                claimed
+            })
+            .collect()
     };
     let mut claimed = run(fast);
     claimed.extend(run(recursive));
@@ -553,7 +691,11 @@ fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
     // Only caches with a row of their own are taken out; a cache too small
     // for a row stays counted in the leftover, so its bytes don't vanish.
     // Cleaning the leftover leaves those caches to their own rows.
-    let listed: Vec<(PathBuf, Option<u64>)> = claimed.iter().filter(|x| x.2).map(|(p, b, _)| (p.clone(), Some(*b))).collect();
+    let listed: Vec<(PathBuf, Option<u64>)> = claimed
+        .iter()
+        .filter(|x| x.2)
+        .map(|(p, b, _)| (p.clone(), Some(*b)))
+        .collect();
     candidates.par_iter().for_each(|c| {
         if cx.cancelled() {
             return;
@@ -580,10 +722,17 @@ pub(crate) fn leftover_finding(
     cancel: &AtomicBool,
     min_bytes: u64,
 ) -> Option<Finding> {
-    let program_dirs = [&dirs.program_files, &dirs.program_files_x86, &dirs.local_appdata.as_ref().map(|l| l.join("Programs"))];
+    let program_dirs = [
+        &dirs.program_files,
+        &dirs.program_files_x86,
+        &dirs.local_appdata.as_ref().map(|l| l.join("Programs")),
+    ];
     let scratch = Counters::default();
     let denied = Mutex::new(Vec::new());
-    let inside: Vec<&(PathBuf, Option<u64>)> = listed_caches.iter().filter(|(p, _)| is_within(p, &c.path)).collect();
+    let inside: Vec<&(PathBuf, Option<u64>)> = listed_caches
+        .iter()
+        .filter(|(p, _)| is_within(p, &c.path))
+        .collect();
     let max_depth = inside
         .iter()
         .filter(|(_, b)| b.is_none())
@@ -626,15 +775,24 @@ pub(crate) fn leftover_finding(
         format!("Found in {}.", c.place),
     ];
     if in_caches > 0 {
-        evidence.push(format!("{} of cache inside it is listed under Caches & temporary files instead.", amount(in_caches)));
+        evidence.push(format!(
+            "{} of cache inside it is listed under Caches & temporary files instead.",
+            amount(in_caches)
+        ));
     }
-    let is_program = program_dirs.iter().any(|p| p.as_ref().is_some_and(|p| is_within(&c.path, p)));
+    let is_program = program_dirs
+        .iter()
+        .any(|p| p.as_ref().is_some_and(|p| is_within(&c.path, p)));
     let consequence = if is_program {
         "If this app is really gone, nothing needs this folder. If it's a portable app or was installed without a setup program, it will stop working. Mopper would send it to the Recycle Bin, so you can restore it."
     } else {
         "If the app is gone for good, nothing will miss this folder. If you reinstall the app later, it starts with default settings. Mopper would send it to the Recycle Bin, so you can restore it."
     };
-    let mut inside_names: Vec<(String, u64)> = tree.children.iter().map(|n| (n.name.clone(), n.bytes)).collect();
+    let mut inside_names: Vec<(String, u64)> = tree
+        .children
+        .iter()
+        .map(|n| (n.name.clone(), n.bytes))
+        .collect();
     if tree.other_bytes > 0 {
         inside_names.push(("Files".into(), tree.other_bytes));
     }
@@ -675,7 +833,11 @@ fn find_personal(node: &DirNode, path: &Path, depth: u32, out: &mut Vec<Personal
         let p = path.join(&c.name);
         if let Some(label) = personal_label(&c.name) {
             if c.bytes > 0 {
-                out.push(PersonalData { label: label.into(), path: p, bytes: c.bytes });
+                out.push(PersonalData {
+                    label: label.into(),
+                    path: p,
+                    bytes: c.bytes,
+                });
             }
         } else {
             find_personal(c, &p, depth + 1, out);
@@ -684,10 +846,17 @@ fn find_personal(node: &DirNode, path: &Path, depth: u32, out: &mut Vec<Personal
 }
 
 fn walk_drive(cx: &Ctx, i: usize, d: &Drive) -> bool {
-    if cx.cancelled() { return false; }
+    if cx.cancelled() {
+        return false;
+    }
     let started = Instant::now();
     let pr = &cx.progress;
-    for c in [&pr.counters.files, &pr.counters.dirs, &pr.counters.bytes, &pr.counters.denied] {
+    for c in [
+        &pr.counters.files,
+        &pr.counters.dirs,
+        &pr.counters.bytes,
+        &pr.counters.denied,
+    ] {
         c.store(0, Relaxed);
     }
     pr.drive.store(i, Relaxed);
@@ -709,16 +878,30 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) -> bool {
     if let Err(err) = res {
         pr.drive.store(usize::MAX, Relaxed);
         if !cx.cancelled() {
-            cx.send(ScanEvent::DriveFailed { drive: i, reason: drive_error_reason(&err) });
+            cx.send(ScanEvent::DriveFailed {
+                drive: i,
+                reason: drive_error_reason(&err),
+            });
         }
         return false;
     }
     files.sort_by_key(|a| std::cmp::Reverse(a.1));
     pr.counters.bytes.fetch_add(root_bytes, Relaxed);
-    cx.send(ScanEvent::DriveRootFiles { drive: i, files, bytes: root_bytes });
+    cx.send(ScanEvent::DriveRootFiles {
+        drive: i,
+        files,
+        bytes: root_bytes,
+    });
 
     let denied = Mutex::new(Vec::new());
-    let w = Walker { cancel: &cx.cancel, counters: &pr.counters, keep_min: MB, max_depth: usize::MAX, older_than: 0, denied: Some(&denied) };
+    let w = Walker {
+        cancel: &cx.cancel,
+        counters: &pr.counters,
+        keep_min: MB,
+        max_depth: usize::MAX,
+        older_than: 0,
+        denied: Some(&denied),
+    };
     dirs.par_iter().for_each(|name| {
         let node = w.walk(&d.root.join(name), name.clone());
         if !cx.cancelled() {
@@ -752,8 +935,12 @@ fn drive_error_reason(err: &std::io::Error) -> String {
         }
     }
     match err.kind() {
-        ErrorKind::NotFound => "The drive isn't connected or its root folder couldn't be found.".into(),
-        ErrorKind::PermissionDenied => "Windows didn't let Mopper read this drive (access denied).".into(),
+        ErrorKind::NotFound => {
+            "The drive isn't connected or its root folder couldn't be found.".into()
+        }
+        ErrorKind::PermissionDenied => {
+            "Windows didn't let Mopper read this drive (access denied).".into()
+        }
         ErrorKind::NotConnected
         | ErrorKind::NetworkUnreachable
         | ErrorKind::HostUnreachable
@@ -763,7 +950,6 @@ fn drive_error_reason(err: &std::io::Error) -> String {
         _ => format!("Couldn't read this drive: {err}."),
     }
 }
-
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -790,33 +976,56 @@ pub(crate) mod tests {
         let base = std::env::temp_dir().join(format!("mopper-small-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let app = base.join("Local").join("ZzqFixtureApp");
-        for (dir, len) in [("GPUCache", 10 * 1024), ("Cache", 500 * 1024), ("Data", 2 * 1024 * 1024)] {
+        for (dir, len) in [
+            ("GPUCache", 10 * 1024),
+            ("Cache", 500 * 1024),
+            ("Data", 2 * 1024 * 1024),
+        ] {
             fs::create_dir_all(app.join(dir)).unwrap();
             fs::write(app.join(dir).join("f.bin"), vec![0u8; len]).unwrap();
         }
-        let (cx, rx) = ctx(KnownDirs { local_appdata: Some(base.join("Local")), ..Default::default() });
+        let (cx, rx) = ctx(KnownDirs {
+            local_appdata: Some(base.join("Local")),
+            ..Default::default()
+        });
         let claimed = caches(&cx);
         app_leftovers(&cx, &claimed);
         let rows: Vec<(Group, String, u64)> = rx
             .try_iter()
             .filter_map(|e| match e {
-                ScanEvent::Finding(f) if is_within(&f.paths[0], &app) => Some((f.group, f.title, f.bytes)),
+                ScanEvent::Finding(f) if is_within(&f.paths[0], &app) => {
+                    Some((f.group, f.title, f.bytes))
+                }
                 _ => None,
             })
             .collect();
         eprintln!("SMALL CACHE: fixture 10 KB GPUCache + 500 KB Cache + 2 MB Data = 2,619,392 B; rows: {rows:?}");
         fs::remove_dir_all(&base).unwrap();
         let shown: u64 = rows.iter().map(|r| r.2).sum();
-        assert_eq!(shown, 2_619_392, "bytes shown across all rows for this folder");
+        assert_eq!(
+            shown, 2_619_392,
+            "bytes shown across all rows for this folder"
+        );
     }
 
     /// A real scanner thread, as `start` makes one, but over `drives` and
     /// `dirs` instead of this machine's. Dropping the `Scan` stops it.
-    pub(crate) fn serving(drives: Vec<Drive>, dirs: KnownDirs) -> (Scan, std::thread::JoinHandle<()>) {
+    pub(crate) fn serving(
+        drives: Vec<Drive>,
+        dirs: KnownDirs,
+    ) -> (Scan, std::thread::JoinHandle<()>) {
         let (cx, events) = ctx(KnownDirs::default());
         let (commands, cmd_rx) = channel();
-        let scan = Scan { events, commands, cancel: cx.cancel.clone(), shutdown: cx.shutdown.clone(), progress: cx.progress.clone() };
-        let h = std::thread::spawn(move || serve(cx, cmd_rx, move || drives.clone(), move || dirs.clone()));
+        let scan = Scan {
+            events,
+            commands,
+            cancel: cx.cancel.clone(),
+            shutdown: cx.shutdown.clone(),
+            progress: cx.progress.clone(),
+        };
+        let h = std::thread::spawn(move || {
+            serve(cx, cmd_rx, move || drives.clone(), move || dirs.clone())
+        });
         (scan, h)
     }
 
@@ -825,7 +1034,11 @@ pub(crate) mod tests {
         let start = Instant::now();
         let mut v = Vec::new();
         loop {
-            assert!(start.elapsed() < Duration::from_secs(60), "no Done after {:?}", summary(&v));
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "no Done after {:?}",
+                summary(&v)
+            );
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(ScanEvent::Done) => return v,
                 Ok(e) => v.push(e),
@@ -835,10 +1048,13 @@ pub(crate) mod tests {
     }
 
     fn thumbs(events: &[ScanEvent]) -> Vec<u64> {
-        events.iter().filter_map(|e| match e {
-            ScanEvent::Finding(f) if f.rule == Some("thumbnails") => Some(f.bytes),
-            _ => None,
-        }).collect()
+        events
+            .iter()
+            .filter_map(|e| match e {
+                ScanEvent::Finding(f) if f.rule == Some("thumbnails") => Some(f.bytes),
+                _ => None,
+            })
+            .collect()
     }
 
     /// *Scan again*: the scanner says it restarted before anything else,
@@ -851,9 +1067,28 @@ pub(crate) mod tests {
         let local = base.join("Local");
         let explorer = local.join("Microsoft").join("Windows").join("Explorer");
         fs::create_dir_all(&explorer).unwrap();
-        fs::write(explorer.join("thumbcache_32.db"), vec![0u8; 2 * MB as usize]).unwrap();
-        let drive = Drive { root: base.clone(), label: String::new(), kind: DriveKind::Internal, total: 0, free: 0, recycle_bin: 0, bus: None, hotplug: None };
-        let (scan, h) = serving(vec![drive], KnownDirs { local_appdata: Some(local.clone()), ..Default::default() });
+        fs::write(
+            explorer.join("thumbcache_32.db"),
+            vec![0u8; 2 * MB as usize],
+        )
+        .unwrap();
+        let drive = Drive {
+            root: base.clone(),
+            label: String::new(),
+            kind: DriveKind::Internal,
+            total: 0,
+            free: 0,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        let (scan, h) = serving(
+            vec![drive],
+            KnownDirs {
+                local_appdata: Some(local.clone()),
+                ..Default::default()
+            },
+        );
         let first = until_done(&scan.events);
         fs::write(explorer.join("thumbcache_48.db"), vec![0u8; MB as usize]).unwrap();
         scan.commands.send(Command::Rescan).unwrap();
@@ -863,9 +1098,17 @@ pub(crate) mod tests {
         // The drive's path is the test folder's: not printed (public CI logs).
         // `summary` writes phases unescaped, so Windows' backslashes match.
         let path = base.display().to_string();
-        let shown = |v: &[ScanEvent]| -> Vec<String> { summary(v).into_iter().map(|e| e.replace(&path, "<test drive>")).collect() };
+        let shown = |v: &[ScanEvent]| -> Vec<String> {
+            summary(v)
+                .into_iter()
+                .map(|e| e.replace(&path, "<test drive>"))
+                .collect()
+        };
         let (a, b) = (shown(&first), shown(&second));
-        assert!(a.iter().chain(&b).all(|e| !e.contains(&path)), "the test folder's path would be printed");
+        assert!(
+            a.iter().chain(&b).all(|e| !e.contains(&path)),
+            "the test folder's path would be printed"
+        );
         assert!(a.iter().any(|e| e.contains("<test drive>")), "{a:?}");
         eprintln!("RESCAN: first scan {a:?}");
         eprintln!("RESCAN: after Scan again {b:?}; thumbnail bytes {:?} then {:?}; unknown drive sent {:?}", thumbs(&first), thumbs(&second), summary(&missing));
@@ -884,15 +1127,25 @@ pub(crate) mod tests {
             .iter()
             .map(|e| match e {
                 ScanEvent::Finding(f) => format!("Finding({:?})", f.title),
-                ScanEvent::RecycleBin { drive, bytes } => format!("RecycleBin {{ drive: {drive}, bytes: {bytes} }}"),
+                ScanEvent::RecycleBin { drive, bytes } => {
+                    format!("RecycleBin {{ drive: {drive}, bytes: {bytes} }}")
+                }
                 ScanEvent::DriveDone { drive, .. } => format!("DriveDone {{ drive: {drive} }}"),
-                ScanEvent::DriveFailed { drive, reason } => format!("DriveFailed {{ drive: {drive}, reason: {reason:?} }}"),
-                ScanEvent::DriveChild { drive, node } => format!("DriveChild {{ drive: {drive}, {:?} }}", node.name),
-                ScanEvent::DriveRootFiles { drive, .. } => format!("DriveRootFiles {{ drive: {drive} }}"),
+                ScanEvent::DriveFailed { drive, reason } => {
+                    format!("DriveFailed {{ drive: {drive}, reason: {reason:?} }}")
+                }
+                ScanEvent::DriveChild { drive, node } => {
+                    format!("DriveChild {{ drive: {drive}, {:?} }}", node.name)
+                }
+                ScanEvent::DriveRootFiles { drive, .. } => {
+                    format!("DriveRootFiles {{ drive: {drive} }}")
+                }
                 ScanEvent::Phase(p) => format!("Phase(\"{p}\")"),
                 ScanEvent::InstalledApps(a) => format!("InstalledApps({})", a.len()),
                 ScanEvent::Drives(d) => format!("Drives({})", d.len()),
-                ScanEvent::Unlisted(u) => format!("Unlisted({:?})", u.iter().map(|x| x.0).collect::<Vec<_>>()),
+                ScanEvent::Unlisted(u) => {
+                    format!("Unlisted({:?})", u.iter().map(|x| x.0).collect::<Vec<_>>())
+                }
                 ScanEvent::Done => "Done".into(),
                 ScanEvent::Stopped => "Stopped".into(),
                 ScanEvent::Restarted => "Restarted".into(),
@@ -911,14 +1164,38 @@ pub(crate) mod tests {
         let local = ext.join("AppData").join("Local");
         let explorer = local.join("Microsoft").join("Windows").join("Explorer");
         fs::create_dir_all(&explorer).unwrap();
-        fs::write(explorer.join("thumbcache_32.db"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        fs::write(
+            explorer.join("thumbcache_32.db"),
+            vec![0u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
         fs::create_dir_all(local.join("ZzqConsentApp").join("Data")).unwrap();
-        fs::write(local.join("ZzqConsentApp").join("Data").join("f.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        fs::write(
+            local.join("ZzqConsentApp").join("Data").join("f.bin"),
+            vec![0u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
         fs::create_dir_all(int.join("Windows")).unwrap();
         fs::write(int.join("Windows").join("w.bin"), b"internal").unwrap();
-        let drive = |root: &PathBuf, kind| Drive { root: root.clone(), label: String::new(), kind, total: 0, free: 0, recycle_bin: 0, bus: None, hotplug: None };
-        let drives = vec![drive(&int, DriveKind::Internal), drive(&ext, DriveKind::Removable)];
-        let (mut cx, rx) = ctx(KnownDirs { local_appdata: Some(local.clone()), windir: Some(int.join("Windows")), ..Default::default() });
+        let drive = |root: &PathBuf, kind| Drive {
+            root: root.clone(),
+            label: String::new(),
+            kind,
+            total: 0,
+            free: 0,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        let drives = vec![
+            drive(&int, DriveKind::Internal),
+            drive(&ext, DriveKind::Removable),
+        ];
+        let (mut cx, rx) = ctx(KnownDirs {
+            local_appdata: Some(local.clone()),
+            windir: Some(int.join("Windows")),
+            ..Default::default()
+        });
         let listed = |root: &Path| -> Vec<String> {
             crate::walk::LISTED
                 .lock()
@@ -938,26 +1215,60 @@ pub(crate) mod tests {
         // Every line goes through rel_text: no runner folder names in CI logs.
         let say = |s: String| eprintln!("{}", crate::clean::tests::rel_text(&s));
         say("CONSENT fixture: internal drive %TEMP%\\mopper-consent-N\\int, USB drive ...\\ext holding AppData\\Local".into());
-        say(format!("CONSENT before ScanDrive: known folders kept = {:?}", cx.dirs));
-        say(format!("CONSENT before ScanDrive: events {:?}", summary(&before)));
-        say(format!("CONSENT before ScanDrive: folders listed on the internal drive: {int_before:?}"));
-        say(format!("CONSENT before ScanDrive: folders listed on the USB drive: {ext_before:?}"));
+        say(format!(
+            "CONSENT before ScanDrive: known folders kept = {:?}",
+            cx.dirs
+        ));
+        say(format!(
+            "CONSENT before ScanDrive: events {:?}",
+            summary(&before)
+        ));
+        say(format!(
+            "CONSENT before ScanDrive: folders listed on the internal drive: {int_before:?}"
+        ));
+        say(format!(
+            "CONSENT before ScanDrive: folders listed on the USB drive: {ext_before:?}"
+        ));
 
         // The user clicks Scan for the USB drive.
         opted_in(&mut cx, &all, 1, &drives[1]);
         let after: Vec<ScanEvent> = rx.try_iter().collect();
         let ext_after = listed(&ext);
-        say(format!("CONSENT after ScanDrive(1): events {:?}", summary(&after)));
-        say(format!("CONSENT after ScanDrive(1): folders listed on the USB drive: {ext_after:?}"));
+        say(format!(
+            "CONSENT after ScanDrive(1): events {:?}",
+            summary(&after)
+        ));
+        say(format!(
+            "CONSENT after ScanDrive(1): folders listed on the USB drive: {ext_after:?}"
+        ));
         fs::remove_dir_all(&base).unwrap();
 
-        assert!(ext_before.is_empty(), "nothing on the USB drive is listed before consent");
+        assert!(
+            ext_before.is_empty(),
+            "nothing on the USB drive is listed before consent"
+        );
         assert!(!int_before.is_empty(), "the internal drive is scanned");
-        assert!(!before.iter().any(|e| matches!(e, ScanEvent::Finding(_) | ScanEvent::RecycleBin { .. })));
-        let titles: Vec<String> = after.iter().filter_map(|e| if let ScanEvent::Finding(f) = e { Some(f.title.clone()) } else { None }).collect();
+        assert!(!before
+            .iter()
+            .any(|e| matches!(e, ScanEvent::Finding(_) | ScanEvent::RecycleBin { .. })));
+        let titles: Vec<String> = after
+            .iter()
+            .filter_map(|e| {
+                if let ScanEvent::Finding(f) = e {
+                    Some(f.title.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
         assert!(titles.iter().any(|t| t.contains("Thumbnail")), "{titles:?}");
-        assert!(titles.iter().any(|t| t.contains("ZzqConsentApp")), "{titles:?}");
-        assert!(after.iter().any(|e| matches!(e, ScanEvent::RecycleBin { drive: 1, .. })));
+        assert!(
+            titles.iter().any(|t| t.contains("ZzqConsentApp")),
+            "{titles:?}"
+        );
+        assert!(after
+            .iter()
+            .any(|e| matches!(e, ScanEvent::RecycleBin { drive: 1, .. })));
         assert!(!ext_after.is_empty());
     }
 
@@ -983,21 +1294,66 @@ pub(crate) mod tests {
 
         write_file(local.join("npm-cache").join("a.tgz"), one_mb);
         write_file(roaming.join("npm-cache").join("b.tgz"), one_mb);
-        write_file(local.join("pip").join("Cache").join("pkg.whl"), one_mb + extra);
-        write_file(profile.join(".cargo").join("registry").join("cache").join("c.crate"), half_mb);
-        write_file(profile.join(".cargo").join("registry").join("src").join("lib.rs"), half_mb);
-        write_file(profile.join(".cargo").join("git").join("checkouts").join("g.rs"), half_mb);
+        write_file(
+            local.join("pip").join("Cache").join("pkg.whl"),
+            one_mb + extra,
+        );
+        write_file(
+            profile
+                .join(".cargo")
+                .join("registry")
+                .join("cache")
+                .join("c.crate"),
+            half_mb,
+        );
+        write_file(
+            profile
+                .join(".cargo")
+                .join("registry")
+                .join("src")
+                .join("lib.rs"),
+            half_mb,
+        );
+        write_file(
+            profile
+                .join(".cargo")
+                .join("git")
+                .join("checkouts")
+                .join("g.rs"),
+            half_mb,
+        );
         // Sibling non-cache files that must never be counted.
-        write_file(profile.join(".cargo").join("bin").join("tool.exe"), 2 * one_mb);
+        write_file(
+            profile.join(".cargo").join("bin").join("tool.exe"),
+            2 * one_mb,
+        );
         write_file(profile.join(".cargo").join("credentials.toml"), 1024);
-        write_file(profile.join(".nuget").join("packages").join("pkg.nupkg"), one_mb);
-        write_file(local.join("NuGet").join("v3-cache").join("idx.dat"), half_mb);
-        write_file(profile.join(".gradle").join("caches").join("build.bin"), one_mb + extra);
+        write_file(
+            profile.join(".nuget").join("packages").join("pkg.nupkg"),
+            one_mb,
+        );
+        write_file(
+            local.join("NuGet").join("v3-cache").join("idx.dat"),
+            half_mb,
+        );
+        write_file(
+            profile.join(".gradle").join("caches").join("build.bin"),
+            one_mb + extra,
+        );
         write_file(profile.join(".gradle").join("gradle.properties"), 1024);
-        write_file(local.join("Yarn").join("Cache").join("pkg.tgz"), one_mb + extra);
+        write_file(
+            local.join("Yarn").join("Cache").join("pkg.tgz"),
+            one_mb + extra,
+        );
         write_file(local.join("pnpm-cache").join("meta.json"), one_mb + extra);
-        write_file(local.join("uv").join("cache").join("wheel.whl"), one_mb + extra);
-        write_file(local.join("ms-playwright").join("browser.bin"), one_mb + extra);
+        write_file(
+            local.join("uv").join("cache").join("wheel.whl"),
+            one_mb + extra,
+        );
+        write_file(
+            local.join("ms-playwright").join("browser.bin"),
+            one_mb + extra,
+        );
 
         let dirs = KnownDirs {
             local_appdata: Some(local),
@@ -1017,29 +1373,67 @@ pub(crate) mod tests {
             .collect();
         fs::remove_dir_all(&base).unwrap();
 
-        let leftovers: Vec<&str> = findings.iter().filter(|f| f.group == Group::Leftovers).map(|f| f.title.as_str()).collect();
-        assert!(leftovers.is_empty(), "developer caches must not appear as leftovers: {leftovers:?}");
+        let leftovers: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.group == Group::Leftovers)
+            .map(|f| f.title.as_str())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "developer caches must not appear as leftovers: {leftovers:?}"
+        );
 
-        let mut rule_ids: Vec<&str> = findings.iter().filter(|f| f.group == Group::CachesTemp).filter_map(|f| f.rule).collect();
+        let mut rule_ids: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.group == Group::CachesTemp)
+            .filter_map(|f| f.rule)
+            .collect();
         rule_ids.sort();
         let mut expected = vec![
-            "npm-cache", "pip-cache", "cargo-cache", "nuget-cache", "gradle-cache",
-            "yarn-cache", "pnpm-cache", "uv-cache", "playwright-browsers",
+            "npm-cache",
+            "pip-cache",
+            "cargo-cache",
+            "nuget-cache",
+            "gradle-cache",
+            "yarn-cache",
+            "pnpm-cache",
+            "uv-cache",
+            "playwright-browsers",
         ];
         expected.sort();
         assert_eq!(rule_ids, expected);
 
         let by_rule = |id: &str| findings.iter().find(|f| f.rule == Some(id)).unwrap();
-        assert_eq!(by_rule("cargo-cache").bytes, 3 * half_mb as u64, "must not count .cargo\\bin or credentials");
-        assert_eq!(by_rule("gradle-cache").bytes, (one_mb + extra) as u64, "must not count gradle.properties");
+        assert_eq!(
+            by_rule("cargo-cache").bytes,
+            3 * half_mb as u64,
+            "must not count .cargo\\bin or credentials"
+        );
+        assert_eq!(
+            by_rule("gradle-cache").bytes,
+            (one_mb + extra) as u64,
+            "must not count gradle.properties"
+        );
         assert_eq!(by_rule("npm-cache").bytes, 2 * one_mb as u64);
         assert_eq!(by_rule("nuget-cache").bytes, (one_mb + half_mb) as u64);
 
         // With DECISION_28 = false, every developer cache stays read-only.
         for f in &findings {
-            assert!(!f.cleanable(), "{:?} must not be cleanable while DECISION_28 is false", f.rule);
-            assert!(!f.selectable(), "{:?} must have no checkbox while DECISION_28 is false", f.rule);
-            assert!(f.hold().is_some(), "{:?} must show a hold message while DECISION_28 is false", f.rule);
+            assert!(
+                !f.cleanable(),
+                "{:?} must not be cleanable while DECISION_28 is false",
+                f.rule
+            );
+            assert!(
+                !f.selectable(),
+                "{:?} must have no checkbox while DECISION_28 is false",
+                f.rule
+            );
+            assert!(
+                f.hold().is_some(),
+                "{:?} must show a hold message while DECISION_28 is false",
+                f.rule
+            );
             assert!(!f.preselect, "{:?} must never be preselected", f.rule);
             assert_eq!(f.action, Action::DeleteNow);
         }
@@ -1048,10 +1442,26 @@ pub(crate) mod tests {
         // cleanable and opt-in (unchecked by default).
         rules::with_dev_cache_cleanup(true, || {
             for f in &findings {
-                assert!(f.cleanable(), "{:?} must be cleanable when DECISION_28 is true", f.rule);
-                assert!(f.selectable(), "{:?} must be selectable when DECISION_28 is true", f.rule);
-                assert!(f.hold().is_none(), "{:?} must clear hold when DECISION_28 is true", f.rule);
-                assert!(!f.default_selected(), "{:?} must remain opt-in (unchecked by default)", f.rule);
+                assert!(
+                    f.cleanable(),
+                    "{:?} must be cleanable when DECISION_28 is true",
+                    f.rule
+                );
+                assert!(
+                    f.selectable(),
+                    "{:?} must be selectable when DECISION_28 is true",
+                    f.rule
+                );
+                assert!(
+                    f.hold().is_none(),
+                    "{:?} must clear hold when DECISION_28 is true",
+                    f.rule
+                );
+                assert!(
+                    !f.default_selected(),
+                    "{:?} must remain opt-in (unchecked by default)",
+                    f.rule
+                );
             }
         });
     }
@@ -1060,7 +1470,8 @@ pub(crate) mod tests {
     /// walks (`user-temp` and `inetcache`, both earlier in `RULES`) finish.
     #[test]
     fn fast_cache_rule_emits_before_slow_recursive_walk() {
-        let base = std::env::temp_dir().join(format!("mopper-parallel-caches-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("mopper-parallel-caches-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let temp = base.join("Temp");
         let local = base.join("Local");
@@ -1082,10 +1493,21 @@ pub(crate) mod tests {
             }
         }
         fs::create_dir_all(&explorer).unwrap();
-        fs::write(explorer.join("thumbcache_32.db"), vec![0u8; 2 * MB as usize]).unwrap();
+        fs::write(
+            explorer.join("thumbcache_32.db"),
+            vec![0u8; 2 * MB as usize],
+        )
+        .unwrap();
 
-        let (cx, rx) = ctx(KnownDirs { temp: Some(temp.clone()), local_appdata: Some(local.clone()), ..Default::default() });
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let (cx, rx) = ctx(KnownDirs {
+            temp: Some(temp.clone()),
+            local_appdata: Some(local.clone()),
+            ..Default::default()
+        });
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
         let claimed = pool.install(|| caches(&cx));
 
         let findings: Vec<(Option<&'static str>, u64)> = rx
@@ -1095,15 +1517,45 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect();
-        eprintln!("PARALLEL CACHES: emitted order {findings:?}; claimed paths: {}", claimed.len());
+        eprintln!(
+            "PARALLEL CACHES: emitted order {findings:?}; claimed paths: {}",
+            claimed.len()
+        );
         fs::remove_dir_all(&base).unwrap();
 
-        assert_eq!(findings.first().map(|f| f.0), Some(Some("thumbnails")), "thumbnails must emit before slow recursive rules: {findings:?}");
-        assert!(findings.iter().any(|&(r, b)| r == Some("thumbnails") && b == 2 * MB), "{findings:?}");
-        assert!(findings.iter().any(|&(r, b)| r == Some("inetcache") && b == 300 * 4 * 1024), "{findings:?}");
-        assert!(claimed.iter().any(|(p, _, _)| p == &temp), "user-temp path must be recorded in Claimed");
-        assert!(claimed.iter().any(|(p, b, listed)| p == &explorer && *b == 2 * MB && *listed), "thumbnails path must be recorded in Claimed");
-        assert!(claimed.iter().any(|(p, b, listed)| p == &inet && *b == 300 * 4 * 1024 && *listed), "inetcache path must be recorded in Claimed");
+        assert_eq!(
+            findings.first().map(|f| f.0),
+            Some(Some("thumbnails")),
+            "thumbnails must emit before slow recursive rules: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|&(r, b)| r == Some("thumbnails") && b == 2 * MB),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|&(r, b)| r == Some("inetcache") && b == 300 * 4 * 1024),
+            "{findings:?}"
+        );
+        assert!(
+            claimed.iter().any(|(p, _, _)| p == &temp),
+            "user-temp path must be recorded in Claimed"
+        );
+        assert!(
+            claimed
+                .iter()
+                .any(|(p, b, listed)| p == &explorer && *b == 2 * MB && *listed),
+            "thumbnails path must be recorded in Claimed"
+        );
+        assert!(
+            claimed
+                .iter()
+                .any(|(p, b, listed)| p == &inet && *b == 300 * 4 * 1024 && *listed),
+            "inetcache path must be recorded in Claimed"
+        );
     }
 
     /// Upfront reservation keeps strict `RULES` priority: when a later rule or
@@ -1118,14 +1570,22 @@ pub(crate) mod tests {
         // everything under Local, including `thumbnails` and a Chromium app.
         let explorer = local.join("Microsoft").join("Windows").join("Explorer");
         fs::create_dir_all(&explorer).unwrap();
-        fs::write(explorer.join("thumbcache_32.db"), vec![0u8; 2 * MB as usize]).unwrap();
+        fs::write(
+            explorer.join("thumbcache_32.db"),
+            vec![0u8; 2 * MB as usize],
+        )
+        .unwrap();
         let app = local.join("ZzqOverlapApp");
         for dir in ["GPUCache", "Cache"] {
             fs::create_dir_all(app.join(dir)).unwrap();
             fs::write(app.join(dir).join("f.bin"), vec![0u8; 2 * MB as usize]).unwrap();
         }
 
-        let (cx, rx) = ctx(KnownDirs { temp: Some(local.clone()), local_appdata: Some(local.clone()), ..Default::default() });
+        let (cx, rx) = ctx(KnownDirs {
+            temp: Some(local.clone()),
+            local_appdata: Some(local.clone()),
+            ..Default::default()
+        });
         let claimed = caches(&cx);
         let rules_emitted: Vec<Option<&'static str>> = rx
             .try_iter()
@@ -1134,18 +1594,33 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect();
-        eprintln!("PRECLAIM: claimed count {}, rules emitted {rules_emitted:?}", claimed.len());
+        eprintln!(
+            "PRECLAIM: claimed count {}, rules emitted {rules_emitted:?}",
+            claimed.len()
+        );
         fs::remove_dir_all(&base).unwrap();
 
-        assert_eq!(claimed.len(), 1, "only the first covering rule should claim overlapping paths");
+        assert_eq!(
+            claimed.len(),
+            1,
+            "only the first covering rule should claim overlapping paths"
+        );
         assert_eq!(claimed[0].0, local);
-        assert!(!rules_emitted.contains(&Some("thumbnails")), "thumbnails is inside TEMP so user-temp owns it");
-        assert!(!rules_emitted.contains(&Some("chromium-layout")), "chromium cache is inside TEMP so user-temp owns it");
+        assert!(
+            !rules_emitted.contains(&Some("thumbnails")),
+            "thumbnails is inside TEMP so user-temp owns it"
+        );
+        assert!(
+            !rules_emitted.contains(&Some("chromium-layout")),
+            "chromium cache is inside TEMP so user-temp owns it"
+        );
     }
 
     #[test]
-    fn leftover_finding_handles_deep_folders_empty_dirs_depth4_personal_and_deep_unmeasured_cache() {
-        let base = std::env::temp_dir().join(format!("mopper-leftover-depth-{}", std::process::id()));
+    fn leftover_finding_handles_deep_folders_empty_dirs_depth4_personal_and_deep_unmeasured_cache()
+    {
+        let base =
+            std::env::temp_dir().join(format!("mopper-leftover-depth-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let local = base.join("Local");
         let app = local.join("ZzqDepthApp");
@@ -1167,21 +1642,44 @@ pub(crate) mod tests {
         fs::create_dir_all(&deep_cache).unwrap();
         fs::write(deep_cache.join("entry.dat"), vec![0u8; 4_000]).unwrap();
 
-        let dirs = KnownDirs { local_appdata: Some(local), ..Default::default() };
-        let cand = leftovers::Candidate { name: "ZzqDepthApp".into(), path: app.clone(), place: "AppData\\Local".into() };
+        let dirs = KnownDirs {
+            local_appdata: Some(local),
+            ..Default::default()
+        };
+        let cand = leftovers::Candidate {
+            name: "ZzqDepthApp".into(),
+            path: app.clone(),
+            place: "AppData\\Local",
+        };
         let cancel = AtomicBool::new(false);
-        let f = leftover_finding(&cand, &[], &[(deep_cache.clone(), None)], &dirs, &cancel, 0).expect("leftover finding");
+        let f = leftover_finding(&cand, &[], &[(deep_cache.clone(), None)], &dirs, &cancel, 0)
+            .expect("leftover finding");
         fs::remove_dir_all(&base).unwrap();
 
         // Total on disk is 100 + 1,500 + 500 + 4,000 = 6,100 B; minus 4,000 B deep cache = 2,100 B.
         assert_eq!(f.bytes, 2_100);
         assert_eq!(f.files, 4);
         assert_eq!(f.exclude, vec![deep_cache]);
-        assert_eq!(f.personal.len(), 1, "depth-4 Saves folder must be detected: {:?}", f.personal);
+        assert_eq!(
+            f.personal.len(),
+            1,
+            "depth-4 Saves folder must be detected: {:?}",
+            f.personal
+        );
         assert_eq!(f.personal[0].path, depth4_saves);
         assert_eq!(f.personal[0].bytes, 500);
-        assert!(!f.inside.iter().any(|(name, _)| name == "EmptyDir"), "empty folders should be folded: {:?}", f.inside);
-        assert!(f.inside.iter().any(|(name, bytes)| name == "Files" && *bytes == 100), "{:?}", f.inside);
+        assert!(
+            !f.inside.iter().any(|(name, _)| name == "EmptyDir"),
+            "empty folders should be folded: {:?}",
+            f.inside
+        );
+        assert!(
+            f.inside
+                .iter()
+                .any(|(name, bytes)| name == "Files" && *bytes == 100),
+            "{:?}",
+            f.inside
+        );
     }
 
     #[test]
@@ -1192,7 +1690,10 @@ pub(crate) mod tests {
         let ex = local.join("Microsoft").join("Windows").join("Explorer");
         fs::create_dir_all(&ex).unwrap();
         fs::write(ex.join("thumbcache_32.db"), vec![0u8; 4096]).unwrap();
-        let dirs = KnownDirs { local_appdata: Some(local), ..Default::default() };
+        let dirs = KnownDirs {
+            local_appdata: Some(local),
+            ..Default::default()
+        };
         let drive = Drive {
             root: base.clone(),
             label: "StopTest".into(),
@@ -1207,12 +1708,24 @@ pub(crate) mod tests {
         // 1. Cancelled mid-pass: emits Stopped, never DriveDone or Done.
         let (mut cx, rx) = ctx(dirs.clone());
         cx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
         let tune = Tuning::from_env();
         first_pass(&mut cx, &pool, &tune, vec![drive.clone()], dirs.clone());
         let evs: Vec<ScanEvent> = rx.try_iter().collect();
-        assert!(evs.iter().any(|e| matches!(e, ScanEvent::Stopped)), "expected Stopped: {:?}", summary(&evs));
-        assert!(!evs.iter().any(|e| matches!(e, ScanEvent::DriveDone { .. } | ScanEvent::Done)), "must not emit DriveDone/Done when stopped: {:?}", summary(&evs));
+        assert!(
+            evs.iter().any(|e| matches!(e, ScanEvent::Stopped)),
+            "expected Stopped: {:?}",
+            summary(&evs)
+        );
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, ScanEvent::DriveDone { .. } | ScanEvent::Done)),
+            "must not emit DriveDone/Done when stopped: {:?}",
+            summary(&evs)
+        );
 
         // 2. Full scanner thread: stop() keeps the thread alive so Rescan completes cleanly.
         let (scan, h) = serving(vec![drive], dirs);
@@ -1221,7 +1734,10 @@ pub(crate) mod tests {
         let start = Instant::now();
         while !saw_end {
             assert!(start.elapsed() < std::time::Duration::from_secs(10));
-            if let Ok(e) = scan.events.recv_timeout(std::time::Duration::from_millis(20)) {
+            if let Ok(e) = scan
+                .events
+                .recv_timeout(std::time::Duration::from_millis(20))
+            {
                 if matches!(e, ScanEvent::Done | ScanEvent::Stopped) {
                     saw_end = true;
                 }
@@ -1234,7 +1750,10 @@ pub(crate) mod tests {
         let start = Instant::now();
         while !done {
             assert!(start.elapsed() < std::time::Duration::from_secs(10));
-            if let Ok(e) = scan.events.recv_timeout(std::time::Duration::from_millis(20)) {
+            if let Ok(e) = scan
+                .events
+                .recv_timeout(std::time::Duration::from_millis(20))
+            {
                 match e {
                     ScanEvent::Restarted => restarted = true,
                     ScanEvent::Done if restarted => done = true,
@@ -1250,7 +1769,8 @@ pub(crate) mod tests {
 
     #[test]
     fn walk_drive_emits_drive_failed_on_missing_root() {
-        let missing = std::env::temp_dir().join(format!("mopper-missing-root-{}", std::process::id()));
+        let missing =
+            std::env::temp_dir().join(format!("mopper-missing-root-{}", std::process::id()));
         let _ = fs::remove_dir_all(&missing);
         let d = Drive {
             root: missing,
@@ -1266,9 +1786,16 @@ pub(crate) mod tests {
         walk_drive(&cx, 2, &d);
         let events: Vec<ScanEvent> = rx.try_iter().collect();
 
-        assert_eq!(cx.progress.drive.load(Relaxed), usize::MAX, "progress drive should reset on failure");
+        assert_eq!(
+            cx.progress.drive.load(Relaxed),
+            usize::MAX,
+            "progress drive should reset on failure"
+        );
         assert!(
-            !events.iter().any(|e| matches!(e, ScanEvent::DriveDone { .. } | ScanEvent::DriveRootFiles { .. })),
+            !events.iter().any(|e| matches!(
+                e,
+                ScanEvent::DriveDone { .. } | ScanEvent::DriveRootFiles { .. }
+            )),
             "must not emit DriveDone or DriveRootFiles on root failure: {:?}",
             summary(&events)
         );
@@ -1279,16 +1806,28 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(failed.len(), 1, "expected exactly one DriveFailed event: {:?}", summary(&events));
+        assert_eq!(
+            failed.len(),
+            1,
+            "expected exactly one DriveFailed event: {:?}",
+            summary(&events)
+        );
         assert_eq!(failed[0].0, 2);
-        assert!(failed[0].1.contains("connected") || failed[0].1.contains("found"), "unexpected reason: {}", failed[0].1);
+        assert!(
+            failed[0].1.contains("connected") || failed[0].1.contains("found"),
+            "unexpected reason: {}",
+            failed[0].1
+        );
     }
 
     #[test]
     fn drive_error_reason_maps_common_io_errors() {
         use std::io::{Error, ErrorKind};
         let not_found = drive_error_reason(&Error::new(ErrorKind::NotFound, "missing"));
-        assert!(not_found.contains("connected") || not_found.contains("found"), "{not_found}");
+        assert!(
+            not_found.contains("connected") || not_found.contains("found"),
+            "{not_found}"
+        );
         let denied = drive_error_reason(&Error::new(ErrorKind::PermissionDenied, "denied"));
         assert!(denied.contains("access denied"), "{denied}");
         let net = drive_error_reason(&Error::new(ErrorKind::NotConnected, "offline"));
