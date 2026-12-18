@@ -6870,9 +6870,9 @@ fn what_happened(
         let alert_resp = ui.interact(heading_r.rect, live_id, Sense::hover());
         a11y::live_alert(&alert_resp, "Cleaning stopped partway");
     } else {
-        let heading_r = ui.label(RichText::new("What happened").size(12.0).color(MIST));
-        let status_resp = ui.interact(heading_r.rect, live_id, Sense::hover());
-        a11y::live_status(&status_resp, "What happened");
+        // A plain heading: a live region here would only announce "What
+        // happened" once per open receipt, on top of the dock's own result.
+        ui.label(RichText::new("What happened").size(12.0).color(MIST));
     }
     ui.add_space(4.0);
     if !r.deleted.is_empty() || r.recycled.is_empty() {
@@ -21759,7 +21759,7 @@ mod tests {
     }
 
     #[test]
-    fn what_happened_emits_assertive_alerts_for_errors_and_stops_and_polite_status_for_ok() {
+    fn what_happened_emits_assertive_alerts_for_errors_and_stops_and_no_live_region_for_ok() {
         use egui::accesskit::{Live, Role};
 
         let ctx = egui::Context::default();
@@ -21847,7 +21847,8 @@ mod tests {
             Some("Cleaning stopped partway")
         );
 
-        // Normal completion receipt emits polite Role::Status and no Role::Alert.
+        // A normal completion receipt is a plain heading: no alert and no
+        // live status (the dock already announces the result).
         let outcome_ok: Result<Receipt, CleanError> = Ok(Receipt {
             stopped: false,
             measured: 1024,
@@ -21856,17 +21857,10 @@ mod tests {
         let u_ok = run_a11y_panel(&ctx, Vec2::new(400.0, 300.0), 1.5, |ui| {
             what_happened(ui, 0, &outcome_ok, "C:", true, true, &mut Clicks::default());
         });
-        assert!(!u_ok.nodes.iter().any(|(_, n)| n.role() == Role::Alert));
-        let ok_statuses: Vec<_> = u_ok
+        assert!(!u_ok
             .nodes
             .iter()
-            .filter(|(_, n)| n.role() == Role::Status)
-            .collect();
-        assert_eq!(ok_statuses.len(), 1);
-        assert_eq!(ok_statuses[0].0, *live_id);
-        assert_eq!(ok_statuses[0].1.live(), Some(Live::Polite));
-        assert!(ok_statuses[0].1.is_live_atomic());
-        assert_eq!(ok_statuses[0].1.label(), Some("What happened"));
+            .any(|(_, n)| matches!(n.role(), Role::Alert | Role::Status)));
     }
 
     #[test]
