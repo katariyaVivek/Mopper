@@ -2853,16 +2853,25 @@ pub(crate) mod tests {
         );
         unlink(&sub);
         assert!(link_still_there);
-        assert!(target.exists(), "a file behind the redirected subfolder was deleted");
+        assert!(
+            target.exists(),
+            "a file behind the redirected subfolder was deleted"
+        );
         assert_eq!(fs::metadata(&target).unwrap().len(), 200);
         assert_eq!((r.deleted.files, r.deleted.bytes), (1, 100));
-        assert_eq!(r.problems, vec!["game changed while Mopper was cleaning, so it was left.".to_string()]);
+        assert_eq!(
+            r.problems,
+            vec!["game changed while Mopper was cleaning, so it was left.".to_string()]
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
     /// A nested file in a whole-folder cache is changed after it was listed
     /// and before it is opened for deletion inside `delete_tree`.
-    fn swap_after_listing_in_tree(tag: &str, swap: impl Fn(&Path, &Path) -> String + 'static) -> (Result<Receipt, Refused>, PathBuf, PathBuf, PathBuf) {
+    fn swap_after_listing_in_tree(
+        tag: &str,
+        swap: impl Fn(&Path, &Path) -> String + 'static,
+    ) -> (Result<Receipt, Refused>, PathBuf, PathBuf, PathBuf) {
         let (base, dirs, _) = setup(tag);
         let cache = dirs.local_appdata.as_ref().unwrap().join("D3DSCache");
         let nested = cache.join("game").join("shader.bin");
@@ -2893,7 +2902,10 @@ pub(crate) mod tests {
             "rewritten at 900 B (measured 300 B)".into()
         });
         let r = r.unwrap();
-        eprintln!("TREE SWAP BIGGER: deleted {} B; changed {:?}; problems {:?}", r.deleted.bytes, r.changed, r.problems);
+        eprintln!(
+            "TREE SWAP BIGGER: deleted {} B; changed {:?}; problems {:?}",
+            r.deleted.bytes, r.changed, r.problems
+        );
         assert_eq!(r.deleted.files, 0);
         assert_eq!(r.deleted.bytes, 0);
         assert!(r.problems.is_empty(), "{:?}", r.problems);
@@ -2905,11 +2917,12 @@ pub(crate) mod tests {
 
     #[test]
     fn delete_tree_leaves_a_nested_hard_link_to_an_outside_file() {
-        let (r, base, nested, outside) = swap_after_listing_in_tree("tree-swap-hardlink", |p, out| {
-            fs::remove_file(p).unwrap();
-            fs::hard_link(out, p).unwrap();
-            "replaced by a hard link to precious.bin (100 B) outside the cache".into()
-        });
+        let (r, base, nested, outside) =
+            swap_after_listing_in_tree("tree-swap-hardlink", |p, out| {
+                fs::remove_file(p).unwrap();
+                fs::hard_link(out, p).unwrap();
+                "replaced by a hard link to precious.bin (100 B) outside the cache".into()
+            });
         let r = r.unwrap();
         eprintln!(
             "TREE SWAP HARD LINK: deleted {} B; problems {:?}; precious.bin intact: {}; link still there: {}",
@@ -2922,24 +2935,31 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&outside).unwrap(), vec![7u8; 100]);
         assert!(nested.exists());
         assert_eq!(r.problems.len(), 1);
-        assert!(r.problems[0].contains(&sep("game/shader.bin")), "{:?}", r.problems);
+        assert!(
+            r.problems[0].contains(&sep("game/shader.bin")),
+            "{:?}",
+            r.problems
+        );
         assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
         fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
     fn delete_tree_leaves_a_nested_symbolic_link_to_an_outside_file() {
-        let (r, base, nested, outside) = swap_after_listing_in_tree("tree-swap-symlink", |p, out| {
-            fs::remove_file(p).unwrap();
-            #[cfg(unix)]
-            let made = std::os::unix::fs::symlink(out, p);
-            #[cfg(windows)]
-            let made = std::os::windows::fs::symlink_file(out, p);
-            match made {
-                Ok(()) => "replaced by a symbolic link to precious.bin outside the cache".into(),
-                Err(e) => format!("couldn't make a symbolic link here ({e})"),
-            }
-        });
+        let (r, base, nested, outside) =
+            swap_after_listing_in_tree("tree-swap-symlink", |p, out| {
+                fs::remove_file(p).unwrap();
+                #[cfg(unix)]
+                let made = std::os::unix::fs::symlink(out, p);
+                #[cfg(windows)]
+                let made = std::os::windows::fs::symlink_file(out, p);
+                match made {
+                    Ok(()) => {
+                        "replaced by a symbolic link to precious.bin outside the cache".into()
+                    }
+                    Err(e) => format!("couldn't make a symbolic link here ({e})"),
+                }
+            });
         let r = r.unwrap();
         let link = fs::symlink_metadata(&nested).is_ok();
         eprintln!(
