@@ -87,7 +87,11 @@ pub(crate) fn with_dev_cache_cleanup<T>(enabled: bool, f: impl FnOnce() -> T) ->
 impl Rule {
     /// What cleanup does with what this rule measures (decision 10).
     pub fn action(&self) -> Action {
-        if self.rebuilt { Action::DeleteNow } else { Action::Recycle }
+        if self.rebuilt {
+            Action::DeleteNow
+        } else {
+            Action::Recycle
+        }
     }
 
     /// Whether this build cleans what the rule measures. Tests run with
@@ -539,15 +543,21 @@ pub fn covers(only_files: &[&str], older_than: u64, name: &str, mtime: u64, ctim
 /// matches the target folder itself or a directly contained matching file.
 pub fn match_path(path: &Path, dirs: &KnownDirs) -> Option<&'static Rule> {
     RULES.iter().find(|rule| {
-        rule.patterns.iter().any(|pattern| pattern_matches(path, pattern, rule.only_files, dirs))
+        rule.patterns
+            .iter()
+            .any(|pattern| pattern_matches(path, pattern, rule.only_files, dirs))
     })
 }
 
 fn pattern_matches(path: &Path, pattern: &str, only_files: &[&str], dirs: &KnownDirs) -> bool {
     let mut parts = pattern.split('\\');
-    let Some(first) = parts.next() else { return false };
+    let Some(first) = parts.next() else {
+        return false;
+    };
     let var = first.trim_matches('%');
-    let Some(base) = dirs.expand(var) else { return false };
+    let Some(base) = dirs.expand(var) else {
+        return false;
+    };
     if !is_within(path, base) {
         return false;
     }
@@ -573,9 +583,13 @@ fn pattern_matches(path: &Path, pattern: &str, only_files: &[&str], dirs: &Known
 /// Expand a pattern to the folders that exist on this PC.
 pub fn expand(pattern: &str, dirs: &KnownDirs) -> Vec<PathBuf> {
     let mut parts = pattern.split('\\');
-    let Some(first) = parts.next() else { return vec![] };
+    let Some(first) = parts.next() else {
+        return vec![];
+    };
     let var = first.trim_matches('%');
-    let Some(base) = dirs.expand(var) else { return vec![] };
+    let Some(base) = dirs.expand(var) else {
+        return vec![];
+    };
     let mut current = vec![base.to_path_buf()];
     for part in parts {
         let mut next = Vec::new();
@@ -632,11 +646,21 @@ pub fn find_chromium_caches(dirs: &KnownDirs) -> Vec<ChromiumCache> {
 }
 
 fn find_chromium_caches_with_budget(dirs: &KnownDirs, budget: usize) -> Vec<ChromiumCache> {
-    let roots: Vec<&Path> = [&dirs.local_appdata, &dirs.appdata].into_iter().flatten().map(PathBuf::as_path).collect();
+    let roots: Vec<&Path> = [&dirs.local_appdata, &dirs.appdata]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::as_path)
+        .collect();
     let per_root: Vec<Vec<ChromiumCache>> = if roots.len() > 1 {
-        roots.into_par_iter().map(|root| visit_root(root, budget)).collect()
+        roots
+            .into_par_iter()
+            .map(|root| visit_root(root, budget))
+            .collect()
     } else {
-        roots.into_iter().map(|root| visit_root(root, budget)).collect()
+        roots
+            .into_iter()
+            .map(|root| visit_root(root, budget))
+            .collect()
     };
     merge_caches(per_root.into_iter().flatten())
 }
@@ -670,7 +694,14 @@ fn merge_caches(entries: impl IntoIterator<Item = ChromiumCache>) -> Vec<Chromiu
     found
 }
 
-fn visit(root: &Path, dir: &Path, depth: u32, consumed: &mut usize, budget: usize, out: &mut Vec<ChromiumCache>) {
+fn visit(
+    root: &Path,
+    dir: &Path,
+    depth: u32,
+    consumed: &mut usize,
+    budget: usize,
+    out: &mut Vec<ChromiumCache>,
+) {
     if depth > 4 || *consumed >= budget {
         return;
     }
@@ -687,17 +718,30 @@ fn visit(root: &Path, dir: &Path, depth: u32, consumed: &mut usize, budget: usiz
     let has = |n: &str| subdirs.iter().any(|s| s.eq_ignore_ascii_case(n));
     let chromium_layout = has("GPUCache") && (has("Cache") || has("Code Cache"));
     // Chromium's per-install shader caches sit beside "Local State" in User Data.
-    let user_data = dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("User Data"));
+    let user_data = dir
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("User Data"));
     if chromium_layout || user_data {
         let caches: Vec<PathBuf> = subdirs
             .iter()
-            .filter(|s| CHROMIUM_CACHE_DIRS.iter().any(|c| c.eq_ignore_ascii_case(s)))
+            .filter(|s| {
+                CHROMIUM_CACHE_DIRS
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(s))
+            })
             .filter(|s| chromium_layout || !s.eq_ignore_ascii_case("Cache"))
             .map(|s| dir.join(s))
             .collect();
         if !caches.is_empty() {
             let (app, known) = app_name_for(root, dir);
-            push_cache(out, ChromiumCache { app, known, dirs: caches });
+            push_cache(
+                out,
+                ChromiumCache {
+                    app,
+                    known,
+                    dirs: caches,
+                },
+            );
         }
     }
     if chromium_layout || depth >= 4 || *consumed >= budget {
@@ -710,23 +754,32 @@ fn visit(root: &Path, dir: &Path, depth: u32, consumed: &mut usize, budget: usiz
             .into_iter()
             .filter(|s| {
                 !TOP_LEVEL_SKIP.iter().any(|k| s.eq_ignore_ascii_case(k))
-                    && !CHROMIUM_CACHE_DIRS.iter().any(|c| c.eq_ignore_ascii_case(s))
+                    && !CHROMIUM_CACHE_DIRS
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(s))
             })
             .map(|s| dir.join(s))
             .collect();
         for child in children {
-            if *consumed >= budget { break; }
+            if *consumed >= budget {
+                break;
+            }
             visit(root, &child, 1, consumed, budget, out);
         }
         return;
     }
-    let is_microsoft = depth == 1 && dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Microsoft"));
+    let is_microsoft = depth == 1
+        && dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Microsoft"));
     for s in subdirs {
         if *consumed >= budget {
             break;
         }
         let skip = (is_microsoft && s.eq_ignore_ascii_case("Windows"))
-            || CHROMIUM_CACHE_DIRS.iter().any(|c| c.eq_ignore_ascii_case(&s));
+            || CHROMIUM_CACHE_DIRS
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&s));
         if !skip {
             let child = dir.join(&s);
             visit(root, &child, depth + 1, consumed, budget, out);
@@ -741,11 +794,19 @@ const KNOWN_CHROMIUM: &[(&str, &str, &[&str])] = &[
     ("google\\chrome", "Google Chrome", &["chrome.exe"]),
     ("google\\chrome beta", "Google Chrome Beta", &["chrome.exe"]),
     ("microsoft\\edge", "Microsoft Edge", &["msedge.exe"]),
-    ("microsoft\\teams", "Microsoft Teams (classic)", &["teams.exe"]),
+    (
+        "microsoft\\teams",
+        "Microsoft Teams (classic)",
+        &["teams.exe"],
+    ),
     ("bravesoftware\\brave-browser", "Brave", &["brave.exe"]),
     ("vivaldi\\user data", "Vivaldi", &["vivaldi.exe"]),
     ("opera software\\opera stable", "Opera", &["opera.exe"]),
-    ("opera software\\opera gx stable", "Opera GX", &["opera.exe"]),
+    (
+        "opera software\\opera gx stable",
+        "Opera GX",
+        &["opera.exe"],
+    ),
     ("code\\cache", "Visual Studio Code", &["code.exe"]),
     ("code", "Visual Studio Code", &["code.exe"]),
     ("discord", "Discord", &["discord.exe"]),
@@ -760,7 +821,10 @@ const KNOWN_CHROMIUM: &[(&str, &str, &[&str])] = &[
 
 /// Programs to close before cleaning a known Chromium app's caches.
 pub fn chromium_exes(app: &str) -> &'static [&'static str] {
-    KNOWN_CHROMIUM.iter().find(|k| k.1 == app).map_or(&[], |k| k.2)
+    KNOWN_CHROMIUM
+        .iter()
+        .find(|k| k.1 == app)
+        .map_or(&[], |k| k.2)
 }
 
 /// Friendly app name from where the cache sits under AppData, and whether
@@ -768,17 +832,33 @@ pub fn chromium_exes(app: &str) -> &'static [&'static str] {
 pub fn app_name_for(root: &Path, dir: &Path) -> (String, bool) {
     let rel: Vec<String> = dir
         .strip_prefix(root)
-        .map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect())
+        .map(|r| {
+            r.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect()
+        })
         .unwrap_or_default();
-    let key = rel.iter().take(2).map(|s| s.to_lowercase()).collect::<Vec<_>>().join("\\");
+    let key = rel
+        .iter()
+        .take(2)
+        .map(|s| s.to_lowercase())
+        .collect::<Vec<_>>()
+        .join("\\");
     for (k, v, _) in KNOWN_CHROMIUM {
-        if key == *k || key.starts_with(&format!("{k}\\")) || rel.first().is_some_and(|f| f.eq_ignore_ascii_case(k)) {
+        if key == *k
+            || key.starts_with(&format!("{k}\\"))
+            || rel.first().is_some_and(|f| f.eq_ignore_ascii_case(k))
+        {
             return (v.to_string(), true);
         }
     }
     let name = match rel.as_slice() {
         [] => "Unknown app".into(),
-        [one, ..] if !["microsoft", "google", "programs"].contains(&one.to_lowercase().as_str()) => one.clone(),
+        [one, ..]
+            if !["microsoft", "google", "programs"].contains(&one.to_lowercase().as_str()) =>
+        {
+            one.clone()
+        }
         [_, two, ..] => two.clone(),
         [one] => one.clone(),
     };
@@ -811,8 +891,15 @@ mod tests {
         fs::create_dir_all(roaming.join("discord/GPUCache")).unwrap();
         fs::create_dir_all(roaming.join("NotAnApp/Cache")).unwrap();
 
-        let dirs = KnownDirs { local_appdata: Some(local), appdata: Some(roaming), ..Default::default() };
-        assert_eq!(expand(r"%LOCALAPPDATA%\Mozilla\Firefox\Profiles\*\cache2", &dirs).len(), 2);
+        let dirs = KnownDirs {
+            local_appdata: Some(local),
+            appdata: Some(roaming),
+            ..Default::default()
+        };
+        assert_eq!(
+            expand(r"%LOCALAPPDATA%\Mozilla\Firefox\Profiles\*\cache2", &dirs).len(),
+            2
+        );
         assert!(expand(r"%WINDIR%\Temp", &dirs).is_empty());
 
         let mut found = find_chromium_caches(&dirs);
@@ -829,7 +916,13 @@ mod tests {
         let r = by_id("thumbnails").unwrap();
         assert!(r.cleanup);
         let yes = ["thumbcache_32.db", "THUMBCACHE_IDX.DB", "iconcache_16.db"];
-        let no = ["thumbcache_32.db.bak", "notes.db", "ExplorerStartupLog.etl", "iconcache.txt", "my thumbcache_1.db"];
+        let no = [
+            "thumbcache_32.db.bak",
+            "notes.db",
+            "ExplorerStartupLog.etl",
+            "iconcache.txt",
+            "my thumbcache_1.db",
+        ];
         for n in yes {
             assert!(covers(r.only_files, 0, n, 0, 0), "{n}");
         }
@@ -837,15 +930,38 @@ mod tests {
             assert!(!covers(r.only_files, 0, n, 0, 0), "{n}");
         }
         // Without decision 25 or 28, only decision 24's rule.
-        let without: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(false, false)).map(|r| r.id).collect();
+        let without: Vec<&str> = RULES
+            .iter()
+            .filter(|r| r.may_clean_when(false, false))
+            .map(|r| r.id)
+            .collect();
         assert_eq!(without, vec!["thumbnails"]);
         // What decision 25 cleans is exactly what it lists, without developer
         // caches until decision 28 is also enabled.
-        let mut cleanable_25: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(true, false)).map(|r| r.id).collect();
+        let mut cleanable_25: Vec<&str> = RULES
+            .iter()
+            .filter(|r| r.may_clean_when(true, false))
+            .map(|r| r.id)
+            .collect();
         cleanable_25.sort();
         let mut agreed_25 = vec![
-            "user-temp", "inetcache", "thumbnails", "crash-dumps", "error-reports", "d3d-shaders", "nvidia-shaders", "amd-shaders",
-            "intel-shaders", "steam-shaders", "steam-web", "firefox", "opera", "store-app-caches", "chromium", "chromium-layout", "leftover",
+            "user-temp",
+            "inetcache",
+            "thumbnails",
+            "crash-dumps",
+            "error-reports",
+            "d3d-shaders",
+            "nvidia-shaders",
+            "amd-shaders",
+            "intel-shaders",
+            "steam-shaders",
+            "steam-web",
+            "firefox",
+            "opera",
+            "store-app-caches",
+            "chromium",
+            "chromium-layout",
+            "leftover",
         ];
         agreed_25.sort();
         assert_eq!(cleanable_25, agreed_25);
@@ -854,26 +970,57 @@ mod tests {
         let mut dev_ids: Vec<&str> = RULES.iter().filter(|r| r.dev_cache).map(|r| r.id).collect();
         dev_ids.sort();
         let mut expected_dev = vec![
-            "npm-cache", "pip-cache", "cargo-cache", "nuget-cache", "gradle-cache",
-            "yarn-cache", "pnpm-cache", "uv-cache", "playwright-browsers",
+            "npm-cache",
+            "pip-cache",
+            "cargo-cache",
+            "nuget-cache",
+            "gradle-cache",
+            "yarn-cache",
+            "pnpm-cache",
+            "uv-cache",
+            "playwright-browsers",
         ];
         expected_dev.sort();
         assert_eq!(dev_ids, expected_dev);
         for r in RULES.iter().filter(|r| r.dev_cache) {
-            assert!(!r.may_clean_when(true, false), "{} must stay off when DECISION_28 is false", r.id);
-            assert!(r.may_clean_when(true, true), "{} must be cleanable when DECISION_28 is true", r.id);
+            assert!(
+                !r.may_clean_when(true, false),
+                "{} must stay off when DECISION_28 is false",
+                r.id
+            );
+            assert!(
+                r.may_clean_when(true, true),
+                "{} must be cleanable when DECISION_28 is true",
+                r.id
+            );
             assert!(!r.preselect, "{} must be opt-in (preselect: false)", r.id);
             assert!(r.rebuilt, "{} must be rebuilt (DeleteNow)", r.id);
-            assert!(!r.close_first.is_empty(), "{} must declare close_first executables", r.id);
-            assert!(r.hold.contains("only measures"), "{} must explain why it is held", r.id);
+            assert!(
+                !r.close_first.is_empty(),
+                "{} must declare close_first executables",
+                r.id
+            );
+            assert!(
+                r.hold.contains("only measures"),
+                "{} must explain why it is held",
+                r.id
+            );
         }
-        let mut with_28: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(true, true)).map(|r| r.id).collect();
+        let mut with_28: Vec<&str> = RULES
+            .iter()
+            .filter(|r| r.may_clean_when(true, true))
+            .map(|r| r.id)
+            .collect();
         with_28.sort();
         let mut expected_all = agreed_25.clone();
         expected_all.extend(expected_dev);
         expected_all.sort();
         assert_eq!(with_28, expected_all);
-        let mut shipped: Vec<&str> = RULES.iter().filter(|r| r.may_clean_when(DECISION_25, DECISION_28)).map(|r| r.id).collect();
+        let mut shipped: Vec<&str> = RULES
+            .iter()
+            .filter(|r| r.may_clean_when(DECISION_25, DECISION_28))
+            .map(|r| r.id)
+            .collect();
         shipped.sort();
         assert_eq!(
             shipped,
@@ -885,8 +1032,15 @@ mod tests {
             }
         );
         // Every rule Mopper doesn't clean says why.
-        for r in RULES.iter().filter(|r| !r.may_clean_when(DECISION_25, DECISION_28)) {
-            assert!(!r.hold.is_empty(), "{} has no reason for not cleaning", r.id);
+        for r in RULES
+            .iter()
+            .filter(|r| !r.may_clean_when(DECISION_25, DECISION_28))
+        {
+            assert!(
+                !r.hold.is_empty(),
+                "{} has no reason for not cleaning",
+                r.id
+            );
         }
         let ids: std::collections::HashSet<_> = RULES.iter().map(|r| r.id).collect();
         assert_eq!(ids.len(), RULES.len(), "rule ids are unique");
@@ -949,7 +1103,10 @@ mod tests {
     #[test]
     fn an_unknown_timestamp_is_never_old_enough() {
         // 0 is what an unreadable or pre-1970 timestamp becomes.
-        assert!(!covers(&[], 1000, "a.tmp", 0, 0), "a file with no known age passed a 7-day limit");
+        assert!(
+            !covers(&[], 1000, "a.tmp", 0, 0),
+            "a file with no known age passed a 7-day limit"
+        );
         assert!(covers(&[], 0, "a.tmp", 0, 0), "no age limit: still counted");
     }
 
@@ -963,21 +1120,45 @@ mod tests {
         }
         // Edge lives under Microsoft too and must still be found.
         for d in ["GPUCache", "Cache"] {
-            fs::create_dir_all(base.join("Microsoft").join("Edge").join("User Data").join("Default").join(d)).unwrap();
+            fs::create_dir_all(
+                base.join("Microsoft")
+                    .join("Edge")
+                    .join("User Data")
+                    .join("Default")
+                    .join(d),
+            )
+            .unwrap();
         }
-        let dirs = KnownDirs { local_appdata: Some(base.clone()), ..Default::default() };
-        let found: Vec<_> = find_chromium_caches(&dirs).into_iter().map(|c| (c.app, c.dirs.len())).collect();
+        let dirs = KnownDirs {
+            local_appdata: Some(base.clone()),
+            ..Default::default()
+        };
+        let found: Vec<_> = find_chromium_caches(&dirs)
+            .into_iter()
+            .map(|c| (c.app, c.dirs.len()))
+            .collect();
         eprintln!("SKIP LIST: found {found:?}");
         fs::remove_dir_all(&base).unwrap();
-        assert!(found.iter().all(|(app, _)| app != "Windows"), "searched inside Microsoft\\Windows: {found:?}");
-        assert!(found.iter().any(|(app, _)| app == "Microsoft Edge"), "{found:?}");
+        assert!(
+            found.iter().all(|(app, _)| app != "Windows"),
+            "searched inside Microsoft\\Windows: {found:?}"
+        );
+        assert!(
+            found.iter().any(|(app, _)| app == "Microsoft Edge"),
+            "{found:?}"
+        );
     }
 
     #[test]
     fn no_rule_promises_you_stay_signed_in() {
         // Decision 24: Mopper can't check sign-ins, so it doesn't promise them.
         for r in RULES {
-            assert!(!r.consequence.contains("You stay signed in"), "{}: {}", r.id, r.consequence);
+            assert!(
+                !r.consequence.contains("You stay signed in"),
+                "{}: {}",
+                r.id,
+                r.consequence
+            );
         }
     }
 
@@ -987,7 +1168,10 @@ mod tests {
         assert!(!covers(&[], 1000, "a.tmp", 1000, 0));
         assert!(covers(&[], 0, "a.tmp", u64::MAX, u64::MAX));
         // Old change time, but created recently (unpacked from an archive).
-        assert!(!covers(&[], 1000, "a.tmp", 999, 1000), "a newly created file passed the age limit");
+        assert!(
+            !covers(&[], 1000, "a.tmp", 999, 1000),
+            "a newly created file passed the age limit"
+        );
         assert!(covers(&[], 1000, "a.tmp", 999, 999));
     }
 
@@ -1003,19 +1187,52 @@ mod tests {
         };
         let id = |p: &str| match_path(Path::new(p), &dirs).map(|r| r.id);
         assert_eq!(id(r"C:\Users\a\AppData\Local\Temp"), Some("user-temp"));
-        assert_eq!(id(r"c:/users/a/appdata/local/temp/nested"), Some("user-temp"));
+        assert_eq!(
+            id(r"c:/users/a/appdata/local/temp/nested"),
+            Some("user-temp")
+        );
         assert_eq!(id(r"C:\Windows\Temp"), Some("windows-temp"));
-        assert_eq!(id(r"C:\Windows\SoftwareDistribution\Download"), Some("update-downloads"));
-        assert_eq!(id(r"C:\Users\a\AppData\Local\D3DSCache"), Some("d3d-shaders"));
-        assert_eq!(id(r"C:\Users\a\AppData\Local\CrashDumps"), Some("crash-dumps"));
-        assert_eq!(id(r"C:\Users\a\AppData\Local\NVIDIA\DXCache"), Some("nvidia-shaders"));
-        assert_eq!(id(r"C:\Users\a\AppData\Local\Mozilla\Firefox\Profiles\abc.default\cache2"), Some("firefox"));
-        assert_eq!(id(r"C:\Users\a\AppData\Local\Packages\MyApp_123\AC\INetCache"), Some("store-app-caches"));
-        assert_eq!(id(r"C:\Program Files (x86)\Steam\steamapps\shadercache"), Some("steam-shaders"));
+        assert_eq!(
+            id(r"C:\Windows\SoftwareDistribution\Download"),
+            Some("update-downloads")
+        );
+        assert_eq!(
+            id(r"C:\Users\a\AppData\Local\D3DSCache"),
+            Some("d3d-shaders")
+        );
+        assert_eq!(
+            id(r"C:\Users\a\AppData\Local\CrashDumps"),
+            Some("crash-dumps")
+        );
+        assert_eq!(
+            id(r"C:\Users\a\AppData\Local\NVIDIA\DXCache"),
+            Some("nvidia-shaders")
+        );
+        assert_eq!(
+            id(r"C:\Users\a\AppData\Local\Mozilla\Firefox\Profiles\abc.default\cache2"),
+            Some("firefox")
+        );
+        assert_eq!(
+            id(r"C:\Users\a\AppData\Local\Packages\MyApp_123\AC\INetCache"),
+            Some("store-app-caches")
+        );
+        assert_eq!(
+            id(r"C:\Program Files (x86)\Steam\steamapps\shadercache"),
+            Some("steam-shaders")
+        );
         // File-filtered rule matches the Explorer folder and thumbcache_*.db, not unrelated subfolders.
-        assert_eq!(id(r"C:\Users\a\AppData\Local\Microsoft\Windows\Explorer"), Some("thumbnails"));
-        assert_eq!(id(r"C:\Users\a\AppData\Local\Microsoft\Windows\Explorer\thumbcache_96.db"), Some("thumbnails"));
-        assert_eq!(id(r"C:\Users\a\AppData\Local\Microsoft\Windows\Explorer\Subfolder"), None);
+        assert_eq!(
+            id(r"C:\Users\a\AppData\Local\Microsoft\Windows\Explorer"),
+            Some("thumbnails")
+        );
+        assert_eq!(
+            id(r"C:\Users\a\AppData\Local\Microsoft\Windows\Explorer\thumbcache_96.db"),
+            Some("thumbnails")
+        );
+        assert_eq!(
+            id(r"C:\Users\a\AppData\Local\Microsoft\Windows\Explorer\Subfolder"),
+            None
+        );
         // Non-matches
         assert_eq!(id(r"C:\Users\a\AppData\Local\NVIDIA"), None);
         assert_eq!(id(r"C:\Users\a\AppData\Local\Programs"), None);
@@ -1039,9 +1256,18 @@ mod tests {
         }
         // Microsoft\Windows at depth 1 must be skipped, case-insensitively.
         for d in ["GPUCache", "Cache"] {
-            fs::create_dir_all(base.join("MICROSOFT").join("windows").join("Skipped").join(d)).unwrap();
+            fs::create_dir_all(
+                base.join("MICROSOFT")
+                    .join("windows")
+                    .join("Skipped")
+                    .join(d),
+            )
+            .unwrap();
         }
-        let dirs = KnownDirs { local_appdata: Some(base.clone()), ..Default::default() };
+        let dirs = KnownDirs {
+            local_appdata: Some(base.clone()),
+            ..Default::default()
+        };
         let found = find_chromium_caches(&dirs);
         fs::remove_dir_all(&base).unwrap();
         let apps: Vec<&str> = found.iter().map(|c| c.app.as_str()).collect();
@@ -1060,7 +1286,10 @@ mod tests {
         for d in ["GPUCache", "Cache"] {
             fs::create_dir_all(base.join("DepthFiveApp/B/C/D/E").join(d)).unwrap();
         }
-        let dirs = KnownDirs { local_appdata: Some(base.clone()), ..Default::default() };
+        let dirs = KnownDirs {
+            local_appdata: Some(base.clone()),
+            ..Default::default()
+        };
         let found = find_chromium_caches(&dirs);
         fs::remove_dir_all(&base).unwrap();
         let apps: Vec<&str> = found.iter().map(|c| c.app.as_str()).collect();
@@ -1080,17 +1309,32 @@ mod tests {
                 fs::create_dir_all(app.join("Sub").join(d)).unwrap();
             }
         }
-        let dirs = KnownDirs { local_appdata: Some(base.clone()), ..Default::default() };
+        let dirs = KnownDirs {
+            local_appdata: Some(base.clone()),
+            ..Default::default()
+        };
         // With budget = 0, nothing is listed or found.
         assert!(find_chromium_caches_with_budget(&dirs, 0).is_empty());
         // Root itself lists 40 subdirs, immediately exhausting a budget of 5.
         let found_zero = find_chromium_caches_with_budget(&dirs, 5);
-        assert!(found_zero.is_empty(), "expected budget stop at root, got {} apps", found_zero.len());
+        assert!(
+            found_zero.is_empty(),
+            "expected budget stop at root, got {} apps",
+            found_zero.len()
+        );
         // Mid-tree budget: root consumes 40, leaving 10 for this root, so it stops well before all 40 apps.
         let found_partial = find_chromium_caches_with_budget(&dirs, 50);
-        assert!(found_partial.len() < 40, "expected mid-tree budget stop, got all {} apps", found_partial.len());
-        let sample = || find_chromium_caches_with_budget(&dirs, 100)
-            .into_iter().map(|c| (c.app, c.dirs)).collect::<Vec<_>>();
+        assert!(
+            found_partial.len() < 40,
+            "expected mid-tree budget stop, got all {} apps",
+            found_partial.len()
+        );
+        let sample = || {
+            find_chromium_caches_with_budget(&dirs, 100)
+                .into_iter()
+                .map(|c| (c.app, c.dirs))
+                .collect::<Vec<_>>()
+        };
         let expected = sample();
         assert!(!expected.is_empty() && expected.len() < 40);
         for _ in 0..100 {
@@ -1126,20 +1370,37 @@ mod tests {
         for p in ["Discord/Code Cache", "Discord/GPUCache"] {
             fs::create_dir_all(roaming.join(p)).unwrap();
         }
-        let dirs = KnownDirs { local_appdata: Some(local), appdata: Some(roaming), ..Default::default() };
+        let dirs = KnownDirs {
+            local_appdata: Some(local),
+            appdata: Some(roaming),
+            ..Default::default()
+        };
         let first = find_chromium_caches(&dirs);
         let second = find_chromium_caches(&dirs);
         fs::remove_dir_all(&base).unwrap();
 
         let names: Vec<&str> = first.iter().map(|c| c.app.as_str()).collect();
-        assert_eq!(names, vec!["AlphaApp", "Discord", "Google Chrome", "ZetaApp"]);
+        assert_eq!(
+            names,
+            vec!["AlphaApp", "Discord", "Google Chrome", "ZetaApp"]
+        );
         let discord = first.iter().find(|c| c.app == "Discord").unwrap();
         assert!(discord.known);
         assert_eq!(discord.dirs.len(), 4);
-        assert!(discord.dirs.windows(2).all(|w| w[0] <= w[1]), "dirs not sorted: {:?}", discord.dirs);
+        assert!(
+            discord.dirs.windows(2).all(|w| w[0] <= w[1]),
+            "dirs not sorted: {:?}",
+            discord.dirs
+        );
         assert_eq!(
-            first.iter().map(|c| (&c.app, c.known, &c.dirs)).collect::<Vec<_>>(),
-            second.iter().map(|c| (&c.app, c.known, &c.dirs)).collect::<Vec<_>>(),
+            first
+                .iter()
+                .map(|c| (&c.app, c.known, &c.dirs))
+                .collect::<Vec<_>>(),
+            second
+                .iter()
+                .map(|c| (&c.app, c.known, &c.dirs))
+                .collect::<Vec<_>>(),
         );
     }
 }

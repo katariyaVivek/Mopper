@@ -29,19 +29,35 @@ impl Motion {
     }
 
     pub const fn tank_level(self) -> f32 {
-        if self.reduced { 0.0 } else { TANK_LEVEL_S }
+        if self.reduced {
+            0.0
+        } else {
+            TANK_LEVEL_S
+        }
     }
 
     pub const fn projection_fade(self) -> f32 {
-        if self.reduced { 0.0 } else { PROJECTION_FADE_S }
+        if self.reduced {
+            0.0
+        } else {
+            PROJECTION_FADE_S
+        }
     }
 
     pub const fn disclosure(self) -> f32 {
-        if self.reduced { 0.0 } else { DISCLOSURE_S }
+        if self.reduced {
+            0.0
+        } else {
+            DISCLOSURE_S
+        }
     }
 
     pub const fn chevron(self) -> f32 {
-        if self.reduced { 0.0 } else { CHEVRON_S }
+        if self.reduced {
+            0.0
+        } else {
+            CHEVRON_S
+        }
     }
 
     pub const fn sweep_enabled(self) -> bool {
@@ -175,7 +191,10 @@ mod tests {
     fn run_at(ctx: &Context, time: f64, f: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
         let input = RawInput {
             time: Some(time),
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(400.0, 300.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(400.0, 300.0),
+            )),
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, f);
@@ -190,7 +209,10 @@ mod tests {
         assert_eq!(cubic_out(-0.5), 0.0);
         assert_eq!(cubic_out(1.5), 1.0);
         let mid = cubic_out(0.5);
-        assert!((mid - 0.875).abs() < 1e-6, "cubic_out(0.5) should be 0.875, got {mid}");
+        assert!(
+            (mid - 0.875).abs() < 1e-6,
+            "cubic_out(0.5) should be 0.875, got {mid}"
+        );
         assert!(cubic_out(0.25) > 0.25, "ease-out leads linear");
     }
 
@@ -230,21 +252,28 @@ mod tests {
             val = animate_f32(ui.ctx(), id, 100.0, dur);
         });
         assert_eq!(val, 100.0);
-        assert_eq!(out0.viewport_output[&egui::ViewportId::ROOT].repaint_delay, std::time::Duration::MAX);
+        assert_eq!(
+            out0.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX
+        );
 
         // Trigger change to 200.0 at t=1.0 -> requests repaint.
         let out1 = run_at(&ctx, 1.0, |ui| {
             val = animate_f32(ui.ctx(), id, 200.0, dur);
         });
         assert!((val - 100.0).abs() < 1e-4);
-        assert!(out1.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+        assert!(out1.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero());
 
         // Halfway through duration -> cubic ease-out is 87.5% of the way (187.5).
         let out2 = run_at(&ctx, 1.0 + (dur as f64) * 0.5, |ui| {
             val = animate_f32(ui.ctx(), id, 200.0, dur);
         });
         assert!((val - 187.5).abs() < 0.5, "expected ~187.5, got {val}");
-        assert!(out2.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+        assert!(out2.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero());
 
         // After duration -> exact terminal value and no further repaints once
         // egui finishes its trailing repaint pass.
@@ -256,7 +285,10 @@ mod tests {
             val = animate_f32(ui.ctx(), id, 200.0, dur);
         });
         assert_eq!(val, 200.0);
-        assert_eq!(out4.viewport_output[&egui::ViewportId::ROOT].repaint_delay, std::time::Duration::MAX);
+        assert_eq!(
+            out4.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX
+        );
     }
 
     #[test]
@@ -278,6 +310,9 @@ mod tests {
             vb = animate_bool(ui.ctx(), id_b, true, 0.0);
         });
         assert_eq!((vf, vb), (90.0, 1.0));
-        assert_eq!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, std::time::Duration::MAX);
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX
+        );
     }
 }
