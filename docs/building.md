@@ -41,6 +41,12 @@ The result is `target/x86_64-pc-windows-gnu/release/mopper.exe` — a single
 
 On a Windows machine with Rust installed, plain `cargo build --locked --release` works too.
 
+`build.rs` embeds the icon (`packaging/mopper.ico`), the application manifest
+(`packaging/mopper.manifest`: runs as the user who started it, Windows 10/11,
+per-monitor DPI) and version details from `Cargo.toml` into Windows builds,
+using `windres` from MinGW-w64 or `rc.exe` with MSVC. Other targets skip it.
+`mopper --version` (or `-V`) prints `mopper <version>` and exits.
+
 ## Run it on Windows
 
 If you downloaded `mopper.exe` from GitHub Actions (`Mopper-windows` or
