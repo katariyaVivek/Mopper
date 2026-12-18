@@ -146,6 +146,19 @@ a real PC (kept 14 days). The runner's scan report stays on the runner and
 only its timing lines are printed, because this repository's logs are
 public.
 
+## Dependency security audit
+
+`.github/workflows/audit.yml` runs `cargo audit` on `ubuntu-latest` for pull
+requests, pushes to the default branch, and on a daily schedule, failing when
+`Cargo.lock` contains an active RustSec vulnerability advisory.
+
+To run the same check locally:
+
+```bash
+cargo install cargo-audit --locked
+cargo audit
+```
+
 ## Developing on Linux
 
 `cargo run` opens the UI against your Linux filesystem. To simulate a Windows

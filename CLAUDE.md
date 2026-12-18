@@ -45,6 +45,7 @@ decision from the user first.
 
 ```bash
 cargo test                                         # unit tests (run on Linux too)
+cargo audit                                        # check Cargo.lock for RustSec advisories (needs `cargo install cargo-audit --locked`)
 cargo build --release --target x86_64-pc-windows-gnu   # Windows .exe from Linux (needs mingw-w64)
 cargo run                                          # run the UI locally (Linux dev only)
 mopper --report out.txt                            # headless scan: timings + findings
