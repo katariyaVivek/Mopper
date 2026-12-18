@@ -295,11 +295,20 @@ enum InspectStage {
     Error(String),
 }
 
+struct InspectedCache {
+    path: PathBuf,
+    is_file: bool,
+    apps_loaded: bool,
+    explanation: knowledge::Explanation,
+    crumbs: Vec<(String, PathBuf)>,
+}
+
 struct InspectedFolder {
     root_path: PathBuf,
     rel_path: Vec<String>,
     show_all: bool,
     stage: InspectStage,
+    cache: Option<InspectedCache>,
 }
 
 impl InspectedFolder {
@@ -808,6 +817,7 @@ impl MopperApp {
                         drive_label,
                         drive_kind,
                     },
+                    cache: None,
                 });
                 return;
             }
@@ -890,6 +900,7 @@ impl MopperApp {
             rel_path: vec![],
             show_all: false,
             stage,
+            cache: None,
         });
     }
 
@@ -913,6 +924,7 @@ impl MopperApp {
             {
                 insp.rel_path = platform::rel_comps(&target, &insp.root_path);
                 insp.show_all = false;
+                insp.cache = None;
                 insp.refresh_big_files();
                 return;
             }
@@ -1339,6 +1351,9 @@ impl MopperApp {
         self.apps_loaded = false;
         self.folder_explanations.clear();
         self.folder_explanations_apps_loaded = false;
+        if let Some(insp) = self.inspected.as_mut() {
+            insp.cache = None;
+        }
         self.phase = "Starting".into();
         self.auto_done = false;
         self.open_row = None;
@@ -1431,6 +1446,9 @@ impl MopperApp {
                     self.apps_loaded = true;
                     self.folder_explanations.clear();
                     self.folder_explanations_apps_loaded = true;
+                    if let Some(insp) = self.inspected.as_mut() {
+                        insp.cache = None;
+                    }
                 }
                 ScanEvent::DriveRootFiles {
                     drive,
@@ -2428,6 +2446,9 @@ impl MopperApp {
         self.apps_loaded = true;
         self.folder_explanations.clear();
         self.folder_explanations_apps_loaded = true;
+        if let Some(insp) = self.inspected.as_mut() {
+            insp.cache = None;
+        }
         for r in self.apps_view.iter_mut().filter(|r| r.app == *app) {
             r.gone = true;
         }
@@ -2623,6 +2644,7 @@ impl MopperApp {
             self.drive_sel = 0;
         }
         self.sync_folder_explanations();
+        self.sync_inspected_cache();
         let sel = self.selection();
         let mut c = Clicks::default();
         let mut focus_after: Option<egui::Id> = None;
@@ -3077,6 +3099,7 @@ impl MopperApp {
             if let Some(insp) = self.inspected.as_mut() {
                 insp.rel_path.push(child);
                 insp.show_all = false;
+                insp.cache = None;
                 insp.refresh_big_files();
             }
         }
@@ -4248,6 +4271,39 @@ impl MopperApp {
         }
     }
 
+    /// Populates or refreshes the cached explanation and breadcrumb paths for
+    /// `self.inspected` when the current path, file stage, or `apps_loaded`
+    /// changes.
+    fn sync_inspected_cache(&mut self) {
+        let Some(insp) = self.inspected.as_mut() else {
+            return;
+        };
+        let path = insp.current_path();
+        let is_file = matches!(insp.stage, InspectStage::File { .. });
+        let apps_loaded = self.apps_loaded;
+        if insp
+            .cache
+            .as_ref()
+            .is_some_and(|c| c.path == path && c.is_file == is_file && c.apps_loaded == apps_loaded)
+        {
+            return;
+        }
+        let cx = knowledge::Context {
+            dirs: &self.dirs,
+            apps: &self.apps,
+            apps_loaded,
+        };
+        let explanation = knowledge::explain(&path, is_file, &cx);
+        let crumbs = platform::ancestor_paths(&path);
+        insp.cache = Some(InspectedCache {
+            path,
+            is_file,
+            apps_loaded,
+            explanation,
+            crumbs,
+        });
+    }
+
     fn folder_detail(
         &self,
         ui: &mut Ui,
@@ -4615,13 +4671,23 @@ impl MopperApp {
         let Some(insp) = &self.inspected else { return };
         let current_path = insp.current_path();
         let is_file = matches!(insp.stage, InspectStage::File { .. });
-        let cx = knowledge::Context {
-            dirs: &self.dirs,
-            apps: &self.apps,
-            apps_loaded: self.apps_loaded,
+        let fallback_ex;
+        let fallback_crumbs;
+        let (ex, crumbs) = match insp.cache.as_ref().filter(|c| {
+            c.path == current_path && c.is_file == is_file && c.apps_loaded == self.apps_loaded
+        }) {
+            Some(cached) => (&cached.explanation, cached.crumbs.as_slice()),
+            None => {
+                let cx = knowledge::Context {
+                    dirs: &self.dirs,
+                    apps: &self.apps,
+                    apps_loaded: self.apps_loaded,
+                };
+                fallback_ex = knowledge::explain(&current_path, is_file, &cx);
+                fallback_crumbs = platform::ancestor_paths(&current_path);
+                (&fallback_ex, fallback_crumbs.as_slice())
+            }
         };
-        let ex = knowledge::explain(&current_path, is_file, &cx);
-        let crumbs = platform::ancestor_paths(&current_path);
         let title = crumbs
             .last()
             .map(|(label, _)| label.clone())
@@ -15894,6 +15960,203 @@ mod tests {
         app.scan_again();
         assert!(app.folder_explanations.is_empty());
         assert!(!app.folder_explanations_apps_loaded);
+    }
+
+    #[test]
+    fn inspected_cache_reuses_and_invalidates() {
+        let tmp =
+            std::env::temp_dir().join(format!("mopper-inspected-cache-{}", std::process::id()));
+        let roaming = tmp.join("AppData").join("Roaming");
+        let acme_dir = roaming.join("AcmeApp");
+        let sub_dir = acme_dir.join("Sub");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let dirs = KnownDirs {
+            appdata: Some(roaming.clone()),
+            local_appdata: Some(tmp.join("AppData").join("Local")),
+            ..Default::default()
+        };
+        let (mut app, tx) = bare_app(dirs);
+        tx.send(ScanEvent::Drives(vec![test_drive(&tmp)])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let mut root_node = node("AcmeApp", 2 * GB);
+        root_node.children = vec![node("Sub", GB)];
+        app.inspected = Some(InspectedFolder {
+            root_path: acme_dir.clone(),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+        });
+
+        // Direct `inspected_block` call with an empty cache falls back cleanly.
+        let fallback_text =
+            painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(fallback_text.contains("Not identified"));
+        assert!(app.inspected.as_ref().unwrap().cache.is_none());
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+            ..Default::default()
+        };
+
+        // First draw populates the cache.
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        {
+            let cache = app.inspected.as_ref().unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.path, acme_dir);
+            assert!(!cache.is_file);
+            assert!(!cache.apps_loaded);
+            assert_eq!(cache.explanation.badge, "Not identified");
+            assert_eq!(
+                cache.crumbs.last().map(|(l, _)| l.as_str()),
+                Some("AcmeApp")
+            );
+        }
+
+        // Mutating the cached entry proves subsequent frames reuse it.
+        {
+            let cache = app.inspected.as_mut().unwrap().cache.as_mut().unwrap();
+            cache.explanation.badge = "Cached sentinel".into();
+            cache.crumbs.last_mut().unwrap().0 = "SentinelCrumb".into();
+        }
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        {
+            let cache = app.inspected.as_ref().unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.explanation.badge, "Cached sentinel");
+            assert_eq!(
+                cache.crumbs.last().map(|(l, _)| l.as_str()),
+                Some("SentinelCrumb")
+            );
+        }
+
+        // ScanEvent::InstalledApps invalidates and refreshes to the installed app match.
+        let acme = InstalledApp {
+            name: "AcmeApp".into(),
+            publisher: "Acme".into(),
+            source: AppSource::Programs,
+            ..Default::default()
+        };
+        tx.send(ScanEvent::InstalledApps(vec![acme.clone()]))
+            .unwrap();
+        app.drain_events();
+        assert!(app.inspected.as_ref().unwrap().cache.is_none());
+
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert_eq!(
+            app.inspected
+                .as_ref()
+                .unwrap()
+                .cache
+                .as_ref()
+                .unwrap()
+                .explanation
+                .badge,
+            "AcmeApp data"
+        );
+
+        // `found` invalidates the cache when an app is uninstalled.
+        let _ = app.found(
+            &acme,
+            uninstall::Left {
+                findings: vec![],
+                apps: vec![],
+                shared: vec![],
+                elsewhere: None,
+            },
+        );
+        assert!(app.inspected.as_ref().unwrap().cache.is_none());
+
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert_eq!(
+            app.inspected
+                .as_ref()
+                .unwrap()
+                .cache
+                .as_ref()
+                .unwrap()
+                .explanation
+                .badge,
+            "Possibly left behind"
+        );
+
+        // Navigating into a child invalidates and refreshes path & breadcrumbs.
+        app.apply(Clicks {
+            inspect_child: Some("Sub".into()),
+            ..Default::default()
+        });
+        assert!(app.inspected.as_ref().unwrap().cache.is_none());
+
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        {
+            let cache = app.inspected.as_ref().unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.path, sub_dir);
+            assert_eq!(cache.crumbs.last().map(|(l, _)| l.as_str()), Some("Sub"));
+        }
+
+        // Navigating back via breadcrumb invalidates and refreshes back to AcmeApp.
+        app.navigate_breadcrumb(acme_dir.clone());
+        assert!(app.inspected.as_ref().unwrap().cache.is_none());
+
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        {
+            let cache = app.inspected.as_ref().unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.path, acme_dir);
+            assert_eq!(
+                cache.crumbs.last().map(|(l, _)| l.as_str()),
+                Some("AcmeApp")
+            );
+        }
+
+        // Direct `apps_loaded` mutation is detected by `sync_inspected_cache`.
+        app.apps_loaded = false;
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert_eq!(
+            app.inspected
+                .as_ref()
+                .unwrap()
+                .cache
+                .as_ref()
+                .unwrap()
+                .explanation
+                .badge,
+            "Not identified"
+        );
+
+        // Direct `stage` mutation changing `is_file` is detected by `sync_inspected_cache`.
+        app.inspected.as_mut().unwrap().stage = InspectStage::File { size: 1024 };
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.inspected
+                .as_ref()
+                .unwrap()
+                .cache
+                .as_ref()
+                .unwrap()
+                .is_file
+        );
+
+        // `scan_again` clears the cache.
+        app.scan_again();
+        assert!(app.inspected.as_ref().unwrap().cache.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Relative luminance of an opaque sRGB channel value (0..=255) per WCAG 2.1.
