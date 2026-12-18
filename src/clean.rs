@@ -771,6 +771,7 @@ impl Run<'_> {
         let pin = if depth == 0 {
             None // the folder itself was held before cleaning began
         } else {
+            hook("before pin", dir, "");
             match pin(dir) {
                 Ok(p) => Some(p),
                 Err(PinError::Open(e)) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -2345,6 +2346,146 @@ pub(crate) mod tests {
         assert_eq!(r.deleted.names, vec![("b.bin".to_string(), 100)]);
         assert_eq!(r.changed.names, vec![("a.bin".to_string(), 250)]);
         assert_eq!(fs::metadata(&a).unwrap().len(), 250);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A nested subfolder inside a whole-folder cache is swapped for a link
+    /// after the parent folder is listed and just before `open_folder` pins
+    /// it: `pin()` catches the redirect, records a problem, and never descends.
+    #[test]
+    fn delete_tree_leaves_a_subfolder_swapped_for_a_link_before_pin() {
+        let (base, dirs, _) = setup("tree-swap-sub");
+        let cache = dirs.local_appdata.as_ref().unwrap().join("D3DSCache");
+        let sub = cache.join("game");
+        write(&cache.join("top.bin"), 100);
+        write(&sub.join("shader.bin"), 200);
+        settle();
+        let mut f = finding(vec![cache.clone()], "d3d-shaders");
+        scan(&mut f);
+        let moved = base.join("elsewhere").join("game");
+        let (a, b) = (sub.clone(), moved.clone());
+        let mut once = false;
+        set_hook(move |stage, dir, _| {
+            if stage == "before pin" && dir == a && !once {
+                once = true;
+                redirect(&a, &b);
+            }
+        });
+        let r = clean(&f, &dirs, &base).unwrap();
+        clear_faults();
+        let target = moved.join("shader.bin");
+        let link_still_there = fs::symlink_metadata(&sub).is_ok();
+        eprintln!(
+            "TREE SWAP SUBFOLDER: deleted {:?}; problems {:?}; target survived: {}; link still there: {link_still_there}",
+            r.deleted,
+            r.problems,
+            target.exists()
+        );
+        unlink(&sub);
+        assert!(link_still_there);
+        assert!(target.exists(), "a file behind the redirected subfolder was deleted");
+        assert_eq!(fs::metadata(&target).unwrap().len(), 200);
+        assert_eq!((r.deleted.files, r.deleted.bytes), (1, 100));
+        assert_eq!(r.problems, vec!["game changed while Mopper was cleaning, so it was left.".to_string()]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A nested file in a whole-folder cache is changed after it was listed
+    /// and before it is opened for deletion inside `delete_tree`.
+    fn swap_after_listing_in_tree(tag: &str, swap: impl Fn(&Path, &Path) -> String + 'static) -> (Result<Receipt, Refused>, PathBuf, PathBuf, PathBuf) {
+        let (base, dirs, _) = setup(tag);
+        let cache = dirs.local_appdata.as_ref().unwrap().join("D3DSCache");
+        let nested = cache.join("game").join("shader.bin");
+        write(&nested, 300);
+        let outside = base.join("precious.bin");
+        fs::write(&outside, vec![7u8; 100]).unwrap();
+        settle();
+        let mut f = finding(vec![cache.clone()], "d3d-shaders");
+        scan(&mut f);
+        let mut once = false;
+        let out = outside.clone();
+        set_hook(move |stage, dir, name| {
+            if stage == "listed" && name == "shader.bin" && !once {
+                once = true;
+                let what = swap(&dir.join(name), &out);
+                eprintln!("TREE SWAP AFTER LISTING {}: {what}", name);
+            }
+        });
+        let r = clean(&f, &dirs, &base);
+        clear_faults();
+        (r, base, nested, outside)
+    }
+
+    #[test]
+    fn delete_tree_leaves_a_nested_file_that_grew_after_listing() {
+        let (r, base, nested, outside) = swap_after_listing_in_tree("tree-swap-bigger", |p, _| {
+            fs::write(p, vec![2u8; 900]).unwrap();
+            "rewritten at 900 B (measured 300 B)".into()
+        });
+        let r = r.unwrap();
+        eprintln!("TREE SWAP BIGGER: deleted {} B; changed {:?}; problems {:?}", r.deleted.bytes, r.changed, r.problems);
+        assert_eq!(r.deleted.files, 0);
+        assert_eq!(r.deleted.bytes, 0);
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        assert_eq!(r.changed.names, vec![(sep("game/shader.bin"), 900)]);
+        assert_eq!(fs::metadata(&nested).unwrap().len(), 900);
+        assert_eq!(fs::read(&outside).unwrap(), vec![7u8; 100]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn delete_tree_leaves_a_nested_hard_link_to_an_outside_file() {
+        let (r, base, nested, outside) = swap_after_listing_in_tree("tree-swap-hardlink", |p, out| {
+            fs::remove_file(p).unwrap();
+            fs::hard_link(out, p).unwrap();
+            "replaced by a hard link to precious.bin (100 B) outside the cache".into()
+        });
+        let r = r.unwrap();
+        eprintln!(
+            "TREE SWAP HARD LINK: deleted {} B; problems {:?}; precious.bin intact: {}; link still there: {}",
+            r.deleted.bytes,
+            r.problems,
+            fs::read(&outside).unwrap() == vec![7u8; 100],
+            nested.exists()
+        );
+        assert_eq!(r.deleted.files, 0);
+        assert_eq!(fs::read(&outside).unwrap(), vec![7u8; 100]);
+        assert!(nested.exists());
+        assert_eq!(r.problems.len(), 1);
+        assert!(r.problems[0].contains(&sep("game/shader.bin")), "{:?}", r.problems);
+        assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn delete_tree_leaves_a_nested_symbolic_link_to_an_outside_file() {
+        let (r, base, nested, outside) = swap_after_listing_in_tree("tree-swap-symlink", |p, out| {
+            fs::remove_file(p).unwrap();
+            #[cfg(unix)]
+            let made = std::os::unix::fs::symlink(out, p);
+            #[cfg(windows)]
+            let made = std::os::windows::fs::symlink_file(out, p);
+            match made {
+                Ok(()) => "replaced by a symbolic link to precious.bin outside the cache".into(),
+                Err(e) => format!("couldn't make a symbolic link here ({e})"),
+            }
+        });
+        let r = r.unwrap();
+        let link = fs::symlink_metadata(&nested).is_ok();
+        eprintln!(
+            "TREE SWAP SYMLINK: deleted {} B; changed {:?}; precious.bin intact: {}; link still there: {link}",
+            r.deleted.bytes,
+            r.changed,
+            fs::read(&outside).unwrap() == vec![7u8; 100]
+        );
+        assert_eq!(r.deleted.files, 0);
+        assert_eq!(fs::read(&outside).unwrap(), vec![7u8; 100]);
+        #[cfg(unix)]
+        assert!(link);
+        if link {
+            assert_eq!(r.changed.names.len(), 1);
+            assert_eq!(r.changed.names[0].0, sep("game/shader.bin"));
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 
