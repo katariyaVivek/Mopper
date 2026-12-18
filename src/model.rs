@@ -118,7 +118,9 @@ impl Finding {
     /// This build can clean it: it comes from a rule this build cleans
     /// (`Rule::may_clean`), with the disposition that rule allows.
     pub fn cleanable(&self) -> bool {
-        self.rule.and_then(crate::rules::by_id).is_some_and(|r| r.may_clean() && r.action() == self.action)
+        self.rule
+            .and_then(crate::rules::by_id)
+            .is_some_and(|r| r.may_clean() && r.action() == self.action)
     }
     /// Why Mopper doesn't clean this, when its rule holds it back (e.g. only
     /// an administrator can, or owner approval is still off). Such a row has
@@ -193,7 +195,9 @@ pub struct DirNode {
 
 impl DirNode {
     pub fn child(&self, name: &str) -> Option<&DirNode> {
-        self.children.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+        self.children
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -204,20 +208,41 @@ pub enum ScanEvent {
     Phase(String),
     Finding(Box<Finding>),
     /// A completed top-level folder of a drive (index into the drive list).
-    DriveChild { drive: usize, node: DirNode },
+    DriveChild {
+        drive: usize,
+        node: DirNode,
+    },
     /// Files sitting directly in the drive root, e.g. pagefile.sys.
-    DriveRootFiles { drive: usize, files: Vec<(String, u64)>, bytes: u64 },
+    DriveRootFiles {
+        drive: usize,
+        files: Vec<(String, u64)>,
+        bytes: u64,
+    },
     /// Counts are carried here because the shared counters are reset as
     /// soon as the next drive starts.
     /// `denied`: folders Windows refused to list at all (access denied), for
     /// *Retry as administrator*.
-    DriveDone { drive: usize, seconds: f32, files: u64, dirs: u64, bytes: u64, unreadable: u64, denied: Vec<std::path::PathBuf> },
+    DriveDone {
+        drive: usize,
+        seconds: f32,
+        files: u64,
+        dirs: u64,
+        bytes: u64,
+        unreadable: u64,
+        denied: Vec<std::path::PathBuf>,
+    },
     /// The drive's root folder could not be read (e.g. unplugged or access
     /// denied). Sent instead of `DriveDone`.
-    DriveFailed { drive: usize, reason: String },
+    DriveFailed {
+        drive: usize,
+        reason: String,
+    },
     InstalledApps(Vec<crate::platform::InstalledApp>),
     /// A drive's Recycle Bin, measured once the user opted in to the drive.
-    RecycleBin { drive: usize, bytes: u64 },
+    RecycleBin {
+        drive: usize,
+        bytes: u64,
+    },
     /// Known folders on none of the listed drives (e.g. a `\\server\share`
     /// path). Mopper never reads them; the window says so.
     Unlisted(Vec<(&'static str, std::path::PathBuf)>),
@@ -283,7 +308,9 @@ pub fn now_unix() -> u64 {
 
 /// Unix time in seconds from a `SystemTime` result (0 on error or before the epoch).
 pub fn unix_secs(t: std::io::Result<std::time::SystemTime>) -> u64 {
-    t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
+    t.ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
 }
 
 /// "3 days ago", "14 months ago" etc. from Unix seconds.
@@ -330,16 +357,25 @@ mod tests {
     #[test]
     fn scope_cutoff_at_handles_zero_normal_and_overflow() {
         let day = 86_400;
-        let zero = Scope { min_age_days: 0, only_files: &[] };
+        let zero = Scope {
+            min_age_days: 0,
+            only_files: &[],
+        };
         assert_eq!(zero.cutoff_at(0), 0);
         assert_eq!(zero.cutoff_at(10 * day), 0);
 
-        let seven = Scope { min_age_days: 7, only_files: &[] };
+        let seven = Scope {
+            min_age_days: 7,
+            only_files: &[],
+        };
         assert_eq!(seven.cutoff_at(10 * day), 3 * day);
         assert_eq!(seven.cutoff_at(7 * day), 0);
         assert_eq!(seven.cutoff_at(3 * day), 0);
 
-        let huge = Scope { min_age_days: u32::MAX, only_files: &[] };
+        let huge = Scope {
+            min_age_days: u32::MAX,
+            only_files: &[],
+        };
         let span = u32::MAX as u64 * day;
         assert_eq!(huge.cutoff_at(span + 42), 42);
         assert_eq!(huge.cutoff_at(10 * day), 0);
@@ -351,7 +387,10 @@ mod tests {
 
         assert_eq!(unix_secs(Err(std::io::Error::other("unreadable"))), 0);
         assert_eq!(unix_secs(Ok(UNIX_EPOCH)), 0);
-        assert_eq!(unix_secs(Ok(UNIX_EPOCH + Duration::from_secs(12_345))), 12_345);
+        assert_eq!(
+            unix_secs(Ok(UNIX_EPOCH + Duration::from_secs(12_345))),
+            12_345
+        );
         if let Some(before) = UNIX_EPOCH.checked_sub(Duration::from_secs(10)) {
             assert_eq!(unix_secs(Ok(before)), 0);
         }

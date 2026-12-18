@@ -164,22 +164,37 @@ was created, tests can't set it, so there the age test expects no temp file
 to count as old; Windows can set it, and the test expects the old ones
 recycled (its log line `TEMP AGE` says which case ran).
 
+## Formatting and linting
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+Run `cargo fmt --all` to format source files before pushing. If the components
+aren't installed yet, add them with `rustup component add rustfmt clippy`.
+
 CI (`.github/workflows/windows.yml`) installs the exact toolchain pinned in
-`rust-toolchain.toml` and runs every Cargo command with `--locked`. It runs
-every test on `windows-latest` with `--nocapture`, so each test's observed
-result is in the log, along with the `rustc` version and the `.exe` size in
-bytes. Test output names temporary
-folders relative to `%TEMP%`; the test step also redacts the runner's user
-folder name on the way to the log and fails if the raw output contained it.
-A second job, `size`, runs only when the workflow is triggered manually
-(`workflow_dispatch`); routine pushes run only `build`. On a manual run,
-`build` produces and logs the shipped binary (OpenGL only, `panic = "unwind"`)
-and uploads *Mopper-windows*, while `size` uses Cargo caching and a shared
-`target` directory to build the build-1 commit (`2857afb`), this commit with
-`panic = "abort"`, and this commit with the `wgpu` renderer both ways
-(`--features wgpu`), printing each `.exe` size and uploading the `wgpu` build
-with `panic = "unwind"` as *Mopper-windows-wgpu-experiment* for
-`docs/memory-test-prompt.md` only.
+`rust-toolchain.toml` in every job and runs every Cargo build, test and Clippy
+command with `--locked`. It runs `lint` and `build` in parallel on
+`windows-latest` for every push, and a third job, `size`, only when the
+workflow is triggered manually (`workflow_dispatch`):
+
+- `lint` checks formatting (`cargo fmt --all -- --check`) and runs Clippy in
+  strict mode (`cargo clippy --locked --all-targets -- -D warnings`).
+- `build` runs every test on `windows-latest`
+  with `--nocapture`, so each test's observed result is in the log, along with
+  the `rustc` version and the `.exe` size in bytes. Test output names temporary
+  folders relative to `%TEMP%`; the test step also redacts the runner's user
+  folder name on the way to the log and fails if the raw output contained it.
+  It produces and logs the shipped binary (OpenGL only, `panic = "unwind"`) and
+  uploads *Mopper-windows*.
+- `size` (manual `workflow_dispatch` only) uses Cargo caching and a shared
+  `target` directory to build the build-1 commit (`2857afb`), this commit with
+  `panic = "abort"`, and this commit with the `wgpu` renderer both ways
+  (`--features wgpu`), printing each `.exe` size and uploading the `wgpu` build
+  with `panic = "unwind"` as *Mopper-windows-wgpu-experiment* for
+  `docs/memory-test-prompt.md` only.
 
 To compare release variants locally (add `--target x86_64-pc-windows-gnu` on
 Linux):
