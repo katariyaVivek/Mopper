@@ -10,6 +10,7 @@ permissions:
 jobs:
   lint:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,6 +37,7 @@ jobs:
 
   build:
     runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
@@ -65,6 +67,7 @@ jobs:
         # the way to the log, and the step fails if the raw output had it.
         # (GitHub's own step headers show CARGO_HOME under C:\Users\runneradmin,
         # the same on every hosted Windows runner; that is outside the tests.)
+        timeout-minutes: 15
         shell: bash
         run: |
           rustc -vV
@@ -80,6 +83,7 @@ jobs:
         # mopper.exe is a windowed app, so PowerShell must be told to wait for it.
         # Only the timing lines are printed: the rest of the report lists this
         # runner's drives and folders, and this repository's logs are public.
+        timeout-minutes: 15
         run: |
           $p = Start-Process -FilePath .\target\release\mopper.exe -ArgumentList '--report','mopper-report.txt' -Wait -PassThru
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
@@ -126,6 +130,7 @@ jobs:
     # is uploaded for docs/memory-test-prompt.md.
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
