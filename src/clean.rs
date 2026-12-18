@@ -6050,4 +6050,305 @@ pub(crate) mod tests {
 
         fs::remove_dir_all(&base).unwrap();
     }
+
+    #[test]
+    fn refuses_protected_short_dot_brace_and_root_leftovers() {
+        let (base, dirs, roaming) = leftover_setup("auth-leftover-protected");
+
+        let microsoft = roaming.join("Microsoft");
+        let mopper = roaming.join("Mopper");
+        let short_plain = roaming.join("ab");
+        let short_punct = roaming.join("a-b");
+        let dot_dir = roaming.join(".hidden");
+        let brace_dir = roaming.join("{12345678-1234-1234-1234-1234567890ab}");
+        let valid_a = roaming.join("QzxValidLeftoverA");
+        let valid_b = roaming.join("QzxValidLeftoverB");
+
+        let files = [
+            microsoft.join("data.bin"),
+            mopper.join("state.bin"),
+            short_plain.join("s.bin"),
+            short_punct.join("p.bin"),
+            dot_dir.join("h.bin"),
+            brace_dir.join("g.bin"),
+            roaming.join("root.bin"),
+            valid_a.join("a.bin"),
+            valid_b.join("b.bin"),
+        ];
+        for file in &files {
+            write(file, 40);
+        }
+        settle();
+
+        // Protected vendor folders, short (< 3 squashed chars) names, dot/brace
+        // names, and the Roaming root itself must all be refused as FolderChanged.
+        for disallowed in [
+            microsoft,
+            mopper,
+            short_plain,
+            short_punct,
+            dot_dir,
+            brace_dir,
+            roaming,
+        ] {
+            let f = leftover(&disallowed, vec![]);
+            assert_eq!(
+                clean(&f, &dirs, &base).unwrap_err(),
+                Refused::FolderChanged(disallowed.clone()),
+                "disallowed leftover {} should be refused",
+                rel(&disallowed)
+            );
+        }
+
+        // Leftover findings with paths.len() != 1 or group != Group::Leftovers
+        // must be refused as NotCleanable.
+        let mut multi_path = leftover(&valid_a, vec![]);
+        multi_path.paths.push(valid_b);
+        scan(&mut multi_path);
+        assert_eq!(
+            clean(&multi_path, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
+
+        let mut empty_paths = leftover(&valid_a, vec![]);
+        empty_paths.paths.clear();
+        assert_eq!(
+            clean(&empty_paths, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
+
+        let mut wrong_group = leftover(&valid_a, vec![]);
+        wrong_group.group = Group::CachesTemp;
+        assert_eq!(
+            clean(&wrong_group, &dirs, &base).unwrap_err(),
+            Refused::NotCleanable
+        );
+
+        for file in &files {
+            assert!(file.exists(), "file {} must remain untouched", rel(file));
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn canonical_for_recycle_check(p: &Path) -> (PathBuf, String) {
+        #[cfg(windows)]
+        let expected_long = long_path_or_self(p);
+        #[cfg(not(windows))]
+        let expected_long = fs::canonicalize(p).unwrap();
+        let expected_norm = norm(&expected_long);
+        (expected_long, expected_norm)
+    }
+
+    #[test]
+    fn validate_recycle_item_rejects_moved_single_file() {
+        use platform::RecycleCheck;
+
+        let (base, _, _) = setup("vri-single-file");
+        let file_a = base.join("a.bin");
+        let file_b = base.join("b.bin");
+        write(&file_a, 100);
+        write(&file_b, 100);
+        settle();
+
+        let (long_a, norm_a) = canonical_for_recycle_check(&file_a);
+        let (long_b, norm_b) = canonical_for_recycle_check(&file_b);
+        let limits = Limits {
+            max: 100,
+            cutoff: 0,
+            before: now_unix(),
+        };
+
+        let mismatched =
+            validate_recycle_item(&long_a, &long_b, &norm_b, "b.bin", false, 1, limits);
+        assert!(
+            matches!(
+                mismatched,
+                RecycleCheck::Failed(ref e)
+                    if e.to_string().contains("it moved while Mopper was checking it")
+            ),
+            "expected moved-item error, got {mismatched:?}"
+        );
+
+        let matched = validate_recycle_item(&long_a, &long_a, &norm_a, "a.bin", false, 1, limits);
+        assert!(
+            matches!(matched, RecycleCheck::Allow),
+            "expected Allow for matching single file, got {matched:?}"
+        );
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn validate_recycle_item_enforces_child_containment_and_limits() {
+        use platform::RecycleCheck;
+
+        let (base, _, _) = setup("vri-child-contain");
+        let root = base.join("target");
+        let sub = root.join("sub");
+        let ok_file = sub.join("ok.bin");
+        let big_file = root.join("big.bin");
+        let hard_file = root.join("hard.bin");
+        let hard_peer = base.join("hard_peer.bin");
+        let outside_file = base.join("outside").join("escape.bin");
+        let linked_parent = root.join("linked_dir");
+        let linked_target = base.join("elsewhere_dir");
+
+        write(&ok_file, 100);
+        write(&big_file, 250);
+        write(&hard_file, 50);
+        fs::hard_link(&hard_file, &hard_peer).unwrap();
+        write(&outside_file, 50);
+        write(&linked_parent.join("inner.bin"), 50);
+        redirect(&linked_parent, &linked_target);
+
+        let file_symlink = root.join("file_link.bin");
+        #[cfg(unix)]
+        let has_file_symlink = std::os::unix::fs::symlink(&outside_file, &file_symlink).is_ok();
+        #[cfg(windows)]
+        let has_file_symlink =
+            std::os::windows::fs::symlink_file(&outside_file, &file_symlink).is_ok();
+
+        settle();
+
+        let (expected_long, expected_norm) = canonical_for_recycle_check(&root);
+        let (outside_canon, _) = canonical_for_recycle_check(&outside_file);
+        let limits = Limits {
+            max: 150,
+            cutoff: 0,
+            before: now_unix(),
+        };
+
+        // 1. Child path outside expected_long is rejected by is_within(&real, expected_long).
+        let outside_res = validate_recycle_item(
+            &outside_canon,
+            &expected_long,
+            &expected_norm,
+            "target",
+            true,
+            1,
+            limits,
+        );
+        assert!(
+            matches!(
+                outside_res,
+                RecycleCheck::Failed(ref e)
+                    if e.to_string().contains("it moved while Mopper was checking it")
+            ),
+            "expected moved-item error for outside child, got {outside_res:?}"
+        );
+
+        // 2. Child reached through a symlinked/junctioned parent is rejected.
+        let escaped_child = expected_long.join("linked_dir").join("inner.bin");
+        let escaped_res = validate_recycle_item(
+            &escaped_child,
+            &expected_long,
+            &expected_norm,
+            "target",
+            true,
+            1,
+            limits,
+        );
+        assert!(
+            matches!(
+                escaped_res,
+                RecycleCheck::Failed(ref e)
+                    if e.to_string().contains("it moved while Mopper was checking it")
+            ),
+            "expected moved-item error for child via symlinked parent, got {escaped_res:?}"
+        );
+
+        // 3. Symlink/junction child itself returns Changed.
+        let linked_dir_res = validate_recycle_item(
+            &expected_long.join("linked_dir"),
+            &expected_long,
+            &expected_norm,
+            "target",
+            true,
+            1,
+            limits,
+        );
+        assert!(
+            matches!(linked_dir_res, RecycleCheck::Changed(_)),
+            "expected Changed for symlink/junction child, got {linked_dir_res:?}"
+        );
+
+        if has_file_symlink {
+            let file_link_res = validate_recycle_item(
+                &expected_long.join("file_link.bin"),
+                &expected_long,
+                &expected_norm,
+                "target",
+                true,
+                1,
+                limits,
+            );
+            assert!(
+                matches!(file_link_res, RecycleCheck::Changed(_)),
+                "expected Changed for file symlink child, got {file_link_res:?}"
+            );
+        }
+
+        // 4. Hard-linked child returns Linked.
+        let hard_res = validate_recycle_item(
+            &expected_long.join("hard.bin"),
+            &expected_long,
+            &expected_norm,
+            "target",
+            true,
+            1,
+            limits,
+        );
+        assert!(
+            matches!(hard_res, RecycleCheck::Linked),
+            "expected Linked for hard-linked child, got {hard_res:?}"
+        );
+
+        // 5. Over-limit child returns Changed(size).
+        let over_limit_res = validate_recycle_item(
+            &expected_long.join("big.bin"),
+            &expected_long,
+            &expected_norm,
+            "target",
+            true,
+            1,
+            limits,
+        );
+        assert!(
+            matches!(over_limit_res, RecycleCheck::Changed(250)),
+            "expected Changed(250) for over-limit child, got {over_limit_res:?}"
+        );
+
+        // 6. Valid child directory returns Allow.
+        let child_dir_res = validate_recycle_item(
+            &expected_long.join("sub"),
+            &expected_long,
+            &expected_norm,
+            "target",
+            true,
+            1,
+            limits,
+        );
+        assert!(
+            matches!(child_dir_res, RecycleCheck::Allow),
+            "expected Allow for valid child directory, got {child_dir_res:?}"
+        );
+
+        // 7. Valid child file returns Allow.
+        let child_file_res = validate_recycle_item(
+            &expected_long.join("sub").join("ok.bin"),
+            &expected_long,
+            &expected_norm,
+            "target",
+            true,
+            1,
+            limits,
+        );
+        assert!(
+            matches!(child_file_res, RecycleCheck::Allow),
+            "expected Allow for valid child file, got {child_file_res:?}"
+        );
+
+        unlink(&linked_parent);
+        fs::remove_dir_all(&base).unwrap();
+    }
 }
