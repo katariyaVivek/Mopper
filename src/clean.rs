@@ -4347,7 +4347,10 @@ pub(crate) mod tests {
         let mut recycled_names = r.recycled.names.clone();
         recycled_names.sort();
 
-        assert!(lo.exists(), "root folder must not be recycled whole when f.exclude is non-empty");
+        assert!(
+            lo.exists(),
+            "root folder must not be recycled whole when f.exclude is non-empty"
+        );
         assert_eq!(
             after,
             vec![
@@ -4357,7 +4360,10 @@ pub(crate) mod tests {
                 ("nested/deep_cache/entry.bin".into(), 40),
             ]
         );
-        assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (4, 4, 160));
+        assert_eq!(
+            (r.recycled.count, r.recycled.files, r.recycled.bytes),
+            (4, 4, 160)
+        );
         assert_eq!(
             recycled_names,
             vec![
@@ -4367,7 +4373,11 @@ pub(crate) mod tests {
                 ("stale.bin".to_string(), 50),
             ]
         );
-        assert!(r.kept.is_empty(), "excluded paths must not appear in r.kept: {}", rel_text(&format!("{:?}", r.kept)));
+        assert!(
+            r.kept.is_empty(),
+            "excluded paths must not appear in r.kept: {}",
+            rel_text(&format!("{:?}", r.kept))
+        );
         assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
         fs::remove_dir_all(&base).unwrap();
     }
@@ -4409,7 +4419,10 @@ pub(crate) mod tests {
         );
         assert_eq!((r.kept.count, r.kept.bytes), (1, 40));
         assert_eq!(r.kept.names, vec![("Saves".to_string(), 40)]);
-        assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (3, 3, 55));
+        assert_eq!(
+            (r.recycled.count, r.recycled.files, r.recycled.bytes),
+            (3, 3, 55)
+        );
         assert_eq!(
             recycled_names,
             vec![
@@ -4453,12 +4466,19 @@ pub(crate) mod tests {
                 ("keep_dir/nested.dmp".into(), 35),
             ]
         );
-        assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (2, 2, 90));
+        assert_eq!(
+            (r.recycled.count, r.recycled.files, r.recycled.bytes),
+            (2, 2, 90)
+        );
         assert_eq!(
             recycled_names,
             vec![("app.dmp".to_string(), 50), ("old_batch".to_string(), 40)]
         );
-        assert!(r.kept.is_empty(), "excluded paths must not appear in r.kept: {}", rel_text(&format!("{:?}", r.kept)));
+        assert!(
+            r.kept.is_empty(),
+            "excluded paths must not appear in r.kept: {}",
+            rel_text(&format!("{:?}", r.kept))
+        );
         assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
         fs::remove_dir_all(&base).unwrap();
     }
@@ -4490,12 +4510,19 @@ pub(crate) mod tests {
                 ("Nested/CacheDir/item.bin".into(), 30),
             ]
         );
-        assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (2, 2, 45));
+        assert_eq!(
+            (r.recycled.count, r.recycled.files, r.recycled.bytes),
+            (2, 2, 45)
+        );
         assert_eq!(
             recycled_names,
             vec![(sep("Nested/other.bin"), 20), ("junk.bin".to_string(), 25)]
         );
-        assert!(r.kept.is_empty(), "excluded paths must not appear in r.kept: {}", rel_text(&format!("{:?}", r.kept)));
+        assert!(
+            r.kept.is_empty(),
+            "excluded paths must not appear in r.kept: {}",
+            rel_text(&format!("{:?}", r.kept))
+        );
         assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
         fs::remove_dir_all(&base).unwrap();
     }
