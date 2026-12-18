@@ -3043,14 +3043,16 @@ impl MopperApp {
                                             };
                                             let body = if cleaning {
                                                 format!(
-                                                    "{clean_progress} Stopping finishes the current file and saves your cleanup history before Mopper closes."
+                                                    "{clean_progress} Stopping finishes the current file{} before Mopper closes.",
+                                                    if self.history_on { " and saves your cleanup history" } else { "" }
                                                 )
                                             } else {
                                                 let prog = retry_progress
                                                     .as_deref()
                                                     .unwrap_or("Measuring protected folders.");
                                                 format!(
-                                                    "{prog} Stopping saves completed folder measurements to your history before Mopper closes."
+                                                    "{prog} Stopping ends the measurement{} before Mopper closes.",
+                                                    if self.history_on { " and saves completed folder measurements to your history" } else { "" }
                                                 )
                                             };
                                             let title_resp = ui.label(
@@ -3151,14 +3153,16 @@ impl MopperApp {
                                             };
                                             let body = if cleaning {
                                                 format!(
-                                                    "{clean_progress} Finishing the current file and saving cleanup history before Mopper closes."
+                                                    "{clean_progress} Finishing the current file{} before Mopper closes.",
+                                                    if self.history_on { " and saving cleanup history" } else { "" }
                                                 )
                                             } else {
                                                 let prog = retry_progress
                                                     .as_deref()
                                                     .unwrap_or("Stopping elevated measurement.");
                                                 format!(
-                                                    "{prog} Saving completed folder measurements before Mopper closes."
+                                                    "{prog} Finishing the current folder{} before Mopper closes.",
+                                                    if self.history_on { " and saving completed measurements to your history" } else { "" }
                                                 )
                                             };
                                             let title_resp = ui.label(
