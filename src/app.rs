@@ -1954,6 +1954,14 @@ impl MopperApp {
             stopped: result.stopped,
             ..Default::default()
         };
+        // Only a run that actually left something undone counts as stopped for
+        // the leftover panel: a Stop that lands after the last folder finished
+        // must not report "Stopped partway".
+        let partial = result.outcomes.len() < logs.len()
+            || result
+                .outcomes
+                .iter()
+                .any(|(_, r)| r.as_ref().is_ok_and(|r| r.stopped));
         let mut first_refused: Option<usize> = None;
         let mut first_problem: Option<usize> = None;
         let mut cleaned = Vec::new();
@@ -1994,9 +2002,9 @@ impl MopperApp {
         if let (Some(b), Some(dr)) = (result.bin, self.drives.get_mut(sum.drive)) {
             dr.info.recycle_bin = b;
         }
-        if sum.stopped {
-            self.mark_leftovers_stopped(&logs);
-        }
+        // Any run over the panel's rows, from the panel or from the dock,
+        // replaces its stopped mark with this run's own result.
+        self.set_leftovers_stopped(&logs, partial);
         self.last_clean = Some(sum);
         self.remember_cleaned(&cleaned);
     }
@@ -2053,21 +2061,21 @@ impl MopperApp {
             sum.recycled += r.recycled.bytes;
             self.outcome[*i] = Some(Ok(r));
         }
-        self.mark_leftovers_stopped(logs);
+        self.set_leftovers_stopped(logs, true);
         self.last_clean = Some(sum);
         self.remember_cleaned(&cleaned);
     }
 
-    /// Marks `Stage::Found::stopped = true` when a stopped or panicked clean
-    /// run targeted any row belonging to the active leftover panel.
-    fn mark_leftovers_stopped(&mut self, logs: &[(usize, CleanLog)]) {
+    /// Sets `Stage::Found::stopped` to whether a clean run that targeted any
+    /// row of the active leftover panel was stopped (or panicked) partway.
+    fn set_leftovers_stopped(&mut self, logs: &[(usize, CleanLog)], value: bool) {
         if let Some(UninstallJob {
             stage: Stage::Found { rows, stopped, .. },
             ..
         }) = self.uninstall.as_mut()
         {
             if logs.iter().any(|(i, _)| rows.contains(i)) {
-                *stopped = true;
+                *stopped = value;
             }
         }
     }
@@ -24606,6 +24614,62 @@ mod tests {
         assert!(
             !is_found_stopped(&app),
             "unrelated dock clean stop must not mark Stage::Found stopped"
+        );
+
+        let recycled = |bytes: u64| {
+            let mut r = Receipt {
+                measured: bytes,
+                ..Default::default()
+            };
+            r.recycled.bytes = bytes;
+            r.recycled.files = 1;
+            r.recycled.count = 1;
+            r
+        };
+
+        // 6. Stop lands after the last folder finished: nothing was left, so
+        //    the panel must not say "Stopped partway".
+        let mut app = make_app();
+        let (r5, r6) = (recycled(1000), recycled(2000));
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(5, Ok(r5)), (6, Ok(r6))],
+                bin: None,
+                stopped: true,
+            })),
+            logs: vec![(5, CleanLog::default()), (6, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+        assert!(
+            !is_found_stopped(&app),
+            "a late Stop after every folder finished must not mark stopped"
+        );
+
+        // 7. After a stopped run, a later clean of the remaining panel row that
+        //    finishes (e.g. started from the dock) clears the stopped mark.
+        let mut app = uninstall_showcase(Stage::Found {
+            rows: vec![5, 6],
+            shared: vec![],
+            elsewhere: None,
+            stopped: true,
+        });
+        let r6 = recycled(2000);
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(6, Ok(r6))],
+                bin: None,
+                stopped: false,
+            })),
+            logs: vec![(6, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.finish_cleaning();
+        assert!(
+            !is_found_stopped(&app),
+            "a finished clean of the panel's rows must clear the stopped mark"
         );
     }
 
