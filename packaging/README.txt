@@ -1,4 +1,4 @@
-Mopper - test build from CI (unsigned, not a release)
+Mopper - Windows build (unsigned; GitHub Release or CI artifact)
 
 Verify this build before running
 --------------------------------
@@ -10,7 +10,8 @@ GitHub Actions workflow before choosing "More info > Run anyway":
     gh attestation verify mopper.exe -R katariyaVivek/Mopper
 
 - With PowerShell (built into Windows; compare the SHA-256 hash against
-  SHA256SUMS.txt in this folder and the GitHub Actions run summary):
+  SHA256SUMS.txt attached to the GitHub Release or in this folder, or against
+  the GitHub Actions run summary):
     Get-FileHash .\mopper.exe -Algorithm SHA256
 
 What this build can delete

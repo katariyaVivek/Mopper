@@ -16,7 +16,7 @@ sudo apt-get install -y gcc-mingw-w64-x86-64
 
 ### Upgrading the Rust toolchain
 
-Toolchain bumps are kept explicit in `rust-toolchain.toml` rather than automated by Dependabot so upstream Rust releases do not unexpectedly shift compiler behavior or invalidate the CI `Swatinem/rust-cache` entry. Both `rustup` and `.github/workflows/windows.yml` read `channel` from `rust-toolchain.toml` as the single source of truth.
+Toolchain bumps are kept explicit in `rust-toolchain.toml` rather than automated by Dependabot so upstream Rust releases do not unexpectedly shift compiler behavior or invalidate the CI `Swatinem/rust-cache` entry. `rustup`, `.github/workflows/windows.yml`, and `.github/workflows/release.yml` all read `channel` from `rust-toolchain.toml` as the single source of truth.
 
 To upgrade on your chosen cadence:
 
@@ -43,8 +43,9 @@ On a Windows machine with Rust installed, plain `cargo build --locked --release`
 
 ## Run it on Windows
 
-If you downloaded `mopper.exe` from GitHub Actions (`Mopper-windows` or
-`Mopper-windows-wgpu-experiment`), verify it before running:
+If you downloaded `mopper.exe` from a GitHub Release or from GitHub Actions
+(`Mopper-windows` or `Mopper-windows-wgpu-experiment`), verify it before
+running:
 
 - **With GitHub CLI** (verifies the signed build provenance attestation and
   matching workflow commit):
@@ -54,7 +55,8 @@ If you downloaded `mopper.exe` from GitHub Actions (`Mopper-windows` or
   ```
 
 - **With PowerShell** (built into Windows — compare the SHA-256 hash against
-  `SHA256SUMS.txt` in the download and the GitHub Actions run summary):
+  `SHA256SUMS.txt` from the GitHub Release or CI download, or against the
+  GitHub Actions run summary):
 
   ```powershell
   Get-FileHash .\mopper.exe -Algorithm SHA256
@@ -200,6 +202,54 @@ verifiable with `gh attestation verify mopper.exe -R katariyaVivek/Mopper` (or
 `Get-FileHash .\mopper.exe -Algorithm SHA256` against `SHA256SUMS.txt`). The
 runner's scan report stays on the runner and only its timing lines are printed,
 because this repository's logs are public.
+
+## Tagged releases
+
+`.github/workflows/release.yml` publishes permanent, versioned GitHub Releases
+when a `v*.*.*` tag is pushed (superseding decision 21). Routine branch pushes
+stay isolated in `.github/workflows/windows.yml`.
+
+To cut a release:
+
+1. Update `version` under `[package]` in `Cargo.toml` (and `Cargo.lock` if
+   needed), commit, and push.
+2. Create and push a matching `v`-prefixed tag (for example `v0.1.0`, or
+   `v0.1.0-rc.1` for a prerelease):
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+The release workflow runs two jobs:
+
+- **`build`** (`windows-latest`, read-only `contents: read` permissions):
+  verifies that the pushed tag matches `package.version` in `Cargo.toml` before
+  compiling, runs `cargo test --locked --release -- --nocapture --test-threads=1`
+  with the same runner user-folder redaction check as `windows.yml`, builds the
+  default OpenGL-only `mopper.exe` (`panic = "unwind"`, decision 26), enforces
+  the 10 MB maximum file size check, runs the headless `--report` smoke test
+  printing only the timing header lines, and generates `SHA256SUMS.txt`.
+- **`publish`** (`ubuntu-latest`, scoped `contents: write`, `id-token: write`,
+  and `attestations: write` permissions, tag pushes only): verifies
+  `SHA256SUMS.txt` against `mopper.exe`, attests build provenance via
+  `actions/attest-build-provenance`, and publishes the GitHub Release via
+  `gh release create --generate-notes` with `mopper.exe`, `SHA256SUMS.txt`, and
+  `README.txt` attached. Any tag containing a hyphen (such as `v0.1.0-rc.1`) is
+  published with `--prerelease` so stable users stay on the latest stable
+  release.
+
+You can also run `.github/workflows/release.yml` manually via
+`workflow_dispatch` as a dry run: it executes the full `build` job (tests,
+redaction check, 10 MB size check, `--report` smoke test, and checksum
+generation) and skips `publish`.
+
+Downloaded release binaries are not Authenticode code-signed yet; verify them
+before running with:
+
+```powershell
+gh attestation verify mopper.exe -R katariyaVivek/Mopper
+Get-FileHash .\mopper.exe -Algorithm SHA256
+```
 
 ## Dependency security audit
 
