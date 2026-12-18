@@ -49,9 +49,21 @@ memory, and every finding with its paths. Add the numbers to
 
 ## Tests
 
+Enable the tracked pre-commit hook once after cloning (works on Linux, macOS, and Git for Windows):
+
 ```bash
+git config core.hooksPath .githooks
+```
+
+Run formatting, lint, and test checks locally:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+The `.githooks/pre-commit` script runs the `cargo fmt` and `cargo clippy` checks automatically before each commit (if formatting fails, run `cargo fmt --all`).
 
 Tests run on Linux too: Windows-specific calls have non-Windows fallbacks, and
 path logic is string-based so Windows paths behave the same everywhere.

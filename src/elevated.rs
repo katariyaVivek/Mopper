@@ -141,14 +141,21 @@ fn path_from_units(u: &[u16]) -> io::Result<PathBuf> {
     #[cfg(not(windows))]
     {
         use std::os::unix::ffi::OsStringExt;
-        let bytes = u.iter().map(|&c| u8::try_from(c)).collect::<Result<Vec<u8>, _>>().map_err(|_| bad("path unit out of range"))?;
+        let bytes = u
+            .iter()
+            .map(|&c| u8::try_from(c))
+            .collect::<Result<Vec<u8>, _>>()
+            .map_err(|_| bad("path unit out of range"))?;
         Ok(std::ffi::OsString::from_vec(bytes).into())
     }
 }
 
 #[cfg(any(windows, test))]
 fn bad(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("malformed request: {what}"))
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("malformed request: {what}"),
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -175,7 +182,8 @@ fn write_jobs(w: &mut impl Write, jobs: &[Job]) -> io::Result<()> {
         let u = path_units(&j.path);
         buf.extend_from_slice(&j.older_than.to_le_bytes());
         buf.extend_from_slice(&(u.len() as u32).to_le_bytes());
-        u.iter().for_each(|c| buf.extend_from_slice(&c.to_le_bytes()));
+        u.iter()
+            .for_each(|c| buf.extend_from_slice(&c.to_le_bytes()));
     }
     w.write_all(&buf)?;
     w.flush()
@@ -201,7 +209,9 @@ fn is_local_job_path(path: &std::path::Path) -> bool {
         if !matches!(comps.next(), Some(Component::RootDir)) {
             return false;
         }
-        if comps.any(|c| matches!(c, Component::ParentDir) || matches!(c, Component::Normal(s) if s == "..")) {
+        if comps.any(|c| {
+            matches!(c, Component::ParentDir) || matches!(c, Component::Normal(s) if s == "..")
+        }) {
             return false;
         }
         // A mapped network share can also have a drive letter. Only accept
@@ -244,7 +254,12 @@ fn read_jobs(r: &mut impl Read) -> io::Result<Vec<Job>> {
         }
         let mut raw = vec![0u8; len * 2];
         r.read_exact(&mut raw)?;
-        let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
         let path = path_from_units(&units)?;
         if !is_local_job_path(&path) {
             return Err(bad("non-local path"));
@@ -295,7 +310,8 @@ pub fn read_result_header(r: &mut impl Read, expected: usize) -> io::Result<()> 
 /// Reads and validates a single streamed `Measured` record.
 #[cfg(any(windows, test))]
 pub fn read_one_result(r: &mut impl Read) -> io::Result<Measured> {
-    let (bytes, files, newest, unreadable) = (read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u32(r)?);
+    let (bytes, files, newest, unreadable) =
+        (read_u64(r)?, read_u64(r)?, read_u64(r)?, read_u32(r)?);
     let mut flag = [0u8; 1];
     r.read_exact(&mut flag)?;
     let listed = match flag[0] {
@@ -303,7 +319,13 @@ pub fn read_one_result(r: &mut impl Read) -> io::Result<Measured> {
         1 => true,
         _ => return Err(bad("answer flag")),
     };
-    Ok(Measured { bytes, files, newest, unreadable, listed })
+    Ok(Measured {
+        bytes,
+        files,
+        newest,
+        unreadable,
+        listed,
+    })
 }
 
 /// Writes the cooperative cancel signal byte to the pipe.
@@ -345,14 +367,27 @@ pub fn measure_streaming(
             break;
         }
         let counters = Counters::default();
-        let w = Walker { cancel, counters: &counters, keep_min: u64::MAX, max_depth: usize::MAX, older_than: j.older_than, denied: None };
+        let w = Walker {
+            cancel,
+            counters: &counters,
+            keep_min: u64::MAX,
+            max_depth: usize::MAX,
+            older_than: j.older_than,
+            denied: None,
+        };
         let n = w.walk(&j.path, String::new());
         if cancel.load(Relaxed) {
             break;
         }
         // The walk marks the folder itself `denied` only when it couldn't
         // list it at all.
-        let m = Measured { bytes: n.bytes, files: n.files, newest: n.newest, unreadable: n.unreadable, listed: !n.denied };
+        let m = Measured {
+            bytes: n.bytes,
+            files: n.files,
+            newest: n.newest,
+            unreadable: n.unreadable,
+            listed: !n.denied,
+        };
         on_measured(idx, m)?;
         completed += 1;
     }
@@ -382,7 +417,12 @@ pub fn available() -> bool {
 /// process exit code. Connects only to a pipe named like Mopper's, held by
 /// the given process, and only answers a well-formed request.
 pub fn helper_main(args: &[String]) -> i32 {
-    let (Some(pipe), Some(pid)) = (args.first(), args.get(1).and_then(|p| p.parse::<u32>().ok())) else { return 2 };
+    let (Some(pipe), Some(pid)) = (
+        args.first(),
+        args.get(1).and_then(|p| p.parse::<u32>().ok()),
+    ) else {
+        return 2;
+    };
     match serve_one(pipe, pid) {
         Ok(()) => 0,
         Err(_) => 1,
@@ -392,7 +432,11 @@ pub fn helper_main(args: &[String]) -> i32 {
 /// A pipe name Mopper made: the prefix, then only letters, digits and '-'.
 #[cfg(any(windows, test))]
 fn valid_pipe_name(name: &str) -> bool {
-    name.strip_prefix(PIPE_PREFIX).is_some_and(|rest| !rest.is_empty() && rest.len() <= 64 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    name.strip_prefix(PIPE_PREFIX).is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.len() <= 64
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 #[cfg(windows)]
@@ -416,7 +460,10 @@ fn serve_one(pipe: &str, parent: u32) -> io::Result<()> {
 
 #[cfg(not(windows))]
 fn serve_one(_pipe: &str, _parent: u32) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "only on Windows"))
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "only on Windows",
+    ))
 }
 
 /// Measures `jobs` as administrator, streaming each completed folder to
@@ -426,14 +473,24 @@ pub fn retry_streaming_dyn(
     cancel: &RetryCancel,
     on_measured: &mut dyn FnMut(usize, Measured),
 ) -> Result<usize, Failure> {
-    retry_streaming_with(jobs, true, cancel, |pipe, pid| vec!["--measure-as-admin".into(), pipe.into(), pid.to_string()], on_measured)
+    retry_streaming_with(
+        jobs,
+        true,
+        cancel,
+        |pipe, pid| vec!["--measure-as-admin".into(), pipe.into(), pid.to_string()],
+        on_measured,
+    )
 }
 
 /// `retry`, with how the helper is started: `elevate` false starts it as a
 /// normal child (tests), and `args` gives its command line (tests run the
 /// test binary's helper instead of `--measure-as-admin`).
 #[cfg(all(test, windows))]
-fn retry_with(jobs: &[Job], elevate: bool, args: impl Fn(&str, u32) -> Vec<String>) -> Result<Vec<Measured>, Failure> {
+fn retry_with(
+    jobs: &[Job],
+    elevate: bool,
+    args: impl Fn(&str, u32) -> Vec<String>,
+) -> Result<Vec<Measured>, Failure> {
     let cancel = RetryCancel::new();
     let mut out = Vec::with_capacity(jobs.len());
     retry_streaming_with(jobs, elevate, &cancel, args, &mut |_, m| out.push(m))?;
@@ -459,7 +516,9 @@ fn retry_streaming_with(
     _args: impl Fn(&str, u32) -> Vec<String>,
     _on_measured: &mut dyn FnMut(usize, Measured),
 ) -> Result<usize, Failure> {
-    Err(Failure::Failed("measuring as administrator only works on Windows".into()))
+    Err(Failure::Failed(
+        "measuring as administrator only works on Windows".into(),
+    ))
 }
 
 #[cfg(windows)]
@@ -478,15 +537,26 @@ mod win {
     fn last_error(what: &str) -> io::Error {
         let e = io::Error::last_os_error();
         // The other end closing the pipe, however Windows words it.
-        let closed = [ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED].iter().any(|&c| e.raw_os_error() == Some(c as i32));
-        io::Error::new(if closed { io::ErrorKind::BrokenPipe } else { e.kind() }, format!("{what}: {e}"))
+        let closed = [ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED]
+            .iter()
+            .any(|&c| e.raw_os_error() == Some(c as i32));
+        io::Error::new(
+            if closed {
+                io::ErrorKind::BrokenPipe
+            } else {
+                e.kind()
+            },
+            format!("{what}: {e}"),
+        )
     }
 
     /// The helper ending before it answered (it refused the pipe, or it
     /// failed) reads as a closed pipe or a short answer.
     fn lost(e: io::Error) -> Failure {
         Failure::Failed(match e.kind() {
-            io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => "the measuring helper stopped before it answered".into(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => {
+                "the measuring helper stopped before it answered".into()
+            }
             _ => e.to_string(),
         })
     }
@@ -556,7 +626,14 @@ mod win {
                 let mut avail = 0u32;
                 while !done.load(Relaxed) && !cancel.load(Relaxed) {
                     let ok = unsafe {
-                        PeekNamedPipe(h, byte.as_mut_ptr() as *mut _, 1, &mut read, &mut avail, std::ptr::null_mut())
+                        PeekNamedPipe(
+                            h,
+                            byte.as_mut_ptr() as *mut _,
+                            1,
+                            &mut read,
+                            &mut avail,
+                            std::ptr::null_mut(),
+                        )
                     };
                     if ok == 0 || (avail > 0 && (read == 0 || byte[0] == CANCEL_BYTE)) {
                         cancel.store(true, Relaxed);
@@ -587,7 +664,16 @@ mod win {
         let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
         let mut buf = vec![0usize; words];
         let buf_bytes = (buf.len() * std::mem::size_of::<usize>()) as u32;
-        if unsafe { GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), buf_bytes, &mut needed) } == 0 {
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                buf_bytes,
+                &mut needed,
+            )
+        } == 0
+        {
             return Err(last_error("token user"));
         }
 
@@ -608,7 +694,8 @@ mod win {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(sid_ptr, len);
-            String::from_utf16(slice).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-16 user SID"))
+            String::from_utf16(slice)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-16 user SID"))
         }
     }
 
@@ -618,7 +705,14 @@ mod win {
         let user_sid = current_user_sid()?;
         let sddl = platform::wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})"));
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        } == 0
             || sd.is_null()
         {
             return Err(last_error("pipe security descriptor"));
@@ -630,10 +724,23 @@ mod win {
     /// ordinary blocking reads and writes.
     pub(super) fn connect(name: &str, parent: u32) -> io::Result<std::fs::File> {
         if !valid_pipe_name(name) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a Mopper pipe name"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a Mopper pipe name",
+            ));
         }
         let n = platform::wide(name);
-        let h = unsafe { CreateFileW(n.as_ptr(), FILE_GENERIC_READ | FILE_GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, std::ptr::null_mut()) };
+        let h = unsafe {
+            CreateFileW(
+                n.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                std::ptr::null_mut(),
+            )
+        };
         if h == INVALID_HANDLE_VALUE {
             return Err(last_error("open pipe"));
         }
@@ -647,7 +754,10 @@ mod win {
                 return Err(last_error("pipe server"));
             }
             if server != parent {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the pipe belongs to another program"));
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the pipe belongs to another program",
+                ));
             }
         }
         std::mem::forget(owned);
@@ -660,7 +770,12 @@ mod win {
     fn pipe_name() -> String {
         use std::hash::{BuildHasher, Hasher};
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
         h.write_u32(std::process::id());
         format!("{PIPE_PREFIX}{}-{:016x}", std::process::id(), h.finish())
     }
@@ -702,7 +817,10 @@ mod win {
             if event.is_null() {
                 return Err(last_error("create event"));
             }
-            Ok(Server { pipe, event: Owned(event) })
+            Ok(Server {
+                pipe,
+                event: Owned(event),
+            })
         }
 
         fn overlapped(&self) -> OVERLAPPED {
@@ -737,16 +855,32 @@ mod win {
                                 let mut n = 0;
                                 GetOverlappedResult(self.pipe.0, &ov, &mut n, 1);
                                 DisconnectNamedPipe(self.pipe.0);
-                                let helper_idx = if !cancel_h.is_null() { WAIT_OBJECT_0 + 2 } else { WAIT_OBJECT_0 + 1 };
+                                let helper_idx = if !cancel_h.is_null() {
+                                    WAIT_OBJECT_0 + 2
+                                } else {
+                                    WAIT_OBJECT_0 + 1
+                                };
                                 if !cancel_h.is_null() && w == WAIT_OBJECT_0 + 1 {
-                                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::Interrupted,
+                                        "cancelled",
+                                    ));
                                 }
                                 return Err(if w == WAIT_TIMEOUT {
-                                    io::Error::new(io::ErrorKind::TimedOut, "the measuring helper didn't connect in time")
+                                    io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "the measuring helper didn't connect in time",
+                                    )
                                 } else if w == helper_idx {
-                                    io::Error::new(io::ErrorKind::BrokenPipe, "the measuring helper ended before it connected")
+                                    io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "the measuring helper ended before it connected",
+                                    )
                                 } else {
-                                    io::Error::other(format!("waiting for the measuring helper: {}", io::Error::last_os_error()))
+                                    io::Error::other(format!(
+                                        "waiting for the measuring helper: {}",
+                                        io::Error::last_os_error()
+                                    ))
                                 });
                             }
                             let mut n = 0;
@@ -767,7 +901,15 @@ mod win {
 
         /// One read or write with bounded `WaitForMultipleObjects` watching the
         /// overlapped I/O event, parent cancel event, and helper process handle.
-        fn io(&self, buf: *mut u8, len: u32, write: bool, helper: HANDLE, cancel: &RetryCancel, timeout_ms: u32) -> io::Result<usize> {
+        fn io(
+            &self,
+            buf: *mut u8,
+            len: u32,
+            write: bool,
+            helper: HANDLE,
+            cancel: &RetryCancel,
+            timeout_ms: u32,
+        ) -> io::Result<usize> {
             if cancel.is_cancelled() {
                 unsafe { DisconnectNamedPipe(self.pipe.0) };
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
@@ -775,7 +917,11 @@ mod win {
             let mut ov = self.overlapped();
             let mut n = 0u32;
             unsafe {
-                let ok = if write { WriteFile(self.pipe.0, buf, len, &mut n, &mut ov) } else { ReadFile(self.pipe.0, buf, len, &mut n, &mut ov) };
+                let ok = if write {
+                    WriteFile(self.pipe.0, buf, len, &mut n, &mut ov)
+                } else {
+                    ReadFile(self.pipe.0, buf, len, &mut n, &mut ov)
+                };
                 if ok == 0 {
                     if GetLastError() != ERROR_IO_PENDING {
                         return Err(last_error(if write { "write" } else { "read" }));
@@ -792,17 +938,27 @@ mod win {
                         CancelIoEx(self.pipe.0, &ov);
                         let mut ignored = 0u32;
                         GetOverlappedResult(self.pipe.0, &ov, &mut ignored, 1);
-                        let helper_idx = if !cancel_h.is_null() { WAIT_OBJECT_0 + 2 } else { WAIT_OBJECT_0 + 1 };
+                        let helper_idx = if !cancel_h.is_null() {
+                            WAIT_OBJECT_0 + 2
+                        } else {
+                            WAIT_OBJECT_0 + 1
+                        };
                         if !cancel_h.is_null() && w == WAIT_OBJECT_0 + 1 {
                             DisconnectNamedPipe(self.pipe.0);
                             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
                         }
                         if w == WAIT_TIMEOUT {
                             DisconnectNamedPipe(self.pipe.0);
-                            return Err(io::Error::new(io::ErrorKind::TimedOut, "the measuring helper timed out"));
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "the measuring helper timed out",
+                            ));
                         }
                         if w == helper_idx {
-                            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the measuring helper stopped before it answered"));
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "the measuring helper stopped before it answered",
+                            ));
                         }
                         DisconnectNamedPipe(self.pipe.0);
                         return Err(last_error(if write { "write" } else { "read" }));
@@ -826,14 +982,28 @@ mod win {
     impl Read for ServerIo<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let len = buf.len().min(u32::MAX as usize) as u32;
-            self.server.io(buf.as_mut_ptr(), len, false, self.helper, self.cancel, self.timeout_ms)
+            self.server.io(
+                buf.as_mut_ptr(),
+                len,
+                false,
+                self.helper,
+                self.cancel,
+                self.timeout_ms,
+            )
         }
     }
 
     impl Write for ServerIo<'_> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let len = buf.len().min(u32::MAX as usize) as u32;
-            self.server.io(buf.as_ptr() as *mut u8, len, true, self.helper, self.cancel, self.timeout_ms)
+            self.server.io(
+                buf.as_ptr() as *mut u8,
+                len,
+                true,
+                self.helper,
+                self.cancel,
+                self.timeout_ms,
+            )
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
@@ -874,12 +1044,17 @@ mod win {
                 return Err(if GetLastError() == ERROR_CANCELLED {
                     Failure::Declined
                 } else {
-                    Failure::Failed(format!("Windows didn't start it: {}", io::Error::last_os_error()))
+                    Failure::Failed(format!(
+                        "Windows didn't start it: {}",
+                        io::Error::last_os_error()
+                    ))
                 });
             }
         }
         if info.hProcess.is_null() {
-            return Err(Failure::Failed("Windows started it without saying which process it is".into()));
+            return Err(Failure::Failed(
+                "Windows started it without saying which process it is".into(),
+            ));
         }
         Ok(Owned(info.hProcess))
     }
@@ -917,7 +1092,10 @@ mod win {
             start_elevated(&exe, &argv)?
         } else {
             use std::os::windows::io::AsRawHandle;
-            let c = std::process::Command::new(&exe).args(&argv).spawn().map_err(fail)?;
+            let c = std::process::Command::new(&exe)
+                .args(&argv)
+                .spawn()
+                .map_err(fail)?;
             let h = c.as_raw_handle() as HANDLE;
             child = Some(c);
             // A copy of the handle, so `Owned` and the `Child` each close
@@ -925,7 +1103,16 @@ mod win {
             Owned(unsafe {
                 let mut dup = std::ptr::null_mut();
                 let me = GetCurrentProcess();
-                if windows_sys::Win32::Foundation::DuplicateHandle(me, h, me, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
+                if windows_sys::Win32::Foundation::DuplicateHandle(
+                    me,
+                    h,
+                    me,
+                    &mut dup,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                ) == 0
+                {
                     return Err(fail(last_error("helper handle")));
                 }
                 dup
@@ -933,11 +1120,20 @@ mod win {
         };
         let result = (|| {
             let expected = unsafe { GetProcessId(helper.0) };
-            let client = server.accept(helper.0, cancel, IO_TIMEOUT_MS).map_err(|e| map_io_err(e, cancel))?;
+            let client = server
+                .accept(helper.0, cancel, IO_TIMEOUT_MS)
+                .map_err(|e| map_io_err(e, cancel))?;
             if expected == 0 || client != expected {
-                return Err(Failure::Failed("a different program connected, so Mopper sent it nothing".into()));
+                return Err(Failure::Failed(
+                    "a different program connected, so Mopper sent it nothing".into(),
+                ));
             }
-            let mut s = ServerIo { server: &server, helper: helper.0, cancel, timeout_ms: IO_TIMEOUT_MS };
+            let mut s = ServerIo {
+                server: &server,
+                helper: helper.0,
+                cancel,
+                timeout_ms: IO_TIMEOUT_MS,
+            };
             write_jobs(&mut s, jobs).map_err(|e| map_io_err(e, cancel))?;
             read_result_header(&mut s, jobs.len()).map_err(|e| map_io_err(e, cancel))?;
             let mut completed = 0usize;
@@ -971,13 +1167,28 @@ pub(crate) mod tests {
     #[test]
     fn requests_and_answers_survive_the_trip_and_bad_ones_are_refused() {
         let jobs = vec![
-            Job { path: std::env::temp_dir().join("a folder").join("ünïcode"), older_than: 0 },
-            Job { path: std::env::temp_dir().join("b"), older_than: 1_700_000_000 },
+            Job {
+                path: std::env::temp_dir().join("a folder").join("ünïcode"),
+                older_than: 0,
+            },
+            Job {
+                path: std::env::temp_dir().join("b"),
+                older_than: 1_700_000_000,
+            },
         ];
         let mut buf = Vec::new();
         write_jobs(&mut buf, &jobs).unwrap();
         assert_eq!(read_jobs(&mut buf.as_slice()).unwrap(), jobs);
-        let results = vec![Measured { bytes: u64::MAX, files: 3, newest: 5, unreadable: 6, listed: true }, Measured::default()];
+        let results = vec![
+            Measured {
+                bytes: u64::MAX,
+                files: 3,
+                newest: 5,
+                unreadable: 6,
+                listed: true,
+            },
+            Measured::default(),
+        ];
         let mut out = Vec::new();
         write_results(&mut out, &results).unwrap();
         assert_eq!(RESULT_LEN, 29);
@@ -995,10 +1206,20 @@ pub(crate) mod tests {
         assert!(read_jobs(&mut old_jobs.as_slice()).is_err());
         let mut odd = out.clone();
         *odd.last_mut().unwrap() = 2;
-        assert!(read_results(&mut odd.as_slice(), 2).is_err(), "a flag is 0 or 1");
+        assert!(
+            read_results(&mut odd.as_slice(), 2).is_err(),
+            "a flag is 0 or 1"
+        );
         assert!(read_jobs(&mut &buf[1..]).is_err());
         let mut rel = Vec::new();
-        write_jobs(&mut rel, &[Job { path: PathBuf::from("relative"), older_than: 0 }]).unwrap();
+        write_jobs(
+            &mut rel,
+            &[Job {
+                path: PathBuf::from("relative"),
+                older_than: 0,
+            }],
+        )
+        .unwrap();
         assert!(read_jobs(&mut rel.as_slice()).is_err());
         let mut many = MAGIC.to_vec();
         many.extend_from_slice(&(MAX_JOBS as u32 + 1).to_le_bytes());
@@ -1014,7 +1235,14 @@ pub(crate) mod tests {
     fn read_jobs_accepts_local_paths_and_rejects_unc_device_and_relative_paths() {
         let roundtrip = |p: PathBuf| {
             let mut buf = Vec::new();
-            write_jobs(&mut buf, &[Job { path: p, older_than: 0 }]).unwrap();
+            write_jobs(
+                &mut buf,
+                &[Job {
+                    path: p,
+                    older_than: 0,
+                }],
+            )
+            .unwrap();
             read_jobs(&mut buf.as_slice())
         };
 
@@ -1026,8 +1254,16 @@ pub(crate) mod tests {
         assert!(roundtrip(std::env::temp_dir().join("mopper-local-ok")).is_ok());
         #[cfg(windows)]
         {
-            for ok in [r"C:\", r"C:\Windows\System32", r"\\?\C:\", r"\\?\C:\Windows\System32"] {
-                assert!(roundtrip(PathBuf::from(ok)).is_ok(), "expected local path to be accepted: {ok}");
+            for ok in [
+                r"C:\",
+                r"C:\Windows\System32",
+                r"\\?\C:\",
+                r"\\?\C:\Windows\System32",
+            ] {
+                assert!(
+                    roundtrip(PathBuf::from(ok)).is_ok(),
+                    "expected local path to be accepted: {ok}"
+                );
             }
         }
 
@@ -1044,14 +1280,20 @@ pub(crate) mod tests {
             "relative",
             r"relative\sub",
         ] {
-            assert!(roundtrip(PathBuf::from(bad)).is_err(), "expected non-local path to be rejected: {bad}");
+            assert!(
+                roundtrip(PathBuf::from(bad)).is_err(),
+                "expected non-local path to be rejected: {bad}"
+            );
         }
 
         assert!(roundtrip(std::env::temp_dir().join("a").join("..").join("b")).is_err());
         #[cfg(windows)]
         {
             for bad in [r"C:\Windows\..\System32", r"\\?\C:\Windows\..\System32"] {
-                assert!(roundtrip(PathBuf::from(bad)).is_err(), "expected traversal path to be rejected: {bad}");
+                assert!(
+                    roundtrip(PathBuf::from(bad)).is_err(),
+                    "expected traversal path to be rejected: {bad}"
+                );
             }
         }
     }
@@ -1059,7 +1301,13 @@ pub(crate) mod tests {
     #[test]
     fn only_mopper_pipe_names_are_accepted() {
         assert!(valid_pipe_name(r"\\.\pipe\mopper-retry-123-00ff"));
-        for bad in [r"\\.\pipe\mopper-retry-", r"\\.\pipe\other", r"C:\Windows\win.ini", r"\\.\pipe\mopper-retry-a\..\x", r"\\server\pipe\mopper-retry-1"] {
+        for bad in [
+            r"\\.\pipe\mopper-retry-",
+            r"\\.\pipe\other",
+            r"C:\Windows\win.ini",
+            r"\\.\pipe\mopper-retry-a\..\x",
+            r"\\server\pipe\mopper-retry-1",
+        ] {
             assert!(!valid_pipe_name(bad), "{bad}");
         }
     }
@@ -1071,9 +1319,21 @@ pub(crate) mod tests {
         fs::create_dir_all(base.join("a").join("b")).unwrap();
         fs::write(base.join("a").join("one.bin"), vec![1u8; 300]).unwrap();
         fs::write(base.join("a").join("b").join("two.bin"), vec![1u8; 700]).unwrap();
-        let m = measure(&[Job { path: base.join("a"), older_than: 0 }, Job { path: base.join("missing"), older_than: 0 }]);
+        let m = measure(&[
+            Job {
+                path: base.join("a"),
+                older_than: 0,
+            },
+            Job {
+                path: base.join("missing"),
+                older_than: 0,
+            },
+        ]);
         eprintln!("ELEVATED MEASURE: {m:?}");
-        assert_eq!((m[0].bytes, m[0].files, m[0].unreadable, m[0].listed), (1000, 2, 0, true));
+        assert_eq!(
+            (m[0].bytes, m[0].files, m[0].unreadable, m[0].listed),
+            (1000, 2, 0, true)
+        );
         assert_eq!((m[1].bytes, m[1].unreadable, m[1].listed), (0, 1, false));
         fs::remove_dir_all(&base).unwrap();
     }
@@ -1084,7 +1344,11 @@ pub(crate) mod tests {
     #[ignore]
     fn zz_retry_helper() {
         let args: Vec<String> = std::env::args().collect();
-        let get = |k: &str| args.iter().find_map(|a| a.strip_prefix(k)).map(str::to_string);
+        let get = |k: &str| {
+            args.iter()
+                .find_map(|a| a.strip_prefix(k))
+                .map(str::to_string)
+        };
         if let (Some(pipe), Some(pid)) = (get("pipe="), get("pid=")) {
             std::process::exit(helper_main(&[pipe, pid]));
         }
@@ -1092,7 +1356,13 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     fn helper_args(pipe: &str, pid: u32) -> Vec<String> {
-        vec!["--exact".into(), "elevated::tests::zz_retry_helper".into(), "--ignored".into(), format!("pipe={pipe}"), format!("pid={pid}")]
+        vec![
+            "--exact".into(),
+            "elevated::tests::zz_retry_helper".into(),
+            "--ignored".into(),
+            format!("pipe={pipe}"),
+            format!("pid={pid}"),
+        ]
     }
 
     /// The whole path except the prompt: Mopper makes the pipe, starts the
@@ -1105,11 +1375,23 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("x")).unwrap();
         fs::write(base.join("x").join("f.bin"), vec![1u8; 4321]).unwrap();
-        let jobs = vec![Job { path: base.join("x"), older_than: 0 }, Job { path: base.join("gone"), older_than: 0 }];
+        let jobs = vec![
+            Job {
+                path: base.join("x"),
+                older_than: 0,
+            },
+            Job {
+                path: base.join("gone"),
+                older_than: 0,
+            },
+        ];
         let r = retry_with(&jobs, false, helper_args);
         eprintln!("RETRY PIPE: {r:?}");
         let r = r.unwrap();
-        assert_eq!((r[0].bytes, r[0].files, r[0].unreadable, r[0].listed), (4321, 1, 0, true));
+        assert_eq!(
+            (r[0].bytes, r[0].files, r[0].unreadable, r[0].listed),
+            (4321, 1, 0, true)
+        );
         assert_eq!((r[1].unreadable, r[1].listed), (1, false));
         // A helper told the wrong parent refuses to connect, so Mopper gets
         // no answer and says so.
@@ -1136,7 +1418,14 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         fs::write(base.join("f.bin"), vec![1u8; 999]).unwrap();
-        let r = retry_with(&[Job { path: base.clone(), older_than: 0 }], true, helper_args);
+        let r = retry_with(
+            &[Job {
+                path: base.clone(),
+                older_than: 0,
+            }],
+            true,
+            helper_args,
+        );
         eprintln!("RETRY RUNAS: {r:?}");
         assert_eq!(r.unwrap()[0].bytes, 999);
         fs::remove_dir_all(&base).unwrap();
@@ -1146,8 +1435,20 @@ pub(crate) mod tests {
     fn streaming_framing_and_cooperative_cancel_stop_between_folders() {
         // 1. Streaming framing round-trip.
         let sample = vec![
-            Measured { bytes: 1234, files: 5, newest: 890, unreadable: 0, listed: true },
-            Measured { bytes: 0, files: 0, newest: 0, unreadable: 1, listed: false },
+            Measured {
+                bytes: 1234,
+                files: 5,
+                newest: 890,
+                unreadable: 0,
+                listed: true,
+            },
+            Measured {
+                bytes: 0,
+                files: 0,
+                newest: 0,
+                unreadable: 1,
+                listed: false,
+            },
         ];
         let mut buf = Vec::new();
         write_result_header(&mut buf, sample.len()).unwrap();
@@ -1175,9 +1476,18 @@ pub(crate) mod tests {
             fs::write(base.join(d).join("f.bin"), vec![1u8; 250]).unwrap();
         }
         let jobs = vec![
-            Job { path: base.join("one"), older_than: 0 },
-            Job { path: base.join("two"), older_than: 0 },
-            Job { path: base.join("three"), older_than: 0 },
+            Job {
+                path: base.join("one"),
+                older_than: 0,
+            },
+            Job {
+                path: base.join("two"),
+                older_than: 0,
+            },
+            Job {
+                path: base.join("three"),
+                older_than: 0,
+            },
         ];
         let cancel = AtomicBool::new(false);
         let mut got = Vec::new();

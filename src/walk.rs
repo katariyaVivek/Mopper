@@ -140,7 +140,10 @@ impl Walker<'_> {
     }
 
     fn walk_at(&self, path: &Path, name: String, depth: usize) -> DirNode {
-        let mut node = DirNode { name, ..Default::default() };
+        let mut node = DirNode {
+            name,
+            ..Default::default()
+        };
         if self.cancel.load(Relaxed) {
             return node;
         }
@@ -174,8 +177,13 @@ impl Walker<'_> {
             node.denied = true;
             node.unreadable = 1;
             self.counters.denied.fetch_add(1, Relaxed);
-            if let (Some(d), true) = (self.denied, seen == 0 && e.kind() == std::io::ErrorKind::PermissionDenied) {
-                d.lock().unwrap_or_else(|p| p.into_inner()).push(path.to_path_buf());
+            if let (Some(d), true) = (
+                self.denied,
+                seen == 0 && e.kind() == std::io::ErrorKind::PermissionDenied,
+            ) {
+                d.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(path.to_path_buf());
             }
         }
         node.files = files;
@@ -185,9 +193,15 @@ impl Walker<'_> {
 
         let next_depth = depth.saturating_add(1);
         let children: Vec<DirNode> = if subdirs.len() > 1 {
-            subdirs.into_par_iter().map(|(p, n)| self.walk_at(&p, n, next_depth)).collect()
+            subdirs
+                .into_par_iter()
+                .map(|(p, n)| self.walk_at(&p, n, next_depth))
+                .collect()
         } else {
-            subdirs.into_iter().map(|(p, n)| self.walk_at(&p, n, next_depth)).collect()
+            subdirs
+                .into_iter()
+                .map(|(p, n)| self.walk_at(&p, n, next_depth))
+                .collect()
         };
         for c in children {
             node.bytes += c.bytes;
@@ -202,7 +216,8 @@ impl Walker<'_> {
             }
         }
         if node.children.len() > 1 {
-            node.children.sort_unstable_by_key(|a| std::cmp::Reverse(a.bytes));
+            node.children
+                .sort_unstable_by_key(|a| std::cmp::Reverse(a.bytes));
         }
         node
     }
@@ -217,7 +232,8 @@ pub fn filetime_to_unix(ft: u64) -> u64 {
 /// Every folder listed, in test builds only, so tests can show which
 /// folders a scan stage read (e.g. nothing on a drive before consent).
 #[cfg(test)]
-pub(crate) static LISTED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static LISTED: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn trace(path: &Path) {
@@ -339,7 +355,11 @@ pub fn list_dir(path: &Path, f: &mut impl FnMut(Entry<'_>)) -> std::io::Result<(
         let raw_name = e.file_name();
         let (size, mtime, ctime) = if ft.is_file() {
             match e.metadata() {
-                Ok(m) => (m.len(), crate::model::unix_secs(m.modified()), crate::model::unix_secs(m.created())),
+                Ok(m) => (
+                    m.len(),
+                    crate::model::unix_secs(m.modified()),
+                    crate::model::unix_secs(m.created()),
+                ),
                 Err(_) => (0, 0, 0),
             }
         } else {
@@ -376,7 +396,14 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
-        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1000, max_depth: usize::MAX, older_than: 0, denied: None };
+        let w = Walker {
+            cancel: &cancel,
+            counters: &counters,
+            keep_min: 1000,
+            max_depth: usize::MAX,
+            older_than: 0,
+            denied: None,
+        };
         let n = w.walk(&dir, "root".into());
         assert_eq!(n.bytes, 250_007);
         assert_eq!(n.files, 4);
@@ -395,26 +422,47 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mopper-age-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let ten_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
+        let ten_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
         fs::write(dir.join("new.tmp"), vec![0u8; 300]).unwrap();
         // Changed ten days ago, created now: what unpacking an archive does.
         fs::write(dir.join("unpacked.tmp"), vec![0u8; 50]).unwrap();
-        fs::File::options().write(true).open(dir.join("unpacked.tmp")).unwrap().set_modified(ten_days_ago).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(dir.join("unpacked.tmp"))
+            .unwrap()
+            .set_modified(ten_days_ago)
+            .unwrap();
         // Changed and created ten days ago. Only Windows lets a program set
         // a creation time; elsewhere this is one more unpacked file.
         fs::write(dir.join("old.tmp"), vec![0u8; 700]).unwrap();
-        let old = fs::File::options().write(true).open(dir.join("old.tmp")).unwrap();
+        let old = fs::File::options()
+            .write(true)
+            .open(dir.join("old.tmp"))
+            .unwrap();
         let times = fs::FileTimes::new().set_modified(ten_days_ago);
         #[cfg(windows)]
         let times = std::os::windows::fs::FileTimesExt::set_created(times, ten_days_ago);
         old.set_times(times).unwrap();
         drop(old);
-        let birth_known = fs::metadata(dir.join("unpacked.tmp")).and_then(|m| m.created()).is_ok();
+        let birth_known = fs::metadata(dir.join("unpacked.tmp"))
+            .and_then(|m| m.created())
+            .is_ok();
 
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 0, max_depth: usize::MAX, older_than: now - 7 * 86_400, denied: None };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let w = Walker {
+            cancel: &cancel,
+            counters: &counters,
+            keep_min: 0,
+            max_depth: usize::MAX,
+            older_than: now - 7 * 86_400,
+            denied: None,
+        };
         let n = w.walk(&dir, "t".into());
         eprintln!("AGE: creation times known here: {birth_known}; counted {} B in {} file(s); left out as too new {} B", n.bytes, n.files, counters.too_new.load(Relaxed));
         let expected = match (cfg!(windows), birth_known) {
@@ -422,7 +470,10 @@ mod tests {
             (false, true) => ((0, 0), 1050),
             (false, false) => ((750, 2), 300),
         };
-        assert_eq!(((n.bytes, n.files), counters.too_new.load(Relaxed)), expected);
+        assert_eq!(
+            ((n.bytes, n.files), counters.too_new.load(Relaxed)),
+            expected
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -457,9 +508,15 @@ mod tests {
             assert_eq!(unicode.join_to(base), base.join("résumé-日本語.txt"));
 
             let bad_raw = OsStr::from_bytes(b"bad-\xff-name.tmp");
-            let malformed = Entry { raw_name: bad_raw, ..ascii };
+            let malformed = Entry {
+                raw_name: bad_raw,
+                ..ascii
+            };
             assert_eq!(malformed.name_to_string(), "bad-\u{FFFD}-name.tmp");
-            assert_eq!(malformed.with_name(|s| s.to_owned()), "bad-\u{FFFD}-name.tmp");
+            assert_eq!(
+                malformed.with_name(|s| s.to_owned()),
+                "bad-\u{FFFD}-name.tmp"
+            );
             assert_eq!(malformed.join_to(base), base.join(bad_raw));
         }
 
@@ -480,17 +537,26 @@ mod tests {
             assert_eq!(ascii.join_to(base), base.join("thumbcache_256.db"));
 
             let unicode_u16: Vec<u16> = "résumé-日本語.txt".encode_utf16().collect();
-            let unicode = Entry { raw_name: &unicode_u16, ..ascii };
+            let unicode = Entry {
+                raw_name: &unicode_u16,
+                ..ascii
+            };
             assert_eq!(unicode.name_to_string(), "résumé-日本語.txt");
             assert_eq!(unicode.with_name(|s| s.to_owned()), "résumé-日本語.txt");
             assert_eq!(unicode.join_to(base), base.join("résumé-日本語.txt"));
 
             let bad_u16: Vec<u16> = vec![b'b' as u16, 0xD800, b'd' as u16];
-            let malformed = Entry { raw_name: &bad_u16, ..ascii };
+            let malformed = Entry {
+                raw_name: &bad_u16,
+                ..ascii
+            };
             assert_eq!(malformed.name_to_string(), "b\u{FFFD}d");
             assert_eq!(malformed.with_name(|s| s.to_owned()), "b\u{FFFD}d");
             use std::os::windows::ffi::OsStringExt;
-            assert_eq!(malformed.join_to(base), base.join(std::ffi::OsString::from_wide(&bad_u16)));
+            assert_eq!(
+                malformed.join_to(base),
+                base.join(std::ffi::OsString::from_wide(&bad_u16))
+            );
         }
     }
 
@@ -541,7 +607,14 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
-        let w = Walker { cancel: &cancel, counters: &counters, keep_min: 1_000, max_depth: usize::MAX, older_than: 0, denied: None };
+        let w = Walker {
+            cancel: &cancel,
+            counters: &counters,
+            keep_min: 1_000,
+            max_depth: usize::MAX,
+            older_than: 0,
+            denied: None,
+        };
         let n = w.walk(&dir, "root".into());
         assert_eq!(n.bytes, 5_225);
         assert_eq!(n.files, 22);
@@ -549,7 +622,14 @@ mod tests {
 
         // As in elevated::measure (keep_min = u64::MAX), no folders are kept.
         let counters2 = Counters::default();
-        let w2 = Walker { cancel: &cancel, counters: &counters2, keep_min: u64::MAX, max_depth: usize::MAX, older_than: 0, denied: None };
+        let w2 = Walker {
+            cancel: &cancel,
+            counters: &counters2,
+            keep_min: u64::MAX,
+            max_depth: usize::MAX,
+            older_than: 0,
+            denied: None,
+        };
         let n2 = w2.walk(&dir, "root".into());
         assert_eq!(n2.bytes, 5_225);
         assert_eq!(n2.files, 22);
@@ -617,13 +697,19 @@ mod tests {
         assert_eq!(a.children.len(), 1);
         let b = &a.children[0];
         assert_eq!(b.name, "b");
-        assert!(b.children.is_empty(), "depth 3 child must be folded at max_depth=2");
+        assert!(
+            b.children.is_empty(),
+            "depth 3 child must be folded at max_depth=2"
+        );
         assert_eq!(b.bytes, 700);
         assert_eq!(b.other_bytes, 700);
         assert_eq!(b.files, 2);
         #[cfg(unix)]
         {
-            assert_eq!(n.unreadable, 1, "unreadable count must bubble up from folded deep folders");
+            assert_eq!(
+                n.unreadable, 1,
+                "unreadable count must bubble up from folded deep folders"
+            );
             assert_eq!(b.unreadable, 1);
         }
     }

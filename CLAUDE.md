@@ -43,7 +43,12 @@ decision from the user first.
 
 ## Commands
 
+Enable the tracked pre-commit hook once after cloning (Linux, macOS, and Git for Windows):
+
 ```bash
+git config core.hooksPath .githooks                # enable .githooks/pre-commit (fmt + clippy)
+cargo fmt --all -- --check                         # verify Rust formatting (rustfmt.toml)
+cargo clippy --all-targets -- -D warnings          # lint all targets with warnings denied
 cargo test                                         # unit tests (run on Linux too)
 cargo build --release --target x86_64-pc-windows-gnu   # Windows .exe from Linux (needs mingw-w64)
 cargo run                                          # run the UI locally (Linux dev only)

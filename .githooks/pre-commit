@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "error: 'cargo' was not found in PATH." >&2
+    echo "Install the Rust toolchain from https://rustup.rs/ and try again." >&2
+    exit 1
+fi
+
+if ! cargo fmt --version >/dev/null 2>&1; then
+    echo "error: 'rustfmt' component is not installed." >&2
+    echo "Install it with: rustup component add rustfmt" >&2
+    exit 1
+fi
+
+if ! cargo clippy --version >/dev/null 2>&1; then
+    echo "error: 'clippy' component is not installed." >&2
+    echo "Install it with: rustup component add clippy" >&2
+    exit 1
+fi
+
+echo "Running cargo fmt --all -- --check..."
+if ! cargo fmt --all -- --check; then
+    echo >&2
+    echo "Formatting check failed. Fix with:" >&2
+    echo "  cargo fmt --all" >&2
+    exit 1
+fi
+
+echo "Running cargo clippy --all-targets -- -D warnings..."
+if ! cargo clippy --all-targets -- -D warnings; then
+    echo >&2
+    echo "Clippy check failed. Fix the reported warnings before committing." >&2
+    exit 1
+fi
