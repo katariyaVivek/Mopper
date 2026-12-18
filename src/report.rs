@@ -6,8 +6,8 @@ use crate::model::*;
 use crate::platform;
 use crate::scanner;
 use std::fmt::Write;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub fn run(out_path: &str) -> std::io::Result<()> {
@@ -51,7 +51,10 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
         let Some(e) = e else { continue };
         match e {
             ScanEvent::Phase(p) => {
-                timeline.push(format!("{:>5.1} s  phase: {p}", start.elapsed().as_secs_f32()));
+                timeline.push(format!(
+                    "{:>5.1} s  phase: {p}",
+                    start.elapsed().as_secs_f32()
+                ));
                 phase = p;
                 last_files = 0;
             }
@@ -66,7 +69,15 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
                     d.recycle_bin = bytes;
                 }
             }
-            ScanEvent::DriveDone { drive, seconds, files, dirs, bytes, unreadable, denied } => {
+            ScanEvent::DriveDone {
+                drive,
+                seconds,
+                files,
+                dirs,
+                bytes,
+                unreadable,
+                denied,
+            } => {
                 drive_lines.push(format!(
                     "{}  {:.2} s  {} files  {} folders  {}  ({} folders not readable, {} of them access denied)",
                     drives.get(drive).map(|d| d.root.display().to_string()).unwrap_or_default(),
@@ -81,7 +92,10 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
             ScanEvent::DriveFailed { drive, reason } => {
                 drive_lines.push(format!(
                     "{}  failed: {reason}",
-                    drives.get(drive).map(|d| d.root.display().to_string()).unwrap_or_default(),
+                    drives
+                        .get(drive)
+                        .map(|d| d.root.display().to_string())
+                        .unwrap_or_default(),
                 ));
             }
             ScanEvent::Unlisted(u) => unlisted = u,
@@ -91,7 +105,11 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
     }
     let mut s = String::new();
     let _ = writeln!(s, "Mopper {} scan report", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(s, "First finding: {:.3} s", first.map(|d| d.as_secs_f32()).unwrap_or(f32::NAN));
+    let _ = writeln!(
+        s,
+        "First finding: {:.3} s",
+        first.map(|d| d.as_secs_f32()).unwrap_or(f32::NAN)
+    );
     let _ = writeln!(s, "Total: {:.2} s", start.elapsed().as_secs_f32());
     let _ = writeln!(s, "Peak memory seen: {}", fmt_bytes(peak_mem));
     let _ = writeln!(s, "Installed programs read: {apps}");
@@ -100,7 +118,11 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
         "Settings: {} threads, {} priority, drives: {}",
         tune.threads,
         tune.mode.name(),
-        if tune.drives.is_empty() { "all internal".to_string() } else { tune.drives.join(",") }
+        if tune.drives.is_empty() {
+            "all internal".to_string()
+        } else {
+            tune.drives.join(",")
+        }
     );
     let ps = &crate::pace::STATS;
     let secs = |a: &std::sync::atomic::AtomicU64| a.load(Relaxed) as f32 / 1000.0;
@@ -119,22 +141,45 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
     for d in &drives {
         // Only internal drives are read without asking (decision 7); the
         // report never opts in, so other drives show volume details only.
-        let bin = if d.kind == DriveKind::Internal { fmt_bytes(d.recycle_bin) } else { "not read (not scanned)".into() };
+        let bin = if d.kind == DriveKind::Internal {
+            fmt_bytes(d.recycle_bin)
+        } else {
+            "not read (not scanned)".into()
+        };
         // What Windows said about the bus, so a real USB, Thunderbolt or
         // FireWire drive's classification can be checked from the report.
         let how = match (d.bus, d.hotplug) {
             (None, None) => String::new(),
-            (b, hp) => format!(" ({}, {})", crate::platform::bus_name(b), match hp {
-                Some(true) => "can be unplugged while running",
-                Some(false) => "can't be unplugged while running",
-                None => "unplug answer not reported",
-            }),
+            (b, hp) => format!(
+                " ({}, {})",
+                crate::platform::bus_name(b),
+                match hp {
+                    Some(true) => "can be unplugged while running",
+                    Some(false) => "can't be unplugged while running",
+                    None => "unplug answer not reported",
+                }
+            ),
         };
-        let wait = if d.kind == DriveKind::Internal { "" } else { ", waits until you click Scan" };
-        let _ = writeln!(s, "  {} {:?}{how}{wait} {} total, {} free, Recycle Bin {}", d.root.display(), d.kind, fmt_bytes(d.total), fmt_bytes(d.free), bin);
+        let wait = if d.kind == DriveKind::Internal {
+            ""
+        } else {
+            ", waits until you click Scan"
+        };
+        let _ = writeln!(
+            s,
+            "  {} {:?}{how}{wait} {} total, {} free, Recycle Bin {}",
+            d.root.display(),
+            d.kind,
+            fmt_bytes(d.total),
+            fmt_bytes(d.free),
+            bin
+        );
     }
     if !unlisted.is_empty() {
-        let _ = writeln!(s, "\nNot read (on no drive listed above, e.g. a network share without a drive letter):");
+        let _ = writeln!(
+            s,
+            "\nNot read (on no drive listed above, e.g. a network share without a drive letter):"
+        );
         for (name, p) in &unlisted {
             let _ = writeln!(s, "  {name}: {}", p.display());
         }
@@ -150,14 +195,33 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
     for g in [Group::CachesTemp, Group::Leftovers] {
         let list: Vec<&Finding> = findings.iter().filter(|f| f.group == g).collect();
         let total: u64 = list.iter().map(|f| f.reclaimable()).sum();
-        let _ = writeln!(s, "\n{:?}: {} in {} findings", g, fmt_bytes(total), list.len());
+        let _ = writeln!(
+            s,
+            "\n{:?}: {} in {} findings",
+            g,
+            fmt_bytes(total),
+            list.len()
+        );
         for f in list {
-            let _ = writeln!(s, "  {:>10}  {:?}  {}  [{}]", fmt_bytes(f.reclaimable()), f.confidence, f.title, f.app);
+            let _ = writeln!(
+                s,
+                "  {:>10}  {:?}  {}  [{}]",
+                fmt_bytes(f.reclaimable()),
+                f.confidence,
+                f.title,
+                f.app
+            );
             for p in &f.paths {
                 let _ = writeln!(s, "              {}", p.display());
             }
             for p in &f.personal {
-                let _ = writeln!(s, "              keeps {} ({}) at {}", fmt_bytes(p.bytes), p.label, p.path.display());
+                let _ = writeln!(
+                    s,
+                    "              keeps {} ({}) at {}",
+                    fmt_bytes(p.bytes),
+                    p.label,
+                    p.path.display()
+                );
             }
         }
     }
@@ -168,7 +232,10 @@ pub fn run(out_path: &str) -> std::io::Result<()> {
 /// file Mopper writes, and it never replaces anything (decision 22).
 fn write_new(out_path: &str, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(out_path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out_path)?;
     f.write_all(text.as_bytes())
 }
 

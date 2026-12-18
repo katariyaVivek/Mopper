@@ -58,9 +58,11 @@
 
 use crate::leftovers;
 use crate::model::{unix_secs, Action, Finding, Group};
+use crate::platform::{
+    self, check_chain, is_reparse, is_within, norm, pin, ChainError, Held, KnownDirs, PinError,
+};
 #[cfg(windows)]
 use crate::platform::{final_path, long_path};
-use crate::platform::{self, check_chain, is_reparse, is_within, norm, pin, ChainError, Held, KnownDirs, PinError};
 use crate::rules::{self, Rule};
 use crate::walk::list_dir;
 use std::collections::HashMap;
@@ -166,7 +168,9 @@ impl Receipt {
     /// Files and folders left for any reason (in use, refused, changed, no
     /// room in the Bin). Kept data is not counted: that was on purpose.
     pub fn left(&self) -> (u64, u64) {
-        [&self.in_use, &self.denied, &self.changed, &self.no_bin].iter().fold((0, 0), |(n, b), t| (n + t.count, b + t.bytes))
+        [&self.in_use, &self.denied, &self.changed, &self.no_bin]
+            .iter()
+            .fold((0, 0), |(n, b), t| (n + t.count, b + t.bytes))
     }
     /// Change in the drive's free space, if both readings worked. Other
     /// programs writing at the same time make this differ from what was
@@ -185,7 +189,10 @@ pub enum Refused {
     /// The folder, or one above it, is a junction or symbolic link.
     Linked(PathBuf),
     /// A program that uses this data is running.
-    AppRunning { app: String, exe: String },
+    AppRunning {
+        app: String,
+        exe: String,
+    },
     /// A leftover that an installed app now matches.
     NowInstalled(String),
     /// A leftover that a running program was started from.
@@ -229,7 +236,13 @@ impl Refused {
 /// Clean one finding. `drive_root` is only used to read free space.
 #[cfg(test)]
 pub fn clean(f: &Finding, dirs: &KnownDirs, drive_root: &Path) -> Result<Receipt, Refused> {
-    clean_logged(f, dirs, drive_root, &Mutex::new(Log::default()), &AtomicBool::new(false))
+    clean_logged(
+        f,
+        dirs,
+        drive_root,
+        &Mutex::new(Log::default()),
+        &AtomicBool::new(false),
+    )
 }
 
 /// Tests only: a callback run at named moments during cleaning.
@@ -245,7 +258,12 @@ pub(crate) static FAIL_AFTER: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new()
 
 #[cfg(test)]
 fn fail_after(dir: &Path) -> Option<u64> {
-    FAIL_AFTER.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(d, _)| d == dir).map(|x| x.1)
+    FAIL_AFTER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(d, _)| d == dir)
+        .map(|x| x.1)
 }
 
 #[cfg(test)]
@@ -402,11 +420,19 @@ impl CleanBatch {
         let whole = recycles_whole(f);
         let mut pins = Vec::new();
         for p in &f.paths {
-            let held = if whole { p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone()) } else { p.clone() };
+            let held = if whole {
+                p.parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| p.clone())
+            } else {
+                p.clone()
+            };
             hook("before pin", p, "");
             match pin(&held) {
                 Ok(h) => pins.push(h),
-                Err(PinError::Open(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(Refused::CantOpen(held, e.to_string())),
+                Err(PinError::Open(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Refused::CantOpen(held, e.to_string()))
+                }
                 Err(_) => return Err(Refused::FolderChanged(p.clone())),
             }
             // Checked again now that it is held: nothing can change it from here.
@@ -415,7 +441,11 @@ impl CleanBatch {
 
         let mut run = Run {
             f,
-            r: Receipt { measured: f.bytes, free_before: platform::free_space(drive_root), ..Default::default() },
+            r: Receipt {
+                measured: f.bytes,
+                free_before: platform::free_space(drive_root),
+                ..Default::default()
+            },
             budget: f.reclaimable(),
             cutoff: f.scope.cutoff(),
             log,
@@ -467,7 +497,13 @@ impl CleanBatch {
 /// Clean one finding, logging each deleted file and recycled item the moment
 /// it is gone, so a caller can still report it if cleaning stops partway.
 #[allow(dead_code)]
-pub fn clean_logged(f: &Finding, dirs: &KnownDirs, drive_root: &Path, log: &Mutex<Log>, cancel: &AtomicBool) -> Result<Receipt, Refused> {
+pub fn clean_logged(
+    f: &Finding,
+    dirs: &KnownDirs,
+    drive_root: &Path,
+    log: &Mutex<Log>,
+    cancel: &AtomicBool,
+) -> Result<Receipt, Refused> {
     CleanBatch::new().clean_logged(f, dirs, drive_root, log, cancel)
 }
 
@@ -475,9 +511,21 @@ const USER_STOPPED: &str = "Stopped at your request. Above is what Mopper logged
 
 /// The rule that lets Mopper clean this finding, after checking that the
 /// finding is still what that rule measured on this PC.
-fn authorise(f: &Finding, dirs: &KnownDirs, batch: &mut CleanBatch) -> Result<&'static Rule, Refused> {
-    let rule = f.rule.and_then(rules::by_id).filter(|r| r.may_clean()).ok_or(Refused::NotCleanable)?;
-    if f.action != rule.action() || f.scope.only_files != rule.only_files || f.scope.min_age_days != rule.min_age_days || f.paths.is_empty() {
+fn authorise(
+    f: &Finding,
+    dirs: &KnownDirs,
+    batch: &mut CleanBatch,
+) -> Result<&'static Rule, Refused> {
+    let rule = f
+        .rule
+        .and_then(rules::by_id)
+        .filter(|r| r.may_clean())
+        .ok_or(Refused::NotCleanable)?;
+    if f.action != rule.action()
+        || f.scope.only_files != rule.only_files
+        || f.scope.min_age_days != rule.min_age_days
+        || f.paths.is_empty()
+    {
         return Err(Refused::NotCleanable);
     }
     let allowed: Vec<String> = match rule.id {
@@ -511,7 +559,12 @@ fn authorise(f: &Finding, dirs: &KnownDirs, batch: &mut CleanBatch) -> Result<&'
             }
             vec![here]
         }
-        _ => rule.patterns.iter().flat_map(|p| rules::expand(p, dirs)).map(|p| norm(&p)).collect(),
+        _ => rule
+            .patterns
+            .iter()
+            .flat_map(|p| rules::expand(p, dirs))
+            .map(|p| norm(&p))
+            .collect(),
     };
     for p in &f.paths {
         if !allowed.contains(&norm(p)) {
@@ -537,14 +590,25 @@ fn not_running(f: &Finding, rule: &Rule, batch: &mut CleanBatch) -> Result<Vec<P
     if exes.is_empty() && f.action != Action::Recycle {
         return Ok(Vec::new());
     }
-    let procs = batch.running_procs().map_err(|e| Refused::CantCheckRunning(e.to_string()))?;
+    let procs = batch
+        .running_procs()
+        .map_err(|e| Refused::CantCheckRunning(e.to_string()))?;
     let mut busy = Vec::new();
     for p in procs {
         if exes.iter().any(|e| p.name.eq_ignore_ascii_case(e)) {
-            let app = if rule.id == "chromium" { f.app.clone() } else { rule.app.to_string() };
-            return Err(Refused::AppRunning { app, exe: p.name.clone() });
+            let app = if rule.id == "chromium" {
+                f.app.clone()
+            } else {
+                rule.app.to_string()
+            };
+            return Err(Refused::AppRunning {
+                app,
+                exe: p.name.clone(),
+            });
         }
-        let Some(dir) = p.path.as_deref().and_then(Path::parent) else { continue };
+        let Some(dir) = p.path.as_deref().and_then(Path::parent) else {
+            continue;
+        };
         if f.paths.iter().any(|root| is_within(dir, root)) {
             if leftover {
                 return Err(Refused::RunningInside(p.name.clone()));
@@ -586,14 +650,22 @@ impl Run<'_> {
     }
 
     fn deleted(&mut self, name: String, n: u64, files: u64) {
-        self.log.lock().unwrap_or_else(|p| p.into_inner()).deleted.add_many(name.clone(), n, files);
+        self.log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .deleted
+            .add_many(name.clone(), n, files);
         self.r.deleted.add_many(name, n, files);
         self.budget = self.budget.saturating_sub(n);
         self.maybe_stop();
     }
 
     fn recycled(&mut self, name: String, n: u64, files: u64) {
-        self.log.lock().unwrap_or_else(|p| p.into_inner()).recycled.add_many(name.clone(), n, files);
+        self.log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recycled
+            .add_many(name.clone(), n, files);
         self.r.recycled.add_many(name, n, files);
         self.budget = self.budget.saturating_sub(n);
         self.maybe_stop();
@@ -639,7 +711,9 @@ impl Run<'_> {
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
             Err(e) => {
-                self.r.problems.push(format!("Couldn't open {}: {e}", dir.display()));
+                self.r
+                    .problems
+                    .push(format!("Couldn't open {}: {e}", dir.display()));
                 return;
             }
         };
@@ -654,7 +728,11 @@ impl Run<'_> {
             let e = {
                 let i = listing_index;
                 listing_index += 1;
-                if FAIL_LISTING_AT.with(|c| c.get()) == Some(i) { Err(std::io::Error::other("test: listing failed")) } else { e }
+                if FAIL_LISTING_AT.with(|c| c.get()) == Some(i) {
+                    Err(std::io::Error::other("test: listing failed"))
+                } else {
+                    e
+                }
             };
             let e = match e {
                 Ok(e) => e,
@@ -669,12 +747,18 @@ impl Run<'_> {
             // Not followed: a link reports itself, never its target.
             let meta = e.metadata();
             #[cfg(test)]
-            let meta = if FAIL_DETAILS_OF.with(|c| c.borrow().as_deref() == Some(name.as_str())) { Err(std::io::Error::other("test: details unreadable")) } else { meta };
+            let meta = if FAIL_DETAILS_OF.with(|c| c.borrow().as_deref() == Some(name.as_str())) {
+                Err(std::io::Error::other("test: details unreadable"))
+            } else {
+                meta
+            };
             let meta = match meta {
                 Ok(m) => m,
                 Err(err) => {
                     if rules::covers(f.scope.only_files, 0, &name, 0, 0) {
-                        self.r.problems.push(format!("{name} was left: Mopper couldn't read its details ({err})."));
+                        self.r.problems.push(format!(
+                            "{name} was left: Mopper couldn't read its details ({err})."
+                        ));
                     }
                     continue;
                 }
@@ -700,7 +784,11 @@ impl Run<'_> {
             // Checked and deleted through one handle. Named cache files are
             // rewritten all the time, so "changed since the scan" is judged
             // by name and size here, not by time.
-            let limits = Limits { max, cutoff: self.cutoff, before: u64::MAX };
+            let limits = Limits {
+                max,
+                cutoff: self.cutoff,
+                before: u64::MAX,
+            };
             self.remove(dir, &name, name.clone(), meta.len(), limits);
         }
     }
@@ -724,7 +812,9 @@ impl Run<'_> {
         if self.cancelled() {
             return;
         }
-        let Some(listing) = self.open_folder(dir, rel, depth) else { return };
+        let Some(listing) = self.open_folder(dir, rel, depth) else {
+            return;
+        };
         let (files, subdirs, _pin) = listing;
         for (name, size, mtime, ctime) in files {
             if self.cancelled() {
@@ -742,7 +832,11 @@ impl Run<'_> {
             if self.cancelled() {
                 return;
             }
-            let limits = Limits { max: self.budget, cutoff: self.cutoff, before: self.f.measured_at };
+            let limits = Limits {
+                max: self.budget,
+                cutoff: self.cutoff,
+                before: self.f.measured_at,
+            };
             self.remove(dir, &name, shown, size, limits);
         }
         for s in subdirs {
@@ -762,10 +856,21 @@ impl Run<'_> {
     /// it: plain files with size and times, and real subfolders. Links,
     /// cloud-only files and anything unreadable are left.
     #[allow(clippy::type_complexity)]
-    fn open_folder(&mut self, dir: &Path, rel: &str, depth: u32) -> Option<(Vec<(String, u64, u64, u64)>, Vec<String>, Option<Held>)> {
-        let shown = if rel.is_empty() { dir.display().to_string() } else { rel.to_string() };
+    fn open_folder(
+        &mut self,
+        dir: &Path,
+        rel: &str,
+        depth: u32,
+    ) -> Option<(Vec<(String, u64, u64, u64)>, Vec<String>, Option<Held>)> {
+        let shown = if rel.is_empty() {
+            dir.display().to_string()
+        } else {
+            rel.to_string()
+        };
         if depth > 64 {
-            self.r.problems.push(format!("{shown} is nested too deeply, so Mopper left it."));
+            self.r
+                .problems
+                .push(format!("{shown} is nested too deeply, so Mopper left it."));
             return None;
         }
         let pin = if depth == 0 {
@@ -774,11 +879,15 @@ impl Run<'_> {
             match pin(dir) {
                 Ok(p) => Some(p),
                 Err(PinError::Open(e)) if e.kind() != std::io::ErrorKind::NotFound => {
-                    self.r.problems.push(format!("{shown} was left: Windows didn't let Mopper open it ({e})."));
+                    self.r.problems.push(format!(
+                        "{shown} was left: Windows didn't let Mopper open it ({e})."
+                    ));
                     return None;
                 }
                 Err(_) => {
-                    self.r.problems.push(format!("{shown} changed while Mopper was cleaning, so it was left."));
+                    self.r.problems.push(format!(
+                        "{shown} changed while Mopper was cleaning, so it was left."
+                    ));
                     return None;
                 }
             }
@@ -798,10 +907,14 @@ impl Run<'_> {
             }
         });
         if let Err(err) = listed {
-            self.r.problems.push(format!("Mopper couldn't read all of {shown} ({err}), so some files there weren't checked."));
+            self.r.problems.push(format!(
+                "Mopper couldn't read all of {shown} ({err}), so some files there weren't checked."
+            ));
         }
         if cloud > 0 {
-            self.r.problems.push(format!("{shown} holds files that are only in the cloud (OneDrive); Mopper left them."));
+            self.r.problems.push(format!(
+                "{shown} holds files that are only in the cloud (OneDrive); Mopper left them."
+            ));
         }
         Some((files, subdirs, pin))
     }
@@ -822,10 +935,18 @@ impl Run<'_> {
             let root = f.paths[0].clone();
             self.set_at(&root);
             if recycles_whole(f) {
-                let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 self.recycle_unit(&root, name, true, 0, None);
             } else {
-                let keep: Vec<PathBuf> = f.personal.iter().map(|p| p.path.clone()).chain(f.exclude.iter().cloned()).collect();
+                let keep: Vec<PathBuf> = f
+                    .personal
+                    .iter()
+                    .map(|p| p.path.clone())
+                    .chain(f.exclude.iter().cloned())
+                    .collect();
                 self.recycle_around(&root, "", &keep, 0);
             }
         } else if f.scope.min_age_days > 0 {
@@ -856,7 +977,9 @@ impl Run<'_> {
         if self.cancelled() || self.is_busy(dir, rel) {
             return;
         }
-        let Some((files, subdirs, _pin)) = self.open_folder(dir, rel, depth) else { return };
+        let Some((files, subdirs, _pin)) = self.open_folder(dir, rel, depth) else {
+            return;
+        };
         for (name, ..) in files {
             if self.cancelled() {
                 return;
@@ -879,7 +1002,9 @@ impl Run<'_> {
                 if let Some(pd) = self.f.personal.iter().find(|x| norm(&x.path) == norm(k)) {
                     self.r.kept.add_many(shown, pd.bytes, 0);
                 }
-            } else if keep.iter().any(|k| is_within(k, &p)) || self.busy.iter().any(|b| is_within(b, &p)) {
+            } else if keep.iter().any(|k| is_within(k, &p))
+                || self.busy.iter().any(|b| is_within(b, &p))
+            {
                 self.recycle_around(&p, &shown, keep, depth + 1);
             } else {
                 self.recycle_unit(&p, shown, true, depth + 1, None);
@@ -889,11 +1014,19 @@ impl Run<'_> {
 
     /// Old enough files in `dir` and below. A folder whose files are all old
     /// enough goes as one item; otherwise Mopper looks inside it.
-    fn recycle_tree(&mut self, dir: &Path, rel: &str, depth: u32, summaries: &HashMap<PathBuf, Measured>) {
+    fn recycle_tree(
+        &mut self,
+        dir: &Path,
+        rel: &str,
+        depth: u32,
+        summaries: &HashMap<PathBuf, Measured>,
+    ) {
         if self.cancelled() || self.is_busy(dir, rel) {
             return;
         }
-        let Some((files, subdirs, _pin)) = self.open_folder(dir, rel, depth) else { return };
+        let Some((files, subdirs, _pin)) = self.open_folder(dir, rel, depth) else {
+            return;
+        };
         for (name, ..) in files {
             if self.cancelled() {
                 return;
@@ -910,7 +1043,13 @@ impl Run<'_> {
                 None
             } else {
                 summaries.get(&p).copied().filter(|m| {
-                    m.files > 0 && m.unreadable == 0 && !m.cloud && m.links == 0 && m.hard_links == 0 && m.newest_m != 0 && rules::covers(&[], self.cutoff, "", m.newest_m, m.newest_c)
+                    m.files > 0
+                        && m.unreadable == 0
+                        && !m.cloud
+                        && m.links == 0
+                        && m.hard_links == 0
+                        && m.newest_m != 0
+                        && rules::covers(&[], self.cutoff, "", m.newest_m, m.newest_c)
                 })
             };
             if self.cancelled() {
@@ -930,22 +1069,36 @@ impl Run<'_> {
         if !self.busy.iter().any(|b| norm(b) == norm(dir)) {
             return false;
         }
-        let shown = if rel.is_empty() { dir.display().to_string() } else { rel.to_string() };
-        self.r.problems.push(format!("{shown} was left: a program running now was started from there."));
+        let shown = if rel.is_empty() {
+            dir.display().to_string()
+        } else {
+            rel.to_string()
+        };
+        self.r.problems.push(format!(
+            "{shown} was left: a program running now was started from there."
+        ));
         true
     }
 
     /// Checks one file or folder against what the scan measured, then asks
     /// Windows to move it to the Recycle Bin. `depth` is the item's own
     /// depth below the finding's folder.
-    fn recycle_unit(&mut self, path: &Path, shown: String, is_dir: bool, depth: u32, measured: Option<Measured>) {
+    fn recycle_unit(
+        &mut self,
+        path: &Path,
+        shown: String,
+        is_dir: bool,
+        depth: u32,
+        measured: Option<Measured>,
+    ) {
         if self.cancelled() {
             return;
         }
         let (bytes, files) = if is_dir {
             let m = measured.unwrap_or_else(|| measure(path));
             // An empty folder has no times to check; it holds nothing new.
-            let changed = (m.files > 0 && !self.unchanged(m.newest_m, m.newest_c)) || m.bytes > self.budget;
+            let changed =
+                (m.files > 0 && !self.unchanged(m.newest_m, m.newest_c)) || m.bytes > self.budget;
             if m.links > 0 || m.hard_links > 0 || m.unreadable > 0 || m.cloud || changed {
                 // Not as one item: Mopper goes inside and checks each item on
                 // its own (decision 25), leaving links, unreadable items,
@@ -964,7 +1117,9 @@ impl Run<'_> {
             let d = match inspect_file_no_follow(path) {
                 Ok(d) => d,
                 Err(e) => {
-                    self.r.problems.push(format!("{shown} was left: Mopper couldn't read its details ({e})."));
+                    self.r.problems.push(format!(
+                        "{shown} was left: Mopper couldn't read its details ({e})."
+                    ));
                     return;
                 }
             };
@@ -994,17 +1149,33 @@ impl Run<'_> {
         }
         // Each item must still match the size charged to its receipt. The rest
         // of the confirmed budget belongs to subsequent items.
-        let limits = Limits { max: bytes, cutoff: self.cutoff, before: self.f.measured_at };
+        let limits = Limits {
+            max: bytes,
+            cutoff: self.cutoff,
+            before: self.f.measured_at,
+        };
         let expected_long = long_path_or_self(path);
         let expected_norm = norm(&expected_long);
         let check_name = shown.clone();
         let validator = move |item_path: &Path| -> platform::RecycleCheck {
-            validate_recycle_item(item_path, &expected_long, &expected_norm, &check_name, is_dir, files, limits)
+            validate_recycle_item(
+                item_path,
+                &expected_long,
+                &expected_norm,
+                &check_name,
+                is_dir,
+                files,
+                limits,
+            )
         };
-        let recycler = self.recycler.get_or_insert_with(|| platform::Recycler::new().map_err(|e| e.to_string()));
+        let recycler = self
+            .recycler
+            .get_or_insert_with(|| platform::Recycler::new().map_err(|e| e.to_string()));
         let outcome = match recycler {
             Ok(r) => r.recycle(path, validator),
-            Err(e) => platform::Recycled::Failed(std::io::Error::other(format!("Windows' Recycle Bin didn't start: {e}"))),
+            Err(e) => platform::Recycled::Failed(std::io::Error::other(format!(
+                "Windows' Recycle Bin didn't start: {e}"
+            ))),
         };
         // What Windows reported is checked against the disk: an item is
         // only called "left" if it's still there, and only "recycled" if
@@ -1039,7 +1210,11 @@ impl Run<'_> {
 
 /// `rel\name`, or `name` at the top.
 fn join(rel: &str, name: &str) -> String {
-    if rel.is_empty() { name.to_string() } else { format!("{rel}{}{name}", std::path::MAIN_SEPARATOR) }
+    if rel.is_empty() {
+        name.to_string()
+    } else {
+        format!("{rel}{}{name}", std::path::MAIN_SEPARATOR)
+    }
 }
 
 /// A folder about to be recycled whole, read in full.
@@ -1165,9 +1340,10 @@ fn inspect_file_no_follow(path: &Path) -> std::io::Result<FileDetails> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
     };
     let file = fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -1182,7 +1358,11 @@ fn inspect_file_no_follow(path: &Path) -> std::io::Result<FileDetails> {
     let attr = info.dwFileAttributes;
     let is_dir = attr & FILE_ATTRIBUTE_DIRECTORY != 0;
     let is_reparse = attr & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    let is_cloud = attr & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE) != 0;
+    let is_cloud = attr
+        & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_OFFLINE)
+        != 0;
     let size = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
     let unix = |t: windows_sys::Win32::Foundation::FILETIME| {
         crate::walk::filetime_to_unix(((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64)
@@ -1190,7 +1370,16 @@ fn inspect_file_no_follow(path: &Path) -> std::io::Result<FileDetails> {
     let (mtime, ctime) = (unix(info.ftLastWriteTime), unix(info.ftCreationTime));
     let real = final_path(h);
     drop(file);
-    Ok(FileDetails { is_dir, is_reparse, is_cloud, size, mtime, ctime, links: info.nNumberOfLinks, final_path: real })
+    Ok(FileDetails {
+        is_dir,
+        is_reparse,
+        is_cloud,
+        size,
+        mtime,
+        ctime,
+        links: info.nNumberOfLinks,
+        final_path: real,
+    })
 }
 
 #[cfg(not(windows))]
@@ -1198,7 +1387,11 @@ fn inspect_file_no_follow(path: &Path) -> std::io::Result<FileDetails> {
     use std::os::unix::fs::MetadataExt;
     let m = fs::symlink_metadata(path)?;
     let reparse = is_reparse(&m);
-    let real = if reparse { None } else { fs::canonicalize(path).ok() };
+    let real = if reparse {
+        None
+    } else {
+        fs::canonicalize(path).ok()
+    };
     Ok(FileDetails {
         is_dir: m.file_type().is_dir(),
         is_reparse: reparse,
@@ -1256,7 +1449,11 @@ fn validate_recycle_item(
         }
         match d.final_path {
             Some(real) if norm(&real) == expected_norm => {}
-            _ => return RecycleCheck::Failed(std::io::Error::other("it moved while Mopper was checking it")),
+            _ => {
+                return RecycleCheck::Failed(std::io::Error::other(
+                    "it moved while Mopper was checking it",
+                ))
+            }
         }
         if d.size != limits.max || !limits.allow(shown_name, d.size, d.mtime, d.ctime) {
             return RecycleCheck::Changed(d.size);
@@ -1272,7 +1469,11 @@ fn validate_recycle_item(
         }
         match d.final_path {
             Some(real) if norm(&real) == expected_norm => {}
-            _ => return RecycleCheck::Failed(std::io::Error::other("it moved while Mopper was checking it")),
+            _ => {
+                return RecycleCheck::Failed(std::io::Error::other(
+                    "it moved while Mopper was checking it",
+                ))
+            }
         }
         let m = measure(item_path);
         if m.hard_links > 0 {
@@ -1284,7 +1485,10 @@ fn validate_recycle_item(
         if m.cloud {
             return RecycleCheck::Cloud;
         }
-        if (m.files > 0 && !limits.allow("", m.bytes, m.newest_m, m.newest_c)) || m.bytes != limits.max || m.files != expected_files {
+        if (m.files > 0 && !limits.allow("", m.bytes, m.newest_m, m.newest_c))
+            || m.bytes != limits.max
+            || m.files != expected_files
+        {
             return RecycleCheck::Changed(m.bytes);
         }
         RecycleCheck::Allow
@@ -1294,7 +1498,11 @@ fn validate_recycle_item(
         }
         match d.final_path {
             Some(real) if norm(&real) == item_norm && is_within(&real, expected_long) => {}
-            _ => return RecycleCheck::Failed(std::io::Error::other("it moved while Mopper was checking it")),
+            _ => {
+                return RecycleCheck::Failed(std::io::Error::other(
+                    "it moved while Mopper was checking it",
+                ))
+            }
         }
         if d.is_dir {
             return RecycleCheck::Allow;
@@ -1328,7 +1536,8 @@ impl Limits {
     fn allow(&self, name: &str, size: u64, mtime: u64, ctime: u64) -> bool {
         size <= self.max
             && rules::covers(&[], self.cutoff, name, mtime, ctime)
-            && (self.before == u64::MAX || (mtime != 0 && mtime < self.before && (ctime == 0 || ctime < self.before)))
+            && (self.before == u64::MAX
+                || (mtime != 0 && mtime < self.before && (ctime == 0 || ctime < self.before)))
     }
 }
 
@@ -1355,10 +1564,11 @@ fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
-        FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileDispositionInfo,
-        FileDispositionInfoEx, SYNCHRONIZE,
+        FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle,
+        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, SYNCHRONIZE,
     };
     let path = dir.join(name);
     let file = match fs::OpenOptions::new()
@@ -1376,10 +1586,14 @@ fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
         return Removal::Failed(std::io::Error::last_os_error());
     }
     let size = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
-    let unix = |t: windows_sys::Win32::Foundation::FILETIME| crate::walk::filetime_to_unix(((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64);
+    let unix = |t: windows_sys::Win32::Foundation::FILETIME| {
+        crate::walk::filetime_to_unix(((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64)
+    };
     let (mtime, ctime) = (unix(info.ftLastWriteTime), unix(info.ftCreationTime));
     // Cloud-only (OneDrive) files are reparse points too, so this leaves them.
-    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !limits.allow(name, size, mtime, ctime) {
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !limits.allow(name, size, mtime, ctime)
+    {
         return Removal::Changed(size);
     }
     if info.nNumberOfLinks > 1 {
@@ -1387,13 +1601,26 @@ fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
     }
     match final_path(h) {
         Some(real) if norm(&real) == norm(&long_path(dir).join(name)) => {}
-        _ => return Removal::Failed(std::io::Error::other("it moved while Mopper was checking it")),
+        _ => {
+            return Removal::Failed(std::io::Error::other(
+                "it moved while Mopper was checking it",
+            ))
+        }
     }
     hook("opened", dir, name);
     // POSIX-style delete: the name goes as soon as this handle closes. Not
     // forced: a read-only file is refused (access denied) and left.
-    let ex = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
-    let ok = unsafe { SetFileInformationByHandle(h as _, FileDispositionInfoEx, &ex as *const _ as *const _, std::mem::size_of_val(&ex) as u32) };
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            h as _,
+            FileDispositionInfoEx,
+            &ex as *const _ as *const _,
+            std::mem::size_of_val(&ex) as u32,
+        )
+    };
     if ok == 0 {
         let err = std::io::Error::last_os_error();
         // File systems or Windows versions without it (invalid function, not
@@ -1402,7 +1629,15 @@ fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
             return Removal::Failed(err);
         }
         let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        if unsafe { SetFileInformationByHandle(h as _, FileDispositionInfo, &old as *const _ as *const _, std::mem::size_of_val(&old) as u32) } == 0 {
+        if unsafe {
+            SetFileInformationByHandle(
+                h as _,
+                FileDispositionInfo,
+                &old as *const _ as *const _,
+                std::mem::size_of_val(&old) as u32,
+            )
+        } == 0
+        {
             return Removal::Failed(std::io::Error::last_os_error());
         }
     }
@@ -1420,7 +1655,14 @@ fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
         Ok(m) => m,
         Err(e) => return Removal::Failed(e),
     };
-    if !m.file_type().is_file() || !limits.allow(name, m.len(), m.mtime().max(0) as u64, unix_secs(m.created())) {
+    if !m.file_type().is_file()
+        || !limits.allow(
+            name,
+            m.len(),
+            m.mtime().max(0) as u64,
+            unix_secs(m.created()),
+        )
+    {
         return Removal::Changed(m.len());
     }
     if m.nlink() > 1 {
@@ -1454,7 +1696,8 @@ fn in_use(e: &std::io::Error) -> bool {
 /// being deleted and some files another program still has mapped; Mopper
 /// can't tell which.
 fn denied(e: &std::io::Error) -> bool {
-    (cfg!(windows) && e.raw_os_error() == Some(5)) || e.kind() == std::io::ErrorKind::PermissionDenied
+    (cfg!(windows) && e.raw_os_error() == Some(5))
+        || e.kind() == std::io::ErrorKind::PermissionDenied
 }
 
 #[cfg(test)]
@@ -1481,7 +1724,10 @@ pub(crate) mod tests {
             preselect: r.preselect,
             rebuilt: r.rebuilt,
             rule: Some(r.id),
-            scope: Scope { min_age_days: r.min_age_days, only_files: r.only_files },
+            scope: Scope {
+                min_age_days: r.min_age_days,
+                only_files: r.only_files,
+            },
             seen: vec![],
             measured_at: 0,
             unreadable: 0,
@@ -1500,7 +1746,11 @@ pub(crate) mod tests {
     /// would show it.
     fn scan(f: &mut Finding) {
         f.measured_at = now_unix();
-        let s = crate::scanner::measure_paths(&f.paths, f.scope, &std::sync::atomic::AtomicBool::new(false));
+        let s = crate::scanner::measure_paths(
+            &f.paths,
+            f.scope,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
         f.bytes = s.bytes;
         f.files = s.files;
         f.seen = s.seen;
@@ -1520,18 +1770,30 @@ pub(crate) mod tests {
         // The rule's %LOCALAPPDATA%\Microsoft\Windows\Explorer.
         let explorer = local.join("Microsoft").join("Windows").join("Explorer");
         fs::create_dir_all(&explorer).unwrap();
-        let dirs = KnownDirs { local_appdata: Some(local), ..Default::default() };
+        let dirs = KnownDirs {
+            local_appdata: Some(local),
+            ..Default::default()
+        };
         (base, dirs, explorer)
     }
 
     #[test]
     fn deletes_only_the_cache_databases() {
         let (base, dirs, ex) = setup("only");
-        for (n, len) in [("thumbcache_32.db", 300), ("thumbcache_idx.db", 20), ("iconcache_16.db", 50)] {
+        for (n, len) in [
+            ("thumbcache_32.db", 300),
+            ("thumbcache_idx.db", 20),
+            ("iconcache_16.db", 50),
+        ] {
             fs::write(ex.join(n), vec![0u8; len]).unwrap();
         }
         // Neighbours that must survive.
-        let keep = ["thumbcache_32.db.bak", "notes.db", "ExplorerStartupLog.etl", "iconcache.txt"];
+        let keep = [
+            "thumbcache_32.db.bak",
+            "notes.db",
+            "ExplorerStartupLog.etl",
+            "iconcache.txt",
+        ];
         for n in keep {
             fs::write(ex.join(n), b"keep").unwrap();
         }
@@ -1551,7 +1813,10 @@ pub(crate) mod tests {
         assert!(ex.join("thumbcache_dir.db").join("inner.db").exists());
         assert_eq!(fs::read(&outside).unwrap(), b"mine");
         #[cfg(unix)]
-        assert!(fs::symlink_metadata(ex.join("thumbcache_link.db")).is_ok(), "links are left alone");
+        assert!(
+            fs::symlink_metadata(ex.join("thumbcache_link.db")).is_ok(),
+            "links are left alone"
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1575,12 +1840,17 @@ pub(crate) mod tests {
         fs::create_dir_all(&other).unwrap();
         fs::write(other.join("thumbcache_32.db"), b"x").unwrap();
         let f = finding(vec![other.clone()], "thumbnails");
-        assert!(matches!(clean(&f, &dirs, &base), Err(Refused::FolderChanged(_))));
+        assert!(matches!(
+            clean(&f, &dirs, &base),
+            Err(Refused::FolderChanged(_))
+        ));
         assert!(other.join("thumbcache_32.db").exists());
-        assert!(ex.join("thumbcache_32.db").exists(), "nothing deleted on refusal");
+        assert!(
+            ex.join("thumbcache_32.db").exists(),
+            "nothing deleted on refusal"
+        );
         fs::remove_dir_all(&base).unwrap();
     }
-
 
     // ---- Regression tests from the 2026-12 oversight hearing ----
 
@@ -1602,7 +1872,9 @@ pub(crate) mod tests {
         let t = t.trim_end_matches(['\\', '/']).to_string();
         let once = t.replace('\\', "\\\\");
         let twice = once.replace('\\', "\\\\");
-        s.replace(&twice, "%TEMP%").replace(&once, "%TEMP%").replace(&t, "%TEMP%")
+        s.replace(&twice, "%TEMP%")
+            .replace(&once, "%TEMP%")
+            .replace(&t, "%TEMP%")
     }
 
     /// Test output quotes paths raw, through `{:?}` and through nested
@@ -1610,12 +1882,18 @@ pub(crate) mod tests {
     #[test]
     fn test_output_names_no_temp_folder() {
         let p = std::env::temp_dir().join("mopper-x").join("y");
-        let nested = format!("{:?}", vec![format!("Phase({:?})", format!("Scanning {}", p.display()))]);
+        let nested = format!(
+            "{:?}",
+            vec![format!("Phase({:?})", format!("Scanning {}", p.display()))]
+        );
         let s = rel_text(&format!("{} {:?} {nested}", p.display(), p));
         let t = std::env::temp_dir().display().to_string();
         let t = t.trim_end_matches(['\\', '/']);
         eprintln!("SCRUB: {s}");
-        assert!(!s.contains(t) && !s.contains(&t.replace('\\', "\\\\")), "{s}");
+        assert!(
+            !s.contains(t) && !s.contains(&t.replace('\\', "\\\\")),
+            "{s}"
+        );
         assert_eq!(s.matches("%TEMP%").count(), 3, "{s}");
     }
 
@@ -1630,18 +1908,33 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn listing(dir: &Path) -> Vec<(String, u64)> {
-        let mut v: Vec<(String, u64)> = fs::read_dir(dir).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().map_or(0, |m| m.len()))).collect();
+        let mut v: Vec<(String, u64)> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    e.metadata().map_or(0, |m| m.len()),
+                )
+            })
+            .collect();
         v.sort();
         v
     }
 
     /// Cleaning `dir` panics right after `n` deletions, on any thread.
     pub(crate) fn stop_after(dir: &Path, n: u64) {
-        FAIL_AFTER.lock().unwrap_or_else(|p| p.into_inner()).push((dir.to_path_buf(), n));
+        FAIL_AFTER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((dir.to_path_buf(), n));
     }
 
     pub(crate) fn dont_stop(dir: &Path) {
-        FAIL_AFTER.lock().unwrap_or_else(|p| p.into_inner()).retain(|(d, _)| d != dir);
+        FAIL_AFTER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(d, _)| d != dir);
     }
 
     fn set_hook(f: impl FnMut(&str, &Path, &str) + 'static) {
@@ -1664,8 +1957,16 @@ pub(crate) mod tests {
         fs::write(ex.join("thumbcache_2560.db"), vec![0u8; 5000]).unwrap();
         let r = clean(&f, &dirs, &base).unwrap();
         eprintln!("LATE FILE: shown {} B; deleted {} files, {} B; late file still there: {}; reported as new or grown: {:?}", f.bytes, r.deleted.files, r.deleted.bytes, ex.join("thumbcache_2560.db").exists(), r.changed);
-        assert!(r.deleted.bytes <= f.bytes, "deleted {} B but the button showed {} B", r.deleted.bytes, f.bytes);
-        assert!(ex.join("thumbcache_2560.db").exists(), "a file that arrived after the scan was deleted");
+        assert!(
+            r.deleted.bytes <= f.bytes,
+            "deleted {} B but the button showed {} B",
+            r.deleted.bytes,
+            f.bytes
+        );
+        assert!(
+            ex.join("thumbcache_2560.db").exists(),
+            "a file that arrived after the scan was deleted"
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1678,8 +1979,16 @@ pub(crate) mod tests {
         fs::write(ex.join("thumbcache_32.db"), vec![0u8; 900]).unwrap();
         let r = clean(&f, &dirs, &base).unwrap();
         eprintln!("GROWN FILE: shown {} B; deleted {} files, {} B; grown file still there: {}; reported as new or grown: {:?}", f.bytes, r.deleted.files, r.deleted.bytes, ex.join("thumbcache_32.db").exists(), r.changed);
-        assert!(r.deleted.bytes <= f.bytes, "deleted {} B but the button showed {} B", r.deleted.bytes, f.bytes);
-        assert!(!ex.join("thumbcache_idx.db").exists(), "the unchanged file is deleted");
+        assert!(
+            r.deleted.bytes <= f.bytes,
+            "deleted {} B but the button showed {} B",
+            r.deleted.bytes,
+            f.bytes
+        );
+        assert!(
+            !ex.join("thumbcache_idx.db").exists(),
+            "the unchanged file is deleted"
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1687,13 +1996,26 @@ pub(crate) mod tests {
     fn refuses_paths_with_dot_components_and_accepts_a_trailing_separator() {
         let (base, dirs, ex) = setup("norm");
         let local = base.join("Local");
-        let dotdot = local.join("Microsoft").join("Windows").join("..").join("Windows").join("Explorer");
-        let dot = local.join("Microsoft").join(".").join("Windows").join("Explorer");
+        let dotdot = local
+            .join("Microsoft")
+            .join("Windows")
+            .join("..")
+            .join("Windows")
+            .join("Explorer");
+        let dot = local
+            .join("Microsoft")
+            .join(".")
+            .join("Windows")
+            .join("Explorer");
         for p in [dotdot, dot] {
             fs::write(ex.join("thumbcache_32.db"), b"x").unwrap();
             let r = clean(&finding(vec![p.clone()], "thumbnails"), &dirs, &base);
             eprintln!("NORM {}: {}", rel(&p), outcome(&r));
-            assert!(matches!(r, Err(Refused::FolderChanged(_))), "{}", p.display());
+            assert!(
+                matches!(r, Err(Refused::FolderChanged(_))),
+                "{}",
+                p.display()
+            );
             assert!(ex.join("thumbcache_32.db").exists());
         }
         let mut trailing = ex.clone().into_os_string();
@@ -1712,11 +2034,25 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(to, from).unwrap();
         #[cfg(windows)]
         {
-            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(from).arg(to).output().unwrap();
-            assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(from)
+                .arg(to)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mklink /J: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
         let m = fs::symlink_metadata(from).unwrap();
-        eprintln!("JUNCTION {} -> {} (reparse point: {})", rel(from), rel(to), is_reparse(&m));
+        eprintln!(
+            "JUNCTION {} -> {} (reparse point: {})",
+            rel(from),
+            rel(to),
+            is_reparse(&m)
+        );
     }
 
     fn unlink(link: &Path) {
@@ -1749,7 +2085,10 @@ pub(crate) mod tests {
             eprintln!("REDIRECT {tag}: dock text: {}", rel_text(&e.text()));
         }
         unlink(&from);
-        assert!(matches!(r, Err(Refused::Linked(_))), "{tag}: not refused as a link");
+        assert!(
+            matches!(r, Err(Refused::Linked(_))),
+            "{tag}: not refused as a link"
+        );
         assert!(survived, "{tag}: a file behind the link was deleted");
         fs::remove_dir_all(&base).unwrap();
     }
@@ -1789,8 +2128,15 @@ pub(crate) mod tests {
         });
         let r = clean(&f, &dirs, &base);
         clear_faults();
-        let target = moved.join("Windows").join("Explorer").join("thumbcache_32.db");
-        eprintln!("SWAP BEFORE PIN: {}; file behind the link survived: {}", outcome(&r), target.exists());
+        let target = moved
+            .join("Windows")
+            .join("Explorer")
+            .join("thumbcache_32.db");
+        eprintln!(
+            "SWAP BEFORE PIN: {}; file behind the link survived: {}",
+            outcome(&r),
+            target.exists()
+        );
         unlink(&ms);
         assert!(matches!(r, Err(Refused::FolderChanged(_))));
         assert!(target.exists());
@@ -1799,7 +2145,10 @@ pub(crate) mod tests {
 
     /// The file is changed after it was listed and before it is opened for
     /// deletion. Mopper checks it again through the handle it deletes with.
-    fn swap_after_listing(tag: &str, swap: impl Fn(&Path, &Path) -> String + 'static) -> (Result<Receipt, Refused>, PathBuf, PathBuf, PathBuf) {
+    fn swap_after_listing(
+        tag: &str,
+        swap: impl Fn(&Path, &Path) -> String + 'static,
+    ) -> (Result<Receipt, Refused>, PathBuf, PathBuf, PathBuf) {
         let (base, dirs, ex) = setup(tag);
         fs::write(ex.join("thumbcache_32.db"), vec![1u8; 300]).unwrap();
         let outside = base.join("precious.db");
@@ -1826,10 +2175,18 @@ pub(crate) mod tests {
             "rewritten at 900 B (measured 300 B)".into()
         });
         let r = r.unwrap();
-        eprintln!("SWAP BIGGER: deleted {} B; changed {:?}; on disk {:?}", r.deleted.bytes, r.changed, listing(&ex));
+        eprintln!(
+            "SWAP BIGGER: deleted {} B; changed {:?}; on disk {:?}",
+            r.deleted.bytes,
+            r.changed,
+            listing(&ex)
+        );
         assert_eq!(r.deleted.files, 0);
         assert_eq!(r.changed.names, vec![("thumbcache_32.db".to_string(), 900)]);
-        assert_eq!(fs::metadata(ex.join("thumbcache_32.db")).unwrap().len(), 900);
+        assert_eq!(
+            fs::metadata(ex.join("thumbcache_32.db")).unwrap().len(),
+            900
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1913,7 +2270,10 @@ pub(crate) mod tests {
         eprintln!("HELD FOR DELETION: deleted {} file(s), {} B (button showed {} B); on disk afterwards {:?}", r.deleted.files, r.deleted.bytes, f.bytes, listing(&ex));
         assert_eq!((r.deleted.files, r.deleted.bytes), (1, 300));
         assert!(listing(&ex).is_empty());
-        assert!(tries.borrow().iter().all(|l| !l.contains("Ok(())")), "something changed the file while it was held");
+        assert!(
+            tries.borrow().iter().all(|l| !l.contains("Ok(())")),
+            "something changed the file while it was held"
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1925,9 +2285,19 @@ pub(crate) mod tests {
         let (base, dirs, ex) = setup("open");
         let p = ex.join("thumbcache_32.db");
         fs::write(&p, vec![0u8; 100]).unwrap();
-        let held = fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&p).unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&p)
+            .unwrap();
         let r = clean(&scanned(vec![ex.clone()]), &dirs, &base).unwrap();
-        eprintln!("SHARING VIOLATION: deleted {}, in use {:?}, problems {:?}, still there: {}", r.deleted.files, r.in_use, r.problems, p.exists());
+        eprintln!(
+            "SHARING VIOLATION: deleted {}, in use {:?}, problems {:?}, still there: {}",
+            r.deleted.files,
+            r.in_use,
+            r.problems,
+            p.exists()
+        );
         drop(held);
         assert!(p.exists());
         assert_eq!(r.in_use.count as usize, 1);
@@ -1951,7 +2321,9 @@ pub(crate) mod tests {
         let f = scanned(vec![ex.clone()]);
         let before = fs::metadata(&p).unwrap().file_attributes();
         let r = clean(&f, &dirs, &base).unwrap();
-        let after = fs::metadata(&p).map(|m| format!("{:#x}", m.file_attributes())).unwrap_or_else(|e| format!("gone ({e})"));
+        let after = fs::metadata(&p)
+            .map(|m| format!("{:#x}", m.file_attributes()))
+            .unwrap_or_else(|e| format!("gone ({e})"));
         eprintln!("READ-ONLY: attributes before {before:#x} (0x1 = read-only); Mopper deleted {}, denied {:?}, in use {:?}, problems {:?}; still there: {}; attributes after {after}", r.deleted.files, r.denied, r.in_use, r.problems, p.exists());
         let other = base.join("std-readonly.db");
         fs::write(&other, b"x").unwrap();
@@ -1985,17 +2357,36 @@ pub(crate) mod tests {
         let p = ex.join("thumbcache_32.db");
         fs::write(&p, vec![0u8; 100]).unwrap();
         let icacls = |args: &[&std::ffi::OsStr]| {
-            let out = std::process::Command::new("icacls").args(args).output().unwrap();
-            assert!(out.status.success(), "icacls {:?}: {}", args, String::from_utf8_lossy(&out.stdout));
+            let out = std::process::Command::new("icacls")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "icacls {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stdout)
+            );
         };
         icacls(&[p.as_os_str(), "/deny".as_ref(), "*S-1-1-0:(DE)".as_ref()]);
         icacls(&[ex.as_os_str(), "/deny".as_ref(), "*S-1-1-0:(DC)".as_ref()]);
         let r = clean(&scanned(vec![ex.clone()]), &dirs, &base).unwrap();
-        eprintln!("ACL DENIED: deleted {}, in use {:?}, denied {:?}, problems {:?}, still there: {}", r.deleted.files, r.in_use, r.denied, r.problems, p.exists());
+        eprintln!(
+            "ACL DENIED: deleted {}, in use {:?}, denied {:?}, problems {:?}, still there: {}",
+            r.deleted.files,
+            r.in_use,
+            r.denied,
+            r.problems,
+            p.exists()
+        );
         icacls(&[ex.as_os_str(), "/remove:d".as_ref(), "*S-1-1-0".as_ref()]);
         icacls(&[p.as_os_str(), "/remove:d".as_ref(), "*S-1-1-0".as_ref()]);
         assert!(p.exists());
-        assert!(r.in_use.is_empty(), "access denied was reported as 'in use': {:?}", r.in_use);
+        assert!(
+            r.in_use.is_empty(),
+            "access denied was reported as 'in use': {:?}",
+            r.in_use
+        );
         assert_eq!(r.denied.count as usize, 1, "reported as refused by Windows");
         fs::remove_dir_all(&base).unwrap();
     }
@@ -2034,7 +2425,10 @@ pub(crate) mod tests {
         let r = clean(&f, &dirs, &base).unwrap();
         clear_faults();
         let after = listing(&ex);
-        eprintln!("DETAILS UNREADABLE: before {before:?}; deleted {:?}; problems {:?}; after {after:?}", r.deleted, r.problems);
+        eprintln!(
+            "DETAILS UNREADABLE: before {before:?}; deleted {:?}; problems {:?}; after {after:?}",
+            r.deleted, r.problems
+        );
         assert_eq!(r.deleted.files, 1);
         assert_eq!(r.problems, vec!["thumbcache_32.db was left: Mopper couldn't read its details (test: details unreadable).".to_string()]);
         assert_eq!(after, vec![("thumbcache_32.db".to_string(), 100)]);
@@ -2055,7 +2449,9 @@ pub(crate) mod tests {
         let log = std::sync::Arc::new(Mutex::new(Log::default()));
         let (d, b) = (log.clone(), base.clone());
         stop_after(&ex, 1);
-        let joined = std::thread::spawn(move || clean_logged(&f, &dirs, &b, &d, &AtomicBool::new(false))).join();
+        let joined =
+            std::thread::spawn(move || clean_logged(&f, &dirs, &b, &d, &AtomicBool::new(false)))
+                .join();
         dont_stop(&ex);
         let log = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let after = listing(&ex);
@@ -2063,14 +2459,25 @@ pub(crate) mod tests {
         eprintln!("INTERRUPTED: build: {}; cleaner thread ended in a panic: {}; before {before:?}; logged: {log:?}; after {after:?}", if cfg!(debug_assertions) { "debug" } else { "release" }, joined.is_err());
         eprintln!("INTERRUPTED: dock shows {head:?} / {line:?}");
         assert!(joined.is_err());
-        assert_eq!((log.deleted.count, log.deleted.files, log.deleted.bytes), (1, 1, 100));
+        assert_eq!(
+            (log.deleted.count, log.deleted.files, log.deleted.bytes),
+            (1, 1, 100)
+        );
         assert!(log.recycled.is_empty());
-        assert!(!ex.join(&log.deleted.names[0].0).exists(), "the logged file is really gone");
+        assert!(
+            !ex.join(&log.deleted.names[0].0).exists(),
+            "the logged file is really gone"
+        );
         assert_eq!(after.len(), 2);
         assert_eq!(head, "Cleaning stopped partway");
         assert_eq!(
-            line.iter().map(|l| l.replace('\u{a0}', " ")).collect::<Vec<_>>(),
-            vec!["Before it stopped: deleted 100 B".to_string(), "Scan again to see what's left".to_string()]
+            line.iter()
+                .map(|l| l.replace('\u{a0}', " "))
+                .collect::<Vec<_>>(),
+            vec![
+                "Before it stopped: deleted 100 B".to_string(),
+                "Scan again to see what's left".to_string()
+            ]
         );
         fs::remove_dir_all(&base).unwrap();
     }
@@ -2134,8 +2541,12 @@ pub(crate) mod tests {
     /// Waits into the next whole second: files written before this are then
     /// strictly older than a scan taken after it (times are whole seconds).
     pub(crate) fn settle() {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
-        std::thread::sleep(std::time::Duration::from_nanos(1_000_000_000 - now.subsec_nanos() as u64 + 20_000_000));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_nanos(
+            1_000_000_000 - now.subsec_nanos() as u64 + 20_000_000,
+        ));
     }
 
     pub(crate) fn write(p: &Path, len: usize) {
@@ -2150,7 +2561,12 @@ pub(crate) mod tests {
         let times = fs::FileTimes::new().set_modified(then);
         #[cfg(windows)]
         let times = std::os::windows::fs::FileTimesExt::set_created(times, then);
-        fs::File::options().write(true).open(p).unwrap().set_times(times).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
     }
 
     /// Whether this file system records when a file was created.
@@ -2207,7 +2623,9 @@ pub(crate) mod tests {
         write(&lo.join("Saves/slot.sav"), 10);
         settle();
         let saves = crate::model::PersonalData {
-            label: "Saved progress".into(), path: lo.join("Saves"), bytes: 10,
+            label: "Saved progress".into(),
+            path: lo.join("Saves"),
+            bytes: 10,
         };
         let f = leftover(&lo, vec![saves]);
         assert_eq!(f.reclaimable(), 650);
@@ -2239,7 +2657,11 @@ pub(crate) mod tests {
         f.group = Group::Leftovers;
         f.confidence = Confidence::Possible;
         f.measured_at = now_unix();
-        let s = crate::scanner::measure_paths(&f.paths, f.scope, &std::sync::atomic::AtomicBool::new(false));
+        let s = crate::scanner::measure_paths(
+            &f.paths,
+            f.scope,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
         f.bytes = s.bytes;
         f.files = s.files;
         f.unreadable = s.unreadable;
@@ -2260,21 +2682,35 @@ pub(crate) mod tests {
         fs::create_dir_all(dir).unwrap();
         let exe = dir.join(name);
         #[cfg(windows)]
-        let (src, args, env) = (std::env::current_exe().unwrap(), vec!["clean::tests::zz_wait_helper", "--exact", "--ignored"], Some(("MOPPER_TEST_WAIT", "1")));
+        let (src, args, env) = (
+            std::env::current_exe().unwrap(),
+            vec!["clean::tests::zz_wait_helper", "--exact", "--ignored"],
+            Some(("MOPPER_TEST_WAIT", "1")),
+        );
         #[cfg(not(windows))]
-        let (src, args, env): (PathBuf, Vec<&str>, Option<(&str, &str)>) = (PathBuf::from("/bin/sleep"), vec!["60"], None);
+        let (src, args, env): (PathBuf, Vec<&str>, Option<(&str, &str)>) =
+            (PathBuf::from("/bin/sleep"), vec!["60"], None);
         fs::copy(&src, &exe).unwrap();
         before(&exe);
         let mut cmd = std::process::Command::new(&exe);
-        cmd.args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        cmd.args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         if let Some((k, v)) = env {
             cmd.env(k, v);
         }
         let child = cmd.spawn().unwrap();
         // Until Windows lists it, it isn't "running" to Mopper either.
         let start = std::time::Instant::now();
-        while !platform::running_processes().unwrap().iter().any(|p| p.name.eq_ignore_ascii_case(name)) {
-            assert!(start.elapsed() < std::time::Duration::from_secs(20), "{name} never showed up as running");
+        while !platform::running_processes()
+            .unwrap()
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(name))
+        {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(20),
+                "{name} never showed up as running"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         child
@@ -2315,10 +2751,33 @@ pub(crate) mod tests {
         assert_eq!(f.action, Action::DeleteNow);
         assert_eq!((f.files, f.bytes), (2, 300));
         assert_eq!((r.deleted.files, r.deleted.bytes), (2, 300));
-        assert!(r.recycled.is_empty() && r.problems.is_empty(), "{:?}", r.problems);
-        assert_eq!(r.changed.names, vec![(sep("game/new.bin"), 40)], "a file that arrived after the scan is left");
-        assert_eq!(after, vec![("game/".into(), 0), ("game/new.bin".into(), 40), ("shared@".into(), 0)]);
-        assert_eq!(tree(&outside), vec![("mine.txt".into(), 50), ("shared/".into(), 0), ("shared/x".into(), 1)], "nothing through the link");
+        assert!(
+            r.recycled.is_empty() && r.problems.is_empty(),
+            "{:?}",
+            r.problems
+        );
+        assert_eq!(
+            r.changed.names,
+            vec![(sep("game/new.bin"), 40)],
+            "a file that arrived after the scan is left"
+        );
+        assert_eq!(
+            after,
+            vec![
+                ("game/".into(), 0),
+                ("game/new.bin".into(), 40),
+                ("shared@".into(), 0)
+            ]
+        );
+        assert_eq!(
+            tree(&outside),
+            vec![
+                ("mine.txt".into(), 50),
+                ("shared/".into(), 0),
+                ("shared/x".into(), 1)
+            ],
+            "nothing through the link"
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -2340,8 +2799,19 @@ pub(crate) mod tests {
         h.set_modified(old).unwrap();
         drop(h);
         let r = clean(&f, &dirs, &base).unwrap();
-        eprintln!("CAP WHOLE: showed {} B; deleted {:?}; changed {:?}; on disk {:?}", f.bytes, r.deleted, r.changed, tree(&cache));
-        assert!(r.deleted.bytes <= f.bytes, "deleted {} B, showed {} B", r.deleted.bytes, f.bytes);
+        eprintln!(
+            "CAP WHOLE: showed {} B; deleted {:?}; changed {:?}; on disk {:?}",
+            f.bytes,
+            r.deleted,
+            r.changed,
+            tree(&cache)
+        );
+        assert!(
+            r.deleted.bytes <= f.bytes,
+            "deleted {} B, showed {} B",
+            r.deleted.bytes,
+            f.bytes
+        );
         assert_eq!(r.deleted.names, vec![("b.bin".to_string(), 100)]);
         assert_eq!(r.changed.names, vec![("a.bin".to_string(), 250)]);
         assert_eq!(fs::metadata(&a).unwrap().len(), 250);
@@ -2357,15 +2827,33 @@ pub(crate) mod tests {
         settle();
         let f = leftover(&lo, vec![]);
         let r = clean(&f, &dirs, &base).unwrap();
-        eprintln!("LEFTOVER WHOLE: {} B in {} files; recycled {:?}; problems {:?}; still there: {}", f.bytes, f.files, r.recycled, r.problems, lo.exists());
+        eprintln!(
+            "LEFTOVER WHOLE: {} B in {} files; recycled {:?}; problems {:?}; still there: {}",
+            f.bytes,
+            f.files,
+            r.recycled,
+            r.problems,
+            lo.exists()
+        );
         assert_eq!(f.action, Action::Recycle);
-        assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (1, 2, 100));
-        assert!(r.deleted.is_empty() && r.left().0 == 0 && r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(
+            (r.recycled.count, r.recycled.files, r.recycled.bytes),
+            (1, 2, 100)
+        );
+        assert!(
+            r.deleted.is_empty() && r.left().0 == 0 && r.problems.is_empty(),
+            "{}",
+            rel_text(&format!("{r:?}"))
+        );
         assert!(!lo.exists());
         #[cfg(not(windows))]
         {
             let bin = tree(&base.join(platform::TEST_BIN));
-            assert!(bin.iter().any(|(n, len)| n.ends_with("-Qzxvwkjq/settings.ini") && *len == 30), "{bin:?}");
+            assert!(
+                bin.iter()
+                    .any(|(n, len)| n.ends_with("-Qzxvwkjq/settings.ini") && *len == 30),
+                "{bin:?}"
+            );
         }
         fs::remove_dir_all(&base).unwrap();
     }
@@ -2381,15 +2869,33 @@ pub(crate) mod tests {
         let outside = base.join("elsewhere");
         redirect(&lo.join("shared"), &outside);
         settle();
-        let saves = crate::model::PersonalData { label: "Saved progress".into(), path: lo.join("Saves"), bytes: 40 };
+        let saves = crate::model::PersonalData {
+            label: "Saved progress".into(),
+            path: lo.join("Saves"),
+            bytes: 40,
+        };
         let f = leftover(&lo, vec![saves]);
         let r = clean(&f, &dirs, &base).unwrap();
         let after = tree(&lo);
-        eprintln!("LEFTOVER KEEP: recycled {:?}; kept {:?}; problems {:?}; after {after:?}", r.recycled, r.kept, r.problems);
+        eprintln!(
+            "LEFTOVER KEEP: recycled {:?}; kept {:?}; problems {:?}; after {after:?}",
+            r.recycled, r.kept, r.problems
+        );
         assert_eq!((r.recycled.files, r.recycled.bytes), (2, 110));
         assert_eq!(r.kept.names, vec![("Saves".to_string(), 40)]);
-        assert_eq!(after, vec![("Saves/".into(), 0), ("Saves/slot1.sav".into(), 40), ("shared@".into(), 0)]);
-        assert_eq!(tree(&outside), vec![("mine.txt".into(), 5)], "nothing through the link");
+        assert_eq!(
+            after,
+            vec![
+                ("Saves/".into(), 0),
+                ("Saves/slot1.sav".into(), 40),
+                ("shared@".into(), 0)
+            ]
+        );
+        assert_eq!(
+            tree(&outside),
+            vec![("mine.txt".into(), 5)],
+            "nothing through the link"
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -2407,7 +2913,10 @@ pub(crate) mod tests {
         let f = leftover(&lo, vec![]);
         let r = clean(&f, &dirs, &base).unwrap();
         let after = tree(&lo);
-        eprintln!("LEFTOVER LINK: recycled {:?}; problems {:?}; after {after:?}", r.recycled, r.problems);
+        eprintln!(
+            "LEFTOVER LINK: recycled {:?}; problems {:?}; after {after:?}",
+            r.recycled, r.problems
+        );
         assert_eq!((r.recycled.count, r.recycled.bytes), (1, 10));
         assert_eq!(after, vec![("deep/".into(), 0), ("deep/shared@".into(), 0)]);
         assert_eq!(tree(&outside), vec![("mine.txt".into(), 5)]);
@@ -2426,8 +2935,14 @@ pub(crate) mod tests {
         write(&lo.join("sub").join("new.bin"), 50); // arrives after the scan
         let r = clean(&f, &dirs, &base).unwrap();
         let after = tree(&lo);
-        eprintln!("LEFTOVER CHANGED: recycled {:?}; changed {:?}; problems {:?}; after {after:?}", r.recycled, r.changed, r.problems);
-        assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (3, 3, 200));
+        eprintln!(
+            "LEFTOVER CHANGED: recycled {:?}; changed {:?}; problems {:?}; after {after:?}",
+            r.recycled, r.changed, r.problems
+        );
+        assert_eq!(
+            (r.recycled.count, r.recycled.files, r.recycled.bytes),
+            (3, 3, 200)
+        );
         assert_eq!(r.changed.names, vec![(sep("sub/new.bin"), 50)]);
         assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
         assert_eq!(after, vec![("sub/".into(), 0), ("sub/new.bin".into(), 50)]);
@@ -2453,7 +2968,12 @@ pub(crate) mod tests {
         let r = clean(&f, &dirs, &base).unwrap();
         let after = tree(&lo);
         eprintln!("LEFTOVER BUDGET: showed {} B; recycled {:?}; changed {:?}; problems {:?}; after {after:?}", f.bytes, r.recycled, r.changed, r.problems);
-        assert!(r.recycled.bytes <= f.bytes, "recycled {} B, showed {} B", r.recycled.bytes, f.bytes);
+        assert!(
+            r.recycled.bytes <= f.bytes,
+            "recycled {} B, showed {} B",
+            r.recycled.bytes,
+            f.bytes
+        );
         assert_eq!(r.recycled.names, vec![("b.bin".to_string(), 100)]);
         assert_eq!(r.changed.names, vec![("a.bin".to_string(), 250)]);
         assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
@@ -2475,11 +2995,26 @@ pub(crate) mod tests {
         let r = clean(&f, &dirs, &base).unwrap();
         clear_faults();
         let after = tree(&lo);
-        eprintln!("LEFTOVER CLOUD: recycled {:?}; changed {:?}; problems {:?}; after {after:?}", r.recycled, r.changed, r.problems);
-        assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (3, 3, 200));
+        eprintln!(
+            "LEFTOVER CLOUD: recycled {:?}; changed {:?}; problems {:?}; after {after:?}",
+            r.recycled, r.changed, r.problems
+        );
+        assert_eq!(
+            (r.recycled.count, r.recycled.files, r.recycled.bytes),
+            (3, 3, 200)
+        );
         assert!(r.changed.is_empty());
-        assert_eq!(r.problems, vec!["sub holds files that are only in the cloud (OneDrive); Mopper left them.".to_string()]);
-        assert_eq!(after, vec![("sub/".into(), 0), ("sub/cloud.bin".into(), 50)]);
+        assert_eq!(
+            r.problems,
+            vec![
+                "sub holds files that are only in the cloud (OneDrive); Mopper left them."
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            after,
+            vec![("sub/".into(), 0), ("sub/cloud.bin".into(), 50)]
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -2519,7 +3054,10 @@ pub(crate) mod tests {
             let cancel = AtomicBool::new(false);
             let mut run = Run {
                 f: &f,
-                r: Receipt { measured: f.bytes, ..Default::default() },
+                r: Receipt {
+                    measured: f.bytes,
+                    ..Default::default()
+                },
                 budget: f.reclaimable(),
                 cutoff: f.measured_at,
                 log: &log,
@@ -2533,12 +3071,24 @@ pub(crate) mod tests {
         };
         let after = tree(&temp);
         eprintln!("TEMP BUDGET: ages_settable={ages_settable}; recycled {:?}; changed {:?}; problems {:?}; after {after:?}", r.recycled, r.changed, r.problems);
-        assert!(r.recycled.bytes <= f.bytes, "recycled {} B, showed {} B", r.recycled.bytes, f.bytes);
+        assert!(
+            r.recycled.bytes <= f.bytes,
+            "recycled {} B, showed {} B",
+            r.recycled.bytes,
+            f.bytes
+        );
         assert_eq!(r.recycled.names, vec![(sep("olddir/small.tmp"), 100)]);
         assert_eq!(r.changed.names, vec![(sep("olddir/big.tmp"), 250)]);
         assert!(r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
         // The empty subfolder stays because fallback used recycle_tree, not recycle_around.
-        assert_eq!(after, vec![("olddir/".into(), 0), ("olddir/big.tmp".into(), 250), ("olddir/empty/".into(), 0)]);
+        assert_eq!(
+            after,
+            vec![
+                ("olddir/".into(), 0),
+                ("olddir/big.tmp".into(), 250),
+                ("olddir/empty/".into(), 0)
+            ]
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -2551,7 +3101,10 @@ pub(crate) mod tests {
         settle();
         let f = leftover(&lo, vec![]);
         let r = clean(&f, &dirs, &base).unwrap();
-        eprintln!("NO BIN: no_bin {:?}; recycled {:?}; deleted {:?}", r.no_bin, r.recycled, r.deleted);
+        eprintln!(
+            "NO BIN: no_bin {:?}; recycled {:?}; deleted {:?}",
+            r.no_bin, r.recycled, r.deleted
+        );
         assert_eq!((r.no_bin.count, r.no_bin.bytes), (1, 500));
         assert!(r.recycled.is_empty() && r.deleted.is_empty());
         assert_eq!(fs::metadata(lo.join("big.iso")).unwrap().len(), 500);
@@ -2566,9 +3119,20 @@ pub(crate) mod tests {
         settle();
         let f = leftover(&lo, vec![]);
         // A Start menu shortcut appears after the scan.
-        write(&roaming.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Qzxvwkjw.lnk"), 1);
+        write(
+            &roaming
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Qzxvwkjw.lnk"),
+            1,
+        );
         let r = clean(&f, &dirs, &base);
-        eprintln!("NOW INSTALLED: {:?}", r.as_ref().map(|_| ()).map_err(|e| e.text()));
+        eprintln!(
+            "NOW INSTALLED: {:?}",
+            r.as_ref().map(|_| ()).map_err(|e| e.text())
+        );
         assert_eq!(r.unwrap_err(), Refused::NowInstalled("Qzxvwkjw".into()));
         assert!(lo.join("a.bin").exists());
         fs::remove_dir_all(&base).unwrap();
@@ -2577,7 +3141,15 @@ pub(crate) mod tests {
     #[test]
     fn refuses_while_the_app_that_uses_it_runs() {
         let (base, dirs, _) = setup("running");
-        let cache = dirs.local_appdata.as_ref().unwrap().join("Mozilla").join("Firefox").join("Profiles").join("zzq.default").join("cache2");
+        let cache = dirs
+            .local_appdata
+            .as_ref()
+            .unwrap()
+            .join("Mozilla")
+            .join("Firefox")
+            .join("Profiles")
+            .join("zzq.default")
+            .join("cache2");
         write(&cache.join("entries").join("a"), 100);
         settle();
         let mut f = finding(vec![cache.clone()], "firefox");
@@ -2587,13 +3159,24 @@ pub(crate) mod tests {
         let left = cache.join("entries").join("a").exists();
         stop(child);
         let start = std::time::Instant::now();
-        while platform::running_processes().unwrap().iter().any(|p| p.name.eq_ignore_ascii_case("firefox.exe")) {
+        while platform::running_processes()
+            .unwrap()
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case("firefox.exe"))
+        {
             assert!(start.elapsed() < std::time::Duration::from_secs(20));
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let closed = clean(&f, &dirs, &base);
-        eprintln!("RUNNING: while open: {:?}; file left: {left}; after closing: {:?}", refused.as_ref().map(|_| ()).map_err(|e| e.text()), closed.as_ref().map(|r| (r.deleted.files, r.deleted.bytes)));
-        assert!(matches!(&refused, Err(Refused::AppRunning { exe, app }) if exe.eq_ignore_ascii_case("firefox.exe") && app == "Mozilla Firefox"), "{refused:?}");
+        eprintln!(
+            "RUNNING: while open: {:?}; file left: {left}; after closing: {:?}",
+            refused.as_ref().map(|_| ()).map_err(|e| e.text()),
+            closed.as_ref().map(|r| (r.deleted.files, r.deleted.bytes))
+        );
+        assert!(
+            matches!(&refused, Err(Refused::AppRunning { exe, app }) if exe.eq_ignore_ascii_case("firefox.exe") && app == "Mozilla Firefox"),
+            "{refused:?}"
+        );
         assert!(left);
         let closed = closed.unwrap();
         assert_eq!((closed.deleted.files, closed.deleted.bytes), (1, 100));
@@ -2607,7 +3190,15 @@ pub(crate) mod tests {
     fn when_running_programs_cant_be_listed_only_cleans_that_need_the_list_are_refused() {
         let (base, mut dirs, ex) = setup("no-proc-list");
         fs::write(ex.join("thumbcache_32.db"), vec![0u8; 300]).unwrap();
-        let cache = dirs.local_appdata.as_ref().unwrap().join("Mozilla").join("Firefox").join("Profiles").join("zzq.default").join("cache2");
+        let cache = dirs
+            .local_appdata
+            .as_ref()
+            .unwrap()
+            .join("Mozilla")
+            .join("Firefox")
+            .join("Profiles")
+            .join("zzq.default")
+            .join("cache2");
         write(&cache.join("entries").join("a"), 100);
         let temp = base.join("Temp");
         dirs.temp = Some(temp.clone());
@@ -2629,13 +3220,24 @@ pub(crate) mod tests {
             "NO PROCESS LIST: firefox {:?}; temp {:?}; thumbnails deleted {:?}",
             firefox.as_ref().map(|_| ()).map_err(|e| e.text()),
             recycle.as_ref().map(|_| ()).map_err(|e| e.text()),
-            thumbnails.as_ref().map(|r| (r.deleted.files, r.deleted.bytes))
+            thumbnails
+                .as_ref()
+                .map(|r| (r.deleted.files, r.deleted.bytes))
         );
-        assert!(matches!(&firefox, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"), "{firefox:?}");
-        assert!(matches!(&recycle, Err(Refused::CantCheckRunning(_))), "{recycle:?}");
+        assert!(
+            matches!(&firefox, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"),
+            "{firefox:?}"
+        );
+        assert!(
+            matches!(&recycle, Err(Refused::CantCheckRunning(_))),
+            "{recycle:?}"
+        );
         assert!(cache.join("entries").join("a").exists() && temp.join("old.tmp").exists());
         let thumbnails = thumbnails.unwrap();
-        assert_eq!((thumbnails.deleted.files, thumbnails.deleted.bytes), (1, 300));
+        assert_eq!(
+            (thumbnails.deleted.files, thumbnails.deleted.bytes),
+            (1, 300)
+        );
         assert!(!ex.join("thumbcache_32.db").exists());
         fs::remove_dir_all(&base).unwrap();
     }
@@ -2650,7 +3252,10 @@ pub(crate) mod tests {
         let f = leftover(&lo, vec![]);
         let r = clean(&f, &dirs, &base);
         stop(child);
-        eprintln!("RUNNING INSIDE: {:?}", r.as_ref().map(|_| ()).map_err(|e| e.text()));
+        eprintln!(
+            "RUNNING INSIDE: {:?}",
+            r.as_ref().map(|_| ()).map_err(|e| e.text())
+        );
         assert_eq!(r.unwrap_err(), Refused::RunningInside("qzxtool.exe".into()));
         assert!(lo.join("data.bin").exists());
         fs::remove_dir_all(&base).unwrap();
@@ -2677,12 +3282,26 @@ pub(crate) mod tests {
         let after = tree(&temp);
         eprintln!("TEMP AGE: creation times settable or unknown here: {ages_settable}; scan {} B in {} files; recycled {:?}; problems {:?}; after {after:?}", f.bytes, f.files, r.recycled, r.problems);
         assert_eq!(f.action, Action::Recycle);
-        assert!(r.deleted.is_empty() && r.problems.is_empty(), "{}", rel_text(&format!("{r:?}")));
+        assert!(
+            r.deleted.is_empty() && r.problems.is_empty(),
+            "{}",
+            rel_text(&format!("{r:?}"))
+        );
         if ages_settable {
             assert_eq!((f.files, f.bytes), (3, 90));
             // olddir goes as one item; mixed is gone into.
-            assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (3, 3, 90));
-            assert_eq!(after, vec![("mixed/".into(), 0), ("mixed/z.tmp".into(), 50), ("new.tmp".into(), 10)]);
+            assert_eq!(
+                (r.recycled.count, r.recycled.files, r.recycled.bytes),
+                (3, 3, 90)
+            );
+            assert_eq!(
+                after,
+                vec![
+                    ("mixed/".into(), 0),
+                    ("mixed/z.tmp".into(), 50),
+                    ("new.tmp".into(), 10)
+                ]
+            );
         } else {
             // Every file was created today: none is old.
             assert_eq!((f.files, f.bytes), (0, 0));
@@ -2731,8 +3350,17 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(&outside, &link_path).unwrap();
         #[cfg(windows)]
         {
-            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link_path).arg(&outside).output().unwrap();
-            assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_path)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mklink /J: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
 
         let busy_dir = temp.join("busy_dir");
@@ -2751,7 +3379,8 @@ pub(crate) mod tests {
         let elapsed = t0.elapsed();
         stop(child);
 
-        let listed_paths: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()[listed_start..].to_vec();
+        let listed_paths: Vec<PathBuf> =
+            crate::walk::LISTED.lock().unwrap()[listed_start..].to_vec();
         let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut total_listed = 0usize;
         for p in &listed_paths {
@@ -2768,21 +3397,39 @@ pub(crate) mod tests {
         );
 
         assert!(r.deleted.is_empty(), "{}", rel_text(&format!("{r:?}")));
-        assert_eq!(r.problems, vec!["busy_dir was left: a program running now was started from there.".to_string()]);
+        assert_eq!(
+            r.problems,
+            vec!["busy_dir was left: a program running now was started from there.".to_string()]
+        );
         assert!(fresh.exists());
         assert!(busy_dir.join("payload.dat").exists());
         assert!(outside.join("outside.tmp").exists());
         assert!(fs::symlink_metadata(&link_path).is_ok());
-        assert_eq!(counts.get(&norm(&busy_dir)).copied().unwrap_or(0), 0, "busy folder must not be listed");
+        assert_eq!(
+            counts.get(&norm(&busy_dir)).copied().unwrap_or(0),
+            0,
+            "busy folder must not be listed"
+        );
 
         if ages_settable {
             let expected_items = (depth as u64) * 2 + 1;
             let expected_bytes = (depth as u64) * 30 + 25;
-            assert_eq!((r.recycled.count, r.recycled.files, r.recycled.bytes), (expected_items, expected_items, expected_bytes));
+            assert_eq!(
+                (r.recycled.count, r.recycled.files, r.recycled.bytes),
+                (expected_items, expected_items, expected_bytes)
+            );
             for (sib, nested) in &sibs {
                 assert!(!sib.exists(), "old sibling should be recycled whole");
-                assert_eq!(counts.get(&norm(sib)).copied().unwrap_or(0), 2, "whole-recycled folder listed for summary and final validation");
-                assert_eq!(counts.get(&norm(nested)).copied().unwrap_or(0), 2, "nested dir in whole-recycled folder listed for summary and final validation");
+                assert_eq!(
+                    counts.get(&norm(sib)).copied().unwrap_or(0),
+                    2,
+                    "whole-recycled folder listed for summary and final validation"
+                );
+                assert_eq!(
+                    counts.get(&norm(nested)).copied().unwrap_or(0),
+                    2,
+                    "nested dir in whole-recycled folder listed for summary and final validation"
+                );
             }
             assert!(!link_old.exists());
         } else {
@@ -2790,7 +3437,10 @@ pub(crate) mod tests {
         }
         for anc in &ancestors {
             let n = counts.get(&norm(anc)).copied().unwrap_or(0);
-            assert!(n <= 2, "non-whole ancestor listed {n} times (expected <= 2)");
+            assert!(
+                n <= 2,
+                "non-whole ancestor listed {n} times (expected <= 2)"
+            );
         }
         unlink(&link_path);
         fs::remove_dir_all(&base).unwrap();
@@ -2806,7 +3456,12 @@ pub(crate) mod tests {
         let future = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now + 3600);
         let set_future = |p: &Path| {
             let times = fs::FileTimes::new().set_modified(future);
-            fs::File::options().write(true).open(p).unwrap().set_times(times).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
         };
 
         let mut chain = temp.join("chain");
@@ -2842,8 +3497,17 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(&outside, &link_path).unwrap();
         #[cfg(windows)]
         {
-            let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link_path).arg(&outside).output().unwrap();
-            assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_path)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mklink /J: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
 
         let busy_dir = temp.join("busy_dir");
@@ -2864,7 +3528,10 @@ pub(crate) mod tests {
         let cancel = AtomicBool::new(false);
         let mut run = Run {
             f: &f,
-            r: Receipt { measured: f.bytes, ..Default::default() },
+            r: Receipt {
+                measured: f.bytes,
+                ..Default::default()
+            },
             budget: f.bytes,
             cutoff: now + 60,
             log: &log,
@@ -2880,7 +3547,8 @@ pub(crate) mod tests {
         run.recycle_tree(&temp, "", 0, &summaries);
         let elapsed = t0.elapsed();
 
-        let listed_paths: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()[listed_start..].to_vec();
+        let listed_paths: Vec<PathBuf> =
+            crate::walk::LISTED.lock().unwrap()[listed_start..].to_vec();
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut total_listed = 0usize;
         for p in &listed_paths {
@@ -2895,23 +3563,52 @@ pub(crate) mod tests {
             run.r.recycled, run.r.problems
         );
 
-        assert!(run.r.deleted.is_empty(), "{}", rel_text(&format!("{:?}", run.r)));
-        assert_eq!(run.r.problems, vec!["busy_dir was left: a program running now was started from there.".to_string()]);
-        assert_eq!((run.r.recycled.count, run.r.recycled.files, run.r.recycled.bytes), (expected_items, expected_items, expected_bytes));
+        assert!(
+            run.r.deleted.is_empty(),
+            "{}",
+            rel_text(&format!("{:?}", run.r))
+        );
+        assert_eq!(
+            run.r.problems,
+            vec!["busy_dir was left: a program running now was started from there.".to_string()]
+        );
+        assert_eq!(
+            (
+                run.r.recycled.count,
+                run.r.recycled.files,
+                run.r.recycled.bytes
+            ),
+            (expected_items, expected_items, expected_bytes)
+        );
         assert!(fresh.exists());
         assert!(!link_old.exists());
         assert!(busy_dir.join("payload.dat").exists());
         assert!(outside.join("outside.tmp").exists());
         assert!(fs::symlink_metadata(&link_path).is_ok());
-        assert_eq!(counts.get(&norm(&busy_dir)).copied().unwrap_or(0), 0, "busy folder must not be listed");
+        assert_eq!(
+            counts.get(&norm(&busy_dir)).copied().unwrap_or(0),
+            0,
+            "busy folder must not be listed"
+        );
         for (sib, nested) in &sibs {
             assert!(!sib.exists(), "old sibling should be recycled whole");
-            assert_eq!(counts.get(&norm(sib)).copied().unwrap_or(0), 2, "whole-recycled folder listed for summary and final validation");
-            assert_eq!(counts.get(&norm(nested)).copied().unwrap_or(0), 2, "nested dir in whole-recycled folder listed for summary and final validation");
+            assert_eq!(
+                counts.get(&norm(sib)).copied().unwrap_or(0),
+                2,
+                "whole-recycled folder listed for summary and final validation"
+            );
+            assert_eq!(
+                counts.get(&norm(nested)).copied().unwrap_or(0),
+                2,
+                "nested dir in whole-recycled folder listed for summary and final validation"
+            );
         }
         for anc in &ancestors {
             let n = counts.get(&norm(anc)).copied().unwrap_or(0);
-            assert!(n <= 2, "non-whole ancestor listed {n} times (expected <= 2)");
+            assert!(
+                n <= 2,
+                "non-whole ancestor listed {n} times (expected <= 2)"
+            );
         }
         unlink(&link_path);
         fs::remove_dir_all(&base).unwrap();
@@ -2930,9 +3627,17 @@ pub(crate) mod tests {
         scan(&mut f);
         let r = clean(&f, &dirs, &base).unwrap();
         stop(child);
-        eprintln!("TEMP BUSY: recycled {:?}; problems {:?}; after {:?}", r.recycled, r.problems, tree(&temp));
+        eprintln!(
+            "TEMP BUSY: recycled {:?}; problems {:?}; after {:?}",
+            r.recycled,
+            r.problems,
+            tree(&temp)
+        );
         assert!(r.recycled.is_empty());
-        assert_eq!(r.problems, vec!["setup-zzq was left: a program running now was started from there.".to_string()]);
+        assert_eq!(
+            r.problems,
+            vec!["setup-zzq was left: a program running now was started from there.".to_string()]
+        );
         assert!(temp.join("setup-zzq").join("payload.dat").exists());
         fs::remove_dir_all(&base).unwrap();
     }
@@ -2949,15 +3654,35 @@ pub(crate) mod tests {
         write(&lo.join("free.bin"), 20);
         write(&lo.join("Saves").join("s.sav"), 5);
         settle();
-        let saves = crate::model::PersonalData { label: "Saved progress".into(), path: lo.join("Saves"), bytes: 5 };
+        let saves = crate::model::PersonalData {
+            label: "Saved progress".into(),
+            path: lo.join("Saves"),
+            bytes: 5,
+        };
         let f = leftover(&lo, vec![saves]);
         // FILE_SHARE_READ only: no one else may delete or move it.
-        let held = fs::OpenOptions::new().read(true).share_mode(1).open(lo.join("held.bin")).unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(lo.join("held.bin"))
+            .unwrap();
         let r = clean(&f, &dirs, &base).unwrap();
         drop(held);
-        eprintln!("RECYCLE HELD: recycled {:?}; in use {:?}; denied {:?}; problems {:?}; after {:?}", r.recycled, r.in_use, r.denied, r.problems, tree(&lo));
+        eprintln!(
+            "RECYCLE HELD: recycled {:?}; in use {:?}; denied {:?}; problems {:?}; after {:?}",
+            r.recycled,
+            r.in_use,
+            r.denied,
+            r.problems,
+            tree(&lo)
+        );
         assert_eq!(r.recycled.names, vec![("free.bin".to_string(), 20)]);
-        assert_eq!(r.in_use.names, vec![("held.bin".to_string(), 10)], "{}", rel_text(&format!("{r:?}")));
+        assert_eq!(
+            r.in_use.names,
+            vec![("held.bin".to_string(), 10)],
+            "{}",
+            rel_text(&format!("{r:?}"))
+        );
         assert!(lo.join("held.bin").exists() && !lo.join("free.bin").exists());
         fs::remove_dir_all(&base).unwrap();
     }
@@ -2975,7 +3700,10 @@ pub(crate) mod tests {
         let cases: &[(&str, PathBuf)] = &[
             ("npm-cache", local.join("npm-cache")),
             ("pip-cache", local.join("pip").join("Cache")),
-            ("cargo-cache", profile.join(".cargo").join("registry").join("cache")),
+            (
+                "cargo-cache",
+                profile.join(".cargo").join("registry").join("cache"),
+            ),
             ("nuget-cache", profile.join(".nuget").join("packages")),
             ("gradle-cache", profile.join(".gradle").join("caches")),
             ("yarn-cache", local.join("Yarn").join("Cache")),
@@ -2996,10 +3724,26 @@ pub(crate) mod tests {
         for (id, dir) in cases {
             let mut f = finding(vec![dir.clone()], id);
             scan(&mut f);
-            assert!(!f.cleanable(), "{id} must not be cleanable when DECISION_28 is false");
-            let res = clean_logged(&f, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false));
-            assert_eq!(res.unwrap_err(), Refused::NotCleanable, "{id} must be refused");
-            assert!(dir.join("cached.bin").exists(), "{id} file must remain untouched");
+            assert!(
+                !f.cleanable(),
+                "{id} must not be cleanable when DECISION_28 is false"
+            );
+            let res = clean_logged(
+                &f,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &AtomicBool::new(false),
+            );
+            assert_eq!(
+                res.unwrap_err(),
+                Refused::NotCleanable,
+                "{id} must be refused"
+            );
+            assert!(
+                dir.join("cached.bin").exists(),
+                "{id} file must remain untouched"
+            );
         }
         fs::remove_dir_all(&base).unwrap();
     }
@@ -3037,11 +3781,21 @@ pub(crate) mod tests {
             scan(&mut f_gradle);
             assert!(f_gradle.cleanable());
             let child = run_as(&base.join("bin"), "java.exe");
-            let refused = clean_logged(&f_gradle, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false));
+            let refused = clean_logged(
+                &f_gradle,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &AtomicBool::new(false),
+            );
             let left_while_running = gradle_caches.join("modules").join("dep.jar").exists();
             stop(child);
             let start = std::time::Instant::now();
-            while platform::running_processes().unwrap().iter().any(|p| p.name.eq_ignore_ascii_case("java.exe")) {
+            while platform::running_processes()
+                .unwrap()
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case("java.exe"))
+            {
                 assert!(start.elapsed() < std::time::Duration::from_secs(20));
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -3049,19 +3803,39 @@ pub(crate) mod tests {
                 matches!(&refused, Err(Refused::AppRunning { app, exe }) if app == "Gradle" && exe.eq_ignore_ascii_case("java.exe")),
                 "{refused:?}"
             );
-            assert!(left_while_running, "cache file must stay untouched while java.exe runs");
+            assert!(
+                left_while_running,
+                "cache file must stay untouched while java.exe runs"
+            );
 
             // 2. After closing java.exe, deletes only inside `.gradle\caches`,
             // leaving `.gradle\gradle.properties` untouched.
-            let r = clean_logged(&f_gradle, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false)).unwrap();
+            let r = clean_logged(
+                &f_gradle,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
             assert_eq!((r.deleted.files, r.deleted.bytes), (1, 120));
             assert!(!gradle_caches.join("modules").join("dep.jar").exists());
-            assert!(gradle_props.exists(), "gradle.properties must not be touched");
+            assert!(
+                gradle_props.exists(),
+                "gradle.properties must not be touched"
+            );
 
             // 3. pip-cache deletes only inside `pip\Cache`, leaving `pip\pip.ini`.
             let mut f_pip = finding(vec![pip_cache.clone()], "pip-cache");
             scan(&mut f_pip);
-            let r_pip = clean_logged(&f_pip, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false)).unwrap();
+            let r_pip = clean_logged(
+                &f_pip,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
             assert_eq!((r_pip.deleted.files, r_pip.deleted.bytes), (1, 90));
             assert!(!pip_cache.join("wheel.whl").exists());
             assert!(pip_ini.exists(), "pip.ini must not be touched");
@@ -3076,10 +3850,19 @@ pub(crate) mod tests {
             f_linked.bytes = 80;
             f_linked.files = 1;
             f_linked.measured_at = now_unix();
-            let linked = clean_logged(&f_linked, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false));
+            let linked = clean_logged(
+                &f_linked,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &AtomicBool::new(false),
+            );
             unlink(&dot_gradle);
             assert!(matches!(linked, Err(Refused::Linked(_))), "{linked:?}");
-            assert!(real_gradle.join("caches").join("keep.jar").exists(), "linked target must never be deleted");
+            assert!(
+                real_gradle.join("caches").join("keep.jar").exists(),
+                "linked target must never be deleted"
+            );
         });
 
         fs::remove_dir_all(&base).unwrap();
@@ -3097,9 +3880,19 @@ pub(crate) mod tests {
         let log = Mutex::new(Log::default());
         let r = clean_logged(&f, &dirs, &base, &log, &cancel).unwrap();
         assert!(r.stopped, "expected stopped receipt");
-        assert!(r.deleted.is_empty(), "no files deleted after cancel: {:?}", r.deleted);
+        assert!(
+            r.deleted.is_empty(),
+            "no files deleted after cancel: {:?}",
+            r.deleted
+        );
         assert!(r.free_before.is_some() && r.free_after.is_some());
-        assert!(r.problems.iter().any(|p| p.contains("Stopped at your request.")), "{:?}", r.problems);
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.contains("Stopped at your request.")),
+            "{:?}",
+            r.problems
+        );
         assert_eq!(listing(&ex).len(), 3, "all files remain untouched");
         fs::remove_dir_all(&base).unwrap();
 
@@ -3114,8 +3907,18 @@ pub(crate) mod tests {
         let log = Mutex::new(Log::default());
         let r = clean_logged(&f, &dirs, &base, &log, &cancel).unwrap();
         assert!(r.stopped, "expected stopped receipt for recycle");
-        assert!(r.recycled.is_empty(), "nothing recycled after cancel: {:?}", r.recycled);
-        assert!(r.problems.iter().any(|p| p.contains("Stopped at your request.")), "{:?}", r.problems);
+        assert!(
+            r.recycled.is_empty(),
+            "nothing recycled after cancel: {:?}",
+            r.recycled
+        );
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.contains("Stopped at your request.")),
+            "{:?}",
+            r.problems
+        );
         assert!(lo.join("a.bin").exists() && lo.join("b.bin").exists());
         fs::remove_dir_all(&base).unwrap();
     }
@@ -3126,7 +3929,11 @@ pub(crate) mod tests {
         let local = dirs.local_appdata.as_ref().unwrap().clone();
 
         // Two Chromium-layout caches (one known app, one layout-only app) + a second known app.
-        let brave_profile = local.join("BraveSoftware").join("Brave-Browser").join("User Data").join("Default");
+        let brave_profile = local
+            .join("BraveSoftware")
+            .join("Brave-Browser")
+            .join("User Data")
+            .join("Default");
         write(&brave_profile.join("GPUCache").join("g.bin"), 40);
         write(&brave_profile.join("Cache").join("c.bin"), 60);
 
@@ -3149,7 +3956,14 @@ pub(crate) mod tests {
         let chromium_findings: Vec<Finding> = rules::find_chromium_caches(&dirs)
             .into_iter()
             .map(|c| {
-                let mut f = finding(c.dirs, if c.known { "chromium" } else { "chromium-layout" });
+                let mut f = finding(
+                    c.dirs,
+                    if c.known {
+                        "chromium"
+                    } else {
+                        "chromium-layout"
+                    },
+                );
                 f.app = c.app;
                 if !c.known {
                     f.confidence = Confidence::Possible;
@@ -3166,7 +3980,9 @@ pub(crate) mod tests {
         let cancel = AtomicBool::new(false);
         let mut batch = CleanBatch::new();
         for f in &chromium_findings {
-            let r = batch.clean_logged(f, &dirs, &base, &Mutex::new(Log::default()), &cancel).unwrap();
+            let r = batch
+                .clean_logged(f, &dirs, &base, &Mutex::new(Log::default()), &cancel)
+                .unwrap();
             assert!(r.problems.is_empty(), "{:?}", r.problems);
             if f.action == Action::DeleteNow {
                 assert_eq!(r.deleted.bytes, f.bytes);
@@ -3174,8 +3990,24 @@ pub(crate) mod tests {
                 assert_eq!(r.recycled.bytes, f.bytes);
             }
         }
-        let r1 = batch.clean_logged(&lo1_finding, &dirs, &base, &Mutex::new(Log::default()), &cancel).unwrap();
-        let r2 = batch.clean_logged(&lo2_finding, &dirs, &base, &Mutex::new(Log::default()), &cancel).unwrap();
+        let r1 = batch
+            .clean_logged(
+                &lo1_finding,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &cancel,
+            )
+            .unwrap();
+        let r2 = batch
+            .clean_logged(
+                &lo2_finding,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &cancel,
+            )
+            .unwrap();
         assert_eq!(r1.recycled.bytes, 80);
         assert_eq!(r2.recycled.bytes, 90);
         assert!(!lo1.exists() && !lo2.exists());
@@ -3204,7 +4036,12 @@ pub(crate) mod tests {
         settle();
         let f = leftover(&lo, vec![]);
         let r = clean(&f, &dirs, &base).unwrap();
-        eprintln!("RECYCLE HARDLINK ONLY: recycled {:?}; problems {:?}; after {:?}", r.recycled, r.problems, tree(&lo));
+        eprintln!(
+            "RECYCLE HARDLINK ONLY: recycled {:?}; problems {:?}; after {:?}",
+            r.recycled,
+            r.problems,
+            tree(&lo)
+        );
         assert_eq!(r.recycled.files, 0, "hard-linked file must not be recycled");
         assert!(r.deleted.is_empty());
         assert_eq!(r.problems.len(), 1);
@@ -3221,7 +4058,15 @@ pub(crate) mod tests {
         let f = scanned(vec![ex.clone()]);
 
         let mut batch = CleanBatch::new();
-        let r = batch.clean_logged(&f, &dirs, &base, &Mutex::new(Log::default()), &AtomicBool::new(false)).unwrap();
+        let r = batch
+            .clean_logged(
+                &f,
+                &dirs,
+                &base,
+                &Mutex::new(Log::default()),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
         assert_eq!((r.deleted.files, r.deleted.bytes), (1, 200));
         assert_eq!(batch.counts, LookupCounts::default());
         fs::remove_dir_all(&base).unwrap();
@@ -3230,9 +4075,23 @@ pub(crate) mod tests {
     #[test]
     fn batch_refreshes_running_processes_error_for_process_checked_findings() {
         let (base, dirs, roaming) = leftover_setup("batch-proc-err");
-        let ex = dirs.local_appdata.as_ref().unwrap().join("Microsoft").join("Windows").join("Explorer");
+        let ex = dirs
+            .local_appdata
+            .as_ref()
+            .unwrap()
+            .join("Microsoft")
+            .join("Windows")
+            .join("Explorer");
         fs::write(ex.join("thumbcache_32.db"), vec![0u8; 120]).unwrap();
-        let ff_cache = dirs.local_appdata.as_ref().unwrap().join("Mozilla").join("Firefox").join("Profiles").join("zzq.default").join("cache2");
+        let ff_cache = dirs
+            .local_appdata
+            .as_ref()
+            .unwrap()
+            .join("Mozilla")
+            .join("Firefox")
+            .join("Profiles")
+            .join("zzq.default")
+            .join("cache2");
         write(&ff_cache.join("entries").join("a"), 50);
         let lo = roaming.join("Qzxprocerr");
         write(&lo.join("data.bin"), 40);
@@ -3247,12 +4106,25 @@ pub(crate) mod tests {
         let mut batch = CleanBatch::new();
         FAIL_PROCESS_LIST.with(|c| c.set(true));
         let r_ff = batch.clean_logged(&ff, &dirs, &base, &Mutex::new(Log::default()), &cancel);
-        let r_lo = batch.clean_logged(&lo_finding, &dirs, &base, &Mutex::new(Log::default()), &cancel);
-        let r_thumbs = batch.clean_logged(&thumbs, &dirs, &base, &Mutex::new(Log::default()), &cancel);
+        let r_lo = batch.clean_logged(
+            &lo_finding,
+            &dirs,
+            &base,
+            &Mutex::new(Log::default()),
+            &cancel,
+        );
+        let r_thumbs =
+            batch.clean_logged(&thumbs, &dirs, &base, &Mutex::new(Log::default()), &cancel);
         clear_faults();
 
-        assert!(matches!(&r_ff, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"), "{r_ff:?}");
-        assert!(matches!(&r_lo, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"), "{r_lo:?}");
+        assert!(
+            matches!(&r_ff, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"),
+            "{r_ff:?}"
+        );
+        assert!(
+            matches!(&r_lo, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"),
+            "{r_lo:?}"
+        );
         assert_eq!(r_thumbs.unwrap().deleted.bytes, 120);
         assert!(ff_cache.join("entries").join("a").exists() && lo.join("data.bin").exists());
         assert_eq!(batch.counts.running_processes, 2);
@@ -3271,7 +4143,10 @@ pub(crate) mod tests {
         let f = leftover(&lo, vec![]);
         let r = clean(&f, &dirs, &base).unwrap();
         let after = tree(&lo);
-        eprintln!("RECYCLE HARDLINK MIX: recycled {:?}; problems {:?}; after {after:?}", r.recycled, r.problems);
+        eprintln!(
+            "RECYCLE HARDLINK MIX: recycled {:?}; problems {:?}; after {after:?}",
+            r.recycled, r.problems
+        );
         assert_eq!((r.recycled.files, r.recycled.bytes), (1, 40));
         assert_eq!(r.problems.len(), 1);
         assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
@@ -3283,7 +4158,10 @@ pub(crate) mod tests {
     /// Helper for TOCTOU tests on single-file recycle: creates a leftover with
     /// `Saves` (so individual files are recycled) and `target.bin` (50 B),
     /// then invokes `swap` at the `"before recycle"` hook for `target.bin`.
-    fn swap_before_recycle(tag: &str, swap: impl Fn(&Path, &Path) -> String + 'static) -> (Receipt, PathBuf, PathBuf, PathBuf) {
+    fn swap_before_recycle(
+        tag: &str,
+        swap: impl Fn(&Path, &Path) -> String + 'static,
+    ) -> (Receipt, PathBuf, PathBuf, PathBuf) {
         let (base, dirs, roaming) = leftover_setup(tag);
         let lo = roaming.join(format!("Qzxv{tag}"));
         write(&lo.join("target.bin"), 50);
@@ -3291,7 +4169,11 @@ pub(crate) mod tests {
         let outside = base.join("precious.bin");
         fs::write(&outside, vec![7u8; 40]).unwrap();
         settle();
-        let saves = crate::model::PersonalData { label: "Saved progress".into(), path: lo.join("Saves"), bytes: 10 };
+        let saves = crate::model::PersonalData {
+            label: "Saved progress".into(),
+            path: lo.join("Saves"),
+            bytes: 10,
+        };
         let f = leftover(&lo, vec![saves]);
         settle();
         let mut once = false;
@@ -3317,7 +4199,10 @@ pub(crate) mod tests {
             h.set_modified(old).unwrap();
             "rewritten at 500 B (measured 50 B)".into()
         });
-        eprintln!("RECYCLE SWAP BIGGER: recycled {:?}; changed {:?}; problems {:?}", r.recycled, r.changed, r.problems);
+        eprintln!(
+            "RECYCLE SWAP BIGGER: recycled {:?}; changed {:?}; problems {:?}",
+            r.recycled, r.changed, r.problems
+        );
         assert_eq!(r.recycled.files, 0);
         assert_eq!(r.changed.names, vec![("target.bin".to_string(), 500)]);
         assert_eq!(fs::metadata(lo.join("target.bin")).unwrap().len(), 500);
@@ -3330,7 +4215,10 @@ pub(crate) mod tests {
             fs::write(p, vec![3u8; 50]).unwrap();
             "replaced with a newer 50 B file".into()
         });
-        eprintln!("RECYCLE SWAP NEWER: recycled {:?}; changed {:?}; problems {:?}", r.recycled, r.changed, r.problems);
+        eprintln!(
+            "RECYCLE SWAP NEWER: recycled {:?}; changed {:?}; problems {:?}",
+            r.recycled, r.changed, r.problems
+        );
         assert_eq!(r.recycled.files, 0);
         assert_eq!(r.changed.names, vec![("target.bin".to_string(), 50)]);
         assert_eq!(fs::read(lo.join("target.bin")).unwrap(), vec![3u8; 50]);
@@ -3366,7 +4254,10 @@ pub(crate) mod tests {
             fs::hard_link(out, p).unwrap();
             "replaced by a hard link to precious.bin".into()
         });
-        eprintln!("RECYCLE SWAP HARDLINK: recycled {:?}; problems {:?}", r.recycled, r.problems);
+        eprintln!(
+            "RECYCLE SWAP HARDLINK: recycled {:?}; problems {:?}",
+            r.recycled, r.problems
+        );
         assert_eq!(r.recycled.files, 0);
         assert_eq!(r.problems.len(), 1);
         assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
@@ -3395,7 +4286,12 @@ pub(crate) mod tests {
         });
         let r = clean(&f, &dirs, &base).unwrap();
         clear_faults();
-        eprintln!("RECYCLE DIR SWAP: recycled {:?}; problems {:?}; still there: {}", r.recycled, r.problems, lo.exists());
+        eprintln!(
+            "RECYCLE DIR SWAP: recycled {:?}; problems {:?}; still there: {}",
+            r.recycled,
+            r.problems,
+            lo.exists()
+        );
         assert_eq!(r.recycled.files, 0);
         assert_eq!(r.problems.len(), 1);
         assert!(r.problems[0].contains("hard link"), "{:?}", r.problems);
