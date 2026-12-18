@@ -118,6 +118,75 @@ fn app_evidence(top: &str, app: &InstalledApp, place: Option<&str>) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AppRootKind {
+    ProgramFiles,
+    PerUserPrograms,
+    AppData,
+}
+
+fn explain_app_root(
+    root: &Path,
+    top: &str,
+    place: &str,
+    kind: AppRootKind,
+    cx: &Context,
+) -> Option<Explanation> {
+    if let Some(protected) = protected_kind(top) {
+        return Some(explain_protected(protected, top, place));
+    }
+    let top_path = root.join(top);
+    if let Some(app) = owner(&top_path, top, cx.apps) {
+        return Some(match kind {
+            AppRootKind::ProgramFiles => ex(
+                Verdict::AppData,
+                &format!("Part of {}", app.name),
+                format!("This is part of {}, which is installed. Deleting files here can break it. To remove it, uninstall {} from Settings › Apps.", app.name, app.name),
+                &[&app_evidence(top, app, Some(place))],
+            ),
+            AppRootKind::PerUserPrograms => ex(
+                Verdict::AppData,
+                &format!("Part of {}", app.name),
+                format!("This is part of {}, which is installed for your account. Deleting files here can break it. To remove it, uninstall {} from Settings › Apps.", app.name, app.name),
+                &[&app_evidence(top, app, Some(place))],
+            ),
+            AppRootKind::AppData => ex(
+                Verdict::AppData,
+                &format!("{} data", app.name),
+                format!("Settings and data for {}, which is installed. Deleting it resets the app and may delete things it stores here, such as sign-ins, projects or saves.", app.name),
+                &[&app_evidence(top, app, None)],
+            ),
+        });
+    }
+    if cx.apps_loaded {
+        let (other_example, location_evidence) = match kind {
+            AppRootKind::ProgramFiles => (
+                "a driver",
+                format!("It's in {place}, where apps installed for everyone live."),
+            ),
+            AppRootKind::PerUserPrograms => (
+                "a game launcher",
+                format!("It's in {place}, where per-user apps install."),
+            ),
+            AppRootKind::AppData => (
+                "a game launcher",
+                format!("It's in {place}, where apps keep their own data."),
+            ),
+        };
+        return Some(ex(
+            Verdict::Review,
+            "Possibly left behind",
+            format!("Mopper couldn't match “{top}” to an installed app. It may be left over from an app you removed — or belong to a portable app, {other_example} or a command-line tool. Open it and look for an app name you recognise."),
+            &[
+                &format!("No Mopper cleanup rule or protected Windows, driver or runtime category matched “{top}”."),
+                &format!("“{top}” matched none of the {}.", crate::leftovers::compared_with(cx.apps)),
+                &location_evidence,
+            ],
+        ));
+    }
+    None
+}
+
 pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
     let parts = comps(path);
     let name = parts.last().cloned().unwrap_or_default();
@@ -283,29 +352,10 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
                 }
                 _ => {}
             }
-            if let Some(kind) = protected_kind(&top) {
-                return explain_protected(kind, &top, label);
-            }
-            let top_path = pf.join(&top);
-            if let Some(app) = owner(&top_path, &top, cx.apps) {
-                return ex(
-                    Verdict::AppData,
-                    &format!("Part of {}", app.name),
-                    format!("This is part of {}, which is installed. Deleting files here can break it. To remove it, uninstall {} from Settings › Apps.", app.name, app.name),
-                    &[&app_evidence(&top, app, Some(label))],
-                );
-            }
-            if cx.apps_loaded {
-                return ex(
-                    Verdict::Review,
-                    "Possibly left behind",
-                    format!("Mopper couldn't match “{top}” to an installed app. It may be left over from an app you removed — or belong to a portable app, a driver or a command-line tool. Open it and look for an app name you recognise."),
-                    &[
-                        &format!("No Mopper cleanup rule or protected Windows, driver or runtime category matched “{top}”."),
-                        &format!("“{top}” matched none of the {}.", crate::leftovers::compared_with(cx.apps)),
-                        &format!("It's in {label}, where apps installed for everyone live."),
-                    ],
-                );
+            if let Some(explanation) =
+                explain_app_root(pf, &top, label, AppRootKind::ProgramFiles, cx)
+            {
+                return explanation;
             }
         }
     }
@@ -318,30 +368,14 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| name.clone());
-            let place = "your per-user Programs folder";
-            if let Some(kind) = protected_kind(&top) {
-                return explain_protected(kind, &top, place);
-            }
-            let top_path = programs.join(&top);
-            if let Some(app) = owner(&top_path, &top, cx.apps) {
-                return ex(
-                    Verdict::AppData,
-                    &format!("Part of {}", app.name),
-                    format!("This is part of {}, which is installed for your account. Deleting files here can break it. To remove it, uninstall {} from Settings › Apps.", app.name, app.name),
-                    &[&app_evidence(&top, app, Some(place))],
-                );
-            }
-            if cx.apps_loaded {
-                return ex(
-                    Verdict::Review,
-                    "Possibly left behind",
-                    format!("Mopper couldn't match “{top}” to an installed app. It may be left over from an app you removed — or belong to a portable app, a game launcher or a command-line tool. Open it and look for an app name you recognise."),
-                    &[
-                        &format!("No Mopper cleanup rule or protected Windows, driver or runtime category matched “{top}”."),
-                        &format!("“{top}” matched none of the {}.", crate::leftovers::compared_with(cx.apps)),
-                        "It's in your per-user Programs folder, where per-user apps install.",
-                    ],
-                );
+            if let Some(explanation) = explain_app_root(
+                &programs,
+                &top,
+                "your per-user Programs folder",
+                AppRootKind::PerUserPrograms,
+                cx,
+            ) {
+                return explanation;
             }
         }
     }
@@ -430,23 +464,9 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| name.clone());
-            if let Some(kind) = protected_kind(&top) {
-                return explain_protected(kind, &top, place);
-            }
-            let top_path = root.join(&top);
-            if let Some(app) = owner(&top_path, &top, cx.apps) {
-                return ex(Verdict::AppData, &format!("{} data", app.name),
-                    format!("Settings and data for {}, which is installed. Deleting it resets the app and may delete things it stores here, such as sign-ins, projects or saves.", app.name),
-                    &[&app_evidence(&top, app, None)]);
-            }
-            if cx.apps_loaded {
-                return ex(Verdict::Review, "Possibly left behind",
-                    format!("Mopper couldn't match “{top}” to an installed app. It may be left over from an app you removed — or belong to a portable app, a game launcher or a command-line tool. Open it and look for an app name you recognise."),
-                    &[
-                        &format!("No Mopper cleanup rule or protected Windows, driver or runtime category matched “{top}”."),
-                        &format!("“{top}” matched none of the {}.", crate::leftovers::compared_with(cx.apps)),
-                        &format!("It's in {place}, where apps keep their own data."),
-                    ]);
+            if let Some(explanation) = explain_app_root(root, &top, place, AppRootKind::AppData, cx)
+            {
+                return explanation;
             }
         }
     }
@@ -703,5 +723,159 @@ mod tests {
             assert_eq!(res.verdict, Verdict::AppData, "{sub}");
             assert_eq!(res.badge, expected_badge, "{sub}");
         }
+    }
+
+    #[test]
+    fn program_files_and_per_user_programs_protected_leftover_and_loading_branches() {
+        let dirs = sample_dirs();
+        let apps = vec![InstalledApp {
+            name: "Blender".into(),
+            publisher: "Blender Foundation".into(),
+            location: None,
+            ..Default::default()
+        }];
+        let loaded = Context {
+            dirs: &dirs,
+            apps: &apps,
+            apps_loaded: true,
+        };
+        let loading = Context {
+            dirs: &dirs,
+            apps: &[],
+            apps_loaded: false,
+        };
+
+        // Protected categories inside Program Files and AppData\Local\Programs.
+        let pf_protected = explain(Path::new(r"C:\Program Files\NVIDIA"), false, &loaded);
+        assert_eq!(pf_protected.verdict, Verdict::Keep);
+        assert_eq!(pf_protected.badge, "Hardware & driver data");
+        assert!(pf_protected
+            .evidence
+            .iter()
+            .any(|e| e.contains("“NVIDIA”") && e.contains("in Program Files")));
+
+        let per_user_protected = explain(
+            Path::new(r"C:\Users\a\AppData\Local\Programs\deno"),
+            false,
+            &loaded,
+        );
+        assert_eq!(per_user_protected.verdict, Verdict::AppData);
+        assert_eq!(per_user_protected.badge, "Developer tool or runtime");
+        assert!(per_user_protected
+            .evidence
+            .iter()
+            .any(|e| e.contains("“deno”") && e.contains("in your per-user Programs folder")));
+
+        // Owned apps preserve container-specific copy and app_evidence place handling.
+        let pf_owned = explain(Path::new(r"C:\Program Files\Blender"), false, &loaded);
+        assert_eq!(pf_owned.verdict, Verdict::AppData);
+        assert_eq!(pf_owned.badge, "Part of Blender");
+        assert_eq!(
+            pf_owned.consequence,
+            "This is part of Blender, which is installed. Deleting files here can break it. To remove it, uninstall Blender from Settings › Apps."
+        );
+        assert!(pf_owned.evidence[0].contains("“Blender” in Program Files matches Blender"));
+
+        let per_user_owned = explain(
+            Path::new(r"C:\Users\a\AppData\Local\Programs\Blender"),
+            false,
+            &loaded,
+        );
+        assert_eq!(per_user_owned.verdict, Verdict::AppData);
+        assert_eq!(per_user_owned.badge, "Part of Blender");
+        assert_eq!(
+            per_user_owned.consequence,
+            "This is part of Blender, which is installed for your account. Deleting files here can break it. To remove it, uninstall Blender from Settings › Apps."
+        );
+        assert!(per_user_owned.evidence[0]
+            .contains("“Blender” in your per-user Programs folder matches Blender"));
+
+        let appdata_owned = explain(
+            Path::new(r"C:\Users\a\AppData\Roaming\Blender"),
+            false,
+            &loaded,
+        );
+        assert_eq!(appdata_owned.verdict, Verdict::AppData);
+        assert_eq!(appdata_owned.badge, "Blender data");
+        assert!(appdata_owned.evidence[0].contains("“Blender” matches Blender"));
+        assert!(!appdata_owned.evidence[0].contains("in Roaming AppData"));
+
+        // Leftover fallback preserves container-specific copy and evidence strings.
+        let pf_leftover = explain(Path::new(r"C:\Program Files\MysteryApp"), false, &loaded);
+        assert_eq!(pf_leftover.verdict, Verdict::Review);
+        assert_eq!(pf_leftover.badge, "Possibly left behind");
+        assert_eq!(
+            pf_leftover.consequence,
+            "Mopper couldn't match “MysteryApp” to an installed app. It may be left over from an app you removed — or belong to a portable app, a driver or a command-line tool. Open it and look for an app name you recognise."
+        );
+        assert_eq!(pf_leftover.evidence.len(), 3);
+        assert_eq!(
+            pf_leftover.evidence[0],
+            "No Mopper cleanup rule or protected Windows, driver or runtime category matched “MysteryApp”."
+        );
+        assert!(pf_leftover.evidence[1].starts_with("“MysteryApp” matched none of the "));
+        assert_eq!(
+            pf_leftover.evidence[2],
+            "It's in Program Files, where apps installed for everyone live."
+        );
+
+        let per_user_leftover = explain(
+            Path::new(r"C:\Users\a\AppData\Local\Programs\MysteryApp"),
+            false,
+            &loaded,
+        );
+        assert_eq!(per_user_leftover.verdict, Verdict::Review);
+        assert_eq!(per_user_leftover.badge, "Possibly left behind");
+        assert_eq!(
+            per_user_leftover.consequence,
+            "Mopper couldn't match “MysteryApp” to an installed app. It may be left over from an app you removed — or belong to a portable app, a game launcher or a command-line tool. Open it and look for an app name you recognise."
+        );
+        assert_eq!(per_user_leftover.evidence.len(), 3);
+        assert_eq!(
+            per_user_leftover.evidence[0],
+            "No Mopper cleanup rule or protected Windows, driver or runtime category matched “MysteryApp”."
+        );
+        assert!(per_user_leftover.evidence[1].starts_with("“MysteryApp” matched none of the "));
+        assert_eq!(
+            per_user_leftover.evidence[2],
+            "It's in your per-user Programs folder, where per-user apps install."
+        );
+
+        let appdata_leftover = explain(
+            Path::new(r"C:\Users\a\AppData\Roaming\MysteryApp"),
+            false,
+            &loaded,
+        );
+        assert_eq!(appdata_leftover.verdict, Verdict::Review);
+        assert_eq!(appdata_leftover.badge, "Possibly left behind");
+        assert_eq!(
+            appdata_leftover.consequence,
+            "Mopper couldn't match “MysteryApp” to an installed app. It may be left over from an app you removed — or belong to a portable app, a game launcher or a command-line tool. Open it and look for an app name you recognise."
+        );
+        assert_eq!(
+            appdata_leftover.evidence[2],
+            "It's in Roaming AppData, where apps keep their own data."
+        );
+
+        // When apps are still loading, Program Files falls through to Not identified,
+        // and AppData\Local\Programs falls through to AppData\Local's Programs protection.
+        let pf_loading = explain(Path::new(r"C:\Program Files\MysteryApp"), false, &loading);
+        assert_eq!(pf_loading.verdict, Verdict::Review);
+        assert_eq!(pf_loading.badge, "Not identified");
+        assert!(pf_loading
+            .evidence
+            .iter()
+            .any(|e| e == "Mopper is still reading your installed apps."));
+
+        let per_user_loading = explain(
+            Path::new(r"C:\Users\a\AppData\Local\Programs\MysteryApp"),
+            false,
+            &loading,
+        );
+        assert_eq!(per_user_loading.verdict, Verdict::Keep);
+        assert_eq!(per_user_loading.badge, "Installed apps (for you)");
+        assert!(per_user_loading.evidence.iter().any(
+            |e| e == "“Programs” in Local AppData holds apps installed for your account only."
+        ));
     }
 }
