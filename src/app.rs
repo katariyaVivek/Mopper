@@ -506,12 +506,21 @@ enum Stage {
         rows: Vec<usize>,
         shared: Vec<(PathBuf, String)>,
         elsewhere: Option<PathBuf>,
+        stopped: bool,
     },
     /// It ended without anything to ask, in words, with an optional recovery action.
     Note {
         text: String,
         action: Option<RecoveryAction>,
     },
+}
+
+struct FoundView<'a> {
+    name: &'a str,
+    rows: &'a [usize],
+    shared: &'a [(PathBuf, String)],
+    elsewhere: Option<&'a Path>,
+    stopped: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1978,6 +1987,27 @@ impl MopperApp {
             stopped: result.stopped,
             ..Default::default()
         };
+        // Only a run that actually left one of the panel's own rows undone
+        // counts as stopped for the leftover panel: a Stop that lands after the
+        // panel's last folder finished, or while an unrelated dock finding is
+        // being cleaned, must not report "Stopped partway".
+        let finished: Vec<(usize, bool)> = result
+            .outcomes
+            .iter()
+            .map(|(i, r)| (*i, r.as_ref().is_ok_and(|r| r.stopped)))
+            .collect();
+        let partial = match self.uninstall.as_ref() {
+            Some(UninstallJob {
+                stage: Stage::Found { rows, .. },
+                ..
+            }) => logs.iter().filter(|(i, _)| rows.contains(i)).any(|(i, _)| {
+                finished
+                    .iter()
+                    .find(|(j, _)| j == i)
+                    .is_none_or(|(_, stopped)| *stopped)
+            }),
+            _ => false,
+        };
         let mut first_refused: Option<usize> = None;
         let mut first_problem: Option<usize> = None;
         let mut cleaned = Vec::new();
@@ -2018,6 +2048,9 @@ impl MopperApp {
         if let (Some(b), Some(dr)) = (result.bin, self.drives.get_mut(sum.drive)) {
             dr.info.recycle_bin = b;
         }
+        // Any run over the panel's rows, from the panel or from the dock,
+        // replaces its stopped mark with this run's own result.
+        self.set_leftovers_stopped(&logs, partial);
         self.last_clean = Some(sum);
         self.remember_cleaned(&cleaned);
     }
@@ -2074,8 +2107,23 @@ impl MopperApp {
             sum.recycled += r.recycled.bytes;
             self.outcome[*i] = Some(Ok(r));
         }
+        self.set_leftovers_stopped(logs, true);
         self.last_clean = Some(sum);
         self.remember_cleaned(&cleaned);
+    }
+
+    /// Sets `Stage::Found::stopped` to whether a clean run that targeted any
+    /// row of the active leftover panel was stopped (or panicked) partway.
+    fn set_leftovers_stopped(&mut self, logs: &[(usize, CleanLog)], value: bool) {
+        if let Some(UninstallJob {
+            stage: Stage::Found { rows, stopped, .. },
+            ..
+        }) = self.uninstall.as_mut()
+        {
+            if logs.iter().any(|(i, _)| rows.contains(i)) {
+                *stopped = value;
+            }
+        }
     }
 
     /// What the cleaner was given, and its drive: the dock's selection, or
@@ -2594,12 +2642,27 @@ impl MopperApp {
 
     // --------------------------------------------------------- uninstall --
 
-    /// An uninstall is under way: starting, waiting or looking.
+    /// Whether the cleaner is currently recycling rows belonging to `Stage::Found`.
+    fn cleaning_leftovers(&self) -> bool {
+        let Some(UninstallJob {
+            stage: Stage::Found { rows, .. },
+            ..
+        }) = &self.uninstall
+        else {
+            return false;
+        };
+        matches!(
+            &self.clean_state,
+            CleanState::Running { logs, .. } if logs.iter().any(|(i, _)| rows.contains(i))
+        )
+    }
+
+    /// An uninstall is under way: starting, waiting, looking, or recycling leftovers.
     fn uninstall_busy(&self) -> bool {
         matches!(
             self.uninstall.as_ref().map(|j| &j.stage),
             Some(Stage::Starting(_) | Stage::Waiting { .. } | Stage::Looking(_))
-        )
+        ) || self.cleaning_leftovers()
     }
 
     /// Measured size of an app's own install folder from its cached drive tree.
@@ -2683,7 +2746,7 @@ impl MopperApp {
     }
 
     fn ask_uninstall(&mut self, row: usize) {
-        if self.uninstall_busy() {
+        if self.uninstall_busy() || matches!(self.clean_state, CleanState::Running { .. }) {
             return;
         }
         let Some(r) = self.apps_view.get(row).filter(|r| !r.gone) else {
@@ -2703,6 +2766,9 @@ impl MopperApp {
 
     /// *Uninstall {app}* confirmed: starts its own uninstaller.
     fn go_uninstall(&mut self) {
+        if matches!(self.clean_state, CleanState::Running { .. }) {
+            return;
+        }
         let Some(job) = self
             .uninstall
             .as_mut()
@@ -2921,6 +2987,7 @@ impl MopperApp {
             rows,
             shared: left.shared,
             elsewhere: left.elsewhere,
+            stopped: false,
         }
     }
 
@@ -2946,6 +3013,13 @@ impl MopperApp {
             self.clean_state = CleanState::Idle;
         }
         if matches!(self.clean_state, CleanState::Idle) {
+            if let Some(UninstallJob {
+                stage: Stage::Found { stopped, .. },
+                ..
+            }) = self.uninstall.as_mut()
+            {
+                *stopped = false;
+            }
             self.last_clean = None;
             self.start_cleaning_these(rows);
         }
@@ -6494,6 +6568,8 @@ impl MopperApp {
     fn app_row(&self, ui: &mut Ui, k: usize, r: &AppRow, ready: bool, c: &mut Clicks) {
         let width = ui.available_width();
         let p = ui.painter();
+        let cleaning_leftovers = self.cleaning_leftovers();
+        let cleaning = matches!(self.clean_state, CleanState::Running { .. });
         let busy = self.uninstall_busy();
         let this = self.uninstall.as_ref().is_some_and(|j| j.app == r.app);
         let action = if r.gone
@@ -6579,7 +6655,7 @@ impl MopperApp {
             accessible_tooltip(&resp, &tip);
         }
         if let (Some(action_label), Some(g)) = (action, lg) {
-            let enabled = ready && !busy;
+            let enabled = ready && !busy && !cleaning;
             let color = if enabled { SHALLOWS } else { MIST };
             let lr = Rect::from_min_size(
                 Pos2::new(
@@ -6591,6 +6667,10 @@ impl MopperApp {
             let hit = min_target_rect(lr, 4.0, rect);
             let desc = if enabled {
                 None
+            } else if cleaning_leftovers {
+                Some("Available once leftover recycling finishes.")
+            } else if cleaning {
+                Some("Available once the cleaning that's running finishes.")
             } else if busy {
                 Some("Available once the app being uninstalled is done.")
             } else {
@@ -6635,7 +6715,8 @@ impl MopperApp {
                     small(ui, &format!("Once Windows no longer lists {name}, Mopper looks for what it left in AppData, ProgramData and Program Files, and asks before cleaning any of it."));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if button(ui, &format!("Uninstall {name}"), true, true) {
+                        let can_go = !matches!(self.clean_state, CleanState::Running { .. });
+                        if button(ui, &format!("Uninstall {name}"), true, can_go) {
                             c.uninstall_go = true;
                         }
                         ui.add_space(12.0);
@@ -6682,7 +6763,22 @@ impl MopperApp {
                 Stage::Looking(_) => {
                     say(ui, &format!("Windows no longer lists {name}. Looking for what it left…"));
                 }
-                Stage::Found { rows, shared, elsewhere } => self.found_panel(ui, name, rows, shared, elsewhere.as_deref(), c),
+                Stage::Found {
+                    rows,
+                    shared,
+                    elsewhere,
+                    stopped,
+                } => self.found_panel(
+                    ui,
+                    FoundView {
+                        name,
+                        rows,
+                        shared,
+                        elsewhere: elsewhere.as_deref(),
+                        stopped: *stopped,
+                    },
+                    c,
+                ),
                 Stage::Note { text, action } => {
                     say(ui, text);
                     ui.horizontal_wrapped(|ui| {
@@ -6706,15 +6802,14 @@ impl MopperApp {
         });
     }
 
-    fn found_panel(
-        &self,
-        ui: &mut Ui,
-        name: &str,
-        rows: &[usize],
-        shared: &[(PathBuf, String)],
-        elsewhere: Option<&Path>,
-        c: &mut Clicks,
-    ) {
+    fn found_panel(&self, ui: &mut Ui, view: FoundView<'_>, c: &mut Clicks) {
+        let FoundView {
+            name,
+            rows,
+            shared,
+            elsewhere,
+            stopped,
+        } = view;
         let say = |ui: &mut Ui, t: &str| {
             let r = ui.add(egui::Label::new(RichText::new(t).size(15.0).color(FOAM)).wrap());
             a11y::live_status(&r, t);
@@ -6735,7 +6830,7 @@ impl MopperApp {
         let mine_running = matches!(&self.clean_state, CleanState::Running { logs, .. } if logs.iter().any(|(i, _)| rows.contains(i)));
         if rows.is_empty() {
             say(ui, &format!("{name} is uninstalled. Mopper found nothing it left in AppData, ProgramData or Program Files."));
-        } else if waiting.len() == rows.len() && !mine_running {
+        } else if waiting.len() == rows.len() && !mine_running && !stopped {
             let folders = if rows.len() == 1 {
                 "1 folder".to_string()
             } else {
@@ -6764,16 +6859,32 @@ impl MopperApp {
         } else {
             say(
                 ui,
-                &format!("{name} is uninstalled. {}", self.left_result(rows)),
+                &format!("{name} is uninstalled. {}", self.left_result(rows, stopped)),
             );
         }
         for &i in rows {
             let f = &self.findings[i];
             let mut line = format!("{} · ", f.paths[0].display());
             let needs_details = match &self.outcome[i] {
+                None if stopped && !mine_running => {
+                    line.push_str(&format!("not started · {}", amount(self.reclaimable(i))));
+                    false
+                }
                 None => {
                     line.push_str(&amount(self.reclaimable(i)));
                     false
+                }
+                Some(Ok(r)) if r.stopped => {
+                    let moved = r.recycled.bytes + r.deleted.bytes;
+                    if moved == 0 {
+                        line.push_str("stopped before anything was removed");
+                    } else {
+                        line.push_str(&format!("stopped partway · recycled {}", amount(moved)));
+                        if r.left().1 > 0 {
+                            line.push_str(&format!(", {} stayed", amount(r.left().1)));
+                        }
+                    }
+                    r.left().1 > 0 || !r.problems.is_empty()
                 }
                 Some(Ok(r)) if r.recycled.bytes + r.deleted.bytes == 0 => {
                     line.push_str("nothing was removed: open it under App leftovers for why");
@@ -6832,26 +6943,56 @@ impl MopperApp {
             .any(|&i| matches!(&self.outcome[i], Some(Ok(r)) if !r.recycled.is_empty()));
         if !to_clean.is_empty() && !mine_running {
             let total: u64 = to_clean.iter().map(|&i| self.reclaimable(i)).sum();
-            small(
-                ui,
-                if to_clean.len() == 1 {
-                    "Send it to the Recycle Bin? You can restore it from there. Anything that looks like your own files stays where it is. It's also listed under App leftovers."
-                } else {
-                    "Send them to the Recycle Bin? You can restore them from there. Anything that looks like your own files stays where it is. They're also listed under App leftovers."
-                },
-            );
-            ui.add_space(4.0);
             let block = self.clean_blocker();
             let can = block.is_none();
-            ui.horizontal(|ui| {
-                if button(ui, &format!("Recycle {}", amount(total)), true, can) {
-                    c.uninstall_clean = true;
-                }
-                ui.add_space(12.0);
-                if button(ui, "Keep them", false, !running) {
-                    c.uninstall_close = true;
-                }
-            });
+            if stopped {
+                let note = if to_clean.len() == 1 {
+                    "1 folder wasn't started yet. You can recycle it now or leave it under App leftovers.".to_string()
+                } else {
+                    format!(
+                        "{} folders weren't started yet. You can recycle them now or leave them under App leftovers.",
+                        to_clean.len()
+                    )
+                };
+                small(ui, &note);
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if button(
+                        ui,
+                        &format!("Recycle remaining {}", amount(total)),
+                        true,
+                        can,
+                    ) {
+                        c.uninstall_clean = true;
+                    }
+                    if recycled_any {
+                        recovery_link(ui, RecoveryAction::Tool(WinTool::RecycleBin), 13.0, c);
+                    }
+                    if link(ui, "Close", 13.0) {
+                        c.uninstall_close = true;
+                    }
+                });
+            } else {
+                small(
+                    ui,
+                    if to_clean.len() == 1 {
+                        "Send it to the Recycle Bin? You can restore it from there. Anything that looks like your own files stays where it is. It's also listed under App leftovers."
+                    } else {
+                        "Send them to the Recycle Bin? You can restore them from there. Anything that looks like your own files stays where it is. They're also listed under App leftovers."
+                    },
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if button(ui, &format!("Recycle {}", amount(total)), true, can) {
+                        c.uninstall_clean = true;
+                    }
+                    ui.add_space(12.0);
+                    if button(ui, "Keep them", false, !running) {
+                        c.uninstall_close = true;
+                    }
+                });
+            }
             if let Some(why) = block {
                 small(ui, why);
             }
@@ -6874,24 +7015,39 @@ impl MopperApp {
     }
 
     /// After recycling what an uninstalled app left: what went, what stayed.
-    fn left_result(&self, rows: &[usize]) -> String {
-        let (mut recycled, mut stayed, mut refused) = (0u64, 0u64, 0usize);
+    fn left_result(&self, rows: &[usize], stopped: bool) -> String {
+        let (mut recycled, mut stayed, mut refused, mut any_stopped) =
+            (0u64, 0u64, 0usize, stopped);
         for &i in rows {
             match &self.outcome[i] {
                 Some(Ok(r)) => {
                     recycled += r.recycled.bytes + r.deleted.bytes;
                     stayed += r.left().1;
+                    if r.stopped {
+                        any_stopped = true;
+                    }
                 }
                 Some(Err(_)) => refused += 1,
                 None => {}
             }
         }
-        let mut parts = vec![match (recycled, stayed, refused) {
-            (0, 0, 0) => {
-                "Nothing was recycled: open the rows under App leftovers for why.".to_string()
+        let mut parts = vec![if any_stopped {
+            if recycled > 0 {
+                format!(
+                    "Stopped partway. Moved {} to the Recycle Bin.",
+                    amount(recycled)
+                )
+            } else {
+                "Stopped before anything was recycled.".to_string()
             }
-            (0, _, _) => "Nothing was recycled.".to_string(),
-            (r, _, _) => format!("Moved {} to the Recycle Bin.", amount(r)),
+        } else {
+            match (recycled, stayed, refused) {
+                (0, 0, 0) => {
+                    "Nothing was recycled: open the rows under App leftovers for why.".to_string()
+                }
+                (0, _, _) => "Nothing was recycled.".to_string(),
+                (r, _, _) => format!("Moved {} to the Recycle Bin.", amount(r)),
+            }
         }];
         if stayed > 0 {
             parts.push(format!(
@@ -12389,6 +12545,7 @@ mod tests {
             elsewhere: Some(PathBuf::from(
                 r"D:\Games\Zzq Very Long Application Name Corporation Professional Edition 2026",
             )),
+            stopped: false,
         };
         v.push(("uninstall found", uninstall_showcase(found())));
         let mut a = uninstall_showcase(found());
@@ -17850,14 +18007,34 @@ mod tests {
         app.checked.push(false);
         app.outcome.push(Some(ok_rec));
         let clicks = click_text(1280.0, "Open Recycle Bin", |ui, c| {
-            app.found_panel(ui, "OldApp", &[0], &[], None, c)
+            app.found_panel(
+                ui,
+                FoundView {
+                    name: "OldApp",
+                    rows: &[0],
+                    shared: &[],
+                    elsewhere: None,
+                    stopped: false,
+                },
+                c,
+            )
         });
         assert_eq!(clicks.tool, Some(WinTool::RecycleBin));
 
         // found_panel: omitted when rows had nothing recycled or rows is empty.
         app.outcome[0] = Some(Ok(Receipt::default()));
         let zero_panel = painted_at(1280.0, |ui| {
-            app.found_panel(ui, "OldApp", &[0], &[], None, &mut Clicks::default())
+            app.found_panel(
+                ui,
+                FoundView {
+                    name: "OldApp",
+                    rows: &[0],
+                    shared: &[],
+                    elsewhere: None,
+                    stopped: false,
+                },
+                &mut Clicks::default(),
+            )
         });
         assert!(
             !zero_panel.iter().any(|t| t == "Open Recycle Bin"),
@@ -17865,7 +18042,17 @@ mod tests {
         );
         assert!(zero_panel.iter().any(|t| t == "Close"), "{zero_panel:?}");
         let empty_panel = painted_at(1280.0, |ui| {
-            app.found_panel(ui, "OldApp", &[], &[], None, &mut Clicks::default())
+            app.found_panel(
+                ui,
+                FoundView {
+                    name: "OldApp",
+                    rows: &[],
+                    shared: &[],
+                    elsewhere: None,
+                    stopped: false,
+                },
+                &mut Clicks::default(),
+            )
         });
         assert!(
             !empty_panel.iter().any(|t| t == "Open Recycle Bin"),
@@ -21399,6 +21586,7 @@ mod tests {
                 rows: vec![0, 1],
                 shared: vec![],
                 elsewhere: None,
+                stopped: false,
             },
         });
 
@@ -22390,6 +22578,7 @@ mod tests {
             rows: vec![5],
             shared: vec![],
             elsewhere: None,
+            stopped: false,
         });
         let (_tx2, rx2) = std::sync::mpsc::channel();
         u.retry = Some(RetryState {
@@ -24670,5 +24859,606 @@ mod tests {
         assert_eq!(statuses2.len(), 1);
         assert_eq!(statuses2[0].0, *status_id);
         assert!(statuses2[0].1.label().unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn leftover_recycling_sets_uninstall_busy_and_blocks_escape_and_close() {
+        let mut app = uninstall_showcase(Stage::Found {
+            rows: vec![5, 6],
+            shared: vec![],
+            elsewhere: None,
+            stopped: false,
+        });
+        assert!(!app.cleaning_leftovers());
+        assert!(!app.uninstall_busy());
+
+        // Unrelated dock clean running on row 0 does not count as cleaning leftovers.
+        app.clean_state = CleanState::Running {
+            handle: None,
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        assert!(!app.cleaning_leftovers());
+        assert!(!app.uninstall_busy());
+
+        // Active leftover recycling on row 5 sets both cleaning_leftovers and uninstall_busy.
+        app.clean_state = CleanState::Running {
+            handle: None,
+            logs: vec![(5, CleanLog::default()), (6, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        assert!(app.cleaning_leftovers());
+        assert!(app.uninstall_busy());
+
+        // c.uninstall_close is blocked while leftover recycling is active.
+        app.apply(Clicks {
+            uninstall_close: true,
+            ..Default::default()
+        });
+        assert!(
+            app.uninstall.is_some(),
+            "uninstall_close must not hide found_panel during active leftover recycling"
+        );
+
+        // Pressing Escape in draw() is also blocked while leftover recycling is active.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let escape_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+            events: vec![tooltip_key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(escape_input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.uninstall.is_some(),
+            "Escape must not dismiss found_panel during active leftover recycling"
+        );
+
+        // Once cleaning finishes, Escape dismisses found_panel again.
+        app.clean_state = CleanState::Idle;
+        assert!(!app.cleaning_leftovers());
+        assert!(!app.uninstall_busy());
+        let escape_input2 = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+            events: vec![tooltip_key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        let mut out2 = ctx.run_ui(escape_input2, |ui| app.draw(ui));
+        out2.textures_delta.clear();
+        assert!(
+            app.uninstall.is_none(),
+            "Escape should dismiss found_panel once leftover recycling is idle"
+        );
+    }
+
+    #[test]
+    fn active_cleaning_blocks_ask_uninstall_go_uninstall_and_app_row_links() {
+        let mut app = uninstall_showcase(Stage::Found {
+            rows: vec![5, 6],
+            shared: vec![],
+            elsewhere: None,
+            stopped: false,
+        });
+        let other_app = InstalledApp {
+            name: "Other App".into(),
+            publisher: "Other Corp".into(),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps_view.push(AppRow::new(
+            other_app.clone(),
+            Some((50_000_000, false)),
+            &app.dirs,
+            &app.drives,
+        ));
+        let other_idx = app.apps_view.len() - 1;
+
+        // 1. Active leftover recycling blocks ask_uninstall and disables other apps' Uninstall link.
+        app.clean_state = CleanState::Running {
+            handle: None,
+            logs: vec![(5, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.ask_uninstall(other_idx);
+        assert!(
+            matches!(
+                app.uninstall.as_ref().map(|j| &j.stage),
+                Some(Stage::Found { .. })
+            ),
+            "ask_uninstall must not overwrite active leftover recycling"
+        );
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let run_row = |app: &MopperApp, events: Vec<egui::Event>| {
+            let mut clicks = Clicks::default();
+            let shapes = run_ui_settled(&ctx, events, |ui| {
+                ui.allocate_ui(Vec2::new(720.0, 64.0), |ui| {
+                    app.app_row(ui, other_idx, &app.apps_view[other_idx], true, &mut clicks);
+                });
+            });
+            (shapes, clicks)
+        };
+        run_row(&app, vec![]);
+        let (shapes, _) = run_row(
+            &app,
+            vec![tooltip_key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        assert!(
+            shapes_contain_text(&shapes, "Available once leftover recycling finishes."),
+            "expected leftover recycling tooltip on disabled Uninstall link"
+        );
+        let (_, clicks) = run_row(
+            &app,
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(
+            clicks.uninstall_ask.is_none(),
+            "disabled Uninstall link must not activate during leftover recycling"
+        );
+
+        // 2. Active dock cleaning blocks ask_uninstall, go_uninstall, and shows dock-clean tooltip.
+        app.uninstall = None;
+        app.clean_state = CleanState::Running {
+            handle: None,
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.ask_uninstall(other_idx);
+        assert!(
+            app.uninstall.is_none(),
+            "ask_uninstall must be blocked while dock cleaning runs"
+        );
+
+        let (shapes, _) = run_row(&app, vec![]);
+        assert!(
+            shapes_contain_text(
+                &shapes,
+                "Available once the cleaning that's running finishes."
+            ),
+            "expected dock cleaning tooltip on disabled Uninstall link"
+        );
+
+        // Even if Stage::Ask was already open, go_uninstall must not spawn a thread while cleaning.
+        app.uninstall = Some(UninstallJob {
+            app: other_app,
+            stage: Stage::Ask,
+        });
+        app.go_uninstall();
+        assert!(
+            matches!(app.uninstall.as_ref().map(|j| &j.stage), Some(Stage::Ask)),
+            "go_uninstall must not start an uninstaller while CleanState::Running is active"
+        );
+    }
+
+    #[test]
+    fn finish_cleaning_and_after_stop_mark_found_stage_stopped() {
+        let make_app = || {
+            uninstall_showcase(Stage::Found {
+                rows: vec![5, 6],
+                shared: vec![],
+                elsewhere: None,
+                stopped: false,
+            })
+        };
+        let is_found_stopped = |app: &MopperApp| {
+            matches!(
+                app.uninstall.as_ref().map(|j| &j.stage),
+                Some(Stage::Found { stopped: true, .. })
+            )
+        };
+
+        // 1. Before-start stop (empty outcomes, result.stopped == true).
+        let mut app = make_app();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(|| CleanResult {
+                outcomes: vec![],
+                bin: None,
+                stopped: true,
+            })),
+            logs: vec![(5, CleanLog::default()), (6, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+        assert!(is_found_stopped(&app), "before-start stop must set stopped");
+
+        // 2. Between-folder stop (row 5 finished cleanly, row 6 unstarted, result.stopped == true).
+        let mut app = make_app();
+        let mut r5 = Receipt {
+            measured: 1000,
+            ..Default::default()
+        };
+        r5.recycled.bytes = 1000;
+        r5.recycled.files = 1;
+        r5.recycled.count = 1;
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(5, Ok(r5))],
+                bin: None,
+                stopped: true,
+            })),
+            logs: vec![(5, CleanLog::default()), (6, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+        assert!(
+            is_found_stopped(&app),
+            "between-folder stop must set stopped"
+        );
+        assert!(app.outcome[5].is_some() && app.outcome[6].is_none());
+
+        // 3. Mid-folder stop (Receipt::stopped == true).
+        let mut app = make_app();
+        let r5_mid = Receipt::stopped_partway(1000, clean::Log::default());
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(5, Ok(r5_mid))],
+                bin: None,
+                stopped: false,
+            })),
+            logs: vec![(5, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+        assert!(is_found_stopped(&app), "mid-folder stop must set stopped");
+
+        // 4. Cleaner panic routes through after_stop and sets stopped = true.
+        let mut app = make_app();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(|| -> CleanResult {
+                panic!("simulated cleaner panic");
+            })),
+            logs: vec![(5, CleanLog::default()), (6, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.finish_cleaning();
+        assert!(is_found_stopped(&app), "cleaner panic must set stopped");
+        assert!(matches!(
+            &app.outcome[5],
+            Some(Ok(r)) if r.stopped
+        ));
+
+        // 5. Stopped dock clean targeting unrelated row 0 does not mark Stage::Found stopped.
+        let mut app = make_app();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(|| CleanResult {
+                outcomes: vec![],
+                bin: None,
+                stopped: true,
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+        assert!(
+            !is_found_stopped(&app),
+            "unrelated dock clean stop must not mark Stage::Found stopped"
+        );
+
+        let recycled = |bytes: u64| {
+            let mut r = Receipt {
+                measured: bytes,
+                ..Default::default()
+            };
+            r.recycled.bytes = bytes;
+            r.recycled.files = 1;
+            r.recycled.count = 1;
+            r
+        };
+
+        // 6. Stop lands after the last folder finished: nothing was left, so
+        //    the panel must not say "Stopped partway".
+        let mut app = make_app();
+        let (r5, r6) = (recycled(1000), recycled(2000));
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(5, Ok(r5)), (6, Ok(r6))],
+                bin: None,
+                stopped: true,
+            })),
+            logs: vec![(5, CleanLog::default()), (6, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+        assert!(
+            !is_found_stopped(&app),
+            "a late Stop after every folder finished must not mark stopped"
+        );
+
+        // 7. After a stopped run, a later clean of the remaining panel row that
+        //    finishes (e.g. started from the dock) clears the stopped mark.
+        let mut app = uninstall_showcase(Stage::Found {
+            rows: vec![5, 6],
+            shared: vec![],
+            elsewhere: None,
+            stopped: true,
+        });
+        let r6 = recycled(2000);
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(6, Ok(r6))],
+                bin: None,
+                stopped: false,
+            })),
+            logs: vec![(6, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.finish_cleaning();
+        assert!(
+            !is_found_stopped(&app),
+            "a finished clean of the panel's rows must clear the stopped mark"
+        );
+
+        // 8. A dock run mixing panel row 5 with unrelated row 0: row 5 finished,
+        //    Stop landed while row 0 was cleaning. The panel's own rows were all
+        //    done, so it must not say "Stopped partway".
+        let mut app = make_app();
+        let r5 = recycled(1000);
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![
+                    (5, Ok(r5)),
+                    (0, Ok(Receipt::stopped_partway(500, clean::Log::default()))),
+                ],
+                bin: None,
+                stopped: true,
+            })),
+            logs: vec![(5, CleanLog::default()), (0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+        assert!(
+            !is_found_stopped(&app),
+            "a stop inside an unrelated dock finding must not mark the panel stopped"
+        );
+    }
+
+    #[test]
+    fn left_result_and_found_panel_report_stopped_runs_and_inline_recovery() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let root = PathBuf::from(r"C:\");
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        let mut f0 = crate::clean::tests::finding_for(vec![root.join("LeftA")], "leftover");
+        f0.group = Group::Leftovers;
+        f0.bytes = 5 * 1024 * 1024;
+        let mut f1 = crate::clean::tests::finding_for(vec![root.join("LeftB")], "leftover");
+        f1.group = Group::Leftovers;
+        f1.bytes = 3 * 1024 * 1024;
+        let a_sz = amount(f0.bytes);
+        let b_sz = amount(f1.bytes);
+        let a_sp = sp(&a_sz);
+        let b_sp = sp(&b_sz);
+        let ab_sp = sp(&amount(f0.bytes + f1.bytes));
+        let partial_bytes = 2 * 1024 * 1024;
+        let partial_sz = amount(partial_bytes);
+        let partial_sp = sp(&partial_sz);
+        app.findings = vec![f0, f1];
+        app.checked = vec![false, false];
+        app.outcome = vec![None, None];
+        app.order[Group::Leftovers as usize] = vec![0, 1];
+
+        // 1. Before-start / zero-byte stop (all rows unstarted, stopped = true).
+        assert_eq!(
+            app.left_result(&[0, 1], true),
+            "Stopped before anything was recycled."
+        );
+        let found_view = |rows: &'static [usize]| FoundView {
+            name: "OldApp",
+            rows,
+            shared: &[],
+            elsewhere: None,
+            stopped: true,
+        };
+        let before_start = painted_at(1280.0, |ui| {
+            app.found_panel(ui, found_view(&[0, 1]), &mut Clicks::default())
+        });
+        assert!(
+            before_start
+                .iter()
+                .any(|t| t.contains("Stopped before anything was recycled.")),
+            "{before_start:?}"
+        );
+        assert!(
+            !before_start
+                .iter()
+                .any(|t| t
+                    .contains("Nothing was recycled: open the rows under App leftovers for why.")),
+            "{before_start:?}"
+        );
+        assert!(
+            before_start
+                .iter()
+                .any(|t| t.contains(&format!("not started · {a_sp}"))),
+            "{before_start:?}"
+        );
+        assert!(
+            before_start
+                .iter()
+                .any(|t| t.contains(&format!("not started · {b_sp}"))),
+            "{before_start:?}"
+        );
+        assert!(
+            before_start
+                .iter()
+                .any(|t| t == &format!("Recycle remaining {ab_sp}")),
+            "{before_start:?}"
+        );
+        assert!(
+            !before_start.iter().any(|t| t == "Open Recycle Bin"),
+            "{before_start:?}"
+        );
+        assert!(
+            before_start.iter().any(|t| t == "Close"),
+            "{before_start:?}"
+        );
+
+        // 2. Mid-folder stop with zero bytes removed on folder 0.
+        app.outcome[0] = Some(Ok(Receipt::stopped_partway(
+            5 * 1024 * 1024,
+            clean::Log::default(),
+        )));
+        assert_eq!(
+            app.left_result(&[0], true),
+            "Stopped before anything was recycled."
+        );
+        let zero_mid = painted_at(1280.0, |ui| {
+            app.found_panel(ui, found_view(&[0]), &mut Clicks::default())
+        });
+        assert!(
+            zero_mid
+                .iter()
+                .any(|t| t.contains("stopped before anything was removed")),
+            "{zero_mid:?}"
+        );
+        assert!(
+            !zero_mid
+                .iter()
+                .any(|t| t
+                    .contains("Nothing was recycled: open the rows under App leftovers for why.")),
+            "{zero_mid:?}"
+        );
+
+        // 3. Mid-folder stop with partial bytes recycled on folder 0 and folder 1 unstarted.
+        let mut partial_log = clean::Log::default();
+        partial_log.recycled.bytes = partial_bytes;
+        partial_log.recycled.files = 2;
+        partial_log.recycled.count = 2;
+        app.outcome[0] = Some(Ok(Receipt::stopped_partway(5 * 1024 * 1024, partial_log)));
+        app.outcome[1] = None;
+        assert_eq!(
+            app.left_result(&[0, 1], true),
+            format!("Stopped partway. Moved {partial_sz} to the Recycle Bin.")
+        );
+        let mid_panel = painted_at(1280.0, |ui| {
+            app.found_panel(ui, found_view(&[0, 1]), &mut Clicks::default())
+        });
+        assert!(
+            mid_panel.iter().any(|t| t.contains(&format!(
+                "Stopped partway. Moved {partial_sp} to the Recycle Bin."
+            ))),
+            "{mid_panel:?}"
+        );
+        assert!(
+            mid_panel
+                .iter()
+                .any(|t| t.contains(&format!("stopped partway · recycled {partial_sp}"))),
+            "{mid_panel:?}"
+        );
+        assert!(
+            mid_panel
+                .iter()
+                .any(|t| t.contains(&format!("not started · {b_sp}"))),
+            "{mid_panel:?}"
+        );
+        let recycle_rem = format!("Recycle remaining {b_sp}");
+        assert!(mid_panel.iter().any(|t| t == &recycle_rem), "{mid_panel:?}");
+        assert!(
+            mid_panel.iter().any(|t| t == "Open Recycle Bin"),
+            "{mid_panel:?}"
+        );
+        assert!(mid_panel.iter().any(|t| t == "Close"), "{mid_panel:?}");
+
+        let c_recycle = click_text(1280.0, &recycle_rem, |ui, c| {
+            app.found_panel(ui, found_view(&[0, 1]), c)
+        });
+        assert!(c_recycle.uninstall_clean);
+        let c_bin = click_text(1280.0, "Open Recycle Bin", |ui, c| {
+            app.found_panel(ui, found_view(&[0, 1]), c)
+        });
+        assert_eq!(c_bin.tool, Some(WinTool::RecycleBin));
+        let c_close = click_text(1280.0, "Close", |ui, c| {
+            app.found_panel(ui, found_view(&[0, 1]), c)
+        });
+        assert!(c_close.uninstall_close);
+
+        // 4. Between-folder stop: folder 0 finished cleanly (r.stopped == false), folder 1 unstarted.
+        let mut r0_done = Receipt {
+            measured: 5 * 1024 * 1024,
+            ..Default::default()
+        };
+        r0_done.recycled.bytes = 5 * 1024 * 1024;
+        r0_done.recycled.files = 4;
+        r0_done.recycled.count = 4;
+        app.outcome[0] = Some(Ok(r0_done));
+        app.outcome[1] = None;
+        assert_eq!(
+            app.left_result(&[0, 1], true),
+            format!("Stopped partway. Moved {a_sz} to the Recycle Bin.")
+        );
+        let between_panel = painted_at(1280.0, |ui| {
+            app.found_panel(ui, found_view(&[0, 1]), &mut Clicks::default())
+        });
+        assert!(
+            between_panel.iter().any(|t| t.contains(&format!(
+                "Stopped partway. Moved {a_sp} to the Recycle Bin."
+            ))),
+            "{between_panel:?}"
+        );
+        assert!(
+            between_panel
+                .iter()
+                .any(|t| t.contains(&format!("recycled {a_sp}"))),
+            "{between_panel:?}"
+        );
+        assert!(
+            between_panel
+                .iter()
+                .any(|t| t.contains(&format!("not started · {b_sp}"))),
+            "{between_panel:?}"
+        );
+        assert!(
+            between_panel.iter().any(|t| t == &recycle_rem),
+            "{between_panel:?}"
+        );
+        assert!(
+            between_panel.iter().any(|t| t == "Open Recycle Bin"),
+            "{between_panel:?}"
+        );
+
+        // 5. Starting a new run via clean_left resets Stage::Found::stopped back to false.
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "OldApp".into(),
+                removable: true,
+                ..Default::default()
+            },
+            stage: Stage::Found {
+                rows: vec![0, 1],
+                shared: vec![],
+                elsewhere: None,
+                stopped: true,
+            },
+        });
+        app.clean_left();
+        assert!(
+            matches!(
+                app.uninstall.as_ref().map(|j| &j.stage),
+                Some(Stage::Found { stopped: false, .. })
+            ),
+            "clean_left must reset Stage::Found::stopped to false"
+        );
+        app.finish_cleaning();
     }
 }
