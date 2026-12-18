@@ -10,7 +10,7 @@ Run the same checks enforced by the `lint` and `build` jobs in
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 cargo test
 ```
 
@@ -25,5 +25,5 @@ suppressing them with `#[allow(...)]` attributes. When modifying Windows-only
 `#[cfg(windows)]` code from Linux, also verify:
 
 ```bash
-cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 ```
