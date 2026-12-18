@@ -37,6 +37,7 @@ const DEEP: Color32 = Color32::from_rgb(0x0C, 0x1E, 0x2E);
 const CURRENT: Color32 = Color32::from_rgb(0x12, 0x29, 0x3D);
 const SHORE: Color32 = Color32::from_rgb(0x1E, 0x3A, 0x52);
 const OUTLINE: Color32 = Color32::from_rgb(0x59, 0x7C, 0x98);
+const RETRY_TRACK_STROKE: Color32 = OUTLINE;
 const FOAM: Color32 = Color32::from_rgb(0xEA, 0xF3, 0xFA);
 const MIST: Color32 = Color32::from_rgb(0x93, 0xAE, 0xC4);
 const WATER: Color32 = Color32::from_rgb(0x0B, 0x70, 0xA4);
@@ -4184,7 +4185,7 @@ impl MopperApp {
                 p.rect_stroke(
                     bar_rect,
                     3.0,
-                    Stroke::new(1.0, SHORE),
+                    Stroke::new(1.0, RETRY_TRACK_STROKE),
                     egui::StrokeKind::Inside,
                 );
                 let frac = if total == 0 {
@@ -15892,6 +15893,17 @@ mod tests {
                 OUTLINE,
                 DEEP,
             ),
+            (
+                "retry progress track RETRY_TRACK_STROKE on ABYSS",
+                RETRY_TRACK_STROKE,
+                ABYSS,
+            ),
+            (
+                "retry progress track RETRY_TRACK_STROKE on DEEP",
+                RETRY_TRACK_STROKE,
+                DEEP,
+            ),
+            ("retry progress fill SHALLOWS on DEEP", SHALLOWS, DEEP),
         ];
         for (name, fg, bg) in pairings {
             let ratio = contrast_ratio(fg, bg);
@@ -16046,6 +16058,60 @@ mod tests {
             assert_eq!(color, FOAM.gamma_multiply(0.75));
             assert!(contrast_ratio(color, WATER) >= 3.0);
         }
+
+        let (mut retry_app, _retry_tx) = bare_app(KnownDirs::default());
+        let (_rtx, rrx) = std::sync::mpsc::channel();
+        retry_app.retry = Some(RetryState {
+            handle: std::thread::spawn(|| Ok(0)),
+            rx: rrx,
+            jobs: Vec::new(),
+            results: vec![None; 2],
+            done: 0,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        let retry_shapes = painted_shapes(|ui| {
+            retry_app.retry_block(ui, &mut Clicks::default());
+        });
+        assert!(
+            retry_shapes.iter().any(|s| matches!(
+                s,
+                egui::Shape::Rect(r)
+                    if r.fill == DEEP
+                        && r.corner_radius.nw == 3
+                        && (r.rect.height() - 6.0).abs() < 0.01
+            )),
+            "retry progress bar track should fill with DEEP"
+        );
+        let retry_track_stroke = retry_shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r)
+                    if r.stroke.width > 0.0
+                        && r.corner_radius.nw == 3
+                        && (r.rect.height() - 6.0).abs() < 0.01 =>
+                {
+                    Some(r.stroke)
+                }
+                _ => None,
+            })
+            .expect("retry progress bar track should paint a border stroke");
+        assert_eq!(
+            retry_track_stroke.color, RETRY_TRACK_STROKE,
+            "retry progress bar track should stroke with RETRY_TRACK_STROKE"
+        );
+        assert_eq!(
+            retry_track_stroke.width, 1.0,
+            "retry progress bar track should use a 1.0 px border stroke"
+        );
+        assert!(
+            contrast_ratio(retry_track_stroke.color, ABYSS) >= 3.0,
+            "retry progress bar track border must meet 3.0:1 contrast on ABYSS"
+        );
+        assert!(
+            contrast_ratio(retry_track_stroke.color, DEEP) >= 3.0,
+            "retry progress bar track border must meet 3.0:1 contrast on DEEP"
+        );
     }
 
     fn step(ctx: &egui::Context, input: egui::RawInput, app: &mut MopperApp) -> egui::FullOutput {
