@@ -1070,14 +1070,52 @@ impl MopperApp {
             || self.uninstall_busy()
     }
 
+    /// True while an operation is actively progressing inside Mopper (excluding
+    /// passive `Stage::Waiting` on an external uninstaller window).
+    fn is_actively_working(&self) -> bool {
+        self.scans_running > 0
+            || self.restarting
+            || self.scan.progress.drive.load(Relaxed) != usize::MAX
+            || matches!(self.clean_state, CleanState::Running { .. })
+            || self.retry.is_some()
+            || matches!(
+                self.uninstall.as_ref().map(|j| &j.stage),
+                Some(Stage::Starting(_) | Stage::Looking(_))
+            )
+    }
+
+    /// True unless the root viewport is explicitly unfocused, minimized, or
+    /// occluded. `None` fields are treated as visible and focused so headless
+    /// test harnesses and platforms without occlusion reporting still work.
+    fn viewport_focused_and_visible(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| {
+            let vp = i.viewport();
+            let unfocused = !i.focused || vp.focused == Some(false);
+            let hidden = vp.minimized == Some(true) || vp.occluded == Some(true);
+            !unfocused && !hidden
+        })
+    }
+
+    /// Whether the active progress edge should animate its moving sweep rather
+    /// than rendering the calm static hairline.
+    fn sweep_animated(&self, ctx: &egui::Context) -> bool {
+        self.motion().sweep_enabled()
+            && self.viewport_focused_and_visible(ctx)
+            && self.is_actively_working()
+    }
+
     /// Active progress cue opacity (`0.0..=1.0`) and normalized sweep phase.
     fn active_sweep(&self, ctx: &egui::Context) -> (f32, f32) {
-        let m = self.motion();
+        let fade_s = if self.viewport_focused_and_visible(ctx) {
+            self.motion().projection_fade()
+        } else {
+            0.0
+        };
         let alpha = motion::animate_bool(
             ctx,
             Id::unique("mopper_active_sweep"),
             self.is_active(),
-            m.projection_fade(),
+            fade_s,
         );
         let phase = motion::sweep_phase(ctx, motion::SWEEP_CYCLE_S);
         (alpha, phase)
@@ -2710,8 +2748,8 @@ impl MopperApp {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
         let (sweep_alpha, _) = self.active_sweep(ui.ctx());
-        if sweep_alpha > 0.001 && self.motion().sweep_enabled() {
-            ui.ctx().request_repaint();
+        if sweep_alpha > 0.001 && self.sweep_animated(ui.ctx()) {
+            ui.ctx().request_repaint_after(motion::SWEEP_FRAME_INTERVAL);
         }
         if self.drive_sel >= self.drives.len() {
             self.drive_sel = 0;
@@ -3364,19 +3402,14 @@ impl MopperApp {
                 "This build deletes only File Explorer's thumbnail and icon cache, and only after you confirm. Everything else is read-only."
             },
         );
+        let animate_sweep = self.sweep_animated(ui.ctx());
         let (sweep_alpha, sweep_phase) = self.active_sweep(ui.ctx());
         if sweep_alpha > 0.001 {
             let edge = Rect::from_min_max(
                 Pos2::new(rect.min.x - 16.0, rect.max.y - 2.0),
                 Pos2::new(rect.max.x + 16.0, rect.max.y),
             );
-            paint_progress_edge(
-                ui.painter(),
-                edge,
-                sweep_phase,
-                sweep_alpha,
-                self.reduced_motion,
-            );
+            paint_progress_edge(ui.painter(), edge, sweep_phase, sweep_alpha, !animate_sweep);
         }
     }
 
@@ -3915,11 +3948,17 @@ impl MopperApp {
                 );
             }
         }
+        let animate_sweep = self.sweep_animated(ui.ctx());
+        let dock_fade = if self.viewport_focused_and_visible(ui.ctx()) {
+            self.motion().projection_fade()
+        } else {
+            0.0
+        };
         let dock_alpha = motion::animate_bool(
             ui.ctx(),
             Id::unique("mopper_dock_sweep"),
             running,
-            self.motion().projection_fade(),
+            dock_fade,
         );
         if dock_alpha > 0.001 {
             let edge = Rect::from_min_max(
@@ -3927,7 +3966,7 @@ impl MopperApp {
                 Pos2::new(rect.max.x + 16.0, rect.min.y + 2.0),
             );
             let phase = motion::sweep_phase(ui.ctx(), motion::SWEEP_CYCLE_S);
-            paint_progress_edge(&p, edge, phase, dock_alpha, self.reduced_motion);
+            paint_progress_edge(&p, edge, phase, dock_alpha, !animate_sweep);
         }
     }
 
@@ -4091,13 +4130,14 @@ impl MopperApp {
             ],
             Stroke::new(2.0, FOAM),
         );
+        let animate_sweep = self.sweep_animated(ctx);
         let (sweep_alpha, sweep_phase) = self.active_sweep(ctx);
         if sweep_alpha > 0.001 {
             let surf = Rect::from_min_max(
                 Pos2::new(inner.min.x, top),
                 Pos2::new(inner.max.x, (top + 2.5).min(inner.max.y)),
             );
-            paint_progress_edge(p, surf, sweep_phase, sweep_alpha, self.reduced_motion);
+            paint_progress_edge(p, surf, sweep_phase, sweep_alpha, !animate_sweep);
         }
         for k in 1..=4 {
             let y = inner.max.y - inner.height() * k as f32 / 5.0;
@@ -7288,13 +7328,21 @@ fn paint_vgradient_3(
 }
 
 /// Subtle `SHALLOWS` progress sweep along a horizontal edge while an operation
-/// is active, or a calm static hairline when OS reduced motion is active.
-fn paint_progress_edge(p: &egui::Painter, edge: Rect, phase: f32, alpha: f32, reduced: bool) {
+/// is active, or a calm static hairline when OS reduced motion is active or
+/// sweep animation is paused (unfocused, minimized, occluded, or waiting on an
+/// external uninstaller).
+fn paint_progress_edge(
+    p: &egui::Painter,
+    edge: Rect,
+    phase: f32,
+    alpha: f32,
+    static_hairline: bool,
+) {
     let alpha = alpha.clamp(0.0, 1.0);
     if alpha <= 0.001 || edge.width() <= 0.0 || edge.height() <= 0.0 {
         return;
     }
-    if reduced {
+    if static_hairline {
         p.rect_filled(edge, 0.0, SHALLOWS.gamma_multiply(0.55 * alpha));
         return;
     }
@@ -14316,6 +14364,249 @@ mod tests {
         assert_eq!(
             out_hdr.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
             Duration::MAX
+        );
+    }
+
+    fn run_viewport_frame(
+        ctx: &egui::Context,
+        time: f64,
+        focused: bool,
+        vp_info: egui::ViewportInfo,
+        draw: impl FnMut(&mut Ui),
+    ) -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            focused,
+            ..Default::default()
+        };
+        input.viewports.insert(egui::ViewportId::ROOT, vp_info);
+        let mut out = ctx.run_ui(input, draw);
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn focused_active_scan_paces_sweep_to_50ms_and_renders_mesh() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = false;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+        // Establish idle baseline so fade-in starts from 0.0.
+        let _ = run_timed_frame(&ctx, 0.5, |ui| app.draw(ui));
+
+        // Start active scan in focused viewport and advance past the 0.22 s fade-in.
+        app.scans_running = 1;
+        let _ = run_timed_frame(&ctx, 1.0, |ui| app.draw(ui));
+        let _ = run_timed_frame(
+            &ctx,
+            1.0 + (motion::PROJECTION_FADE_S as f64) + 0.05,
+            |ui| {
+                app.draw(ui);
+            },
+        );
+        let out = run_timed_frame(
+            &ctx,
+            1.0 + (motion::PROJECTION_FADE_S as f64) + 0.10,
+            |ui| {
+                app.draw(ui);
+            },
+        );
+        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            delay >= motion::SWEEP_FRAME_INTERVAL && !delay.is_zero(),
+            "focused active scan must pace sweep to >= 50 ms (never 0), got {delay:?}"
+        );
+        assert_eq!(delay, motion::SWEEP_FRAME_INTERVAL);
+        assert!(
+            count_meshes(&out.shapes) >= 1,
+            "focused active scan should render the moving sweep mesh"
+        );
+
+        // Simulate 10 s of focused active scan with a drive walk running:
+        // scheduled frames must be capped at <= 200 (20 FPS).
+        app.scan.progress.drive.store(0, Relaxed);
+        let mut t = 2.0;
+        let end = 12.0;
+        let mut frames = 0usize;
+        while t < end {
+            let out_step = run_timed_frame(&ctx, t, |ui| app.draw(ui));
+            let step_delay = out_step.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(
+                step_delay >= motion::SWEEP_FRAME_INTERVAL,
+                "step delay dropped below 50 ms: {step_delay:?}"
+            );
+            frames += 1;
+            t += step_delay.as_secs_f64();
+        }
+        assert!(
+            frames <= 200,
+            "10 s focused active scan must schedule at most 200 frames, got {frames}"
+        );
+    }
+
+    #[test]
+    fn unfocused_minimized_and_occluded_active_scan_pauses_sweep_to_static_hairline() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = false;
+        app.scans_running = 1;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+        // Warm up in focused state so sweep_alpha is settled at 1.0.
+        let _ = run_timed_frame(&ctx, 1.0, |ui| app.draw(ui));
+
+        // 1. RawInput.focused = false (no drive walk -> Duration::MAX, 0 sweep meshes).
+        let out_unfocused =
+            run_viewport_frame(&ctx, 1.1, false, egui::ViewportInfo::default(), |ui| {
+                app.draw(ui);
+            });
+        assert_eq!(
+            out_unfocused.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "unfocused active scan with no drive walk must not schedule sweep repaints"
+        );
+        assert_eq!(
+            count_meshes(&out_unfocused.shapes),
+            0,
+            "unfocused active scan must render static hairline with zero sweep meshes"
+        );
+
+        // 2. ViewportInfo.minimized = Some(true) with active drive walk -> >= 500 ms.
+        app.scan.progress.drive.store(0, Relaxed);
+        let minimized_vp = egui::ViewportInfo {
+            minimized: Some(true),
+            ..Default::default()
+        };
+        let out_min = run_viewport_frame(&ctx, 1.2, true, minimized_vp, |ui| app.draw(ui));
+        assert!(
+            out_min.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                >= Duration::from_millis(500),
+            "minimized active drive walk must honor 500 ms throttle, got {:?}",
+            out_min.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        );
+        assert_eq!(
+            count_meshes(&out_min.shapes),
+            0,
+            "minimized active scan must render static hairline with zero sweep meshes"
+        );
+
+        // 3. ViewportInfo.occluded = Some(true) with active drive walk -> >= 500 ms.
+        let occluded_vp = egui::ViewportInfo {
+            occluded: Some(true),
+            ..Default::default()
+        };
+        let out_occ = run_viewport_frame(&ctx, 1.3, true, occluded_vp, |ui| app.draw(ui));
+        assert!(
+            out_occ.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                >= Duration::from_millis(500),
+            "occluded active drive walk must honor 500 ms throttle, got {:?}",
+            out_occ.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        );
+        assert_eq!(
+            count_meshes(&out_occ.shapes),
+            0,
+            "occluded active scan must render static hairline with zero sweep meshes"
+        );
+
+        // 4. Simulate 10 s of unfocused active drive walk: <= 20 frames (500 ms tick).
+        let mut t = 2.0;
+        let end = 12.0;
+        let mut frames = 0usize;
+        while t < end {
+            let out_step =
+                run_viewport_frame(&ctx, t, false, egui::ViewportInfo::default(), |ui| {
+                    app.draw(ui);
+                });
+            let step_delay = out_step.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(
+                step_delay >= Duration::from_millis(500),
+                "unfocused drive walk delay dropped below 500 ms: {step_delay:?}"
+            );
+            frames += 1;
+            t += step_delay.as_secs_f64();
+        }
+        assert!(
+            frames <= 20,
+            "10 s unfocused drive walk must schedule at most 20 frames, got {frames}"
+        );
+
+        // 5. Restoring focus immediately resumes the 50 ms moving sweep.
+        let focused_vp = egui::ViewportInfo {
+            focused: Some(true),
+            minimized: Some(false),
+            occluded: Some(false),
+            ..Default::default()
+        };
+        let out_resumed = run_viewport_frame(&ctx, 12.1, true, focused_vp, |ui| app.draw(ui));
+        assert_eq!(
+            out_resumed.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            motion::SWEEP_FRAME_INTERVAL
+        );
+        assert!(
+            count_meshes(&out_resumed.shapes) >= 1,
+            "restoring focus must immediately resume the moving sweep mesh"
+        );
+    }
+
+    #[test]
+    fn uninstall_waiting_stage_pauses_sweep_and_polls_at_one_second() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.scans_running = 0;
+        app.reduced_motion = false;
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "TestApp".into(),
+                ..Default::default()
+            },
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        assert!(app.is_active());
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+        // Focused viewport while uninstall is in Stage::Waiting must poll at 1 s
+        // and paint the static hairline (zero sweep meshes).
+        let out_wait = run_timed_frame(&ctx, 1.0, |ui| app.draw(ui));
+        let delay = out_wait.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(
+            delay,
+            Duration::from_secs(1),
+            "Stage::Waiting must poll at 1 s even when focused, got {delay:?}"
+        );
+        assert_eq!(
+            count_meshes(&out_wait.shapes),
+            0,
+            "Stage::Waiting must render static hairline with zero sweep meshes"
+        );
+
+        // If another active operation is also running, focused sweep animates at 50 ms.
+        app.scans_running = 1;
+        let out_both = run_timed_frame(&ctx, 1.1, |ui| app.draw(ui));
+        assert_eq!(
+            out_both.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            motion::SWEEP_FRAME_INTERVAL
+        );
+        assert!(
+            count_meshes(&out_both.shapes) >= 1,
+            "Stage::Waiting combined with an active scan should still animate the sweep"
         );
     }
 

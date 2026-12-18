@@ -4,6 +4,8 @@
 //! animation settles to its exact terminal value so idle CPU ticks remain zero
 //! (docs/performance.md, docs/wireframes.md).
 
+use std::time::Duration;
+
 use eframe::egui::{Context, Id};
 
 /// Tank water level transition duration (seconds).
@@ -16,6 +18,8 @@ pub const DISCLOSURE_S: f32 = 0.18;
 pub const CHEVRON_S: f32 = 0.18;
 /// Calm horizontal sweep cycle while an operation is active (seconds).
 pub const SWEEP_CYCLE_S: f32 = 2.4;
+/// Repaint cadence for the active progress sweep while focused (20 FPS).
+pub const SWEEP_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Motion policy for the current frame, derived from OS reduced-motion state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
