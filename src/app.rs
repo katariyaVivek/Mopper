@@ -1708,6 +1708,18 @@ impl MopperApp {
                         d.info.recycle_bin = bytes;
                     }
                 }
+                ScanEvent::DriveInfo {
+                    drive,
+                    label,
+                    total,
+                    free,
+                } => {
+                    if let Some(d) = self.drives.get_mut(drive) {
+                        d.info.label = label;
+                        d.info.total = total;
+                        d.info.free = free;
+                    }
+                }
                 ScanEvent::DriveDone {
                     drive,
                     seconds,
@@ -4730,18 +4742,33 @@ impl MopperApp {
         };
         let now = sel.can_now;
         ui.spacing_mut().item_spacing.y = 0.0;
+        let headline = if d.info.total > 0 {
+            format!("{} free", amount(d.info.free))
+        } else {
+            match &d.status {
+                DriveStatus::Failed(_) => "Unavailable".into(),
+                DriveStatus::Scanning(_) | DriveStatus::Queued => "Checking…".into(),
+                _ => "Not scanned".into(),
+            }
+        };
         ui.label(
-            RichText::new(format!("{} free", amount(d.info.free)))
+            RichText::new(headline)
                 .size(28.0)
                 .family(display())
                 .color(FOAM),
         );
         let after = if now > 0 {
             format!("about {} after cleaning", amount(d.info.free + now))
+        } else if d.info.total == 0 && matches!(d.status, DriveStatus::NotScanned) {
+            "Space checked when you scan".into()
         } else {
             " ".into()
         };
-        ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
+        ui.label(
+            RichText::new(after)
+                .size(13.0)
+                .color(if now > 0 { SHALLOWS } else { MIST }),
+        );
         ui.add_space(14.0);
 
         ui.horizontal_top(|ui| {
@@ -4756,7 +4783,9 @@ impl MopperApp {
         ui.add_space(8.0);
         legend(ui);
         let px = 316.0 * now as f32 / d.info.total.max(1) as f32;
-        let cap = if now > 0 && px < 1.0 {
+        let cap = if d.info.total == 0 {
+            format!("{} · {}", d.letter(), kind_name(d.info.kind))
+        } else if now > 0 && px < 1.0 {
             format!(
                 "{} · a {} change is too small to draw",
                 d.letter(),
@@ -5389,8 +5418,19 @@ impl MopperApp {
                             ui.set_width(left_w);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
+                                let headline = if d.info.total > 0 {
+                                    format!("{} free", amount(d.info.free))
+                                } else {
+                                    match &d.status {
+                                        DriveStatus::Failed(_) => "Unavailable".into(),
+                                        DriveStatus::Scanning(_) | DriveStatus::Queued => {
+                                            "Checking…".into()
+                                        }
+                                        _ => "Not scanned".into(),
+                                    }
+                                };
                                 ui.label(
-                                    RichText::new(format!("{} free", amount(d.info.free)))
+                                    RichText::new(headline)
                                         .size(28.0)
                                         .family(display())
                                         .color(FOAM),
@@ -5429,7 +5469,17 @@ impl MopperApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                         for (i, dr) in self.drives.iter().enumerate() {
-                            let txt = if i == self.drive_sel {
+                            let txt = if dr.info.total == 0 {
+                                match &dr.status {
+                                    DriveStatus::Failed(_) => {
+                                        format!("{} unavailable", dr.letter())
+                                    }
+                                    DriveStatus::Scanning(_) | DriveStatus::Queued => {
+                                        format!("{} checking…", dr.letter())
+                                    }
+                                    _ => format!("{} not scanned", dr.letter()),
+                                }
+                            } else if i == self.drive_sel {
                                 format!("{} {} free", dr.letter(), amount(dr.info.free))
                             } else {
                                 format!("{} {}", dr.letter(), amount(dr.info.free))
@@ -8602,7 +8652,15 @@ fn drive_row(ui: &mut Ui, idx: usize, d: &DriveState) -> DriveRowAction {
     let letter = d.letter();
     let job = two_tone(&letter, &format!("  {label}"), 15.0, 13.0);
     p.galley(Pos2::new(x, rect.min.y + 4.0), p.layout_job(job), FOAM);
-    let sub = format!("{} free of {}", amount(d.info.free), amount(d.info.total));
+    let sub = if d.info.total == 0 {
+        match &d.status {
+            DriveStatus::Failed(_) => "Couldn't be read".into(),
+            DriveStatus::Scanning(_) | DriveStatus::Queued => "Scanning…".into(),
+            _ => "Not scanned yet".into(),
+        }
+    } else {
+        format!("{} free of {}", amount(d.info.free), amount(d.info.total))
+    };
     p.text(
         Pos2::new(x, rect.min.y + 32.0),
         Align2::LEFT_CENTER,
@@ -8642,7 +8700,11 @@ fn drive_row(ui: &mut Ui, idx: usize, d: &DriveState) -> DriveRowAction {
 }
 
 fn mini_tank(p: &egui::Painter, r: Rect, d: &DriveState) {
-    let frac = (1.0 - d.info.free as f32 / d.info.total.max(1) as f32).clamp(0.0, 1.0);
+    let frac = if d.info.total == 0 {
+        0.0
+    } else {
+        (1.0 - d.info.free as f32 / d.info.total as f32).clamp(0.0, 1.0)
+    };
     let inner = r.shrink(2.0);
     p.rect_filled(inner, 2.0, DEEP);
     let fill_h = inner.height() * frac;
@@ -24422,5 +24484,133 @@ mod tests {
         assert_eq!(statuses2.len(), 1);
         assert_eq!(statuses2[0].0, *status_id);
         assert!(statuses2[0].1.label().unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn drive_info_event_updates_network_drive_in_place() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![Drive {
+            root: PathBuf::from(r"Z:\"),
+            label: String::new(),
+            kind: DriveKind::Network,
+            total: 0,
+            free: 0,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        }]))
+        .unwrap();
+        app.drain_events();
+        assert_eq!(app.drives.len(), 1);
+        assert_eq!(app.drives[0].info.total, 0);
+        assert_eq!(app.drives[0].info.free, 0);
+        assert!(app.drives[0].info.label.is_empty());
+
+        tx.send(ScanEvent::DriveInfo {
+            drive: 0,
+            label: "NAS".into(),
+            total: 4_000_000_000_000,
+            free: 1_500_000_000_000,
+        })
+        .unwrap();
+        app.drain_events();
+        assert_eq!(app.drives[0].info.label, "NAS");
+        assert_eq!(app.drives[0].info.total, 4_000_000_000_000);
+        assert_eq!(app.drives[0].info.free, 1_500_000_000_000);
+    }
+
+    #[test]
+    fn unscanned_network_drive_shows_truthful_status_instead_of_zero_bytes() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: Drive {
+                root: PathBuf::from(r"C:\"),
+                label: "Windows".into(),
+                kind: DriveKind::Internal,
+                total: 500_000_000_000,
+                free: 120_000_000_000,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            },
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        app.drives.push(DriveState {
+            info: Drive {
+                root: PathBuf::from(r"Z:\"),
+                label: String::new(),
+                kind: DriveKind::Network,
+                total: 0,
+                free: 0,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            },
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::NotScanned,
+            denied: vec![],
+        });
+
+        let row_texts: Vec<String> = painted_text_rects(Vec2::new(300.0, 80.0), |ui| {
+            let _ = drive_row(ui, 1, &app.drives[1]);
+        })
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+        assert!(
+            row_texts.iter().any(|t| t == "Not scanned yet"),
+            "drive_row should show 'Not scanned yet': {row_texts:?}"
+        );
+        assert!(
+            !row_texts.iter().any(|t| t.contains("free of")),
+            "drive_row must not show '0 B free of 0 B': {row_texts:?}"
+        );
+
+        app.drive_sel = 1;
+        let left_texts: Vec<String> = painted_text_rects(Vec2::new(320.0, 620.0), |ui| {
+            let mut clicks = Clicks::default();
+            app.left_column(ui, &mut clicks);
+        })
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+        assert!(
+            left_texts.iter().any(|t| t == "Not scanned"),
+            "left_column should show 'Not scanned': {left_texts:?}"
+        );
+        assert!(
+            left_texts.iter().any(|t| t == "Z: · Network drive"),
+            "left_column should show 'Z: · Network drive': {left_texts:?}"
+        );
+        assert!(
+            !left_texts
+                .iter()
+                .any(|t| t.contains("0\u{a0}B free") || t.contains("0\u{a0}B capacity")),
+            "left_column must not show 0 B free or capacity: {left_texts:?}"
+        );
+
+        let narrow_texts: Vec<String> = painted_text_rects(Vec2::new(820.0, 180.0), |ui| {
+            let mut clicks = Clicks::default();
+            app.narrow_strip(ui, &mut clicks);
+        })
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+        assert!(
+            narrow_texts.iter().any(|t| t == "Not scanned"),
+            "narrow_strip should show 'Not scanned': {narrow_texts:?}"
+        );
+        assert!(
+            narrow_texts.iter().any(|t| t == "Z: not scanned"),
+            "narrow_strip chip should show 'Z: not scanned': {narrow_texts:?}"
+        );
+        assert!(
+            !narrow_texts.iter().any(|t| t.contains("0\u{a0}B")),
+            "narrow_strip must not show 0 B for unscanned network drive: {narrow_texts:?}"
+        );
     }
 }

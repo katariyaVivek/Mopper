@@ -243,6 +243,17 @@ fn first_pass(
     drives: Vec<Drive>,
     known: KnownDirs,
 ) -> (Vec<Drive>, KnownDirs) {
+    first_pass_with(cx, pool, tune, drives, known, &platform::recycle_bin)
+}
+
+fn first_pass_with(
+    cx: &mut Ctx,
+    pool: &rayon::ThreadPool,
+    tune: &Tuning,
+    drives: Vec<Drive>,
+    known: KnownDirs,
+    measure_bin: &(impl Fn(&Path) -> u64 + Sync),
+) -> (Vec<Drive>, KnownDirs) {
     cx.dirs = known;
     cx.send(ScanEvent::Drives(drives.clone()));
     // Known folders on a USB or network drive, or on a \\server\share
@@ -252,16 +263,32 @@ fn first_pass(
     let cx: &Ctx = cx;
     pace::set_active(true);
     pool.install(|| {
-        if !cx.cancelled() {
-            targeted(cx);
-        }
-        if !cx.cancelled() {
-            for (i, d) in drives.iter().enumerate() {
-                if d.kind == DriveKind::Internal && tune.wants(d) && !cx.cancelled() {
-                    walk_drive(cx, i, d);
+        rayon::scope(|s| {
+            if !cx.cancelled() {
+                for (i, d) in drives.iter().enumerate() {
+                    if d.kind == DriveKind::Internal {
+                        s.spawn(move |_| {
+                            if !cx.cancelled() {
+                                let bytes = measure_bin(&d.root);
+                                if !cx.cancelled() {
+                                    cx.send(ScanEvent::RecycleBin { drive: i, bytes });
+                                }
+                            }
+                        });
+                    }
                 }
             }
-        }
+            if !cx.cancelled() {
+                targeted(cx);
+            }
+            if !cx.cancelled() {
+                for (i, d) in drives.iter().enumerate() {
+                    if d.kind == DriveKind::Internal && tune.wants(d) && !cx.cancelled() {
+                        walk_drive(cx, i, d);
+                    }
+                }
+            }
+        });
         pace::set_active(false);
         if cx.cancelled() {
             cx.send(ScanEvent::Stopped);
@@ -306,10 +333,36 @@ fn targeted(cx: &Ctx) {
     app_leftovers(cx, &claimed);
 }
 
-/// Everything read on a drive after the user clicks Scan for it: its
-/// root and tree first, then its Recycle Bin and known folders. A failed
-/// root must not publish cache findings that a retry would append again.
+/// Everything read on a drive after the user clicks Scan for it: volume
+/// details (for mapped network drives whose queries were deferred), its root
+/// and tree first, then its Recycle Bin and known folders. A failed root must
+/// not publish cache findings that a retry would append again.
 fn opted_in(cx: &mut Ctx, all: &KnownDirs, i: usize, d: &Drive) {
+    opted_in_with(cx, all, i, d, &platform::drive_volume_info);
+}
+
+fn opted_in_with(
+    cx: &mut Ctx,
+    all: &KnownDirs,
+    i: usize,
+    d: &Drive,
+    volume_info: &impl Fn(&Path) -> Option<(String, u64, u64)>,
+) {
+    if cx.cancelled() {
+        return;
+    }
+    if d.kind == DriveKind::Network {
+        if let Some((label, total, free)) = volume_info(&d.root) {
+            if !cx.cancelled() {
+                cx.send(ScanEvent::DriveInfo {
+                    drive: i,
+                    label,
+                    total,
+                    free,
+                });
+            }
+        }
+    }
     if cx.cancelled() || !walk_drive(cx, i, d) {
         return;
     }
@@ -1142,6 +1195,16 @@ pub(crate) mod tests {
                 ScanEvent::RecycleBin { drive, bytes } => {
                     format!("RecycleBin {{ drive: {drive}, bytes: {bytes} }}")
                 }
+                ScanEvent::DriveInfo {
+                    drive,
+                    label,
+                    total,
+                    free,
+                } => {
+                    format!(
+                        "DriveInfo {{ drive: {drive}, label: {label:?}, total: {total}, free: {free} }}"
+                    )
+                }
                 ScanEvent::DriveDone { drive, .. } => format!("DriveDone {{ drive: {drive} }}"),
                 ScanEvent::DriveFailed { drive, reason } => {
                     format!("DriveFailed {{ drive: {drive}, reason: {reason:?} }}")
@@ -1947,5 +2010,209 @@ pub(crate) mod tests {
         assert!(denied.contains("access denied"), "{denied}");
         let net = drive_error_reason(&Error::new(ErrorKind::NotConnected, "offline"));
         assert!(net.contains("network"), "{net}");
+    }
+
+    #[test]
+    fn first_pass_does_not_block_on_slow_recycle_bin() {
+        let base = std::env::temp_dir().join(format!("mopper-async-bin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let ex = local.join("Microsoft").join("Windows").join("Explorer");
+        fs::create_dir_all(&ex).unwrap();
+        fs::write(ex.join("thumbcache_32.db"), vec![0u8; 2 * MB as usize]).unwrap();
+
+        let dirs = KnownDirs {
+            local_appdata: Some(local),
+            ..Default::default()
+        };
+        let internal = Drive {
+            root: base.clone(),
+            label: "Local Disk".into(),
+            kind: DriveKind::Internal,
+            total: 1 << 30,
+            free: 1 << 29,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        let network = Drive {
+            root: base.join("offline-net"),
+            label: String::new(),
+            kind: DriveKind::Network,
+            total: 0,
+            free: 0,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+
+        let (mut cx, rx) = ctx(dirs.clone());
+        let (release_tx, release_rx) = channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let bin_roots = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let bin_roots_worker = bin_roots.clone();
+        let expected_bin = 42 * 1024 * 1024;
+        let drives = vec![internal, network];
+
+        let worker = std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let tune = Tuning {
+                threads: 2,
+                mode: pace::Mode::Normal,
+                drives: vec![],
+            };
+            first_pass_with(&mut cx, &pool, &tune, drives, dirs, &|root| {
+                bin_roots_worker.lock().unwrap().push(root.to_path_buf());
+                // Block until the test has already observed Drives and the first Finding.
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                expected_bin
+            });
+        });
+
+        let mut saw_drives = false;
+        let mut saw_finding = false;
+        let mut saw_bin_early = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(saw_drives && saw_finding) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Drives ({saw_drives}) and Finding ({saw_finding}) before RecycleBin completed"
+            );
+            if let Ok(e) = rx.recv_timeout(Duration::from_millis(20)) {
+                match e {
+                    ScanEvent::Drives(_) => saw_drives = true,
+                    ScanEvent::Finding(_) => saw_finding = true,
+                    ScanEvent::RecycleBin { .. } => saw_bin_early = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            !saw_bin_early,
+            "RecycleBin must not have completed before the gate was released"
+        );
+
+        // Now allow the slow Recycle Bin query to complete and ensure RecycleBin arrives before Done.
+        let _ = release_tx.send(());
+        let mut bin_event = None;
+        let mut saw_done = false;
+        while !saw_done {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for RecycleBin and Done"
+            );
+            if let Ok(e) = rx.recv_timeout(Duration::from_millis(20)) {
+                match e {
+                    ScanEvent::RecycleBin { drive, bytes } => {
+                        assert!(!saw_done, "RecycleBin must arrive before Done");
+                        bin_event = Some((drive, bytes));
+                    }
+                    ScanEvent::Done => saw_done = true,
+                    _ => {}
+                }
+            }
+        }
+
+        worker.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
+
+        assert_eq!(bin_event, Some((0, expected_bin)));
+        assert_eq!(
+            *bin_roots.lock().unwrap(),
+            vec![base],
+            "only internal drives should have their Recycle Bin queried"
+        );
+    }
+
+    #[test]
+    fn opted_in_network_drive_emits_drive_info_and_skips_recycle_bin() {
+        let base = std::env::temp_dir().join(format!("mopper-optin-net-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Shared")).unwrap();
+        fs::write(
+            base.join("Shared").join("doc.bin"),
+            vec![0u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
+
+        let net = Drive {
+            root: base.clone(),
+            label: String::new(),
+            kind: DriveKind::Network,
+            total: 0,
+            free: 0,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        let (mut cx, rx) = ctx(KnownDirs::default());
+        opted_in_with(&mut cx, &KnownDirs::default(), 1, &net, &|_| {
+            Some(("Media".into(), 2_000_000_000_000, 500_000_000_000))
+        });
+        let events: Vec<ScanEvent> = rx.try_iter().collect();
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ScanEvent::DriveInfo {
+                    drive: 1,
+                    label,
+                    total: 2_000_000_000_000,
+                    free: 500_000_000_000,
+                } if label == "Media"
+            )),
+            "expected DriveInfo for opted-in network drive: {:?}",
+            summary(&events)
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ScanEvent::RecycleBin { .. })),
+            "network drives must not emit RecycleBin: {:?}",
+            summary(&events)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ScanEvent::DriveDone { drive: 1, .. })),
+            "expected DriveDone for reachable network drive: {:?}",
+            summary(&events)
+        );
+
+        // Offline/unreachable network drive: volume_info returns None, walk emits DriveFailed.
+        let offline = Drive {
+            root: base.join("definitely-missing"),
+            label: String::new(),
+            kind: DriveKind::Network,
+            total: 0,
+            free: 0,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        let (mut cx, rx) = ctx(KnownDirs::default());
+        opted_in_with(&mut cx, &KnownDirs::default(), 2, &offline, &|_| None);
+        let events: Vec<ScanEvent> = rx.try_iter().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ScanEvent::DriveInfo { .. })),
+            "offline drive must not emit DriveInfo: {:?}",
+            summary(&events)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ScanEvent::DriveFailed { drive: 2, .. })),
+            "offline drive must emit DriveFailed: {:?}",
+            summary(&events)
+        );
     }
 }

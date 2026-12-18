@@ -950,6 +950,36 @@ mod win {
         (ok != 0).then_some(free)
     }
 
+    /// Volume label, total bytes and free bytes for `root`, or `None` when
+    /// the volume is unavailable (e.g. an empty card reader or offline share).
+    pub fn drive_volume_info(root: &Path) -> Option<(String, u64, u64)> {
+        let w = wide(root);
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok == 0 {
+            return None;
+        }
+        let mut name = [0u16; 261];
+        let mut label = String::new();
+        let ok = unsafe {
+            GetVolumeInformationW(
+                w.as_ptr(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok != 0 {
+            let n = name.iter().position(|&c| c == 0).unwrap_or(0);
+            label = String::from_utf16_lossy(&name[..n]);
+        }
+        Some((label, total, free))
+    }
+
     fn is_system_drive(letter: char) -> bool {
         let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
         sys.chars()
@@ -988,42 +1018,34 @@ mod win {
             if kind == DriveKind::Other {
                 continue; // CD drives, RAM disks…
             }
-            let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-            let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
-            if ok == 0 {
+            let root_path = PathBuf::from(root);
+            // Mapped network shares defer volume space and label queries until
+            // opt-in so offline shares never stall startup (decision 7).
+            if kind == DriveKind::Network {
+                out.push(Drive {
+                    root: root_path,
+                    label: String::new(),
+                    kind,
+                    total: 0,
+                    free: 0,
+                    recycle_bin: 0,
+                    bus,
+                    hotplug,
+                });
+                continue;
+            }
+            let Some((label, total, free)) = drive_volume_info(&root_path) else {
                 continue; // empty card reader etc.
-            }
-            let mut name = [0u16; 261];
-            let mut label = String::new();
-            let ok = unsafe {
-                GetVolumeInformationW(
-                    w.as_ptr(),
-                    name.as_mut_ptr(),
-                    name.len() as u32,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    0,
-                )
             };
-            if ok != 0 {
-                let n = name.iter().position(|&c| c == 0).unwrap_or(0);
-                label = String::from_utf16_lossy(&name[..n]);
-            }
-            // Other drives' Recycle Bins are read when the user scans them.
-            let recycle_bin = if kind == DriveKind::Internal {
-                recycle_bin_bytes(&root)
-            } else {
-                0
-            };
+            // Internal Recycle Bins are measured asynchronously on the scanner
+            // thread pool; other drives' Recycle Bins wait for opt-in.
             out.push(Drive {
-                root: PathBuf::from(root),
+                root: root_path,
                 label,
                 kind,
                 total,
                 free,
-                recycle_bin,
+                recycle_bin: 0,
                 bus,
                 hotplug,
             });
@@ -2027,10 +2049,11 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    attach_parent_console, drives, free_space, harden_process_search_paths, input_idle_ms,
-    inspect_path_kind, installed_apps, is_elevated, local_date, low_memory_priority, memory_used,
-    pick_folder, recycle_bin, reduced_motion, running_processes, set_background, show_in_explorer,
-    start_uninstaller, still_listed, uninstall_command, OtherWrites, Recycler, UninstallProcess,
+    attach_parent_console, drive_volume_info, drives, free_space, harden_process_search_paths,
+    input_idle_ms, inspect_path_kind, installed_apps, is_elevated, local_date, low_memory_priority,
+    memory_used, pick_folder, recycle_bin, reduced_motion, running_processes, set_background,
+    show_in_explorer, start_uninstaller, still_listed, uninstall_command, OtherWrites, Recycler,
+    UninstallProcess,
 };
 #[cfg(windows)]
 pub(crate) use win::{own_window, wide, ComSta};
@@ -2083,6 +2106,21 @@ pub fn recycle_bin(_root: &Path) -> u64 {
 pub fn reduced_motion() -> bool {
     std::env::var("MOPPER_REDUCED_MOTION")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+#[cfg(not(windows))]
+pub fn drive_volume_info(root: &Path) -> Option<(String, u64, u64)> {
+    let c = std::ffi::CString::new(root.to_string_lossy().as_bytes()).ok()?;
+    unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(c.as_ptr(), &mut s) == 0).then(|| {
+            (
+                String::new(),
+                s.f_blocks as u64 * s.f_frsize as u64,
+                s.f_bavail as u64 * s.f_frsize as u64,
+            )
+        })
+    }
 }
 
 #[cfg(not(windows))]
