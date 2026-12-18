@@ -1954,14 +1954,27 @@ impl MopperApp {
             stopped: result.stopped,
             ..Default::default()
         };
-        // Only a run that actually left something undone counts as stopped for
-        // the leftover panel: a Stop that lands after the last folder finished
-        // must not report "Stopped partway".
-        let partial = result.outcomes.len() < logs.len()
-            || result
-                .outcomes
-                .iter()
-                .any(|(_, r)| r.as_ref().is_ok_and(|r| r.stopped));
+        // Only a run that actually left one of the panel's own rows undone
+        // counts as stopped for the leftover panel: a Stop that lands after the
+        // panel's last folder finished, or while an unrelated dock finding is
+        // being cleaned, must not report "Stopped partway".
+        let finished: Vec<(usize, bool)> = result
+            .outcomes
+            .iter()
+            .map(|(i, r)| (*i, r.as_ref().is_ok_and(|r| r.stopped)))
+            .collect();
+        let partial = match self.uninstall.as_ref() {
+            Some(UninstallJob {
+                stage: Stage::Found { rows, .. },
+                ..
+            }) => logs.iter().filter(|(i, _)| rows.contains(i)).any(|(i, _)| {
+                finished
+                    .iter()
+                    .find(|(j, _)| j == i)
+                    .is_none_or(|(_, stopped)| *stopped)
+            }),
+            _ => false,
+        };
         let mut first_refused: Option<usize> = None;
         let mut first_problem: Option<usize> = None;
         let mut cleaned = Vec::new();
@@ -24670,6 +24683,30 @@ mod tests {
         assert!(
             !is_found_stopped(&app),
             "a finished clean of the panel's rows must clear the stopped mark"
+        );
+
+        // 8. A dock run mixing panel row 5 with unrelated row 0: row 5 finished,
+        //    Stop landed while row 0 was cleaning. The panel's own rows were all
+        //    done, so it must not say "Stopped partway".
+        let mut app = make_app();
+        let r5 = recycled(1000);
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![
+                    (5, Ok(r5)),
+                    (0, Ok(Receipt::stopped_partway(500, clean::Log::default()))),
+                ],
+                bin: None,
+                stopped: true,
+            })),
+            logs: vec![(5, CleanLog::default()), (0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+        assert!(
+            !is_found_stopped(&app),
+            "a stop inside an unrelated dock finding must not mark the panel stopped"
         );
     }
 
