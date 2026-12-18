@@ -63,6 +63,9 @@ const COPIED_FOR: Duration = Duration::from_secs(2);
 /// How long Mopper waits for an uninstaller before showing a reminder to
 /// click *Stop waiting* if it was cancelled or closed.
 const WAIT_REMINDER: Duration = Duration::from_secs(120);
+/// How long Mopper waits for an active cleaner or elevated retry to drain on
+/// window close before offering a *Close anyway* escape hatch.
+const CLOSE_DRAIN_GRACE: Duration = Duration::from_secs(5);
 const ROW_H: f32 = 40.0;
 /// Minimum interactive target size (logical px) per WCAG 2.2 SC 2.5.8 Target Size (Minimum).
 const MIN_TARGET: f32 = 24.0;
@@ -120,14 +123,23 @@ type RetryFn = fn(
 ) -> Result<usize, elevated::Failure>;
 
 /// An in-flight *Retry as administrator* streaming per-folder measurements.
+/// Dropping it cancels the elevated helper cooperatively.
 struct RetryState {
-    handle: std::thread::JoinHandle<Result<usize, elevated::Failure>>,
+    handle: Option<std::thread::JoinHandle<Result<usize, elevated::Failure>>>,
     jobs: Vec<RetryJob>,
     rx: std::sync::mpsc::Receiver<(usize, elevated::Measured)>,
     results: Vec<Option<elevated::Measured>>,
     done: usize,
     cancel: elevated::RetryCancel,
     cancelling: bool,
+}
+
+impl Drop for RetryState {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            self.cancel.cancel();
+        }
+    }
 }
 
 impl DriveState {
@@ -253,6 +265,7 @@ struct Clicks {
     inspect_child: Option<String>,
     inspect_breadcrumb: Option<PathBuf>,
     inspect_show_all: bool,
+    close_guard: Option<CloseGuardClick>,
 }
 
 type InspectResult = (DirNode, Vec<(String, u64)>);
@@ -509,18 +522,45 @@ enum CleanClick {
     Stop,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseGuardClick {
+    KeepRunning,
+    StopAndClose,
+    CloseAnyway,
+}
+
+/// Intercepts window close while destructive cleanup or elevated retry is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseGuard {
+    Idle,
+    Prompt,
+    Draining { started: Instant },
+    ReadyToClose,
+}
+
 /// Cleaning happens in place, in the dock (decision 17): a first click asks,
 /// a second click cleans. Changing the selection cancels the question.
+/// Dropping `Running` cancels the cleaner cooperatively.
 enum CleanState {
     Idle,
     Confirm,
     /// The cleaner thread, per-finding progress logs, and cooperative cancel flag.
     Running {
-        handle: std::thread::JoinHandle<CleanResult>,
+        handle: Option<std::thread::JoinHandle<CleanResult>>,
         logs: Vec<(usize, CleanLog)>,
         cancel: Arc<AtomicBool>,
         stopping: bool,
     },
+}
+
+impl Drop for CleanState {
+    fn drop(&mut self) {
+        if let CleanState::Running { handle, cancel, .. } = self {
+            if handle.is_some() {
+                cancel.store(true, Relaxed);
+            }
+        }
+    }
 }
 
 /// What the cleaner has done so far for one finding, as it logs it.
@@ -697,6 +737,7 @@ pub struct MopperApp {
     /// What cleaning did, per finding (same index as `findings`).
     outcome: Vec<Option<Result<Receipt, CleanError>>>,
     clean_state: CleanState,
+    close_guard: CloseGuard,
     retry_only: Option<usize>,
     last_clean: Option<Cleaned>,
     /// Known folders on no listed drive, which Mopper never reads.
@@ -810,6 +851,7 @@ impl MopperApp {
             details_open: false,
             outcome: vec![],
             clean_state: CleanState::Idle,
+            close_guard: CloseGuard::Idle,
             retry_only: None,
             last_clean: None,
             unlisted: vec![],
@@ -1249,7 +1291,7 @@ impl MopperApp {
         match spawned {
             Ok(handle) => {
                 self.retry = Some(RetryState {
-                    handle,
+                    handle: Some(handle),
                     jobs,
                     rx,
                     results: vec![None; count],
@@ -1291,8 +1333,10 @@ impl MopperApp {
         let Some(mut state) = self.retry.take() else {
             return;
         };
-        let result = state
-            .handle
+        let Some(handle) = state.handle.take() else {
+            return;
+        };
+        let result = handle
             .join()
             .unwrap_or_else(|_| Err(elevated::Failure::Failed("it stopped unexpectedly".into())));
         while let Ok((idx, m)) = state.rx.try_recv() {
@@ -1303,9 +1347,11 @@ impl MopperApp {
                 *slot = Some(m);
             }
         }
-        let total = state.jobs.len();
+        let jobs = std::mem::take(&mut state.jobs);
+        let results = std::mem::take(&mut state.results);
+        let total = jobs.len();
         let applied = match &result {
-            Ok(n) => *n == total && state.results.iter().all(Option::is_some),
+            Ok(n) => *n == total && results.iter().all(Option::is_some),
             Err(
                 elevated::Failure::Cancelled
                 | elevated::Failure::TimedOut
@@ -1314,18 +1360,18 @@ impl MopperApp {
             Err(elevated::Failure::Declined) => false,
         };
         self.retry_note = Some(match result {
-            Ok(completed) if completed == total && state.results.iter().all(Option::is_some) => {
-                let all: Vec<elevated::Measured> = state.results.into_iter().map(Option::unwrap).collect();
-                self.apply_retry(&state.jobs, &all)
+            Ok(completed) if completed == total && results.iter().all(Option::is_some) => {
+                let all: Vec<elevated::Measured> = results.into_iter().map(Option::unwrap).collect();
+                self.apply_retry(&jobs, &all)
             }
             Ok(_) => "Mopper couldn't measure as administrator: the answer didn't match the question. Sizes marked ≥ are still at least that.".into(),
             Err(elevated::Failure::Declined) => "Windows didn't get permission, so nothing was measured. Sizes marked ≥ are still at least that.".into(),
-            Err(elevated::Failure::Cancelled) => self.apply_retry_partial(&state.jobs, &state.results, "Cancelled measuring as administrator"),
-            Err(elevated::Failure::TimedOut) => self.apply_retry_partial(&state.jobs, &state.results, "Measuring as administrator timed out"),
+            Err(elevated::Failure::Cancelled) => self.apply_retry_partial(&jobs, &results, "Cancelled measuring as administrator"),
+            Err(elevated::Failure::TimedOut) => self.apply_retry_partial(&jobs, &results, "Measuring as administrator timed out"),
             Err(elevated::Failure::Failed(e)) => {
                 if state.done > 0 {
                     let prefix = format!("Measuring as administrator stopped early ({e})");
-                    self.apply_retry_partial(&state.jobs, &state.results, &prefix)
+                    self.apply_retry_partial(&jobs, &results, &prefix)
                 } else {
                     format!("Mopper couldn't measure as administrator: {e}. Sizes marked ≥ are still at least that.")
                 }
@@ -1821,7 +1867,7 @@ impl MopperApp {
         match spawned {
             Ok(handle) => {
                 self.clean_state = CleanState::Running {
-                    handle,
+                    handle: Some(handle),
                     logs,
                     cancel,
                     stopping: false,
@@ -1844,9 +1890,12 @@ impl MopperApp {
     }
 
     fn finish_cleaning(&mut self) {
-        let CleanState::Running { handle, logs, .. } =
-            std::mem::replace(&mut self.clean_state, CleanState::Idle)
-        else {
+        let mut state = std::mem::replace(&mut self.clean_state, CleanState::Idle);
+        let CleanState::Running { handle, logs, .. } = &mut state else {
+            return;
+        };
+        let logs = std::mem::take(logs);
+        let Some(handle) = handle.take() else {
             return;
         };
         let Ok(result) = handle.join() else {
@@ -2950,7 +2999,7 @@ impl MopperApp {
         self.drain_events();
         self.poll_history();
         if let CleanState::Running { handle, .. } = &self.clean_state {
-            if handle.is_finished() {
+            if handle.as_ref().is_some_and(|h| h.is_finished()) {
                 self.finish_cleaning();
             } else {
                 // Often enough for the progress line; the thread also wakes
@@ -2960,10 +3009,55 @@ impl MopperApp {
         }
         if self.retry.is_some() {
             self.drain_retry();
-            if self.retry.as_ref().is_some_and(|r| r.handle.is_finished()) {
+            if self
+                .retry
+                .as_ref()
+                .is_some_and(|r| r.handle.as_ref().is_some_and(|h| h.is_finished()))
+            {
                 self.finish_retry();
             } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+        }
+        let mut focus_after: Option<egui::Id> = None;
+        let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
+        match self.close_guard {
+            CloseGuard::ReadyToClose => {}
+            CloseGuard::Draining { started } => {
+                if !self.has_guarded_work() {
+                    self.close_guard = CloseGuard::ReadyToClose;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    if close_requested {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    }
+                    let elapsed = started.elapsed();
+                    if elapsed < CLOSE_DRAIN_GRACE {
+                        ui.ctx().request_repaint_after(
+                            CLOSE_DRAIN_GRACE
+                                .saturating_sub(elapsed)
+                                .min(Duration::from_millis(250)),
+                        );
+                    }
+                }
+            }
+            CloseGuard::Prompt => {
+                if !self.has_guarded_work() {
+                    self.close_guard = CloseGuard::Idle;
+                } else if close_requested {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+            }
+            CloseGuard::Idle => {
+                if close_requested && self.has_guarded_work() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.close_guard = CloseGuard::Prompt;
+                    focus_after = Some(close_guard_keep_id());
+                    ui.ctx().request_repaint();
+                }
             }
         }
         if let Some(after) = self.poll_uninstall() {
@@ -2998,10 +3092,14 @@ impl MopperApp {
         self.sync_inspected_cache();
         let sel = self.selection();
         let mut c = Clicks::default();
-        let mut focus_after: Option<egui::Id> = None;
+        let modal_open = matches!(
+            self.close_guard,
+            CloseGuard::Prompt | CloseGuard::Draining { .. }
+        );
 
         // Global keyboard shortcuts (Escape cancellation and F5 / Ctrl+R scan).
-        if self.can_scan_again()
+        if !modal_open
+            && self.can_scan_again()
             && ui.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::F5)
                     || i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)
@@ -3010,11 +3108,15 @@ impl MopperApp {
             c.scan_again = true;
             ui.ctx().request_repaint();
         }
-        let (hovering_files, dropped_path) = ui.ctx().input(|i| {
-            let hovering = !i.raw.hovered_files.is_empty();
-            let dropped = i.raw.dropped_files.first().map(|f| f.path().to_path_buf());
-            (hovering, dropped)
-        });
+        let (hovering_files, dropped_path) = if modal_open {
+            (false, None)
+        } else {
+            ui.ctx().input(|i| {
+                let hovering = !i.raw.hovered_files.is_empty();
+                let dropped = i.raw.dropped_files.first().map(|f| f.path().to_path_buf());
+                (hovering, dropped)
+            })
+        };
         if let Some(path) = dropped_path {
             c.inspect = Some(path);
         }
@@ -3096,16 +3198,25 @@ impl MopperApp {
                         });
                 });
             });
-        if hovering_files {
+        if modal_open {
+            self.close_guard_overlay(ui.ctx(), &mut c);
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                if matches!(self.close_guard, CloseGuard::Prompt) {
+                    c.close_guard = Some(CloseGuardClick::KeepRunning);
+                }
+                ui.ctx().request_repaint();
+            }
+        } else if hovering_files {
             drop_overlay(ui.ctx());
         }
         // Let visible tooltips consume Escape before dismissing the underlying panel.
-        let can_escape = matches!(self.clean_state, CleanState::Confirm)
-            || (self.uninstall.is_some() && !self.uninstall_busy())
-            || self.open_row.is_some()
-            || self.directions.is_some()
-            || !self.open_folder.is_empty()
-            || self.inspected.is_some();
+        let can_escape = !modal_open
+            && (matches!(self.clean_state, CleanState::Confirm)
+                || (self.uninstall.is_some() && !self.uninstall_busy())
+                || self.open_row.is_some()
+                || self.directions.is_some()
+                || !self.open_folder.is_empty()
+                || self.inspected.is_some());
         if can_escape && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if matches!(self.clean_state, CleanState::Confirm) {
                 c.clean = Some(CleanClick::Cancel);
@@ -3162,12 +3273,332 @@ impl MopperApp {
 }
 
 impl MopperApp {
+    fn has_guarded_work(&self) -> bool {
+        matches!(self.clean_state, CleanState::Running { .. }) || self.retry.is_some()
+    }
+
+    fn force_close_anyway(&mut self, ctx: Option<&egui::Context>) {
+        if matches!(self.clean_state, CleanState::Running { .. }) {
+            let mut prev = std::mem::replace(&mut self.clean_state, CleanState::Idle);
+            if let CleanState::Running { logs, cancel, .. } = &mut prev {
+                cancel.store(true, Relaxed);
+                let logs = std::mem::take(logs);
+                self.after_stop(&logs);
+            }
+        }
+        if self.retry.is_some() {
+            self.drain_retry();
+            if let Some(mut state) = self.retry.take() {
+                state.cancel.cancel();
+                if state.done > 0 {
+                    let jobs = std::mem::take(&mut state.jobs);
+                    let results = std::mem::take(&mut state.results);
+                    self.retry_note = Some(self.apply_retry_partial(
+                        &jobs,
+                        &results,
+                        "Cancelled measuring as administrator",
+                    ));
+                    self.remember();
+                }
+            }
+        }
+        self.close_guard = CloseGuard::ReadyToClose;
+        if let Some(ctx) = ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        }
+    }
+
+    fn close_guard_overlay(&self, ctx: &egui::Context, c: &mut Clicks) {
+        let screen = ctx.content_rect();
+        let cleaning = matches!(self.clean_state, CleanState::Running { .. });
+        let (deleted, recycled) = self.progress();
+        let retry_counts = self.retry.as_ref().map(|r| {
+            let total = if r.jobs.is_empty() {
+                r.results.len()
+            } else {
+                r.jobs.len()
+            };
+            (r.done, total)
+        });
+        let keep_label = if cleaning {
+            "Keep running"
+        } else {
+            "Keep measuring"
+        };
+        let esc_hint = if cleaning {
+            "Press Esc to keep running."
+        } else {
+            "Press Esc to keep measuring."
+        };
+        let clean_progress = match (deleted, recycled) {
+            (d, r) if d > 0 && r > 0 => {
+                format!("Deleted {} and recycled {} so far.", amount(d), amount(r))
+            }
+            (d, 0) if d > 0 => format!("Deleted {} so far.", amount(d)),
+            (0, r) if r > 0 => format!("Recycled {} so far.", amount(r)),
+            _ => "Starting cleanup.".to_string(),
+        };
+        let retry_progress = retry_counts.map(|(done, total)| {
+            format!(
+                "Measured {done} of {total} {} so far.",
+                if total == 1 { "folder" } else { "folders" }
+            )
+        });
+
+        egui::Area::new(egui::Id::unique("close-guard-overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                let (bg_rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    bg_rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(ABYSS.r(), ABYSS.g(), ABYSS.b(), 210),
+                );
+                let card_w = 460.0f32.min((screen.width() - 32.0).max(260.0));
+                let card_max_h = (screen.height() - 32.0).max(160.0);
+                let card_bounds = Rect::from_center_size(
+                    screen.center(),
+                    Vec2::new(card_w, card_max_h),
+                );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(card_bounds)
+                        .layout(egui::Layout::centered_and_justified(
+                            egui::Direction::TopDown,
+                        )),
+                    |ui| {
+                        Frame::new()
+                            .fill(DEEP)
+                            .corner_radius(10.0)
+                            .stroke(Stroke::new(2.0, CAUTION))
+                            .inner_margin(Margin::same(24))
+                            .shadow(egui::Shadow {
+                                offset: [0, 8],
+                                blur: 24,
+                                spread: 0,
+                                color: Color32::from_black_alpha(115),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 48.0);
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+                                    match self.close_guard {
+                                        CloseGuard::Prompt => {
+                                            let title = if cleaning {
+                                                "Cleaning is still running"
+                                            } else {
+                                                "Measuring as administrator is still running"
+                                            };
+                                            let body = if cleaning {
+                                                format!(
+                                                    "{clean_progress} Stopping finishes the current file and saves your cleanup history before Mopper closes."
+                                                )
+                                            } else {
+                                                let prog = retry_progress
+                                                    .as_deref()
+                                                    .unwrap_or("Measuring protected folders.");
+                                                format!(
+                                                    "{prog} Stopping saves completed folder measurements to your history before Mopper closes."
+                                                )
+                                            };
+                                            let title_resp = ui.label(
+                                                RichText::new(title)
+                                                    .size(18.0)
+                                                    .family(semi())
+                                                    .color(FOAM),
+                                            );
+                                            a11y::live_status(&title_resp, title);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(body).size(13.0).color(MIST),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(2.0);
+                                            ui.label(
+                                                RichText::new(esc_hint).size(12.0).color(MIST),
+                                            );
+                                            ui.add_space(12.0);
+
+                                            let stop_label = "Stop and close";
+                                            let stop_w = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    stop_label.into(),
+                                                    FontId::proportional(15.0),
+                                                    Color32::PLACEHOLDER,
+                                                )
+                                                .size()
+                                                .x
+                                                + 36.0;
+                                            let keep_w = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    keep_label.into(),
+                                                    FontId::new(15.0, semi()),
+                                                    Color32::PLACEHOLDER,
+                                                )
+                                                .size()
+                                                .x
+                                                + 36.0;
+                                            let gap = 12.0;
+                                            let avail_w = ui.available_width();
+                                            let (row_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(avail_w, 40.0),
+                                                Sense::hover(),
+                                            );
+                                            let keep_rect = Rect::from_min_size(
+                                                Pos2::new(
+                                                    (row_rect.max.x - keep_w).max(row_rect.min.x),
+                                                    row_rect.min.y,
+                                                ),
+                                                Vec2::new(keep_w.min(avail_w), 40.0),
+                                            );
+                                            let stop_rect = Rect::from_min_size(
+                                                Pos2::new(
+                                                    (keep_rect.min.x - gap - stop_w)
+                                                        .max(row_rect.min.x),
+                                                    row_rect.min.y,
+                                                ),
+                                                Vec2::new(
+                                                    stop_w
+                                                        .min((keep_rect.min.x - gap - row_rect.min.x).max(0.0)),
+                                                    40.0,
+                                                ),
+                                            );
+                                            let stop_resp = button_in_rect(
+                                                ui,
+                                                stop_rect,
+                                                close_guard_stop_id(),
+                                                stop_label,
+                                                false,
+                                                true,
+                                                None,
+                                            );
+                                            if stop_resp.clicked() {
+                                                c.close_guard = Some(CloseGuardClick::StopAndClose);
+                                            }
+                                            let keep_resp = button_in_rect(
+                                                ui,
+                                                keep_rect,
+                                                close_guard_keep_id(),
+                                                keep_label,
+                                                true,
+                                                true,
+                                                None,
+                                            );
+                                            if keep_resp.clicked() {
+                                                c.close_guard = Some(CloseGuardClick::KeepRunning);
+                                            }
+                                        }
+                                        CloseGuard::Draining { started } => {
+                                            let title = if cleaning {
+                                                "Stopping cleanup…"
+                                            } else {
+                                                "Stopping measurement…"
+                                            };
+                                            let body = if cleaning {
+                                                format!(
+                                                    "{clean_progress} Finishing the current file and saving cleanup history before Mopper closes."
+                                                )
+                                            } else {
+                                                let prog = retry_progress
+                                                    .as_deref()
+                                                    .unwrap_or("Stopping elevated measurement.");
+                                                format!(
+                                                    "{prog} Saving completed folder measurements before Mopper closes."
+                                                )
+                                            };
+                                            let title_resp = ui.label(
+                                                RichText::new(title)
+                                                    .size(18.0)
+                                                    .family(semi())
+                                                    .color(FOAM),
+                                            );
+                                            a11y::live_status(&title_resp, title);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(body).size(13.0).color(MIST),
+                                                )
+                                                .wrap(),
+                                            );
+                                            if started.elapsed() >= CLOSE_DRAIN_GRACE {
+                                                ui.add_space(6.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(
+                                                            "Windows is still finishing the current operation.",
+                                                        )
+                                                        .size(12.0)
+                                                        .color(MIST),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if link(ui, "Close anyway", 13.0) {
+                                                        c.close_guard =
+                                                            Some(CloseGuardClick::CloseAnyway);
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        CloseGuard::Idle | CloseGuard::ReadyToClose => {}
+                                    }
+                                });
+                            });
+                    },
+                );
+            });
+    }
+
     #[cfg(test)]
     fn apply(&mut self, c: Clicks) {
         self.apply_with_ctx(c, None);
     }
 
     fn apply_with_ctx(&mut self, c: Clicks, ctx: Option<&egui::Context>) {
+        if let Some(action) = c.close_guard {
+            match action {
+                CloseGuardClick::KeepRunning => {
+                    if matches!(self.close_guard, CloseGuard::Prompt) {
+                        self.close_guard = CloseGuard::Idle;
+                    }
+                }
+                CloseGuardClick::StopAndClose => {
+                    if let CleanState::Running {
+                        cancel, stopping, ..
+                    } = &mut self.clean_state
+                    {
+                        cancel.store(true, Relaxed);
+                        *stopping = true;
+                    }
+                    if self.retry.is_some() {
+                        self.cancel_retry();
+                    }
+                    if self.has_guarded_work() {
+                        self.close_guard = CloseGuard::Draining {
+                            started: Instant::now(),
+                        };
+                        if let Some(ctx) = ctx {
+                            ctx.request_repaint();
+                        }
+                    } else {
+                        self.close_guard = CloseGuard::ReadyToClose;
+                        if let Some(ctx) = ctx {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
+                CloseGuardClick::CloseAnyway => {
+                    if matches!(self.close_guard, CloseGuard::Draining { .. }) {
+                        self.force_close_anyway(ctx);
+                    }
+                }
+            }
+        }
         // The question names an amount; any change to what it covers withdraws it.
         let selection_changed = c.toggle_check.is_some()
             || c.group_box.is_some()
@@ -7668,6 +8099,14 @@ fn dock_clean_id() -> egui::Id {
     egui::Id::NULL.with("mopper-dock-clean")
 }
 
+fn close_guard_keep_id() -> egui::Id {
+    egui::Id::NULL.with("mopper-close-guard-keep")
+}
+
+fn close_guard_stop_id() -> egui::Id {
+    egui::Id::NULL.with("mopper-close-guard-stop")
+}
+
 fn uninstall_link_id(k: usize) -> egui::Id {
     egui::Id::NULL.with(("mopper-uninstall", k))
 }
@@ -9395,7 +9834,7 @@ mod tests {
         stop_after(&ex, 1);
         app.start_cleaning();
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished())
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.as_ref().is_some_and(|h| h.is_finished()))
         {
             assert!(
                 start.elapsed() < Duration::from_secs(30),
@@ -9496,7 +9935,7 @@ mod tests {
             ..Default::default()
         });
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished())
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.as_ref().is_some_and(|h| h.is_finished()))
         {
             assert!(
                 matches!(app.clean_state, CleanState::Running { .. }),
@@ -9845,7 +10284,7 @@ mod tests {
             ..Default::default()
         });
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished())
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.as_ref().is_some_and(|h| h.is_finished()))
         {
             assert!(
                 matches!(app.clean_state, CleanState::Running { .. }),
@@ -11581,7 +12020,7 @@ mod tests {
             .add_many("Cache".into(), 99 * GB + 900 * MB_, 12_345);
         log.recycled.add_many("OldApp".into(), 999 * GB, 54_321);
         a.clean_state = CleanState::Running {
-            handle: h,
+            handle: Some(h),
             logs: vec![(1, Arc::new(Mutex::new(log)))],
             cancel: Arc::new(AtomicBool::new(false)),
             stopping: false,
@@ -11762,11 +12201,11 @@ mod tests {
         v.push(("scanning with stop", a));
         let mut a = showcase();
         a.clean_state = CleanState::Running {
-            handle: std::thread::spawn(|| CleanResult {
+            handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: Vec::new(),
                 bin: None,
                 stopped: false,
-            }),
+            })),
             logs: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             stopping: false,
@@ -11775,7 +12214,7 @@ mod tests {
         let mut a = showcase();
         let (_rtx, rrx) = std::sync::mpsc::channel();
         a.retry = Some(RetryState {
-            handle: std::thread::spawn(|| Ok(2)),
+            handle: Some(std::thread::spawn(|| Ok(2))),
             rx: rrx,
             jobs: Vec::new(),
             results: vec![None; 5],
@@ -12529,7 +12968,7 @@ mod tests {
             stopped: false,
         });
         running.clean_state = CleanState::Running {
-            handle,
+            handle: Some(handle),
             logs: vec![(0, log)],
             cancel: Arc::new(AtomicBool::new(false)),
             stopping: false,
@@ -12636,8 +13075,10 @@ mod tests {
                     );
                 }
             }
-            if let CleanState::Running { handle: h, .. } = app.clean_state {
-                let _ = h.join();
+            if let CleanState::Running { handle, .. } = &mut app.clean_state {
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
             }
         }
 
@@ -12949,7 +13390,11 @@ mod tests {
 
     fn finish(app: &mut MopperApp) {
         let start = Instant::now();
-        while app.retry.as_ref().is_some_and(|r| !r.handle.is_finished()) {
+        while app
+            .retry
+            .as_ref()
+            .is_some_and(|r| r.handle.as_ref().is_some_and(|h| !h.is_finished()))
+        {
             assert!(
                 start.elapsed() < Duration::from_secs(10),
                 "retry never finished"
@@ -13888,7 +14333,7 @@ mod tests {
         app.checked[i] = true;
         app.start_cleaning();
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished())
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.as_ref().is_some_and(|h| h.is_finished()))
         {
             assert!(
                 start.elapsed() < Duration::from_secs(30),
@@ -16047,7 +16492,7 @@ mod tests {
             ..Default::default()
         });
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished())
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.as_ref().is_some_and(|h| h.is_finished()))
         {
             assert!(
                 matches!(app.clean_state, CleanState::Running { .. }),
@@ -16099,7 +16544,7 @@ mod tests {
             ..Default::default()
         });
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished())
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.as_ref().is_some_and(|h| h.is_finished()))
         {
             assert!(
                 matches!(app.clean_state, CleanState::Running { .. }),
@@ -17683,7 +18128,7 @@ mod tests {
             targets: Vec::new(),
         };
         retry_app.retry = Some(RetryState {
-            handle: std::thread::spawn(|| Ok(0)),
+            handle: Some(std::thread::spawn(|| Ok(0))),
             jobs: vec![make_job("A"), make_job("B")],
             rx: jrx,
             results: vec![None; 2],
@@ -20740,7 +21185,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let cancel_clone = cancel_flag.clone();
         app.clean_state = CleanState::Running {
-            handle: std::thread::spawn(move || {
+            handle: Some(std::thread::spawn(move || {
                 let _ = rx.recv();
                 let mut r = Receipt::stopped_partway(100, clean::Log::default());
                 r.problems.push(
@@ -20751,7 +21196,7 @@ mod tests {
                     bin: None,
                     stopped: cancel_clone.load(Ordering::Relaxed),
                 }
-            }),
+            })),
             logs: Vec::new(),
             cancel: cancel_flag.clone(),
             stopping: false,
@@ -20773,7 +21218,7 @@ mod tests {
 
         let _ = tx.send(());
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished())
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.as_ref().is_some_and(|h| h.is_finished()))
         {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(5));
@@ -20936,7 +21381,7 @@ mod tests {
         // Retry as administrator active
         let (_tx, rx) = std::sync::mpsc::channel();
         app.retry = Some(RetryState {
-            handle: std::thread::spawn(|| Ok(0)),
+            handle: Some(std::thread::spawn(|| Ok(0))),
             rx,
             jobs: Vec::new(),
             results: vec![None; 3],
@@ -20961,7 +21406,7 @@ mod tests {
         });
         let (_tx2, rx2) = std::sync::mpsc::channel();
         u.retry = Some(RetryState {
-            handle: std::thread::spawn(|| Ok(0)),
+            handle: Some(std::thread::spawn(|| Ok(0))),
             rx: rx2,
             jobs: Vec::new(),
             results: vec![None; 3],
@@ -21718,6 +22163,558 @@ mod tests {
         );
     }
 
+    fn draw_frame(
+        ctx: &egui::Context,
+        app: &mut MopperApp,
+        close_requested: bool,
+        events: Vec<egui::Event>,
+    ) -> (Vec<egui::ViewportCommand>, Vec<String>) {
+        fn texts(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0))),
+            events,
+            ..Default::default()
+        };
+        if close_requested {
+            let mut info = egui::ViewportInfo::default();
+            info.events.push(egui::ViewportEvent::Close);
+            input.viewports.insert(egui::ViewportId::ROOT, info);
+        }
+        let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let cmds = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vo| vo.commands.clone())
+            .unwrap_or_default();
+        let mut painted_texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| texts(&c.shape, &mut painted_texts));
+        (cmds, painted_texts.into_iter().map(|t| sp(&t)).collect())
+    }
+
+    fn esc_key_event() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn close_guard_intercepts_active_cleaning_and_dismisses_on_escape() {
+        let mut app = showcase();
+        app.open_row = Some(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let mut log = clean::Log::default();
+        log.deleted.add("a.db".into(), 440 * MB_);
+        log.recycled.add("b.dat".into(), 320 * MB_);
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                let _ = rx.recv();
+                CleanResult {
+                    outcomes: Vec::new(),
+                    bin: None,
+                    stopped: false,
+                }
+            })),
+            logs: vec![(0, Arc::new(Mutex::new(log)))],
+            cancel: cancel.clone(),
+            stopping: false,
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let (cmds, text) = draw_frame(&ctx, &mut app, true, vec![]);
+        assert!(
+            cmds.contains(&egui::ViewportCommand::CancelClose),
+            "expected CancelClose, got {cmds:?}"
+        );
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(close_guard_keep_id()),
+            "focus should land on primary Keep running button"
+        );
+
+        // Next frame paints the overlay with live deleted & recycled totals.
+        let (cmds2, text2) = draw_frame(&ctx, &mut app, false, vec![]);
+        assert!(cmds2.is_empty(), "unexpected viewport commands: {cmds2:?}");
+        let joined = text2.join("\n");
+        assert!(
+            joined.contains("Cleaning is still running"),
+            "missing title in {text:?} / {text2:?}"
+        );
+        assert!(
+            joined.contains("Deleted 440 MB and recycled 320 MB so far."),
+            "missing live progress in {joined}"
+        );
+        assert!(joined.contains("Press Esc to keep running."), "{joined}");
+        assert!(text2.iter().any(|t| t == "Stop and close"), "{text2:?}");
+        assert!(text2.iter().any(|t| t == "Keep running"), "{text2:?}");
+
+        // Repeated close clicks while prompted stay in Prompt and cancel close.
+        let (cmds_repeat, _) = draw_frame(&ctx, &mut app, true, vec![]);
+        assert!(cmds_repeat.contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+
+        // Pressing Escape dismisses the prompt without cancelling the worker or closing open_row.
+        let _ = draw_frame(&ctx, &mut app, false, vec![esc_key_event()]);
+        assert_eq!(app.close_guard, CloseGuard::Idle);
+        assert!(
+            !cancel.load(Ordering::Relaxed),
+            "Escape must not cancel cleaning"
+        );
+        assert_eq!(
+            app.open_row,
+            Some(0),
+            "Escape on CloseGuard prompt must not leak to underlying open_row"
+        );
+
+        let _ = tx.send(());
+        app.finish_cleaning();
+    }
+
+    #[test]
+    fn close_guard_intercepts_active_retry_and_shows_folder_counts() {
+        let mut app = showcase();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (_m_tx, m_rx) = std::sync::mpsc::channel();
+        app.retry = Some(RetryState {
+            handle: Some(std::thread::spawn(move || {
+                let _ = rx.recv();
+                Ok(0)
+            })),
+            jobs: Vec::new(),
+            rx: m_rx,
+            results: vec![None; 3],
+            done: 1,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let (cmds, _) = draw_frame(&ctx, &mut app, true, vec![]);
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+
+        let (_, text) = draw_frame(&ctx, &mut app, false, vec![]);
+        let joined = text.join("\n");
+        assert!(
+            joined.contains("Measuring as administrator is still running"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("Measured 1 of 3 folders so far."),
+            "{joined}"
+        );
+        assert!(text.iter().any(|t| t == "Keep measuring"), "{text:?}");
+        assert!(text.iter().any(|t| t == "Stop and close"), "{text:?}");
+
+        // Clicking Keep running returns to Idle without cancelling retry.
+        app.apply(Clicks {
+            close_guard: Some(CloseGuardClick::KeepRunning),
+            ..Default::default()
+        });
+        assert_eq!(app.close_guard, CloseGuard::Idle);
+        assert!(
+            !app.retry.as_ref().unwrap().cancel.is_cancelled(),
+            "Keep measuring must not cancel retry"
+        );
+
+        let _ = tx.send(());
+        app.finish_retry();
+    }
+
+    #[test]
+    fn close_guard_does_not_intercept_idle_scan_inspect_or_looking() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Idle
+        let mut idle = showcase();
+        let (cmds, _) = draw_frame(&ctx, &mut idle, true, vec![]);
+        assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(idle.close_guard, CloseGuard::Idle);
+
+        // Active scan
+        let mut scanning = showcase();
+        scanning.scans_running = 1;
+        let (cmds, _) = draw_frame(&ctx, &mut scanning, true, vec![]);
+        assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(scanning.close_guard, CloseGuard::Idle);
+
+        // Active InspectWalk
+        let mut inspecting = showcase();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        inspecting.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Temp"),
+            rel_path: vec![],
+            cache: None,
+            show_all: false,
+            stage: InspectStage::Measuring {
+                preview: None,
+                walk: InspectWalk {
+                    handle: Some(std::thread::spawn(move || {
+                        let _ = rx.recv();
+                        (DirNode::default(), vec![])
+                    })),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    counters: Arc::new(walk::Counters::default()),
+                },
+            },
+        });
+        let (cmds, _) = draw_frame(&ctx, &mut inspecting, true, vec![]);
+        assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(inspecting.close_guard, CloseGuard::Idle);
+        let _ = tx.send(());
+
+        // Active Stage::Looking
+        let (l_tx, l_rx) = std::sync::mpsc::channel::<()>();
+        let mut looking = uninstall_showcase(Stage::Looking(std::thread::spawn(move || {
+            let _ = l_rx.recv();
+            uninstall::Left::default()
+        })));
+        let (cmds, _) = draw_frame(&ctx, &mut looking, true, vec![]);
+        assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(looking.close_guard, CloseGuard::Idle);
+        let _ = l_tx.send(());
+    }
+
+    #[test]
+    fn close_guard_stop_and_close_drains_cleaning_and_saves_history() {
+        let (base, dirs, ex) = setup("close-guard-clean-drain");
+        let hist_dir = base.join("hist");
+        std::fs::create_dir_all(&hist_dir).unwrap();
+        let mut app = app_with(dirs, base.clone(), scanned(vec![ex.clone()]));
+        app.clock = || 1_765_000_000;
+        app.cal = history::utc_date;
+        app.history.dir = Some(hist_dir.clone());
+        app.history.state = history::Loaded::On(history::History::new(1_765_000_000));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
+        let log: CleanLog = Arc::new(Mutex::new(clean::Log::default()));
+        let log_worker = log.clone();
+        let finding_bytes = app.findings[0].bytes;
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                while !cancel_worker.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let mut l = log_worker.lock().unwrap();
+                l.deleted.add("thumbcache_32.db".into(), 50);
+                let done = l.clone();
+                drop(l);
+                CleanResult {
+                    outcomes: vec![(0, Ok(Receipt::stopped_partway(finding_bytes, done)))],
+                    bin: None,
+                    stopped: true,
+                }
+            })),
+            logs: vec![(0, log)],
+            cancel: cancel.clone(),
+            stopping: false,
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // 1. Close requested -> Prompt
+        let (cmds, _) = draw_frame(&ctx, &mut app, true, vec![]);
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+
+        // 2. Click "Stop and close" -> Draining, cancel flag & stopping set
+        app.apply_with_ctx(
+            Clicks {
+                close_guard: Some(CloseGuardClick::StopAndClose),
+                ..Default::default()
+            },
+            Some(&ctx),
+        );
+        assert!(matches!(app.close_guard, CloseGuard::Draining { .. }));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(matches!(
+            app.clean_state,
+            CleanState::Running { stopping: true, .. }
+        ));
+
+        // 3. Repeated Escape or close request while draining does not cancel drain
+        let (cmds_drain, text_drain) = draw_frame(&ctx, &mut app, true, vec![esc_key_event()]);
+        if matches!(app.close_guard, CloseGuard::Draining { .. }) {
+            assert!(cmds_drain.contains(&egui::ViewportCommand::CancelClose));
+            assert!(
+                text_drain.iter().any(|t| t == "Stopping cleanup…"),
+                "{text_drain:?}"
+            );
+        }
+
+        // 4. Poll until worker finishes -> finish_cleaning() + remember_cleaned() -> ReadyToClose + Close
+        let start = Instant::now();
+        let mut saw_close = cmds_drain.contains(&egui::ViewportCommand::Close);
+        while app.close_guard != CloseGuard::ReadyToClose {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "drain timed out in {:?}",
+                app.close_guard
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            let (cmds_poll, _) = draw_frame(&ctx, &mut app, false, vec![]);
+            if cmds_poll.contains(&egui::ViewportCommand::Close) {
+                saw_close = true;
+            }
+        }
+        assert!(saw_close, "expected ViewportCommand::Close after drain");
+        assert!(matches!(app.clean_state, CleanState::Idle));
+        assert!(app.last_clean.as_ref().is_some_and(|c| c.stopped));
+
+        // History file persisted the cleaned record.
+        let loaded = history::load(&hist_dir);
+        let history::Loaded::On(h) = loaded else {
+            panic!("expected history file to be saved");
+        };
+        assert!(
+            !h.cleaned.is_empty(),
+            "expected remember_cleaned() to persist cleanup history"
+        );
+
+        // 5. Subsequent close_requested in ReadyToClose is NOT cancelled.
+        let (cmds_final, _) = draw_frame(&ctx, &mut app, true, vec![]);
+        assert!(!cmds_final.contains(&egui::ViewportCommand::CancelClose));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn close_guard_stop_and_close_drains_retry_and_saves_history() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-close-guard-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hist_dir = base.join("hist");
+        std::fs::create_dir_all(&hist_dir).unwrap();
+
+        let (mut app, _) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.clock = || 1_765_000_000;
+        app.cal = history::utc_date;
+        app.history.dir = Some(hist_dir.clone());
+        app.history.state = history::Loaded::On(history::History::new(1_765_000_000));
+        let denied_path = base.join("Protected");
+        app.drives.push(DriveState {
+            info: test_drive(&base),
+            tree: DirNode {
+                name: base.display().to_string(),
+                ..Default::default()
+            },
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![denied_path.clone()],
+        });
+
+        let cancel = elevated::RetryCancel::new();
+        let cancel_worker = cancel.clone();
+        let (m_tx, m_rx) = std::sync::mpsc::channel();
+        let job = RetryJob {
+            job: elevated::Job {
+                path: denied_path.clone(),
+                older_than: 0,
+            },
+            targets: vec![RetryTarget::Drive(0)],
+        };
+        app.retry = Some(RetryState {
+            handle: Some(std::thread::spawn(move || {
+                let _ = m_tx.send((
+                    0,
+                    elevated::Measured {
+                        bytes: 512 * MB_,
+                        files: 10,
+                        newest: 0,
+                        unreadable: 0,
+                        listed: true,
+                    },
+                ));
+                while !cancel_worker.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(elevated::Failure::Cancelled)
+            })),
+            jobs: vec![job],
+            rx: m_rx,
+            results: vec![None],
+            done: 0,
+            cancel: cancel.clone(),
+            cancelling: false,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let (cmds, _) = draw_frame(&ctx, &mut app, true, vec![]);
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+
+        app.apply_with_ctx(
+            Clicks {
+                close_guard: Some(CloseGuardClick::StopAndClose),
+                ..Default::default()
+            },
+            Some(&ctx),
+        );
+        assert!(matches!(app.close_guard, CloseGuard::Draining { .. }));
+        assert!(cancel.is_cancelled());
+
+        let start = Instant::now();
+        let mut saw_close = false;
+        while app.close_guard != CloseGuard::ReadyToClose {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            let (cmds_poll, _) = draw_frame(&ctx, &mut app, false, vec![]);
+            if cmds_poll.contains(&egui::ViewportCommand::Close) {
+                saw_close = true;
+            }
+        }
+        assert!(
+            saw_close,
+            "expected ViewportCommand::Close after retry drain"
+        );
+        assert!(app.retry.is_none());
+        assert!(
+            app.drives[0].denied.is_empty(),
+            "completed retry folder should have been applied"
+        );
+        assert!(app.history.recorded_once, "remember() should have run");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn close_guard_resets_to_idle_when_worker_finishes_naturally_during_prompt() {
+        let mut app = showcase();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                let _ = rx.recv();
+                CleanResult {
+                    outcomes: Vec::new(),
+                    bin: None,
+                    stopped: false,
+                }
+            })),
+            logs: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let (cmds, _) = draw_frame(&ctx, &mut app, true, vec![]);
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+
+        // Worker finishes naturally while prompt is displayed.
+        let _ = tx.send(());
+        let start = Instant::now();
+        while app.close_guard != CloseGuard::Idle {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            let (cmds_poll, _) = draw_frame(&ctx, &mut app, false, vec![]);
+            assert!(
+                !cmds_poll.contains(&egui::ViewportCommand::Close),
+                "natural completion during Prompt should not close the window"
+            );
+        }
+        assert!(matches!(app.clean_state, CleanState::Idle));
+    }
+
+    #[test]
+    fn close_guard_draining_offers_close_anyway_after_grace_and_flushes_progress() {
+        let (base, dirs, ex) = setup("close-guard-close-anyway");
+        let hist_dir = base.join("hist");
+        std::fs::create_dir_all(&hist_dir).unwrap();
+        let mut app = app_with(dirs, base.clone(), scanned(vec![ex.clone()]));
+        app.clock = || 1_765_000_000;
+        app.cal = history::utc_date;
+        app.history.dir = Some(hist_dir.clone());
+        app.history.state = history::Loaded::On(history::History::new(1_765_000_000));
+
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let mut log = clean::Log::default();
+        log.deleted.add("thumbcache_32.db".into(), 64);
+        let cancel = Arc::new(AtomicBool::new(true));
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                let _ = rx.recv();
+                CleanResult {
+                    outcomes: Vec::new(),
+                    bin: None,
+                    stopped: true,
+                }
+            })),
+            logs: vec![(0, Arc::new(Mutex::new(log)))],
+            cancel,
+            stopping: true,
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Before 5s grace: "Close anyway" is NOT shown.
+        app.close_guard = CloseGuard::Draining {
+            started: Instant::now(),
+        };
+        let (_, text_before) = draw_frame(&ctx, &mut app, false, vec![]);
+        assert!(
+            !text_before.iter().any(|t| t == "Close anyway"),
+            "Close anyway should not appear before 5s: {text_before:?}"
+        );
+
+        // After 5s grace: "Close anyway" IS shown.
+        app.close_guard = CloseGuard::Draining {
+            started: Instant::now() - Duration::from_secs(6),
+        };
+        let (_, text_after) = draw_frame(&ctx, &mut app, false, vec![]);
+        assert!(
+            text_after.iter().any(|t| t == "Close anyway"),
+            "Close anyway should appear after 5s: {text_after:?}"
+        );
+
+        // Triggering CloseAnyway snapshots CleanLog via after_stop(), saves history,
+        // sets ReadyToClose, and emits ViewportCommand::Close without blocking on rx.
+        app.apply_with_ctx(
+            Clicks {
+                close_guard: Some(CloseGuardClick::CloseAnyway),
+                ..Default::default()
+            },
+            Some(&ctx),
+        );
+        assert_eq!(app.close_guard, CloseGuard::ReadyToClose);
+        assert!(matches!(app.clean_state, CleanState::Idle));
+        assert_eq!(app.last_clean.as_ref().map(|c| c.deleted), Some(64));
+        let history::Loaded::On(h) = history::load(&hist_dir) else {
+            panic!("expected history file to be saved on Close anyway");
+        };
+        assert!(!h.cleaned.is_empty());
+
+        let (cmds, _) = draw_frame(&ctx, &mut app, true, vec![]);
+        assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
+
+        let _ = tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn cleaned_row_locks_checkbox_and_stays_openable() {
         use egui::accesskit::Role;
@@ -21937,7 +22934,7 @@ mod tests {
         // Clean row 0 first.
         app.start_cleaning();
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished())
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.as_ref().is_some_and(|h| h.is_finished()))
         {
             assert!(
                 start.elapsed() < Duration::from_secs(30),
@@ -21965,7 +22962,7 @@ mod tests {
         // Cleaning row 1 must not re-clean row 0 or overwrite its receipt.
         app.start_cleaning();
         let start = Instant::now();
-        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.is_finished())
+        while !matches!(&app.clean_state, CleanState::Running { handle, .. } if handle.as_ref().is_some_and(|h| h.is_finished()))
         {
             assert!(
                 start.elapsed() < Duration::from_secs(30),
@@ -21992,6 +22989,57 @@ mod tests {
             app.outcome[1]
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clean_state_and_retry_state_cancel_on_drop() {
+        let clean_cancel = Arc::new(AtomicBool::new(false));
+        let (c_tx, c_rx) = std::sync::mpsc::channel::<()>();
+        {
+            let _state = CleanState::Running {
+                handle: Some(std::thread::spawn(move || {
+                    let _ = c_rx.recv();
+                    CleanResult {
+                        outcomes: Vec::new(),
+                        bin: None,
+                        stopped: true,
+                    }
+                })),
+                logs: Vec::new(),
+                cancel: clean_cancel.clone(),
+                stopping: false,
+            };
+            assert!(!clean_cancel.load(Ordering::Relaxed));
+        }
+        assert!(
+            clean_cancel.load(Ordering::Relaxed),
+            "dropping CleanState::Running must set cancel flag"
+        );
+        let _ = c_tx.send(());
+
+        let retry_cancel = elevated::RetryCancel::new();
+        let (r_tx, r_rx) = std::sync::mpsc::channel::<()>();
+        let (_m_tx, m_rx) = std::sync::mpsc::channel();
+        {
+            let _state = RetryState {
+                handle: Some(std::thread::spawn(move || {
+                    let _ = r_rx.recv();
+                    Err(elevated::Failure::Cancelled)
+                })),
+                jobs: Vec::new(),
+                rx: m_rx,
+                results: Vec::new(),
+                done: 0,
+                cancel: retry_cancel.clone(),
+                cancelling: false,
+            };
+            assert!(!retry_cancel.is_cancelled());
+        }
+        assert!(
+            retry_cancel.is_cancelled(),
+            "dropping RetryState must cancel retry"
+        );
+        let _ = r_tx.send(());
     }
 
     #[test]
