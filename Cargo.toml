@@ -41,9 +41,9 @@ windows-sys = { version = "0.101", features = [
 ] }
 # Only for the Recycle Bin: the shell's IFileOperation and the progress
 # callback that stops any item Windows can't recycle (src/platform.rs).
-windows = { version = "0.62", default-features = false, features = ["std", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+windows = { version = "0.101", default-features = false, features = ["std", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 # The `implement` macro that builds that callback refers to this crate by name.
-windows-core = "0.62"
+windows-core = "0.101"
 
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2"

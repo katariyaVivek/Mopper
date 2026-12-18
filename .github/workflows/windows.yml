@@ -10,6 +10,7 @@ permissions:
 jobs:
   lint:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,6 +37,7 @@ jobs:
 
   build:
     runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
@@ -65,6 +67,7 @@ jobs:
         # the way to the log, and the step fails if the raw output had it.
         # (GitHub's own step headers show CARGO_HOME under C:\Users\runneradmin,
         # the same on every hosted Windows runner; that is outside the tests.)
+        timeout-minutes: 15
         shell: bash
         run: |
           rustc -vV
@@ -80,6 +83,7 @@ jobs:
         # mopper.exe is a windowed app, so PowerShell must be told to wait for it.
         # Only the timing lines are printed: the rest of the report lists this
         # runner's drives and folders, and this repository's logs are public.
+        timeout-minutes: 15
         run: |
           $p = Start-Process -FilePath .\target\release\mopper.exe -ArgumentList '--report','mopper-report.txt' -Wait -PassThru
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
@@ -105,7 +109,7 @@ jobs:
           }
       - name: Attest build provenance
         if: success() && steps.checksum.outputs.exists == 'true'
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: out/mopper.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -126,6 +130,7 @@ jobs:
     # is uploaded for docs/memory-test-prompt.md.
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
@@ -198,7 +203,7 @@ jobs:
           }
       - name: Attest build provenance
         if: success() && steps.checksum.outputs.exists == 'true'
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: out-wgpu/mopper.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

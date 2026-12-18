@@ -1,16 +1,17 @@
-Mopper - test build from CI (unsigned, not a release)
+Mopper - portable Windows build (unsigned)
 
 Verify this build before running
 --------------------------------
 Because this build is not code-signed, Windows SmartScreen may warn that it is
 from an unknown publisher. Verify that mopper.exe came from this repository's
-GitHub Actions workflow before choosing "More info > Run anyway":
+GitHub Actions release or CI workflow before choosing "More info > Run anyway":
 
 - With GitHub CLI (checks the cryptographic signature and workflow commit):
     gh attestation verify mopper.exe -R katariyaVivek/Mopper
 
 - With PowerShell (built into Windows; compare the SHA-256 hash against
-  SHA256SUMS.txt in this folder and the GitHub Actions run summary):
+  SHA256SUMS.txt from the release or download, or the GitHub Actions run
+  summary):
     Get-FileHash .\mopper.exe -Algorithm SHA256
 
 What this build can delete
