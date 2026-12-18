@@ -2,7 +2,8 @@
 
 ## Requirements
 
-- Rust (stable, 1.85 or newer).
+- Rust 1.95 or newer (enforced by `rust-version = "1.95"` in `Cargo.toml`).
+- The repository root includes `rust-toolchain.toml`, which pins the exact toolchain channel (`1.100.1`, `profile = "minimal"`, with `rustfmt` and `clippy`). When you use `rustup`, it reads `rust-toolchain.toml` automatically so local builds match CI.
 - To build the Windows `.exe` from Linux: the `x86_64-pc-windows-gnu` target and MinGW-w64.
 
 ```bash
@@ -13,16 +14,32 @@ rustup target add x86_64-pc-windows-gnu
 sudo apt-get install -y gcc-mingw-w64-x86-64
 ```
 
+### Upgrading the Rust toolchain
+
+Toolchain bumps are kept explicit in `rust-toolchain.toml` rather than automated by Dependabot so upstream Rust releases do not unexpectedly shift compiler behavior or invalidate the CI `Swatinem/rust-cache` entry. Both `rustup` and `.github/workflows/windows.yml` read `channel` from `rust-toolchain.toml` as the single source of truth.
+
+To upgrade on your chosen cadence:
+
+1. Update `channel` in `rust-toolchain.toml` to the new Rust release.
+2. Verify locally with locked dependencies:
+   ```bash
+   cargo metadata --locked --format-version 1 > /dev/null
+   cargo test --locked -- --test-threads=1
+   cargo build --locked --release --target x86_64-pc-windows-gnu
+   ```
+3. If the minimum supported Rust version changes, update `rust-version` in `Cargo.toml`, `docs/building.md`, and `CLAUDE.md` in the same change.
+4. Push the branch and confirm both the `build` and `size` jobs in `.github/workflows/windows.yml` pass before merging.
+
 ## Build the Windows app
 
 ```bash
-cargo build --release --target x86_64-pc-windows-gnu
+cargo build --locked --release --target x86_64-pc-windows-gnu
 ```
 
 The result is `target/x86_64-pc-windows-gnu/release/mopper.exe` — a single
 ~5.5 MB file that only uses DLLs every Windows 11 PC already has. No installer.
 
-On a Windows machine with Rust installed, plain `cargo build --release` works too.
+On a Windows machine with Rust installed, plain `cargo build --locked --release` works too.
 
 ## Run it on Windows
 
@@ -50,7 +67,7 @@ memory, and every finding with its paths. Add the numbers to
 ## Tests
 
 ```bash
-cargo test
+cargo test --locked
 ```
 
 Tests run on Linux too: Windows-specific calls have non-Windows fallbacks, and
@@ -129,9 +146,11 @@ was created, tests can't set it, so there the age test expects no temp file
 to count as old; Windows can set it, and the test expects the old ones
 recycled (its log line `TEMP AGE` says which case ran).
 
-CI (`.github/workflows/windows.yml`) runs every test on `windows-latest`
-with `--nocapture`, so each test's observed result is in the log, along with
-the `rustc` version and the `.exe` size in bytes. Test output names temporary
+CI (`.github/workflows/windows.yml`) installs the exact toolchain pinned in
+`rust-toolchain.toml` and runs every Cargo command with `--locked`. It runs
+every test on `windows-latest` with `--nocapture`, so each test's observed
+result is in the log, along with the `rustc` version and the `.exe` size in
+bytes. Test output names temporary
 folders relative to `%TEMP%`; the test step also redacts the runner's user
 folder name on the way to the log and fails if the raw output contained it.
 A second job, `size`, runs only when the workflow is triggered manually
@@ -148,10 +167,10 @@ To compare release variants locally (add `--target x86_64-pc-windows-gnu` on
 Linux):
 
 ```bash
-cargo build --release                                          # OpenGL only, panic=unwind (as shipped)
-CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release        # OpenGL only, panic=abort
-cargo build --release --features wgpu                          # with wgpu, panic=unwind
-CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release --features wgpu  # with wgpu, panic=abort
+cargo build --locked --release                                          # OpenGL only, panic=unwind (as shipped)
+CARGO_PROFILE_RELEASE_PANIC=abort cargo build --locked --release        # OpenGL only, panic=abort
+cargo build --locked --release --features wgpu                          # with wgpu, panic=unwind
+CARGO_PROFILE_RELEASE_PANIC=abort cargo build --locked --release --features wgpu  # with wgpu, panic=abort
 ```
 
 CI uploads `mopper.exe` and `packaging/README.txt`, which tells whoever
