@@ -2670,6 +2670,15 @@ pub(crate) mod tests {
         f
     }
 
+    /// Held by tests that start a fake `firefox.exe` and by tests that expect
+    /// a Firefox clean to go ahead. Without it, a clean in one test can see
+    /// another test's fake Firefox running and be refused (`AppRunning`).
+    pub(crate) static FAKE_FIREFOX: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn fake_firefox_lock() -> std::sync::MutexGuard<'static, ()> {
+        FAKE_FIREFOX.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Starts a program that waits, named `name`, from `dir`, so it shows up
     /// as a running program with that name started from that folder. Off
     /// Windows it's a copy of `sleep`; on Windows a copy of this test program
@@ -3307,6 +3316,7 @@ pub(crate) mod tests {
 
     #[test]
     fn refuses_while_the_app_that_uses_it_runs() {
+        let _firefox = fake_firefox_lock();
         let (base, dirs, _) = setup("running");
         let cache = dirs
             .local_appdata
@@ -5486,6 +5496,7 @@ pub(crate) mod tests {
 
     #[test]
     fn firefox_cleanup_deletes_only_cache2_and_preserves_profile_data() {
+        let _firefox = fake_firefox_lock();
         let (base, dirs, _) = setup("ff-boundary");
         let profiles = dirs
             .local_appdata
@@ -5553,6 +5564,7 @@ pub(crate) mod tests {
 
     #[test]
     fn firefox_refuses_forged_roots_and_symlinked_profiles_or_cache() {
+        let _firefox = fake_firefox_lock();
         let (base, dirs, _) = setup("ff-refuse");
         let profiles = dirs
             .local_appdata
