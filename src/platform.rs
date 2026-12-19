@@ -451,6 +451,76 @@ impl KnownDirs {
         };
         p.as_deref()
     }
+
+    /// Replaces the longest matching known-folder prefix with a generic
+    /// `%TOKEN%` (e.g. `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%`),
+    /// matching case-insensitively on whole path-segment boundaries. Any
+    /// unmatched UNC path (`\\server\share`) is replaced with `<redacted-path>`.
+    pub fn redact_path(&self, path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let is_unc = raw.starts_with(r"\\?\UNC\")
+            || raw.starts_with(r"\\?\unc\")
+            || (!raw.starts_with(r"\\?\") && (raw.starts_with(r"\\") || raw.starts_with("//")));
+        let sep = if trimmed.contains('\\') || !trimmed.contains('/') {
+            '\\'
+        } else {
+            '/'
+        };
+        let path_segs = path_segments(trimmed);
+
+        let mut candidates: Vec<(&str, Vec<String>, usize)> = [
+            ("%TEMP%", &self.temp),
+            ("%LOCALAPPDATA%", &self.local_appdata),
+            ("%LOCALAPPDATALOW%", &self.locallow_appdata),
+            ("%APPDATA%", &self.appdata),
+            ("%USERPROFILE%", &self.userprofile),
+            ("%PROGRAMDATA%", &self.programdata),
+            ("%PROGRAMFILES(X86)%", &self.program_files_x86),
+            ("%PROGRAMFILES%", &self.program_files),
+            ("%WINDIR%", &self.windir),
+        ]
+        .into_iter()
+        .filter_map(|(token, dir)| {
+            let dir = dir.as_deref()?;
+            let dir_str = dir.to_string_lossy();
+            let dir_trimmed = dir_str.strip_prefix(r"\\?\").unwrap_or(&dir_str);
+            let segs: Vec<String> = path_segments(dir_trimmed)
+                .into_iter()
+                .map(str::to_lowercase)
+                .collect();
+            if segs.is_empty() {
+                return None;
+            }
+            Some((token, segs, norm(dir).len()))
+        })
+        .collect();
+
+        candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| b.2.cmp(&a.2)));
+
+        let path_segs_lower: Vec<String> = path_segs.iter().map(|s| s.to_lowercase()).collect();
+        for (token, prefix_segs, _) in candidates {
+            if path_segs_lower.len() >= prefix_segs.len()
+                && path_segs_lower[..prefix_segs.len()] == prefix_segs[..]
+            {
+                let rest = &path_segs[prefix_segs.len()..];
+                if rest.is_empty() {
+                    return token.to_string();
+                }
+                return format!("{token}{sep}{}", rest.join(&sep.to_string()));
+            }
+        }
+
+        if is_unc {
+            return "<redacted-path>".to_string();
+        }
+        raw.into_owned()
+    }
+}
+
+/// Splits a path string into non-empty path segments on `/` and `\`.
+fn path_segments(s: &str) -> Vec<&str> {
+    s.split(['\\', '/']).filter(|seg| !seg.is_empty()).collect()
 }
 
 /// Lowercased path string with `/` normalised to `\`, for case-insensitive
@@ -851,16 +921,27 @@ mod win {
     }
 
     /// Attach to the parent console when a GUI subsystem binary is invoked
-    /// interactively with a CLI flag such as `--version`. When stdout is
-    /// already redirected to a pipe or file, keep the existing handle.
+    /// interactively with a CLI flag such as `--version` or `--report`. Any
+    /// stdout/stderr handle already redirected to a pipe or file is preserved,
+    /// and failure (e.g. when launched from Explorer with no parent console) is
+    /// ignored silently.
     pub fn attach_parent_console() {
         use windows_sys::Win32::System::Console::{
-            AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+            AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+            STD_OUTPUT_HANDLE,
         };
+        let missing = |h: HANDLE| h.is_null() || h == INVALID_HANDLE_VALUE;
         unsafe {
             let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-            if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
+            let stderr = GetStdHandle(STD_ERROR_HANDLE);
+            if missing(stdout) || missing(stderr) {
                 let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+                if !missing(stdout) {
+                    let _ = SetStdHandle(STD_OUTPUT_HANDLE, stdout);
+                }
+                if !missing(stderr) {
+                    let _ = SetStdHandle(STD_ERROR_HANDLE, stderr);
+                }
             }
         }
     }

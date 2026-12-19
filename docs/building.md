@@ -87,8 +87,10 @@ mopper.exe --report mopper-report.txt
 ```
 
 Writes time to first finding, per-drive scan time, files counted, peak
-memory, and every finding with its paths. Add the numbers to
-`docs/performance.md`.
+memory, timeline rows, and per-group totals while omitting individual findings
+and personal paths by default. Pass `--include-paths` to include full finding
+paths (with a privacy warning banner at the top of the report). Add the numbers
+to `docs/performance.md`.
 
 ## Tests
 
