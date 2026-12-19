@@ -2934,8 +2934,18 @@ impl MopperApp {
             } if handle.is_finished() => {
                 if stopping || cancel.load(Relaxed) {
                     let _ = handle.join();
+                    let mut marked_gone = false;
                     for r in self.apps_view.iter_mut().filter(|r| r.app == job.app) {
-                        r.gone = true;
+                        if !r.gone {
+                            r.gone = true;
+                            marked_gone = true;
+                        }
+                    }
+                    // Same invalidation as `found()`: the cached header
+                    // count and total must stop counting the uninstalled app.
+                    if marked_gone {
+                        self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
+                        self.visible_apps_cache = None;
                     }
                     Stage::Note {
                         text: format!("Windows no longer lists {name}. Stopped looking for what it left. Scan again looks again."),
@@ -27534,12 +27544,18 @@ mod tests {
 
         // Once the worker exits, poll_uninstall marks the app gone, skips partial
         // findings, moves to Stage::Note with ScanAgain, and unblocks Clean / Scan again.
+        let rev_before = app.apps_view_rev;
         tx.send(()).unwrap();
         poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
         let Some(Stage::Note { text, action }) = app.uninstall.as_ref().map(|j| &j.stage) else {
             unreachable!()
         };
         assert!(text.contains("Stopped looking"), "{text}");
+        assert_ne!(
+            app.apps_view_rev, rev_before,
+            "marking the app gone must invalidate the cached apps header summary"
+        );
+        assert!(app.visible_apps_cache.is_none());
         assert_eq!(*action, Some(RecoveryAction::ScanAgain));
         assert!(
             app.findings.is_empty(),
