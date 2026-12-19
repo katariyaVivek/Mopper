@@ -5,6 +5,7 @@ mod a11y;
 mod app;
 mod clean;
 mod elevated;
+mod errors;
 #[cfg(feature = "heap-stats")]
 mod heapstats;
 mod history;

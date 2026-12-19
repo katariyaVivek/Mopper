@@ -2178,33 +2178,38 @@ mod win {
 
     /// A Windows error code as an `io::Error`; Win32 codes keep their number
     /// (so "in use" and "access denied" are recognised), and so do the
-    /// shell's copy-engine codes for the same things. Others keep their hex.
+    /// shell's copy-engine codes for the same things. Unclassified COM codes
+    /// carry their hex only in the error payload so `errors::classify_io_error`
+    /// keeps it inside collapsed technical details rather than default UI copy.
     fn hresult_error(hr: windows::core::HRESULT) -> std::io::Error {
-        use windows::Win32::UI::Shell::*;
-        let v = hr.0 as u32;
-        if v >> 16 == 0x8007 {
-            std::io::Error::from_raw_os_error((v & 0xFFFF) as i32)
-        } else if hr == COPYENGINE_E_SHARING_VIOLATION_SRC {
-            std::io::Error::from_raw_os_error(32) // ERROR_SHARING_VIOLATION
-        } else if hr == COPYENGINE_E_ACCESS_DENIED_SRC || hr == COPYENGINE_E_REQUIRES_ELEVATION {
-            std::io::Error::from_raw_os_error(5) // ERROR_ACCESS_DENIED
-        } else {
-            std::io::Error::other(format!("{} (0x{v:08X})", hr.message().trim()))
-        }
+        crate::errors::io_error_from_hresult(hr.0 as u32, &hr.message())
     }
 
-    pub fn show_in_explorer(path: &Path) {
+    pub fn show_in_explorer(path: &Path) -> Result<(), Box<LaunchError>> {
         use std::os::windows::process::CommandExt;
-        match resolve_system_binary(SystemRoot::Windows, "explorer.exe") {
-            Ok(explorer) => {
-                let _ = std::process::Command::new(explorer)
-                    .raw_arg(format!("/select,\"{}\"", path.display()))
-                    .spawn();
-            }
-            Err(e) => {
-                eprintln!("Could not open File Explorer: {e}");
-            }
-        }
+        let fallback = path.display().to_string();
+        let explorer = resolve_system_binary(SystemRoot::Windows, "explorer.exe").map_err(|e| {
+            let err = crate::errors::classify_message(
+                e,
+                crate::errors::IoContext::LaunchTool {
+                    tool: "File Explorer".into(),
+                },
+            );
+            Box::new(LaunchError::explorer(err, fallback.clone()))
+        })?;
+        std::process::Command::new(explorer)
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| {
+                let err = crate::errors::classify_io_error(
+                    &e,
+                    crate::errors::IoContext::LaunchTool {
+                        tool: "File Explorer".into(),
+                    },
+                );
+                Box::new(LaunchError::explorer(err, fallback))
+            })
     }
 
     /// True when Windows client-area animations are disabled in Accessibility
@@ -2627,10 +2632,20 @@ pub fn memory_used() -> u64 {
 }
 
 #[cfg(not(windows))]
-pub fn show_in_explorer(path: &Path) {
-    let _ = std::process::Command::new("xdg-open")
+pub fn show_in_explorer(path: &Path) -> Result<(), Box<LaunchError>> {
+    std::process::Command::new("xdg-open")
         .arg(path.parent().unwrap_or(path))
-        .spawn();
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| {
+            let err = crate::errors::classify_io_error(
+                &e,
+                crate::errors::IoContext::LaunchTool {
+                    tool: "File Explorer".into(),
+                },
+            );
+            Box::new(LaunchError::explorer(err, path.display().to_string()))
+        })
 }
 
 #[cfg(not(windows))]
@@ -2789,6 +2804,45 @@ pub enum WinTool {
     InstalledApps,
 }
 
+/// Typed failure returned when File Explorer or a Windows Settings tool
+/// cannot be resolved or started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchError {
+    /// Plain-English tool name (e.g. `"File Explorer"`, `"Storage settings"`).
+    pub tool: String,
+    /// Plain-English summary, next step, and optional collapsed technical detail.
+    pub error: crate::errors::UserError,
+    /// Copyable folder path or Windows Settings shortcut/command for manual recovery.
+    pub fallback: String,
+    /// Label for the one-click Copy button.
+    pub fallback_label: &'static str,
+}
+
+impl LaunchError {
+    pub fn explorer(mut error: crate::errors::UserError, folder_path: String) -> Self {
+        error.next_step = Some(
+            "Copy the folder path below and paste it into File Explorer's address bar.".into(),
+        );
+        Self {
+            tool: "File Explorer".into(),
+            error,
+            fallback: folder_path,
+            fallback_label: "Copy folder path",
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn for_tool(tool: WinTool, mut error: crate::errors::UserError) -> Self {
+        error.next_step = Some(tool.manual_hint().into());
+        Self {
+            tool: tool.tool_name().into(),
+            error,
+            fallback: tool.fallback_target().into(),
+            fallback_label: tool.fallback_label(),
+        }
+    }
+}
+
 impl WinTool {
     pub fn label(self) -> &'static str {
         match self {
@@ -2797,6 +2851,62 @@ impl WinTool {
             WinTool::SystemProtection => "Open System Protection",
             WinTool::PerformanceOptions => "Open Performance Options",
             WinTool::InstalledApps => "Open Installed apps",
+        }
+    }
+
+    /// Plain-English name of the tool (without the leading "Open ").
+    #[cfg(any(windows, test))]
+    pub fn tool_name(self) -> &'static str {
+        match self {
+            WinTool::StorageSettings => "Storage settings",
+            WinTool::RecycleBin => "Recycle Bin",
+            WinTool::SystemProtection => "System Protection",
+            WinTool::PerformanceOptions => "Performance Options",
+            WinTool::InstalledApps => "Installed apps",
+        }
+    }
+
+    /// Copyable Windows Settings URI or command for opening the tool manually.
+    #[cfg(any(windows, test))]
+    pub fn fallback_target(self) -> &'static str {
+        match self {
+            WinTool::StorageSettings => "ms-settings:storagesense",
+            WinTool::RecycleBin => "shell:RecycleBinFolder",
+            WinTool::SystemProtection => "SystemPropertiesProtection.exe",
+            WinTool::PerformanceOptions => "SystemPropertiesPerformance.exe",
+            WinTool::InstalledApps => "ms-settings:appsfeatures",
+        }
+    }
+
+    /// Label for the Copy button when this tool fails to launch.
+    #[cfg(any(windows, test))]
+    pub fn fallback_label(self) -> &'static str {
+        match self {
+            WinTool::StorageSettings | WinTool::InstalledApps => "Copy Settings link",
+            WinTool::RecycleBin => "Copy Recycle Bin path",
+            WinTool::SystemProtection | WinTool::PerformanceOptions => "Copy command",
+        }
+    }
+
+    /// Plain-English manual recovery guidance when Windows fails to launch this tool.
+    #[cfg(any(windows, test))]
+    pub fn manual_hint(self) -> &'static str {
+        match self {
+            WinTool::StorageSettings => {
+                "Open Settings › System › Storage manually, or copy the link below to paste into Run (Win+R)."
+            }
+            WinTool::RecycleBin => {
+                "Open the Recycle Bin from your desktop, or copy the path below to paste into Run (Win+R)."
+            }
+            WinTool::SystemProtection => {
+                "Open System › System protection from Windows Search, or copy the command below to paste into Run (Win+R)."
+            }
+            WinTool::PerformanceOptions => {
+                "Search for \"Adjust the appearance and performance of Windows\", or copy the command below to paste into Run (Win+R)."
+            }
+            WinTool::InstalledApps => {
+                "Open Settings › Apps › Installed apps manually, or copy the link below to paste into Run (Win+R)."
+            }
         }
     }
 }
@@ -2827,27 +2937,37 @@ fn tool_spec(tool: WinTool) -> (SystemRoot, &'static str, Option<&'static str>) 
     }
 }
 
-pub fn open_tool(tool: WinTool) {
+pub fn open_tool(tool: WinTool) -> Result<(), Box<LaunchError>> {
     let (root, program, arg) = tool_spec(tool);
     #[cfg(windows)]
     {
-        match win::resolve_system_binary(root, program) {
-            Ok(exe) => {
-                let mut c = std::process::Command::new(exe);
-                if let Some(a) = arg {
-                    c.arg(a);
-                }
-                let _ = c.spawn();
-            }
-            Err(e) => {
-                eprintln!("Could not open {}: {e}", tool.label());
-            }
+        let exe = win::resolve_system_binary(root, program).map_err(|e| {
+            let err = crate::errors::classify_message(
+                e,
+                crate::errors::IoContext::LaunchTool {
+                    tool: tool.tool_name().into(),
+                },
+            );
+            Box::new(LaunchError::for_tool(tool, err))
+        })?;
+        let mut c = std::process::Command::new(exe);
+        if let Some(a) = arg {
+            c.arg(a);
         }
+        c.spawn().map(|_| ()).map_err(|e| {
+            let err = crate::errors::classify_io_error(
+                &e,
+                crate::errors::IoContext::LaunchTool {
+                    tool: tool.tool_name().into(),
+                },
+            );
+            Box::new(LaunchError::for_tool(tool, err))
+        })
     }
     #[cfg(not(windows))]
     {
-        let _ = root;
-        eprintln!("Would open {program} {}", arg.unwrap_or(""));
+        let _ = (root, program, arg);
+        Ok(())
     }
 }
 
@@ -3900,6 +4020,52 @@ mod tests {
                 r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_x64"
             ))
         );
+    }
+
+    #[test]
+    fn launch_error_for_explorer_and_all_win_tools_uses_plain_english_with_fallback() {
+        let raw = "os error 2: explorer.exe missing";
+        let explorer_err = LaunchError::explorer(
+            crate::errors::classify_message(
+                raw,
+                crate::errors::IoContext::LaunchTool {
+                    tool: "File Explorer".into(),
+                },
+            ),
+            r"C:\Users\Demo\Cache".into(),
+        );
+        assert_eq!(explorer_err.tool, "File Explorer");
+        assert_eq!(explorer_err.fallback, r"C:\Users\Demo\Cache");
+        assert_eq!(explorer_err.fallback_label, "Copy folder path");
+        assert!(!explorer_err.error.message().contains("os error 2"));
+        assert_eq!(explorer_err.error.technical(), Some(raw));
+
+        for tool in [
+            WinTool::StorageSettings,
+            WinTool::RecycleBin,
+            WinTool::SystemProtection,
+            WinTool::PerformanceOptions,
+            WinTool::InstalledApps,
+        ] {
+            let err = LaunchError::for_tool(
+                tool,
+                crate::errors::classify_message(
+                    "raw spawn failure 0x80070002",
+                    crate::errors::IoContext::LaunchTool {
+                        tool: tool.tool_name().into(),
+                    },
+                ),
+            );
+            assert_eq!(err.tool, tool.tool_name());
+            assert!(!err.fallback.is_empty());
+            assert!(!err.fallback_label.is_empty());
+            assert!(
+                !err.error.message().contains("0x80070002"),
+                "raw detail leaked for {tool:?}: {}",
+                err.error.message()
+            );
+            assert_eq!(err.error.technical(), Some("raw spawn failure 0x80070002"));
+        }
     }
 
     /// On CI this is the runner's virtual disks; it shows the Windows calls

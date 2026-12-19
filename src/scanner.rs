@@ -1032,30 +1032,8 @@ fn walk_drive(cx: &Ctx, i: usize, d: &Drive) -> bool {
 }
 
 /// Plain-English reason why a drive root couldn't be read (decision 8).
-fn drive_error_reason(err: &std::io::Error) -> String {
-    use std::io::ErrorKind;
-    #[cfg(windows)]
-    if let Some(code) = err.raw_os_error() {
-        // ERROR_NOT_READY (21), ERROR_BAD_NETPATH (53), ERROR_DEV_NOT_EXIST (55).
-        if matches!(code, 21 | 53 | 55) {
-            return "The drive isn't ready or was disconnected.".into();
-        }
-    }
-    match err.kind() {
-        ErrorKind::NotFound => {
-            "The drive isn't connected or its root folder couldn't be found.".into()
-        }
-        ErrorKind::PermissionDenied => {
-            "Windows didn't let Mopper read this drive (access denied).".into()
-        }
-        ErrorKind::NotConnected
-        | ErrorKind::NetworkUnreachable
-        | ErrorKind::HostUnreachable
-        | ErrorKind::ConnectionRefused
-        | ErrorKind::ConnectionReset
-        | ErrorKind::TimedOut => "Couldn't reach this drive over the network.".into(),
-        _ => format!("Couldn't read this drive: {err}."),
-    }
+fn drive_error_reason(err: &std::io::Error) -> crate::errors::UserError {
+    crate::errors::classify_io_error(err, crate::errors::IoContext::DriveRead)
 }
 
 #[cfg(test)]
@@ -2257,7 +2235,7 @@ pub(crate) mod tests {
         let failed: Vec<(usize, String)> = events
             .iter()
             .filter_map(|e| match e {
-                ScanEvent::DriveFailed { drive, reason } => Some((*drive, reason.clone())),
+                ScanEvent::DriveFailed { drive, reason } => Some((*drive, reason.message())),
                 _ => None,
             })
             .collect();
@@ -2287,6 +2265,14 @@ pub(crate) mod tests {
         assert!(denied.contains("access denied"), "{denied}");
         let net = drive_error_reason(&Error::new(ErrorKind::NotConnected, "offline"));
         assert!(net.contains("network"), "{net}");
+        let raw = "raw os error 1117: I/O device error";
+        let unknown = drive_error_reason(&Error::other(raw));
+        assert!(
+            !unknown.message().contains("1117") && !unknown.message().contains("I/O device error"),
+            "unclassified raw io::Error leaked into default drive error: {}",
+            unknown.message()
+        );
+        assert_eq!(unknown.technical(), Some(raw));
     }
 
     #[test]

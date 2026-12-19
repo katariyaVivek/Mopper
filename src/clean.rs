@@ -140,8 +140,8 @@ pub struct Receipt {
     pub no_bin: Tally,
     /// Personal data, and caches with a row of their own, left on purpose.
     pub kept: Tally,
-    /// Anything else that went wrong, as full sentences.
-    pub problems: Vec<String>,
+    /// Anything else that went wrong, in plain English with optional collapsed technical details.
+    pub problems: Vec<crate::errors::UserError>,
     pub free_before: Option<u64>,
     pub free_after: Option<u64>,
     /// The cleaner stopped partway: only what it logged before stopping is
@@ -157,9 +157,9 @@ impl Receipt {
             measured,
             deleted: log.deleted,
             recycled: log.recycled,
-            problems: vec![
-                "Cleaning stopped partway. Above is what Mopper logged before it stopped; it can't tell what happened after that. Scan again to see what's left.".into(),
-            ],
+            problems: vec![crate::errors::UserError::plain(
+                "Cleaning stopped partway. Above is what Mopper logged before it stopped; it can't tell what happened after that. Scan again to see what's left.",
+            )],
             stopped: true,
             ..Default::default()
         }
@@ -199,9 +199,9 @@ pub enum Refused {
     RunningInside(String),
     /// Mopper couldn't list running programs, so it can't tell whether the
     /// app that uses this data is open.
-    CantCheckRunning(String),
+    CantCheckRunning(crate::errors::UserError),
     /// Windows wouldn't let Mopper open the folder to hold it.
-    CantOpen(PathBuf, String),
+    CantOpen(PathBuf, crate::errors::UserError),
 }
 
 impl Refused {
@@ -225,10 +225,15 @@ impl Refused {
             Refused::RunningInside(exe) => format!(
                 "{exe} is running from inside this folder, so an app still uses it. Nothing was moved."
             ),
-            Refused::CantOpen(p, e) => format!("Windows didn't let Mopper open {} ({e}), so nothing was cleaned.", p.display()),
-            Refused::CantCheckRunning(e) => format!(
-                "Windows didn't let Mopper see which programs are running ({e}), so it can't tell whether one of them still uses these files. Nothing was cleaned."
-            ),
+            Refused::CantOpen(_, e) => e.message(),
+            Refused::CantCheckRunning(e) => e.message(),
+        }
+    }
+
+    pub fn technical(&self) -> Option<&str> {
+        match self {
+            Refused::CantOpen(_, e) | Refused::CantCheckRunning(e) => e.technical(),
+            _ => None,
         }
     }
 }
@@ -431,7 +436,13 @@ impl CleanBatch {
             match pin(&held) {
                 Ok(h) => pins.push(h),
                 Err(PinError::Open(e)) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(Refused::CantOpen(held, e.to_string()))
+                    let err = crate::errors::classify_io_error(
+                        &e,
+                        crate::errors::IoContext::OpenFolder {
+                            target: held.display().to_string(),
+                        },
+                    );
+                    return Err(Refused::CantOpen(held, err));
                 }
                 Err(_) => return Err(Refused::FolderChanged(p.clone())),
             }
@@ -590,9 +601,12 @@ fn not_running(f: &Finding, rule: &Rule, batch: &mut CleanBatch) -> Result<Vec<P
     if exes.is_empty() && f.action != Action::Recycle {
         return Ok(Vec::new());
     }
-    let procs = batch
-        .running_procs()
-        .map_err(|e| Refused::CantCheckRunning(e.to_string()))?;
+    let procs = batch.running_procs().map_err(|e| {
+        Refused::CantCheckRunning(crate::errors::classify_message(
+            e,
+            crate::errors::IoContext::ListRunningApps,
+        ))
+    })?;
     let mut busy = Vec::new();
     for p in procs {
         if exes.iter().any(|e| p.name.eq_ignore_ascii_case(e)) {
@@ -641,7 +655,7 @@ struct Run<'a> {
     /// Nothing in them is recycled.
     busy: Vec<PathBuf>,
     /// The shell's Recycle Bin, started on first use.
-    recycler: Option<Result<platform::Recycler, String>>,
+    recycler: Option<Result<platform::Recycler, crate::errors::UserError>>,
 }
 
 impl Run<'_> {
@@ -697,7 +711,10 @@ impl Run<'_> {
         } else if denied(&err) {
             self.r.denied.add_many(name, n, files);
         } else {
-            self.r.problems.push(format!("{name} was left: {err}"));
+            self.r.problems.push(crate::errors::classify_io_error(
+                &err,
+                crate::errors::IoContext::CleanItem { name },
+            ));
         }
     }
 
@@ -711,9 +728,12 @@ impl Run<'_> {
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
             Err(e) => {
-                self.r
-                    .problems
-                    .push(format!("Couldn't open {}: {e}", dir.display()));
+                self.r.problems.push(crate::errors::classify_io_error(
+                    &e,
+                    crate::errors::IoContext::OpenFolder {
+                        target: dir.display().to_string(),
+                    },
+                ));
                 return;
             }
         };
@@ -739,7 +759,12 @@ impl Run<'_> {
                 Err(err) => {
                     // The listing stopped early: say so rather than imply
                     // every matching file was seen.
-                    self.r.problems.push(format!("Windows stopped listing {} partway ({err}), so some files weren't checked.", dir.display()));
+                    self.r.problems.push(crate::errors::classify_io_error(
+                        &err,
+                        crate::errors::IoContext::ListFolder {
+                            target: dir.display().to_string(),
+                        },
+                    ));
                     break;
                 }
             };
@@ -756,8 +781,9 @@ impl Run<'_> {
                 Ok(m) => m,
                 Err(err) => {
                     if rules::covers(f.scope.only_files, 0, &name, 0, 0) {
-                        self.r.problems.push(format!(
-                            "{name} was left: Mopper couldn't read its details ({err})."
+                        self.r.problems.push(crate::errors::classify_io_error(
+                            &err,
+                            crate::errors::IoContext::ReadFileDetails { name },
                         ));
                     }
                     continue;
@@ -798,9 +824,9 @@ impl Run<'_> {
         match remove_checked(dir, name, limits) {
             Removal::Deleted(n) => self.deleted(shown, n, 1),
             Removal::Changed(n) => self.r.changed.add(shown, n),
-            Removal::Linked => self.r.problems.push(format!(
+            Removal::Linked => self.r.problems.push(crate::errors::UserError::plain(format!(
                 "{shown} was left: it also has another name elsewhere on the drive (a hard link), so deleting it here wouldn't free space."
-            )),
+            ))),
             // (9) Never retried or forced.
             Removal::Failed(err) => self.failed(shown, listed, 1, err),
         }
@@ -870,7 +896,9 @@ impl Run<'_> {
         if depth > 64 {
             self.r
                 .problems
-                .push(format!("{shown} is nested too deeply, so Mopper left it."));
+                .push(crate::errors::UserError::plain(format!(
+                    "{shown} is nested too deeply, so Mopper left it."
+                )));
             return None;
         }
         let pin = if depth == 0 {
@@ -880,15 +908,18 @@ impl Run<'_> {
             match pin(dir) {
                 Ok(p) => Some(p),
                 Err(PinError::Open(e)) if e.kind() != std::io::ErrorKind::NotFound => {
-                    self.r.problems.push(format!(
-                        "{shown} was left: Windows didn't let Mopper open it ({e})."
+                    self.r.problems.push(crate::errors::classify_io_error(
+                        &e,
+                        crate::errors::IoContext::OpenFolder { target: shown },
                     ));
                     return None;
                 }
                 Err(_) => {
-                    self.r.problems.push(format!(
-                        "{shown} changed while Mopper was cleaning, so it was left."
-                    ));
+                    self.r
+                        .problems
+                        .push(crate::errors::UserError::plain(format!(
+                            "{shown} changed while Mopper was cleaning, so it was left."
+                        )));
                     return None;
                 }
             }
@@ -908,14 +939,19 @@ impl Run<'_> {
             }
         });
         if let Err(err) = listed {
-            self.r.problems.push(format!(
-                "Mopper couldn't read all of {shown} ({err}), so some files there weren't checked."
+            self.r.problems.push(crate::errors::classify_io_error(
+                &err,
+                crate::errors::IoContext::ListFolder {
+                    target: shown.clone(),
+                },
             ));
         }
         if cloud > 0 {
-            self.r.problems.push(format!(
-                "{shown} holds files that are only in the cloud (OneDrive); Mopper left them."
-            ));
+            self.r
+                .problems
+                .push(crate::errors::UserError::plain(format!(
+                    "{shown} holds files that are only in the cloud (OneDrive); Mopper left them."
+                )));
         }
         Some((files, subdirs, pin))
     }
@@ -929,7 +965,9 @@ impl Run<'_> {
         // Start COM / the shell Recycler before validating the first item so
         // initialization doesn't sit inside the check-to-use gap.
         if self.recycler.is_none() {
-            self.recycler = Some(platform::Recycler::new().map_err(|e| e.to_string()));
+            self.recycler = Some(platform::Recycler::new().map_err(|e| {
+                crate::errors::classify_io_error(&e, crate::errors::IoContext::StartRecycleBin)
+            }));
         }
         let f = self.f;
         if f.rule == Some("leftover") {
@@ -1075,9 +1113,11 @@ impl Run<'_> {
         } else {
             rel.to_string()
         };
-        self.r.problems.push(format!(
-            "{shown} was left: a program running now was started from there."
-        ));
+        self.r
+            .problems
+            .push(crate::errors::UserError::plain(format!(
+                "{shown} was left: a program running now was started from there."
+            )));
         true
     }
 
@@ -1118,8 +1158,9 @@ impl Run<'_> {
             let d = match inspect_file_no_follow(path) {
                 Ok(d) => d,
                 Err(e) => {
-                    self.r.problems.push(format!(
-                        "{shown} was left: Mopper couldn't read its details ({e})."
+                    self.r.problems.push(crate::errors::classify_io_error(
+                        &e,
+                        crate::errors::IoContext::ReadFileDetails { name: shown },
                     ));
                     return;
                 }
@@ -1129,9 +1170,9 @@ impl Run<'_> {
                 return;
             }
             if d.links > 1 {
-                self.r.problems.push(format!(
+                self.r.problems.push(crate::errors::UserError::plain(format!(
                     "{shown} was left: it also has another name elsewhere on the drive (a hard link), so recycling it here wouldn't free space."
-                ));
+                )));
                 return;
             }
             if !rules::covers(&[], self.cutoff, &shown, d.mtime, d.ctime) {
@@ -1169,14 +1210,17 @@ impl Run<'_> {
                 limits,
             )
         };
-        let recycler = self
-            .recycler
-            .get_or_insert_with(|| platform::Recycler::new().map_err(|e| e.to_string()));
+        let recycler = self.recycler.get_or_insert_with(|| {
+            platform::Recycler::new().map_err(|e| {
+                crate::errors::classify_io_error(&e, crate::errors::IoContext::StartRecycleBin)
+            })
+        });
         let outcome = match recycler {
             Ok(r) => r.recycle(path, validator),
-            Err(e) => platform::Recycled::Failed(std::io::Error::other(format!(
-                "Windows' Recycle Bin didn't start: {e}"
-            ))),
+            Err(err) => {
+                self.r.problems.push(err.clone());
+                return;
+            }
         };
         // What Windows reported is checked against the disk: an item is
         // only called "left" if it's still there, and only "recycled" if
@@ -1185,24 +1229,30 @@ impl Run<'_> {
         match outcome {
             platform::Recycled::Done if !still_there => self.recycled(shown, bytes, files),
             platform::Recycled::Done => {
-                self.r.problems.push(format!("Windows reported {shown} as recycled, but it's still there."));
+                self.r.problems.push(crate::errors::UserError::plain(format!(
+                    "Windows reported {shown} as recycled, but it's still there."
+                )));
             }
             platform::Recycled::DeletedForGood => {
-                self.r.problems.push(format!("Windows deleted {shown} for good instead of putting it in the Recycle Bin."));
+                self.r.problems.push(crate::errors::UserError::plain(format!(
+                    "Windows deleted {shown} for good instead of putting it in the Recycle Bin."
+                )));
                 self.deleted(shown, bytes, files);
             }
             _ if !still_there => {
-                self.r.problems.push(format!("Windows reported a problem with {shown}, but it's gone; Mopper can't tell whether it's in the Recycle Bin, so it's counted as deleted."));
+                self.r.problems.push(crate::errors::UserError::plain(format!(
+                    "Windows reported a problem with {shown}, but it's gone; Mopper can't tell whether it's in the Recycle Bin, so it's counted as deleted."
+                )));
                 self.deleted(shown, bytes, files);
             }
             platform::Recycled::NoBin => self.r.no_bin.add_many(shown, bytes, files),
             platform::Recycled::Changed(n) => self.r.changed.add_many(shown, n, if is_dir { files } else { 1 }),
-            platform::Recycled::Linked => self.r.problems.push(format!(
+            platform::Recycled::Linked => self.r.problems.push(crate::errors::UserError::plain(format!(
                 "{shown} was left: it also has another name elsewhere on the drive (a hard link), so recycling it here wouldn't free space."
-            )),
-            platform::Recycled::Cloud if is_dir => self.r.problems.push(format!(
+            ))),
+            platform::Recycled::Cloud if is_dir => self.r.problems.push(crate::errors::UserError::plain(format!(
                 "{shown} was left: it holds files that are only in the cloud (OneDrive). Recycling them would delete them from OneDrive too."
-            )),
+            ))),
             platform::Recycled::Cloud => self.r.changed.add(shown, bytes),
             platform::Recycled::Failed(err) => self.failed(shown, bytes, files, err),
         }
@@ -2405,7 +2455,7 @@ pub(crate) mod tests {
         let r = clean(&f, &dirs, &base).unwrap();
         clear_faults();
         let after = listing(&ex);
-        eprintln!("LISTING FAILS AT ENTRY 2: before {before:?}; deleted {:?}; problems {:?}; after {after:?}", r.deleted, r.problems.iter().map(|p| rel_text(p)).collect::<Vec<_>>());
+        eprintln!("LISTING FAILS AT ENTRY 2: before {before:?}; deleted {:?}; problems {:?}; after {after:?}", r.deleted, r.problems.iter().map(|p| rel_text(&p.message())).collect::<Vec<_>>());
         assert_eq!(r.deleted.files, 1);
         assert_eq!(r.problems.len(), 1);
         assert!(r.problems[0].contains("stopped listing"));
@@ -2431,7 +2481,12 @@ pub(crate) mod tests {
             r.deleted, r.problems
         );
         assert_eq!(r.deleted.files, 1);
-        assert_eq!(r.problems, vec!["thumbcache_32.db was left: Mopper couldn't read its details (test: details unreadable).".to_string()]);
+        assert_eq!(r.problems.len(), 1);
+        assert_eq!(
+            r.problems[0].message(),
+            "thumbcache_32.db was left: Mopper couldn't read its details."
+        );
+        assert_eq!(r.problems[0].technical(), Some("test: details unreadable"));
         assert_eq!(after, vec![("thumbcache_32.db".to_string(), 100)]);
         fs::remove_dir_all(&base).unwrap();
     }
@@ -3402,7 +3457,7 @@ pub(crate) mod tests {
                 .map(|r| (r.deleted.files, r.deleted.bytes))
         );
         assert!(
-            matches!(&firefox, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"),
+            matches!(&firefox, Err(Refused::CantCheckRunning(e)) if e.technical() == Some("injected for a test") && !e.message().contains("injected for a test")),
             "{firefox:?}"
         );
         assert!(
@@ -4295,11 +4350,11 @@ pub(crate) mod tests {
         clear_faults();
 
         assert!(
-            matches!(&r_ff, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"),
+            matches!(&r_ff, Err(Refused::CantCheckRunning(e)) if e.technical() == Some("injected for a test") && !e.message().contains("injected for a test")),
             "{r_ff:?}"
         );
         assert!(
-            matches!(&r_lo, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"),
+            matches!(&r_lo, Err(Refused::CantCheckRunning(e)) if e.technical() == Some("injected for a test") && !e.message().contains("injected for a test")),
             "{r_lo:?}"
         );
         assert_eq!(r_thumbs.unwrap().deleted.bytes, 120);
