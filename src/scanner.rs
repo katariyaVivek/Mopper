@@ -202,7 +202,7 @@ pub(crate) fn serve(
         match commands.recv_timeout(Duration::from_millis(250)) {
             Ok(Command::ScanDrive(i)) => {
                 if cx.cancelled() {
-                    cx.send(ScanEvent::Stopped);
+                    cx.send(ScanEvent::DriveScanStopped { drive: i });
                     continue;
                 }
                 if let Some(d) = drives.get(i) {
@@ -213,9 +213,9 @@ pub(crate) fn serve(
                 // Sent even for a drive that isn't listed, so the window
                 // never waits for a scan that won't happen.
                 if cx.cancelled() {
-                    cx.send(ScanEvent::Stopped);
+                    cx.send(ScanEvent::DriveScanStopped { drive: i });
                 } else {
-                    cx.send(ScanEvent::Done);
+                    cx.send(ScanEvent::DriveScanDone { drive: i });
                 }
             }
             Ok(Command::Rescan) => {
@@ -467,6 +467,17 @@ fn size_paths(cx: &Ctx, paths: &[PathBuf], m: Measure) -> Sized {
     measure_paths(paths, m.scope, &cx.cancel)
 }
 
+/// Maximum `DirNode` child depth needed by `measure_paths`: depth 1 for
+/// single-path rules (to list top-level subfolders in `inside`) and depth 0
+/// otherwise (where `inside` lists only the root paths).
+fn measure_paths_max_depth(path_count: usize) -> usize {
+    if path_count == 1 {
+        1
+    } else {
+        0
+    }
+}
+
 /// How the scan measures a rule's folders: only the named files directly
 /// inside (`only_files`), or everything below, within the rule's age limit.
 /// Cleanup's tests measure with this same function.
@@ -484,7 +495,7 @@ pub(crate) fn measure_paths(
         cancel,
         counters: &scratch,
         keep_min: MB,
-        max_depth: usize::MAX,
+        max_depth: measure_paths_max_depth(paths.len()),
         older_than: scope.cutoff(),
         denied: Some(&denied),
     };
@@ -1112,6 +1123,23 @@ pub(crate) mod tests {
         }
     }
 
+    fn until_drive_done(rx: &std::sync::mpsc::Receiver<ScanEvent>, drive: usize) -> Vec<ScanEvent> {
+        let start = Instant::now();
+        let mut v = Vec::new();
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "no DriveScanDone({drive}) after {:?}",
+                summary(&v)
+            );
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(ScanEvent::DriveScanDone { drive: d }) if d == drive => return v,
+                Ok(e) => v.push(e),
+                Err(_) => {}
+            }
+        }
+    }
+
     fn thumbs(events: &[ScanEvent]) -> Vec<u64> {
         events
             .iter()
@@ -1159,7 +1187,7 @@ pub(crate) mod tests {
         scan.commands.send(Command::Rescan).unwrap();
         let second = until_done(&scan.events);
         scan.commands.send(Command::ScanDrive(7)).unwrap();
-        let missing = until_done(&scan.events);
+        let missing = until_drive_done(&scan.events, 7);
         // The drive's path is the test folder's: not printed (public CI logs).
         // `summary` writes phases unescaped, so Windows' backslashes match.
         let path = base.display().to_string();
@@ -1223,6 +1251,10 @@ pub(crate) mod tests {
                 }
                 ScanEvent::Done => "Done".into(),
                 ScanEvent::Stopped => "Stopped".into(),
+                ScanEvent::DriveScanDone { drive } => format!("DriveScanDone {{ drive: {drive} }}"),
+                ScanEvent::DriveScanStopped { drive } => {
+                    format!("DriveScanStopped {{ drive: {drive} }}")
+                }
                 ScanEvent::Restarted => "Restarted".into(),
             })
             .collect()
@@ -2214,5 +2246,272 @@ pub(crate) mod tests {
             "offline drive must emit DriveFailed: {:?}",
             summary(&events)
         );
+    }
+
+    #[test]
+    fn scan_drive_emits_drive_scoped_done_and_stopped_events() {
+        let base = std::env::temp_dir().join(format!("mopper-drive-events-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let int = base.join("int");
+        let usb = base.join("usb");
+        fs::create_dir_all(int.join("Data")).unwrap();
+        fs::create_dir_all(usb.join("Photos")).unwrap();
+        fs::write(
+            usb.join("Photos").join("img.bin"),
+            vec![0u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
+
+        let drive = |root: PathBuf, kind| Drive {
+            root,
+            label: String::new(),
+            kind,
+            total: 1 << 30,
+            free: 1 << 29,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        let (scan, h) = serving(
+            vec![
+                drive(int, DriveKind::Internal),
+                drive(usb, DriveKind::Removable),
+            ],
+            KnownDirs::default(),
+        );
+        let _initial = until_done(&scan.events);
+
+        // 1. Completing a per-drive scan emits DriveScanDone { drive: 1 } and never global Done/Stopped.
+        scan.commands.send(Command::ScanDrive(1)).unwrap();
+        let completed = until_drive_done(&scan.events, 1);
+        assert!(
+            completed
+                .iter()
+                .any(|e| matches!(e, ScanEvent::DriveDone { drive: 1, .. })),
+            "expected DriveDone for drive 1: {:?}",
+            summary(&completed)
+        );
+        assert!(
+            !completed
+                .iter()
+                .any(|e| matches!(e, ScanEvent::Done | ScanEvent::Stopped)),
+            "per-drive scan must not emit global Done/Stopped: {:?}",
+            summary(&completed)
+        );
+
+        // 2. Stopping a per-drive scan emits DriveScanStopped { drive: 1 } and never global Done/Stopped.
+        scan.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        scan.commands.send(Command::ScanDrive(1)).unwrap();
+        scan.commands.send(Command::Stop).unwrap();
+        let start = Instant::now();
+        let mut stopped_evs = Vec::new();
+        let mut saw_drive_stopped = false;
+        while !saw_drive_stopped {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no DriveScanStopped(1) after {:?}",
+                summary(&stopped_evs)
+            );
+            if let Ok(e) = scan.events.recv_timeout(Duration::from_millis(20)) {
+                if matches!(e, ScanEvent::DriveScanStopped { drive: 1 }) {
+                    saw_drive_stopped = true;
+                } else {
+                    stopped_evs.push(e);
+                }
+            }
+        }
+        assert!(
+            !stopped_evs
+                .iter()
+                .any(|e| matches!(e, ScanEvent::Done | ScanEvent::Stopped)),
+            "stopped per-drive scan must not emit global Done/Stopped: {:?}",
+            summary(&stopped_evs)
+        );
+
+        drop(scan);
+        h.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn measure_paths_max_depth_bounds_by_path_count() {
+        assert_eq!(measure_paths_max_depth(1), 1);
+        assert_eq!(measure_paths_max_depth(0), 0);
+        assert_eq!(measure_paths_max_depth(2), 0);
+        assert_eq!(measure_paths_max_depth(8), 0);
+    }
+
+    #[test]
+    fn measure_paths_nested_folders_preserve_totals_and_inside() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-measure-paths-depth-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // Root A has depth-1 folders >= 1 MB with deeper >= 1 MB descendants,
+        // plus a small depth-1 folder and a root file folded into other_bytes.
+        let root_a = base.join("root_a");
+        fs::create_dir_all(root_a.join("alpha/deep/leaf")).unwrap();
+        fs::create_dir_all(root_a.join("beta/sub")).unwrap();
+        fs::create_dir_all(root_a.join("small")).unwrap();
+        let mb = MB as usize;
+        fs::write(root_a.join("root.bin"), vec![0u8; 200_000]).unwrap();
+        fs::write(root_a.join("small/tiny.bin"), vec![0u8; 100_000]).unwrap();
+        fs::write(root_a.join("alpha/top.bin"), vec![0u8; mb]).unwrap();
+        fs::write(root_a.join("alpha/deep/mid.bin"), vec![0u8; mb + 50_000]).unwrap();
+        fs::write(
+            root_a.join("alpha/deep/leaf/end.bin"),
+            vec![0u8; mb + 10_000],
+        )
+        .unwrap();
+        fs::write(root_a.join("beta/sub/data.bin"), vec![0u8; mb + 20_000]).unwrap();
+
+        // Root B has a nested >= 1 MB folder for multi-path measurement.
+        let root_b = base.join("root_b");
+        fs::create_dir_all(root_b.join("nested/inner")).unwrap();
+        fs::write(
+            root_b.join("nested/inner/cache.bin"),
+            vec![0u8; mb + 30_000],
+        )
+        .unwrap();
+
+        let alpha_bytes = 3 * MB + 60_000;
+        let beta_bytes = MB + 20_000;
+        let other_a_bytes = 300_000;
+        let total_a = alpha_bytes + beta_bytes + other_a_bytes;
+        let total_b = MB + 30_000;
+
+        let cancel = AtomicBool::new(false);
+        let all_scope = WHOLE_FOLDER.scope;
+
+        // Single-path call: depth-1 children >= 1 MB + "Files and small folders".
+        let single = measure_paths(std::slice::from_ref(&root_a), all_scope, &cancel);
+        assert_eq!(single.bytes, total_a);
+        assert_eq!(single.files, 6);
+        assert!(single.newest > 0);
+        assert_eq!(single.per_path, vec![total_a]);
+        assert_eq!(single.unreadable, 0);
+        assert_eq!(single.too_new, 0);
+        assert_eq!(
+            single.inside,
+            vec![
+                ("alpha".to_string(), alpha_bytes),
+                ("beta".to_string(), beta_bytes),
+                ("Files and small folders".to_string(), other_a_bytes),
+            ]
+        );
+
+        // Multi-path call (including an unreadable missing path): depth-0 labels only.
+        let missing = base.join("does_not_exist");
+        let multi = measure_paths(
+            &[root_b.clone(), root_a.clone(), missing.clone()],
+            all_scope,
+            &cancel,
+        );
+        assert_eq!(multi.bytes, total_a + total_b);
+        assert_eq!(multi.files, 7);
+        assert!(multi.newest >= single.newest);
+        assert_eq!(multi.per_path, vec![total_b, total_a, 0]);
+        assert_eq!(multi.unreadable, 1);
+        assert_eq!(multi.too_new, 0);
+        assert_eq!(
+            multi.inside,
+            vec![
+                (short_label(&root_a), total_a),
+                (short_label(&root_b), total_b),
+                (short_label(&missing), 0),
+            ]
+        );
+
+        // Age-limited scope: freshly written files at all depths count in too_new.
+        let aged_scope = Scope {
+            min_age_days: 7,
+            only_files: &[],
+        };
+        let aged_single = measure_paths(std::slice::from_ref(&root_a), aged_scope, &cancel);
+        assert_eq!(aged_single.bytes, 0);
+        assert_eq!(aged_single.files, 0);
+        assert_eq!(aged_single.per_path, vec![0]);
+        assert_eq!(aged_single.too_new, total_a);
+        assert!(aged_single.inside.is_empty());
+
+        let aged_multi = measure_paths(&[root_a, root_b], aged_scope, &cancel);
+        assert_eq!(aged_multi.bytes, 0);
+        assert_eq!(aged_multi.files, 0);
+        assert_eq!(aged_multi.per_path, vec![0, 0]);
+        assert_eq!(aged_multi.too_new, total_a + total_b);
+
+        // Empty slice: zero totals and empty inside.
+        let empty = measure_paths(&[], all_scope, &cancel);
+        assert_eq!(empty.bytes, 0);
+        assert_eq!(empty.files, 0);
+        assert_eq!(empty.newest, 0);
+        assert!(empty.per_path.is_empty());
+        assert!(empty.inside.is_empty());
+        assert_eq!(empty.unreadable, 0);
+        assert_eq!(empty.too_new, 0);
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn walker_respects_measure_paths_max_depth_tree_shape() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-walker-tree-shape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("alpha/deep/leaf")).unwrap();
+        fs::create_dir_all(base.join("beta/sub")).unwrap();
+        let mb = MB as usize;
+        fs::write(base.join("alpha/top.bin"), vec![0u8; mb]).unwrap();
+        fs::write(base.join("alpha/deep/mid.bin"), vec![0u8; mb]).unwrap();
+        fs::write(base.join("alpha/deep/leaf/end.bin"), vec![0u8; mb]).unwrap();
+        fs::write(base.join("beta/sub/data.bin"), vec![0u8; mb]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let walk_with = |max_depth: usize| {
+            let counters = Counters::default();
+            let w = Walker {
+                cancel: &cancel,
+                counters: &counters,
+                keep_min: MB,
+                max_depth,
+                older_than: 0,
+                denied: None,
+            };
+            w.walk(&base, "root".into())
+        };
+
+        let unbounded = walk_with(usize::MAX);
+        assert_eq!(unbounded.children.len(), 2);
+        assert!(
+            !unbounded.children[0].children.is_empty(),
+            "control walk should retain depth-2 children"
+        );
+
+        let depth_one = walk_with(measure_paths_max_depth(1));
+        assert_eq!(depth_one.bytes, unbounded.bytes);
+        assert_eq!(depth_one.files, unbounded.files);
+        assert_eq!(depth_one.newest, unbounded.newest);
+        assert_eq!(depth_one.children.len(), 2);
+        for child in &depth_one.children {
+            assert!(
+                child.children.is_empty(),
+                "depth-1 child '{}' must not retain deeper DirNodes at max_depth=1",
+                child.name
+            );
+            assert_eq!(child.other_bytes, child.bytes);
+        }
+
+        let depth_zero = walk_with(measure_paths_max_depth(2));
+        assert_eq!(depth_zero.bytes, unbounded.bytes);
+        assert_eq!(depth_zero.files, unbounded.files);
+        assert_eq!(depth_zero.newest, unbounded.newest);
+        assert!(
+            depth_zero.children.is_empty(),
+            "root must not retain children at max_depth=0"
+        );
+        assert_eq!(depth_zero.other_bytes, depth_zero.bytes);
+
+        fs::remove_dir_all(&base).unwrap();
     }
 }

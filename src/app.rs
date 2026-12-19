@@ -41,7 +41,7 @@ const RETRY_TRACK_STROKE: Color32 = OUTLINE;
 const FOAM: Color32 = Color32::from_rgb(0xEA, 0xF3, 0xFA);
 const MIST: Color32 = Color32::from_rgb(0x93, 0xAE, 0xC4);
 const WATER: Color32 = Color32::from_rgb(0x0B, 0x70, 0xA4);
-const WATER_HOVER: Color32 = Color32::from_rgb(0x0F, 0x7E, 0xB8);
+const WATER_HOVER: Color32 = Color32::from_rgb(0x09, 0x63, 0x91);
 const WATER_PRESSED: Color32 = Color32::from_rgb(0x08, 0x57, 0x80);
 const SHALLOWS: Color32 = Color32::from_rgb(0x8F, 0xD8, 0xFF);
 const SAFE: Color32 = Color32::from_rgb(0x3C, 0xCB, 0x9A);
@@ -218,6 +218,9 @@ struct Clicks {
     /// scroll it into view on the next frame.
     scroll_to_open: bool,
     group_box: Option<Group>,
+    clear_group: Option<Group>,
+    clear_selection: bool,
+    reset_selection: bool,
     show_more: Option<Group>,
     managed: bool,
     directions: Option<&'static str>,
@@ -243,6 +246,7 @@ struct Clicks {
     retry_cancel: bool,
     history_on: bool,
     history_forget: bool,
+    history_cancel_forget: bool,
     history_open: bool,
     history_open_folder: bool,
     history_retry: bool,
@@ -400,6 +404,9 @@ struct VisibleApps {
     total: usize,
     filtering: bool,
     job_row: Option<usize>,
+    active_count: usize,
+    measured_bytes: u64,
+    has_unmeasured_settled: bool,
 }
 
 /// Inputs that determine `VisibleApps` for `MopperApp::visible_apps_cache`.
@@ -412,6 +419,7 @@ struct VisibleAppsKey {
     apps_sort: AppSort,
     apps_all: bool,
     uninstall_app: Option<InstalledApp>,
+    drives_pending_mask: u64,
 }
 
 /// Cached `VisibleApps` paired with the inputs it was computed from.
@@ -498,7 +506,11 @@ enum Stage {
     /// Non-blocking: offers *Check again* and *Close*.
     StillListed { checked_again: bool },
     /// Windows no longer lists it; Mopper looks for what it left.
-    Looking(std::thread::JoinHandle<uninstall::Left>),
+    Looking {
+        handle: std::thread::JoinHandle<uninstall::Left>,
+        cancel: Arc<AtomicBool>,
+        stopping: bool,
+    },
     /// What it left (finding indices, also under App leftovers), folders
     /// kept because another app uses them, and an install folder Mopper only
     /// shows. Asks whether to recycle the rows.
@@ -605,6 +617,9 @@ impl CleanError {
 /// What the cleaner thread hands back.
 struct CleanResult {
     outcomes: Vec<(usize, Result<Receipt, CleanError>)>,
+    /// Indices into `Finding::personal` for included personal folders that are
+    /// gone after cleaning, keyed by finding index.
+    removed_personal: std::collections::HashMap<usize, Vec<usize>>,
     /// The drive's Recycle Bin, read again after something was recycled.
     bin: Option<u64>,
     /// True if cleanup was cooperatively stopped by the user.
@@ -659,6 +674,12 @@ enum PendingOp {
     RetryOn(PendingSave),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HistoryError {
+    Save(String),
+    Delete(String),
+}
+
 /// Opt-in history (decision 19): where its file lives, what is in it, and
 /// what this scan found changed.
 struct HistoryState {
@@ -678,8 +699,7 @@ struct HistoryState {
     /// some subfolders, per drive.
     skipped: Vec<history::Skipped>,
     /// Save or delete error surfaced in the top-of-list warning card.
-    save_error: Option<String>,
-    forget_pending: bool,
+    error: Option<HistoryError>,
     /// Informational status note (e.g. history forgotten or skipped clean).
     note: Option<String>,
     /// *What grew* is open.
@@ -690,6 +710,27 @@ struct HistoryState {
     op_gen: u64,
     /// Metadata for the in-flight/queued job matching `op_gen`.
     pending: Option<PendingOp>,
+}
+
+impl HistoryState {
+    fn forget_in_flight(&self) -> bool {
+        matches!(self.pending, Some(PendingOp::Forget))
+    }
+
+    fn has_delete_error(&self) -> bool {
+        matches!(self.error, Some(HistoryError::Delete(_)))
+    }
+
+    fn recording_paused(&self) -> bool {
+        self.forget_in_flight() || self.has_delete_error()
+    }
+
+    fn error_message(&self) -> Option<&str> {
+        match &self.error {
+            Some(HistoryError::Save(msg) | HistoryError::Delete(msg)) => Some(msg.as_str()),
+            None => None,
+        }
+    }
 }
 
 /// The last cleaning, for the dock.
@@ -747,6 +788,9 @@ pub struct MopperApp {
     outcome: Vec<Option<Result<Receipt, CleanError>>>,
     clean_state: CleanState,
     close_guard: CloseGuard,
+    /// Widget that held keyboard focus before `CloseGuard::Prompt` opened,
+    /// restored when the prompt dismisses back to `CloseGuard::Idle`.
+    close_guard_return_focus: Option<egui::Id>,
     retry_only: Option<usize>,
     last_clean: Option<Cleaned>,
     /// Drive roots whose Recycle Bin size a finished clean re-measured since
@@ -865,6 +909,7 @@ impl MopperApp {
             outcome: vec![],
             clean_state: CleanState::Idle,
             close_guard: CloseGuard::Idle,
+            close_guard_return_focus: None,
             retry_only: None,
             last_clean: None,
             bin_after_clean: Vec::new(),
@@ -885,8 +930,7 @@ impl MopperApp {
                 kept_keys: Default::default(),
                 recorded_once: false,
                 skipped: vec![],
-                save_error: None,
-                forget_pending: false,
+                error: None,
                 note: None,
                 open: false,
                 worker: history::HistoryWorker::new(repaint_window()),
@@ -1170,7 +1214,7 @@ impl MopperApp {
             || self.retry.is_some()
             || matches!(
                 self.uninstall.as_ref().map(|j| &j.stage),
-                Some(Stage::Starting(_) | Stage::Looking(_))
+                Some(Stage::Starting(_) | Stage::Looking { .. })
             )
     }
 
@@ -1215,6 +1259,27 @@ impl MopperApp {
     fn scan_again_blocker(&self) -> Option<&'static str> {
         if self.restarting || self.scans_running > 0 {
             Some("Available once the scan that's running finishes.")
+        } else if matches!(self.clean_state, CleanState::Running { .. }) {
+            Some("Available once the cleaning that's running finishes.")
+        } else if matches!(self.clean_state, CleanState::Confirm) {
+            Some("Cancel or confirm the pending cleanup first.")
+        } else if self.retry.is_some() {
+            Some("Available once measuring as administrator finishes.")
+        } else if self.uninstall_busy() {
+            Some("Available once the app being uninstalled is done.")
+        } else {
+            None
+        }
+    }
+
+    /// Why a per-drive *Scan* is currently unavailable, if anything blocks it.
+    /// Unlike `scan_again_blocker`, queuing a drive scan while another normal
+    /// (non-stopping) scan runs remains allowed.
+    fn scan_drive_blocker(&self) -> Option<&'static str> {
+        if self.restarting {
+            Some("Available once the scan that's running finishes.")
+        } else if self.stopping_scan {
+            Some("Available once the scan finishes stopping.")
         } else if matches!(self.clean_state, CleanState::Running { .. }) {
             Some("Available once the cleaning that's running finishes.")
         } else if matches!(self.clean_state, CleanState::Confirm) {
@@ -1605,7 +1670,9 @@ impl MopperApp {
         self.history.recorded_once = false;
         self.history.skipped.clear();
         self.history.open = false;
-        self.history.save_error = None;
+        if matches!(self.history.error, Some(HistoryError::Save(_))) {
+            self.history.error = None;
+        }
         self.history.note = None;
         if let Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) = &mut self.history.pending {
             p.keys.clear();
@@ -1762,14 +1829,16 @@ impl MopperApp {
                     self.scans_running = self.scans_running.saturating_sub(1);
                     if self.scans_running == 0 {
                         self.stopping_scan = false;
+                        self.phase = "Scan complete".into();
                     }
-                    self.phase = "Scan complete".into();
                     self.remember();
                 }
                 ScanEvent::Stopped => {
                     self.scans_running = self.scans_running.saturating_sub(1);
                     for d in &mut self.drives {
-                        if matches!(d.status, DriveStatus::Scanning(_) | DriveStatus::Queued) {
+                        if d.info.kind == DriveKind::Internal
+                            && matches!(d.status, DriveStatus::Scanning(_) | DriveStatus::Queued)
+                        {
                             d.status = DriveStatus::Stopped;
                         }
                     }
@@ -1777,6 +1846,39 @@ impl MopperApp {
                     if self.scans_running == 0 {
                         self.stopping_scan = false;
                         self.phase = "Scan stopped".into();
+                    }
+                }
+                ScanEvent::DriveScanDone { drive } => {
+                    self.scans_running = self.scans_running.saturating_sub(1);
+                    if self.scans_running == 0 {
+                        self.stopping_scan = false;
+                        self.phase = if self.auto_done {
+                            "Scan complete".into()
+                        } else if self.scan_stopped {
+                            "Scan stopped".into()
+                        } else {
+                            self.drives
+                                .get(drive)
+                                .map(|d| format!("{} scan complete", d.letter()))
+                                .unwrap_or_else(|| "Scan complete".into())
+                        };
+                    }
+                    self.remember();
+                }
+                ScanEvent::DriveScanStopped { drive } => {
+                    self.scans_running = self.scans_running.saturating_sub(1);
+                    if let Some(d) = self.drives.get_mut(drive) {
+                        if !matches!(d.status, DriveStatus::Failed(_)) {
+                            d.status = DriveStatus::Stopped;
+                        }
+                    }
+                    if self.scans_running == 0 {
+                        self.stopping_scan = false;
+                        self.phase = if self.auto_done {
+                            "Scan complete".into()
+                        } else {
+                            "Scan stopped".into()
+                        };
                     }
                 }
                 // Only expected while restarting, where it is handled above.
@@ -1820,6 +1922,15 @@ impl MopperApp {
     fn is_row_selectable(&self, i: usize) -> bool {
         self.findings.get(i).is_some_and(Finding::selectable)
             && !matches!(self.outcome.get(i), Some(Some(Ok(_))))
+    }
+
+    /// Whether finding `i` is checked under Mopper's recommended defaults
+    /// (decision 9: verified, preselected caches that can still be selected).
+    fn recommended_checked(&self, i: usize) -> bool {
+        self.findings
+            .get(i)
+            .is_some_and(|f| f.group == Group::CachesTemp && f.default_selected())
+            && self.is_row_selectable(i)
     }
 
     /// The ticked findings on the selected drive.
@@ -1917,11 +2028,31 @@ impl MopperApp {
     /// Cleans these findings (the dock's selection, or what an uninstalled
     /// app left) on the cleaner thread.
     fn start_cleaning_these(&mut self, which: Vec<usize>) {
-        let jobs: Vec<(usize, Finding)> =
-            which.into_iter().map(|i| (i, self.to_clean(i))).collect();
+        struct CleanJob {
+            index: usize,
+            finding: Finding,
+            included_personal: Vec<(usize, PathBuf)>,
+        }
+        let jobs: Vec<CleanJob> = which
+            .into_iter()
+            .map(|i| {
+                let included_personal: Vec<(usize, PathBuf)> = self.findings[i]
+                    .personal
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| self.include_personal.contains(&(i, *k)))
+                    .map(|(k, p)| (k, p.path.clone()))
+                    .collect();
+                CleanJob {
+                    index: i,
+                    finding: self.to_clean(i),
+                    included_personal,
+                }
+            })
+            .collect();
         let drive = jobs
             .first()
-            .map_or(self.drive_sel, |(i, _)| self.finding_drive_of(*i));
+            .map_or(self.drive_sel, |j| self.finding_drive_of(j.index));
         let Some(root) = self.drives.get(drive).map(|d| d.info.root.clone()) else {
             return;
         };
@@ -1931,8 +2062,10 @@ impl MopperApp {
         }
         let dirs = self.dirs.clone();
         let ctx = crate::UI_CTX.get().cloned();
-        let logs: Vec<(usize, CleanLog)> =
-            jobs.iter().map(|j| (j.0, CleanLog::default())).collect();
+        let logs: Vec<(usize, CleanLog)> = jobs
+            .iter()
+            .map(|j| (j.index, CleanLog::default()))
+            .collect();
         let theirs: Vec<CleanLog> = logs.iter().map(|l| l.1.clone()).collect();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = cancel.clone();
@@ -1942,16 +2075,28 @@ impl MopperApp {
                 let mut batch = clean::CleanBatch::new();
                 let mut outcomes: Vec<(usize, Result<Receipt, CleanError>)> =
                     Vec::with_capacity(jobs.len());
-                for ((i, f), log) in jobs.into_iter().zip(theirs) {
+                let mut removed_personal: std::collections::HashMap<usize, Vec<usize>> =
+                    std::collections::HashMap::new();
+                for (job, log) in jobs.into_iter().zip(theirs) {
                     if cancel_worker.load(Relaxed) {
                         break;
                     }
-                    outcomes.push((
-                        i,
-                        batch
-                            .clean_logged(&f, &dirs, &root, &log, &cancel_worker)
-                            .map_err(CleanError::Refused),
-                    ));
+                    let res = batch
+                        .clean_logged(&job.finding, &dirs, &root, &log, &cancel_worker)
+                        .map_err(CleanError::Refused);
+                    if res.is_ok() && !job.included_personal.is_empty() {
+                        let removed: Vec<usize> = job
+                            .included_personal
+                            .into_iter()
+                            .filter_map(|(k, path)| {
+                                std::fs::symlink_metadata(&path).is_err().then_some(k)
+                            })
+                            .collect();
+                        if !removed.is_empty() {
+                            removed_personal.insert(job.index, removed);
+                        }
+                    }
+                    outcomes.push((job.index, res));
                 }
                 let recycled = outcomes
                     .iter()
@@ -1962,6 +2107,7 @@ impl MopperApp {
                 }
                 CleanResult {
                     outcomes,
+                    removed_personal,
                     bin,
                     stopped: cancel_worker.load(Relaxed),
                 }
@@ -2033,11 +2179,13 @@ impl MopperApp {
         let mut first_refused: Option<usize> = None;
         let mut first_problem: Option<usize> = None;
         let mut cleaned = Vec::new();
+        let mut removed_personal = result.removed_personal;
         for (i, res) in result.outcomes {
             match &res {
                 Ok(r) => {
                     cleaned.push((i, self.findings[i].bytes));
-                    let d = self.after_clean(i, r);
+                    let removed = removed_personal.remove(&i).unwrap_or_default();
+                    let d = self.after_clean(i, r, &removed);
                     if let Some(dr) = self.drives.get_mut(d) {
                         // Move by the measured change, so the tank and "free" stay
                         // consistent with the reading taken at scan time.
@@ -2083,16 +2231,35 @@ impl MopperApp {
     /// A finding after cleaning: it loses exactly what was deleted or
     /// recycled, keeps its place (decision 12), and is unticked so a second
     /// click can't act on stale numbers. Returns its drive.
-    fn after_clean(&mut self, i: usize, r: &Receipt) -> usize {
+    fn after_clean(&mut self, i: usize, r: &Receipt, removed_personal: &[usize]) -> usize {
         let d = self.finding_drive_of(i);
         let f = &mut self.findings[i];
         f.bytes = f.bytes.saturating_sub(r.deleted.bytes + r.recycled.bytes);
         f.files = f.files.saturating_sub(r.deleted.files + r.recycled.files);
         let gone = |name: &str| r.deleted.has(name) || r.recycled.has(name);
         f.seen.retain(|s| !gone(&s.0));
-        // Personal data that was included and is now gone is no longer here.
-        f.personal
-            .retain(|p| std::fs::symlink_metadata(&p.path).is_ok());
+        // Personal data that was included and verified gone on the cleaner thread
+        // is dropped here without touching the filesystem on the UI thread.
+        if !removed_personal.is_empty() {
+            let mut k = 0;
+            if removed_personal.windows(2).all(|w| w[0] < w[1]) {
+                let mut next = 0;
+                f.personal.retain(|_| {
+                    let remove = removed_personal.get(next) == Some(&k);
+                    if remove {
+                        next += 1;
+                    }
+                    k += 1;
+                    !remove
+                });
+            } else {
+                f.personal.retain(|_| {
+                    let keep = !removed_personal.contains(&k);
+                    k += 1;
+                    keep
+                });
+            }
+        }
         self.include_personal.retain(|(j, _)| *j != i);
         if r.stopped {
             f.inside.retain(|s| !gone(&s.0));
@@ -2124,7 +2291,7 @@ impl MopperApp {
         for (i, log) in logs {
             let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
             let r = Receipt::stopped_partway(self.findings[*i].bytes, done);
-            let d = self.after_clean(*i, &r);
+            let d = self.after_clean(*i, &r, &[]);
             if let Some(dr) = self.drives.get_mut(d) {
                 dr.info.free = dr.info.free.saturating_add(r.deleted.bytes);
             }
@@ -2229,21 +2396,53 @@ impl MopperApp {
         Some((next, keys, new_changes))
     }
 
-    fn take_pending_save(&mut self) -> Option<PendingSave> {
-        match self.history.pending.take() {
+    fn pending_save(&self) -> Option<&PendingSave> {
+        match &self.history.pending {
             Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn merge_pending_save(&mut self, snapshot: history::History, kind: SaveKind) -> PendingSave {
+        match self.history.pending.take() {
+            Some(PendingOp::Save(mut p) | PendingOp::RetryOn(mut p)) => {
+                p.snapshot = snapshot;
+                if !p.from_off {
+                    p.kind = kind;
+                }
+                p
+            }
             other => {
                 self.history.pending = other;
-                None
+                PendingSave {
+                    snapshot,
+                    from_off: false,
+                    kind,
+                    keys: Vec::new(),
+                    changes: Vec::new(),
+                    cleaned: Vec::new(),
+                    note_on_ok: None,
+                }
             }
         }
+    }
+
+    fn dispatch_history_op(
+        &mut self,
+        pending: PendingOp,
+        job: impl FnOnce(u64) -> history::HistoryJob,
+    ) {
+        self.history.op_gen += 1;
+        let op_gen = self.history.op_gen;
+        self.history.pending = Some(pending);
+        self.history.worker.enqueue(job(op_gen));
     }
 
     /// Puts this scan's complete sizes in the history, tracking recorded keys
     /// per scan session so *Retry as administrator* or scanning another drive
     /// can add newly complete measurements without duplicating comparisons.
     fn remember(&mut self) {
-        if self.history.forget_pending {
+        if self.history.recording_paused() {
             return;
         }
         let Some(dir) = self.history.dir.clone() else {
@@ -2252,11 +2451,9 @@ impl MopperApp {
         let history::Loaded::On(committed) = &self.history.state else {
             return;
         };
-        let (base, extra_kept) = match &self.history.pending {
-            Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => {
-                (p.snapshot.clone(), p.keys.clone())
-            }
-            _ => (committed.clone(), Vec::new()),
+        let (base, extra_kept) = match self.pending_save() {
+            Some(p) => (p.snapshot.clone(), p.keys.clone()),
+            None => (committed.clone(), Vec::new()),
         };
         let Some((next, keys, new_changes)) = self.prepare_scan_measurements(&base, &extra_kept)
         else {
@@ -2265,35 +2462,22 @@ impl MopperApp {
         if keys.is_empty() {
             return;
         }
-        let mut pending = self.take_pending_save().unwrap_or(PendingSave {
-            snapshot: next.clone(),
-            from_off: false,
-            kind: SaveKind::Scan,
-            keys: Vec::new(),
-            changes: Vec::new(),
-            cleaned: Vec::new(),
-            note_on_ok: None,
-        });
-        pending.snapshot = next.clone();
-        if !pending.from_off {
-            pending.kind = SaveKind::Scan;
-        }
+        let mut pending = self.merge_pending_save(next.clone(), SaveKind::Scan);
         pending.keys.extend(keys);
         pending.changes.extend(new_changes);
-        self.history.op_gen += 1;
-        let op_gen = self.history.op_gen;
-        self.history.pending = Some(PendingOp::Save(pending));
-        self.history.worker.enqueue(history::HistoryJob::Save {
-            op_gen,
-            dir,
-            history: next,
+        self.dispatch_history_op(PendingOp::Save(pending), |op_gen| {
+            history::HistoryJob::Save {
+                op_gen,
+                dir,
+                history: next,
+            }
         });
     }
 
     /// Notes what each cleaned finding had before and has left, so a later
     /// scan can say how much came back. `cleaned`: (finding, bytes before).
     fn remember_cleaned(&mut self, cleaned: &[(usize, u64)]) {
-        if self.history.forget_pending {
+        if self.history.recording_paused() {
             return;
         }
         let Some(dir) = self.history.dir.clone() else {
@@ -2302,10 +2486,9 @@ impl MopperApp {
         let history::Loaded::On(committed) = &self.history.state else {
             return;
         };
-        let mut next = match &self.history.pending {
-            Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => p.snapshot.clone(),
-            _ => committed.clone(),
-        };
+        let mut next = self
+            .pending_save()
+            .map_or_else(|| committed.clone(), |p| p.snapshot.clone());
         let now = (self.clock)();
         let mut recorded = Vec::new();
         let mut skipped = 0usize;
@@ -2337,30 +2520,17 @@ impl MopperApp {
             }
         });
         if !recorded.is_empty() {
-            let mut pending = self.take_pending_save().unwrap_or(PendingSave {
-                snapshot: next.clone(),
-                from_off: false,
-                kind: SaveKind::Cleaned,
-                keys: Vec::new(),
-                changes: Vec::new(),
-                cleaned: Vec::new(),
-                note_on_ok: None,
-            });
-            pending.snapshot = next.clone();
-            if !pending.from_off {
-                pending.kind = SaveKind::Cleaned;
-            }
+            let mut pending = self.merge_pending_save(next.clone(), SaveKind::Cleaned);
             pending.cleaned.extend(recorded);
             if skip_note.is_some() {
                 pending.note_on_ok = skip_note;
             }
-            self.history.op_gen += 1;
-            let op_gen = self.history.op_gen;
-            self.history.pending = Some(PendingOp::Save(pending));
-            self.history.worker.enqueue(history::HistoryJob::Save {
-                op_gen,
-                dir,
-                history: next,
+            self.dispatch_history_op(PendingOp::Save(pending), |op_gen| {
+                history::HistoryJob::Save {
+                    op_gen,
+                    dir,
+                    history: next,
+                }
             });
         } else if let Some(msg) = skip_note {
             self.history.note = Some(msg);
@@ -2370,7 +2540,7 @@ impl MopperApp {
     /// *Turn on history*: creates the file now (that click is the consent),
     /// and keeps this scan if it has finished.
     fn turn_history_on(&mut self) {
-        if self.history.forget_pending {
+        if self.history.forget_in_flight() {
             return;
         }
         let Some(dir) = self.history.dir.clone() else {
@@ -2384,31 +2554,31 @@ impl MopperApp {
             self.prepare_scan_measurements(&h, &[])
                 .unwrap_or((h, Vec::new(), Vec::new()));
         self.history.state = history::Loaded::On(next.clone());
-        self.history.save_error = None;
+        self.history.error = None;
         self.history.note = None;
-        self.history.op_gen += 1;
-        let op_gen = self.history.op_gen;
-        self.history.pending = Some(PendingOp::Save(PendingSave {
-            snapshot: next.clone(),
-            from_off: true,
-            kind: SaveKind::TurnOn,
-            keys,
-            changes,
-            cleaned: Vec::new(),
-            note_on_ok: None,
-        }));
-        self.history.worker.enqueue(history::HistoryJob::Save {
-            op_gen,
-            dir,
-            history: next,
-        });
+        self.dispatch_history_op(
+            PendingOp::Save(PendingSave {
+                snapshot: next.clone(),
+                from_off: true,
+                kind: SaveKind::TurnOn,
+                keys,
+                changes,
+                cleaned: Vec::new(),
+                note_on_ok: None,
+            }),
+            |op_gen| history::HistoryJob::Save {
+                op_gen,
+                dir,
+                history: next,
+            },
+        );
     }
 
     /// *Try again*: reloads `history.txt` and records the current scan if
     /// valid, or retries saving if a previous write failed (never overwriting
     /// an unreadable file, decision 19).
     fn retry_history(&mut self) {
-        if self.history.forget_pending {
+        if self.history.recording_paused() {
             self.forget_history();
             return;
         }
@@ -2416,69 +2586,34 @@ impl MopperApp {
             return;
         };
         match &self.history.state {
-            history::Loaded::Unreadable(_) => {
-                self.history.op_gen += 1;
-                let op_gen = self.history.op_gen;
-                self.history.pending = Some(PendingOp::Load {
-                    was_unreadable: true,
-                });
-                self.history
-                    .worker
-                    .enqueue(history::HistoryJob::LoadOrRetrySave {
+            history::Loaded::Unreadable(_) | history::Loaded::Off => {
+                let was_unreadable = matches!(self.history.state, history::Loaded::Unreadable(_));
+                self.dispatch_history_op(PendingOp::Load { was_unreadable }, |op_gen| {
+                    history::HistoryJob::LoadOrRetrySave {
                         op_gen,
                         dir,
                         pending_save: None,
-                    });
+                    }
+                });
             }
             history::Loaded::On(committed) => {
-                let (base, extra_kept) = match &self.history.pending {
-                    Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => {
-                        (p.snapshot.clone(), p.keys.clone())
-                    }
-                    _ => (committed.clone(), Vec::new()),
+                let (base, extra_kept) = match self.pending_save() {
+                    Some(p) => (p.snapshot.clone(), p.keys.clone()),
+                    None => (committed.clone(), Vec::new()),
                 };
                 let (next, keys, new_changes) = self
                     .prepare_scan_measurements(&base, &extra_kept)
                     .unwrap_or((base, Vec::new(), Vec::new()));
-                let mut pending = self.take_pending_save().unwrap_or(PendingSave {
-                    snapshot: next.clone(),
-                    from_off: false,
-                    kind: SaveKind::Retry,
-                    keys: Vec::new(),
-                    changes: Vec::new(),
-                    cleaned: Vec::new(),
-                    note_on_ok: None,
-                });
-                pending.snapshot = next.clone();
-                if !pending.from_off {
-                    pending.kind = SaveKind::Retry;
-                }
+                let mut pending = self.merge_pending_save(next.clone(), SaveKind::Retry);
                 pending.keys.extend(keys);
                 pending.changes.extend(new_changes);
-                self.history.op_gen += 1;
-                let op_gen = self.history.op_gen;
-                self.history.pending = Some(PendingOp::RetryOn(pending));
-                self.history
-                    .worker
-                    .enqueue(history::HistoryJob::LoadOrRetrySave {
+                self.dispatch_history_op(PendingOp::RetryOn(pending), |op_gen| {
+                    history::HistoryJob::LoadOrRetrySave {
                         op_gen,
                         dir,
                         pending_save: Some(next),
-                    });
-            }
-            history::Loaded::Off => {
-                self.history.op_gen += 1;
-                let op_gen = self.history.op_gen;
-                self.history.pending = Some(PendingOp::Load {
-                    was_unreadable: false,
+                    }
                 });
-                self.history
-                    .worker
-                    .enqueue(history::HistoryJob::LoadOrRetrySave {
-                        op_gen,
-                        dir,
-                        pending_save: None,
-                    });
             }
         }
     }
@@ -2488,18 +2623,29 @@ impl MopperApp {
         let Some(dir) = self.history.dir.clone() else {
             return;
         };
-        self.history.forget_pending = true;
         self.history.changes.clear();
         self.history.kept_keys.clear();
         self.history.recorded_once = false;
         self.history.skipped.clear();
         self.history.open = false;
-        self.history.op_gen += 1;
-        let op_gen = self.history.op_gen;
-        self.history.pending = Some(PendingOp::Forget);
-        self.history
-            .worker
-            .enqueue(history::HistoryJob::Forget { op_gen, dir });
+        self.dispatch_history_op(PendingOp::Forget, |op_gen| history::HistoryJob::Forget {
+            op_gen,
+            dir,
+        });
+    }
+
+    /// Cancels a failed *Forget history* attempt: clears the delete error,
+    /// keeps the reloaded history state, and records the finished scan if
+    /// history is still on.
+    fn cancel_forget_history(&mut self) {
+        if self.history.forget_in_flight() || !self.history.has_delete_error() {
+            return;
+        }
+        self.history.error = None;
+        self.history.note = None;
+        if matches!(self.history.state, history::Loaded::On(_)) {
+            self.remember();
+        }
     }
 
     /// An older save of a "Turn on" that a newer save merged into already
@@ -2556,7 +2702,7 @@ impl MopperApp {
                                 .changes
                                 .sort_by(|a, b| b.grew().cmp(&a.grew()).then(b.now.cmp(&a.now)));
                         }
-                        self.history.save_error = None;
+                        self.history.error = None;
                         if let Some(note) = p.note_on_ok {
                             self.history.note = Some(note);
                         }
@@ -2566,9 +2712,9 @@ impl MopperApp {
                             self.history.state = history::Loaded::Off;
                             self.history.recorded_once = false;
                             self.history.skipped.clear();
-                            self.history.save_error = Some(format!(
+                            self.history.error = Some(HistoryError::Save(format!(
                                 "Mopper couldn't turn history on: {e}. History stays off."
-                            ));
+                            )));
                         } else {
                             if !p.cleaned.is_empty() {
                                 if let history::Loaded::On(h) = &mut self.history.state {
@@ -2588,13 +2734,13 @@ impl MopperApp {
                                     format!("Mopper couldn't save this scan to its history: {e}.")
                                 }
                             };
-                            self.history.save_error = Some(msg);
+                            self.history.error = Some(HistoryError::Save(msg));
                         }
                     }
                 },
                 (PendingOp::RetryOn(_), history::HistoryResult::RetryUnreadable { why, .. }) => {
                     self.history.state = history::Loaded::Unreadable(why);
-                    self.history.save_error = None;
+                    self.history.error = None;
                 }
                 (
                     PendingOp::Load { was_unreadable },
@@ -2602,7 +2748,7 @@ impl MopperApp {
                 ) => {
                     if was_unreadable {
                         self.history.state = loaded;
-                        self.history.save_error = None;
+                        self.history.error = None;
                         self.history.note = None;
                         self.history.changes.clear();
                         self.history.kept_keys.clear();
@@ -2615,16 +2761,16 @@ impl MopperApp {
                         match loaded {
                             history::Loaded::On(h) => {
                                 self.history.state = history::Loaded::On(h);
-                                self.history.save_error = None;
+                                self.history.error = None;
                                 self.history.note = None;
                                 self.remember();
                             }
                             history::Loaded::Unreadable(why) => {
                                 self.history.state = history::Loaded::Unreadable(why);
-                                self.history.save_error = None;
+                                self.history.error = None;
                             }
                             history::Loaded::Off => {
-                                if self.history.save_error.is_some() {
+                                if matches!(self.history.error, Some(HistoryError::Save(_))) {
                                     self.turn_history_on();
                                 }
                             }
@@ -2632,11 +2778,10 @@ impl MopperApp {
                     }
                 }
                 (PendingOp::Forget, history::HistoryResult::Forgotten { result, .. }) => {
-                    self.history.forget_pending = result.is_err();
                     match result {
                         Ok(()) => {
                             self.history.state = history::Loaded::Off;
-                            self.history.save_error = None;
+                            self.history.error = None;
                             self.history.note = Some(
                                 "History forgotten: Mopper deleted its history file, and history is off."
                                     .into(),
@@ -2644,8 +2789,9 @@ impl MopperApp {
                         }
                         Err((e, reloaded)) => {
                             self.history.state = reloaded;
-                            self.history.save_error =
-                                Some(format!("Mopper couldn't delete its history file: {e}."));
+                            self.history.error = Some(HistoryError::Delete(format!(
+                                "Mopper couldn't delete its history file: {e}."
+                            )));
                             self.history.note = None;
                         }
                     }
@@ -2686,7 +2832,7 @@ impl MopperApp {
     fn uninstall_busy(&self) -> bool {
         matches!(
             self.uninstall.as_ref().map(|j| &j.stage),
-            Some(Stage::Starting(_) | Stage::Waiting { .. } | Stage::Looking(_))
+            Some(Stage::Starting(_) | Stage::Waiting { .. } | Stage::Looking { .. })
         ) || self.cleaning_leftovers()
     }
 
@@ -2745,6 +2891,8 @@ impl MopperApp {
         }
         if updated {
             self.apps_sizes_updated = true;
+            self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
+            self.visible_apps_cache = None;
         }
     }
 
@@ -2872,16 +3020,43 @@ impl MopperApp {
                     }
                 }
             }
-            Stage::Looking(h) if h.is_finished() => match h.join() {
-                Ok(left) => self.found(&job.app, left),
-                Err(_) => Stage::Note {
-                    text: format!("Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again."),
-                    action: Some(RecoveryAction::ScanAgain),
-                },
-            },
+            Stage::Looking {
+                handle,
+                cancel,
+                stopping,
+            } if handle.is_finished() => {
+                if stopping || cancel.load(Relaxed) {
+                    let _ = handle.join();
+                    let mut marked_gone = false;
+                    for r in self.apps_view.iter_mut().filter(|r| r.app == job.app) {
+                        if !r.gone {
+                            r.gone = true;
+                            marked_gone = true;
+                        }
+                    }
+                    // Same invalidation as `found()`: the cached header
+                    // count and total must stop counting the uninstalled app.
+                    if marked_gone {
+                        self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
+                        self.visible_apps_cache = None;
+                    }
+                    Stage::Note {
+                        text: format!("Windows no longer lists {name}. Stopped looking for what it left. Scan again looks again."),
+                        action: Some(RecoveryAction::ScanAgain),
+                    }
+                } else {
+                    match handle.join() {
+                        Ok(left) => self.found(&job.app, left),
+                        Err(_) => Stage::Note {
+                            text: format!("Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again."),
+                            action: Some(RecoveryAction::ScanAgain),
+                        },
+                    }
+                }
+            }
             stage => {
                 again = match stage {
-                    Stage::Starting(_) | Stage::Looking(_) => Some(Duration::from_millis(250)),
+                    Stage::Starting(_) | Stage::Looking { .. } => Some(Duration::from_millis(250)),
                     Stage::Waiting { .. } => Some(Duration::from_secs(1)),
                     _ => None,
                 };
@@ -2941,22 +3116,27 @@ impl MopperApp {
             .filter(|f| f.group == Group::CachesTemp)
             .flat_map(|f| f.paths.iter().map(|p| (p.clone(), None)))
             .collect();
-        let (app, apps_now, cancel, ctx) = (
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (app, apps_now, cancel_worker, ctx) = (
             app.clone(),
             self.os.apps,
-            self.scan.shutdown.clone(),
+            cancel.clone(),
             crate::UI_CTX.get().cloned(),
         );
         let name = app.name.clone();
         match std::thread::Builder::new().name("mopper-left".into()).spawn(move || {
             let now = apps_now(&dirs);
-            let left = uninstall::left_behind(&app, now, &dirs, &listed, &cancel);
+            let left = uninstall::left_behind(&app, now, &dirs, &listed, &cancel_worker);
             if let Some(c) = ctx {
                 c.request_repaint();
             }
             left
         }) {
-            Ok(h) => Stage::Looking(h),
+            Ok(handle) => Stage::Looking {
+                handle,
+                cancel,
+                stopping: false,
+            },
             Err(e) => Stage::Note {
                 text: format!("Windows no longer lists {name}. Mopper couldn't look for what it left ({e}); Scan again looks again."),
                 action: Some(RecoveryAction::ScanAgain),
@@ -3005,8 +3185,16 @@ impl MopperApp {
         if let Some(insp) = self.inspected.as_mut() {
             insp.cache = None;
         }
+        let mut marked_gone = false;
         for r in self.apps_view.iter_mut().filter(|r| r.app == *app) {
-            r.gone = true;
+            if !r.gone {
+                r.gone = true;
+                marked_gone = true;
+            }
+        }
+        if marked_gone {
+            self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
+            self.visible_apps_cache = None;
         }
         Stage::Found {
             rows,
@@ -3149,6 +3337,13 @@ impl eframe::App for MopperApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(UninstallJob {
+            stage: Stage::Looking { cancel, .. },
+            ..
+        }) = &self.uninstall
+        {
+            cancel.store(true, Relaxed);
+        }
         self.history.worker.shutdown();
     }
 }
@@ -3196,6 +3391,7 @@ impl MopperApp {
             CloseGuard::Draining { started } => {
                 if !self.has_guarded_work() {
                     self.close_guard = CloseGuard::ReadyToClose;
+                    self.close_guard_return_focus = None;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
                     if close_requested {
@@ -3215,6 +3411,7 @@ impl MopperApp {
             CloseGuard::Prompt => {
                 if !self.has_guarded_work() {
                     self.close_guard = CloseGuard::Idle;
+                    ui.ctx().request_repaint();
                 } else if close_requested {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3224,10 +3421,22 @@ impl MopperApp {
                 if close_requested && self.has_guarded_work() {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.close_guard_return_focus = self
+                        .close_guard_return_focus
+                        .or_else(|| ui.ctx().memory(|m| m.focused()));
                     self.close_guard = CloseGuard::Prompt;
                     focus_after = Some(close_guard_keep_id());
                     ui.ctx().request_repaint();
                 }
+            }
+        }
+        // Restore prior focus once the modal layer from the previous frame has cleared,
+        // so background widgets are interactive and egui's dead-man's-switch preserves focus.
+        if matches!(self.close_guard, CloseGuard::Idle) && self.close_guard_return_focus.is_some() {
+            if ui.ctx().memory(|m| m.top_modal_layer()).is_none() {
+                focus_after = self.close_guard_return_focus.take();
+            } else {
+                ui.ctx().request_repaint();
             }
         }
         if let Some(after) = self.poll_uninstall() {
@@ -3301,7 +3510,10 @@ impl MopperApp {
                     .inner_margin(Margin::symmetric(16, 0))
                     .stroke(Stroke::new(1.0, SHORE)),
             )
-            .show(ui, |ui| self.header(ui, &mut c));
+            .show(ui, |ui| {
+                let header_resp = ui.scope(|ui| self.header(ui, &mut c));
+                a11y::landmark(&header_resp.response, a11y::Role::Banner, "Header");
+            });
         // Draw the main area before the dock so Tab/Shift+Tab and AccessKit
         // traverse Header -> Left column -> Checklist -> Dock in visual reading order.
         egui::CentralPanel::default()
@@ -3334,15 +3546,24 @@ impl MopperApp {
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = 18.0;
                                     let down = egui::Layout::top_down(egui::Align::Min);
-                                    ui.allocate_ui_with_layout(Vec2::new(300.0, h), down, |ui| {
-                                        ui.set_width(300.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("left")
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                self.left_column_with(ui, &mut c, sel);
-                                            });
-                                    });
+                                    let left_resp = ui.allocate_ui_with_layout(
+                                        Vec2::new(300.0, h),
+                                        down,
+                                        |ui| {
+                                            ui.set_width(300.0);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("left")
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    self.left_column_with(ui, &mut c, sel);
+                                                });
+                                        },
+                                    );
+                                    a11y::landmark(
+                                        &left_resp.response,
+                                        a11y::Role::Region,
+                                        "Drive summary",
+                                    );
                                     ui.allocate_ui_with_layout(
                                         Vec2::new(ui.available_width(), h),
                                         down,
@@ -3350,23 +3571,31 @@ impl MopperApp {
                                     );
                                 });
                             } else {
-                                self.narrow_strip_with(ui, &mut c, sel);
+                                let strip_resp =
+                                    ui.scope(|ui| self.narrow_strip_with(ui, &mut c, sel));
+                                a11y::landmark(
+                                    &strip_resp.response,
+                                    a11y::Role::Region,
+                                    "Drive summary",
+                                );
                                 self.checklist(ui, &mut c, true);
                             }
                         });
                 });
 
-                ui.scope_builder(egui::UiBuilder::new().max_rect(dock_rect), |ui| {
-                    ui.shrink_clip_rect(dock_rect);
-                    Frame::new()
-                        .fill(DEEP)
-                        .inner_margin(Margin::symmetric(16, 0))
-                        .stroke(Stroke::new(1.0, SHORE))
-                        .show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            self.dock_with(ui, &mut c, sel);
-                        });
-                });
+                let dock_resp =
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(dock_rect), |ui| {
+                        ui.shrink_clip_rect(dock_rect);
+                        Frame::new()
+                            .fill(DEEP)
+                            .inner_margin(Margin::symmetric(16, 0))
+                            .stroke(Stroke::new(1.0, SHORE))
+                            .show(ui, |ui| {
+                                ui.set_min_size(ui.available_size());
+                                self.dock_with(ui, &mut c, sel);
+                            });
+                    });
+                a11y::landmark(&dock_resp.response, a11y::Role::Region, "Clean actions");
             });
         if modal_open {
             self.close_guard_overlay(ui.ctx(), &mut c);
@@ -3473,6 +3702,7 @@ impl MopperApp {
             }
         }
         self.close_guard = CloseGuard::ReadyToClose;
+        self.close_guard_return_focus = None;
         if let Some(ctx) = ctx {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ctx.request_repaint();
@@ -3482,7 +3712,8 @@ impl MopperApp {
     fn close_guard_overlay(&self, ctx: &egui::Context, c: &mut Clicks) {
         let screen = ctx.content_rect();
         let cleaning = matches!(self.clean_state, CleanState::Running { .. });
-        let history_on = matches!(self.history.state, history::Loaded::On(_));
+        let history_on = matches!(self.history.state, history::Loaded::On(_))
+            && !self.history.recording_paused();
         let (deleted, recycled) = self.progress();
         let retry_counts = self.retry.as_ref().map(|r| {
             let total = if r.jobs.is_empty() {
@@ -3517,12 +3748,14 @@ impl MopperApp {
             )
         });
 
-        egui::Area::new(egui::Id::unique("close-guard-overlay"))
+        let area = egui::Area::new(egui::Id::unique("close-guard-overlay"))
+            .kind(egui::UiKind::Modal)
             .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                ui.set_min_size(screen.size());
-                let (bg_rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            .fixed_pos(screen.min);
+        ctx.memory_mut(|m| m.set_modal_layer(area.layer()));
+        area.show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            let (bg_rect, _) = ui.allocate_exact_size(screen.size(), Sense::CLICK | Sense::DRAG);
                 ui.painter().rect_filled(
                     bg_rect,
                     0.0,
@@ -3740,9 +3973,13 @@ impl MopperApp {
                 CloseGuardClick::KeepRunning => {
                     if matches!(self.close_guard, CloseGuard::Prompt) {
                         self.close_guard = CloseGuard::Idle;
+                        if let Some(ctx) = ctx {
+                            ctx.request_repaint();
+                        }
                     }
                 }
                 CloseGuardClick::StopAndClose => {
+                    self.close_guard_return_focus = None;
                     if let CleanState::Running {
                         cancel, stopping, ..
                     } = &mut self.clean_state
@@ -3777,6 +4014,9 @@ impl MopperApp {
         // The question names an amount; any change to what it covers withdraws it.
         let selection_changed = c.toggle_check.is_some()
             || c.group_box.is_some()
+            || c.clear_group.is_some()
+            || c.clear_selection
+            || c.reset_selection
             || c.personal.is_some()
             || c.drive.is_some_and(|d| d != self.drive_sel);
         if selection_changed && matches!(self.clean_state, CleanState::Confirm) {
@@ -3878,6 +4118,38 @@ impl MopperApp {
                 self.checked[i] = !all;
             }
         }
+        if !matches!(self.clean_state, CleanState::Running { .. }) {
+            if let Some(g) = c.clear_group {
+                for i in self.on_drive(g) {
+                    self.checked[i] = false;
+                }
+                let mut personal = std::mem::take(&mut self.include_personal);
+                personal.retain(|&(i, _)| {
+                    self.finding_drive_of(i) != self.drive_sel || self.findings[i].group != g
+                });
+                self.include_personal = personal;
+            }
+            if c.clear_selection {
+                for i in 0..self.findings.len() {
+                    if self.finding_drive_of(i) == self.drive_sel {
+                        self.checked[i] = false;
+                    }
+                }
+                let mut personal = std::mem::take(&mut self.include_personal);
+                personal.retain(|&(i, _)| self.finding_drive_of(i) != self.drive_sel);
+                self.include_personal = personal;
+            }
+            if c.reset_selection {
+                for i in 0..self.findings.len() {
+                    if self.finding_drive_of(i) == self.drive_sel {
+                        self.checked[i] = self.recommended_checked(i);
+                    }
+                }
+                let mut personal = std::mem::take(&mut self.include_personal);
+                personal.retain(|&(i, _)| self.finding_drive_of(i) != self.drive_sel);
+                self.include_personal = personal;
+            }
+        }
         if let Some(g) = c.show_more {
             self.show_more[g as usize] = !self.show_more[g as usize];
         }
@@ -3927,21 +4199,22 @@ impl MopperApp {
             }
         }
         if let Some(d) = c.scan_drive {
-            if let Some(s) = self.drives.get_mut(d) {
-                if matches!(
-                    s.status,
-                    DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
-                ) && self.scan.commands.send(Command::ScanDrive(d)).is_ok()
-                {
-                    s.status = DriveStatus::Queued;
-                    s.tree = DirNode {
-                        name: s.info.root.display().to_string(),
-                        ..Default::default()
-                    };
-                    s.root_files.clear();
-                    s.denied.clear();
-                    self.scans_running += 1;
-                    self.stopping_scan = false;
+            if self.scan_drive_blocker().is_none() {
+                if let Some(s) = self.drives.get_mut(d) {
+                    if matches!(
+                        s.status,
+                        DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
+                    ) && self.scan.commands.send(Command::ScanDrive(d)).is_ok()
+                    {
+                        s.status = DriveStatus::Queued;
+                        s.tree = DirNode {
+                            name: s.info.root.display().to_string(),
+                            ..Default::default()
+                        };
+                        s.root_files.clear();
+                        s.denied.clear();
+                        self.scans_running += 1;
+                    }
                 }
             }
         }
@@ -3972,6 +4245,9 @@ impl MopperApp {
         }
         if c.history_forget {
             self.forget_history();
+        }
+        if c.history_cancel_forget {
+            self.cancel_forget_history();
         }
         if c.history_open {
             self.history.open = !self.history.open;
@@ -4028,15 +4304,22 @@ impl MopperApp {
             self.go_uninstall();
         }
         if c.uninstall_stop {
-            if let Some(job) = self
-                .uninstall
-                .as_mut()
-                .filter(|j| matches!(j.stage, Stage::Waiting { .. }))
-            {
-                job.stage = Stage::Note {
-                    text: format!("Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.", job.app.name),
-                    action: Some(RecoveryAction::ScanAgain),
-                };
+            if let Some(job) = self.uninstall.as_mut() {
+                match &mut job.stage {
+                    Stage::Waiting { .. } => {
+                        job.stage = Stage::Note {
+                            text: format!("Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.", job.app.name),
+                            action: Some(RecoveryAction::ScanAgain),
+                        };
+                    }
+                    Stage::Looking {
+                        cancel, stopping, ..
+                    } => {
+                        cancel.store(true, Relaxed);
+                        *stopping = true;
+                    }
+                    _ => {}
+                }
             }
         }
         if c.uninstall_check {
@@ -4110,6 +4393,8 @@ impl MopperApp {
             FontId::new(15.0, semi()),
             FOAM,
         );
+        let title_resp = ui.interact(name, ui.scope_id().with("app-title"), Sense::hover());
+        a11y::heading(&title_resp, "Mopper", 1);
 
         // Reserve a fixed slot for Scan again immediately to the right of Mopper whenever idle.
         let mut left_end = name.max.x;
@@ -4247,6 +4532,7 @@ impl MopperApp {
             ui.scope_id().with("ro"),
             Sense::focusable_noninteractive(),
         );
+        a11y::static_text(&pill_resp, pill_text);
         paint_focus_ring(ui, pill, 11.0, &pill_resp);
         accessible_tooltip(
             &pill_resp,
@@ -4581,40 +4867,84 @@ impl MopperApp {
         if primary.size().x > room && room > 0.0 {
             primary = p.layout(primary.text().to_string(), primary_font, FOAM, room);
         }
+        #[derive(Clone, Copy)]
+        enum DockLink {
+            Recovery(RecoveryAction),
+            ClearSelection,
+            ResetSelection,
+        }
+        impl DockLink {
+            fn label(self) -> &'static str {
+                match self {
+                    DockLink::Recovery(a) => a.label(),
+                    DockLink::ClearSelection => "Clear selection",
+                    DockLink::ResetSelection => "Reset to recommended",
+                }
+            }
+            fn trigger(self, c: &mut Clicks) {
+                match self {
+                    DockLink::Recovery(a) => a.trigger(c),
+                    DockLink::ClearSelection => c.clear_selection = true,
+                    DockLink::ResetSelection => c.reset_selection = true,
+                }
+            }
+        }
         let sec_color = if caution { CAUTION } else { MIST };
-        let mut kept_actions: Vec<(RecoveryAction, Arc<egui::Galley>)> = Vec::new();
+        let mut kept_actions: Vec<(DockLink, Arc<egui::Galley>)> = Vec::new();
         let mut actions_w = 0.0f32;
+        let mut candidates: Vec<DockLink> = Vec::new();
         if let Some(l) = done.filter(|_| !confirm) {
-            let mut candidates: Vec<RecoveryAction> = Vec::new();
             if let Some(idx) = l.first_issue {
                 if l.refused > 0 || l.left > 0 || l.problems > 0 {
-                    candidates.push(RecoveryAction::OpenFinding(idx));
+                    candidates.push(DockLink::Recovery(RecoveryAction::OpenFinding(idx)));
                 }
             }
             if l.recycled > 0 {
-                candidates.push(RecoveryAction::Tool(WinTool::RecycleBin));
+                candidates.push(DockLink::Recovery(RecoveryAction::Tool(
+                    WinTool::RecycleBin,
+                )));
             }
-            if !candidates.is_empty() {
-                let base_w = secondary.first().map_or(0.0, |s| {
-                    p.layout_no_wrap(s.clone(), FontId::proportional(13.0), sec_color)
-                        .size()
-                        .x
-                });
-                let sep_w = p
-                    .layout_no_wrap(" · ".into(), FontId::proportional(13.0), MIST)
+        } else if !running && !confirm && done.is_none() {
+            let mut has_checked = false;
+            let mut differs_from_recommended = self
+                .include_personal
+                .iter()
+                .any(|&(i, _)| self.finding_drive_of(i) == self.drive_sel);
+            for i in 0..self.findings.len() {
+                if self.finding_drive_of(i) != self.drive_sel {
+                    continue;
+                }
+                if self.checked[i] && self.is_row_selectable(i) {
+                    has_checked = true;
+                }
+                if self.checked[i] != self.recommended_checked(i) {
+                    differs_from_recommended = true;
+                }
+            }
+            if has_checked {
+                candidates.push(DockLink::ClearSelection);
+            }
+            if differs_from_recommended {
+                candidates.push(DockLink::ResetSelection);
+            }
+        }
+        if !candidates.is_empty() {
+            let base_w = secondary.first().map_or(0.0, |s| {
+                p.layout_no_wrap(s.clone(), FontId::proportional(13.0), sec_color)
                     .size()
-                    .x;
-                for action in candidates {
-                    let ag = p.layout_no_wrap(
-                        action.label().into(),
-                        FontId::proportional(13.0),
-                        SHALLOWS,
-                    );
-                    let need = if kept_actions.is_empty() { 12.0 } else { sep_w } + ag.size().x;
-                    if base_w + actions_w + need <= room {
-                        actions_w += need;
-                        kept_actions.push((action, ag));
-                    }
+                    .x
+            });
+            let sep_w = p
+                .layout_no_wrap(" · ".into(), FontId::proportional(13.0), MIST)
+                .size()
+                .x;
+            for action in candidates {
+                let ag =
+                    p.layout_no_wrap(action.label().into(), FontId::proportional(13.0), SHALLOWS);
+                let need = if kept_actions.is_empty() { 12.0 } else { sep_w } + ag.size().x;
+                if base_w + actions_w + need <= room {
+                    actions_w += need;
+                    kept_actions.push((action, ag));
                 }
             }
         }
@@ -4849,12 +5179,13 @@ impl MopperApp {
                 _ => "Not scanned".into(),
             }
         };
-        ui.label(
-            RichText::new(headline)
+        let headline_resp = ui.label(
+            RichText::new(&headline)
                 .size(28.0)
                 .family(display())
                 .color(FOAM),
         );
+        a11y::heading(&headline_resp, &headline, 2);
         let after = if now > 0 {
             format!("about {} after cleaning", amount(d.info.free + now))
         } else if d.info.total == 0 && matches!(d.status, DriveStatus::NotScanned) {
@@ -5039,13 +5370,21 @@ impl MopperApp {
             }
             DriveStatus::NotScanned | DriveStatus::Failed(_) => format!("Largest on {letter}"),
         };
-        ui.label(RichText::new(title).size(12.0).color(MIST));
+        let title_resp = ui.label(RichText::new(&title).size(12.0).color(MIST));
+        a11y::heading(&title_resp, &title, 3);
         ui.add_space(4.0);
+        let scan_blocker = self.scan_drive_blocker();
         match &d.status {
             DriveStatus::NotScanned => {
                 ui.label(RichText::new("Not scanned yet").size(13.0).color(MIST));
                 ui.add_space(4.0);
-                if link(ui, &format!("Scan {letter}"), 13.0) {
+                if link_with_blocker(
+                    ui,
+                    ui.scope_id().with("largest-scan-drive"),
+                    &format!("Scan {letter}"),
+                    13.0,
+                    scan_blocker,
+                ) {
                     c.scan_drive = Some(self.drive_sel);
                 }
                 return;
@@ -5053,7 +5392,13 @@ impl MopperApp {
             DriveStatus::Failed(reason) => {
                 ui.add(egui::Label::new(RichText::new(reason).size(13.0).color(MIST)).wrap());
                 ui.add_space(4.0);
-                if link(ui, "Try scanning again", 13.0) {
+                if link_with_blocker(
+                    ui,
+                    ui.scope_id().with("largest-retry-drive"),
+                    "Try scanning again",
+                    13.0,
+                    scan_blocker,
+                ) {
                     c.scan_drive = Some(self.drive_sel);
                 }
                 return;
@@ -5090,7 +5435,13 @@ impl MopperApp {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(RichText::new("Scan stopped").size(13.0).color(MIST));
                         ui.label(RichText::new("·").size(13.0).color(MIST));
-                        if link(ui, &format!("Scan {letter}"), 13.0) {
+                        if link_with_blocker(
+                            ui,
+                            ui.scope_id().with("largest-scan-stopped"),
+                            &format!("Scan {letter}"),
+                            13.0,
+                            scan_blocker,
+                        ) {
                             c.scan_drive = Some(self.drive_sel);
                         }
                     });
@@ -5372,6 +5723,7 @@ impl MopperApp {
                     ui.add(label);
                 } else {
                     let resp = ui.add(label.sense(Sense::focusable_noninteractive()));
+                    paint_focus_ring(ui, resp.rect.expand(2.0), 3.0, &resp);
                     accessible_tooltip(
                         &resp,
                         &format!("{}\n\n{}", ex.badge, ex.evidence.join("\n")),
@@ -5478,11 +5830,12 @@ impl MopperApp {
     }
 
     fn other_drives(&self, ui: &mut Ui, c: &mut Clicks) {
+        let scan_blocker = self.scan_drive_blocker();
         for (i, d) in self.drives.iter().enumerate() {
             if i == self.drive_sel {
                 continue;
             }
-            match drive_row(ui, i, d) {
+            match drive_row(ui, i, d, scan_blocker) {
                 DriveRowAction::Scan => c.scan_drive = Some(i),
                 DriveRowAction::Select => c.drive = Some(i),
                 DriveRowAction::None => {}
@@ -5539,12 +5892,13 @@ impl MopperApp {
                                         _ => "Not scanned".into(),
                                     }
                                 };
-                                ui.label(
-                                    RichText::new(headline)
+                                let headline_resp = ui.label(
+                                    RichText::new(&headline)
                                         .size(28.0)
                                         .family(display())
                                         .color(FOAM),
                                 );
+                                a11y::heading(&headline_resp, &headline, 2);
                                 let after = if now > 0 {
                                     format!(
                                         "about {} after cleaning · {}",
@@ -5562,7 +5916,13 @@ impl MopperApp {
                                         | DriveStatus::Stopped
                                 ) {
                                     ui.label(RichText::new("·").size(13.0).color(MIST));
-                                    if link(ui, &format!("Scan {}", d.letter()), 13.0) {
+                                    if link_with_blocker(
+                                        ui,
+                                        ui.scope_id().with("narrow-scan-drive"),
+                                        &format!("Scan {}", d.letter()),
+                                        13.0,
+                                        self.scan_drive_blocker(),
+                                    ) {
                                         c.scan_drive = Some(self.drive_sel);
                                     }
                                 }
@@ -5650,54 +6010,57 @@ impl MopperApp {
     // ---------------------------------------------------------- checklist --
 
     fn checklist(&self, ui: &mut Ui, c: &mut Clicks, narrow: bool) {
-        egui::ScrollArea::vertical()
-            .id_salt("list")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.set_width(ui.available_width() - 6.0);
-                if self.inspected.is_some() {
-                    self.inspected_block(ui, c);
-                    ui.add_space(10.0);
-                }
-                if let Some(d) = self.drives.get(self.drive_sel) {
-                    if matches!(
-                        d.status,
-                        DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
-                    ) {
-                        self.drive_prompt_card(ui, d, c);
+        let main_resp = ui.scope(|ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("list")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_width(ui.available_width() - 6.0);
+                    if self.inspected.is_some() {
+                        self.inspected_block(ui, c);
                         ui.add_space(10.0);
                     }
-                }
-                if matches!(self.history.state, history::Loaded::Unreadable(_))
-                    || self.history.save_error.is_some()
-                {
-                    self.history_warning_card(ui, c);
+                    if let Some(d) = self.drives.get(self.drive_sel) {
+                        if matches!(
+                            d.status,
+                            DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
+                        ) {
+                            self.drive_prompt_card(ui, d, c);
+                            ui.add_space(10.0);
+                        }
+                    }
+                    if matches!(self.history.state, history::Loaded::Unreadable(_))
+                        || self.history.error.is_some()
+                    {
+                        self.history_warning_card(ui, c);
+                        ui.add_space(10.0);
+                    }
+                    let grew = self.grew_rows();
+                    if !grew.is_empty() {
+                        self.grew_block(ui, &grew, c);
+                        ui.add_space(10.0);
+                    }
+                    let managed = self.managed();
+                    if !managed.is_empty() {
+                        self.managed_block(ui, &managed, c);
+                        ui.add_space(10.0);
+                    }
+                    self.group(ui, Group::CachesTemp, c, narrow);
                     ui.add_space(10.0);
-                }
-                let grew = self.grew_rows();
-                if !grew.is_empty() {
-                    self.grew_block(ui, &grew, c);
+                    self.group(ui, Group::Leftovers, c, narrow);
                     ui.add_space(10.0);
-                }
-                let managed = self.managed();
-                if !managed.is_empty() {
-                    self.managed_block(ui, &managed, c);
-                    ui.add_space(10.0);
-                }
-                self.group(ui, Group::CachesTemp, c, narrow);
-                ui.add_space(10.0);
-                self.group(ui, Group::Leftovers, c, narrow);
-                ui.add_space(10.0);
-                // Stays while open, so what an uninstalled last app left is shown.
-                if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
-                    self.apps_block(ui, c);
-                    ui.add_space(10.0);
-                }
-                ui.add_space(6.0);
-                self.history_block(ui, c);
-                ui.add_space(16.0);
-            });
+                    // Stays while open, so what an uninstalled last app left is shown.
+                    if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
+                        self.apps_block(ui, c);
+                        ui.add_space(10.0);
+                    }
+                    ui.add_space(6.0);
+                    self.history_block(ui, c);
+                    ui.add_space(16.0);
+                });
+        });
+        a11y::landmark(&main_resp.response, a11y::Role::Main, "Cleanup checklist");
     }
 
     /// *Inspected folder*: read-only, unlimited-depth inspection card at the
@@ -5801,7 +6164,8 @@ impl MopperApp {
                         egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                            ui.add(egui::Label::new(RichText::new(&title).size(18.0).family(semi()).color(FOAM)).wrap());
+                            let title_resp = ui.add(egui::Label::new(RichText::new(&title).size(18.0).family(semi()).color(FOAM)).wrap());
+                            a11y::heading(&title_resp, &title, 2);
                             if matches!(insp.stage, InspectStage::Ready { .. } | InspectStage::Measuring { .. } | InspectStage::File { .. }) {
                                 Frame::new()
                                     .fill(CURRENT)
@@ -5877,7 +6241,8 @@ impl MopperApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    ui.label(RichText::new("Why Mopper thinks this").size(12.0).family(semi()).color(FOAM));
+                                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).family(semi()).color(FOAM));
+                                    a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                                     for line in &ex.evidence {
                                         ui.add(egui::Label::new(RichText::new(line).size(12.0).color(MIST)).wrap());
                                     }
@@ -6037,6 +6402,7 @@ impl MopperApp {
             _ => return,
         };
         let is_failed = matches!(d.status, DriveStatus::Failed(_));
+        let scan_blocker = self.scan_drive_blocker();
         let mut text_rect = Rect::NOTHING;
         Frame::new()
             .fill(DEEP)
@@ -6058,18 +6424,19 @@ impl MopperApp {
                         let text_col = ui.vertical(|ui| {
                             ui.set_width((avail - btn_w - 16.0).max(160.0));
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            ui.label(
+                            let h_resp = ui.label(
                                 RichText::new(&heading)
                                     .size(15.0)
                                     .family(semi())
                                     .color(heading_color),
                             );
+                            a11y::heading(&h_resp, &heading, 2);
                             ui.add(
                                 egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
                             );
                         });
                         text_rect = text_col.response.rect;
-                        if button(ui, &cta, true, true) {
+                        if button_with_blocker(ui, &cta, true, scan_blocker) {
                             c.scan_drive = Some(self.drive_sel);
                         }
                     });
@@ -6082,12 +6449,13 @@ impl MopperApp {
                                 .family(semi())
                                 .color(heading_color),
                         );
+                        a11y::heading(&h_resp, &heading, 2);
                         let b_resp = ui.add(
                             egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
                         );
                         text_rect = h_resp.rect.union(b_resp.rect);
                         ui.add_space(6.0);
-                        if button(ui, &cta, true, true) {
+                        if button_with_blocker(ui, &cta, true, scan_blocker) {
                             c.scan_drive = Some(self.drive_sel);
                         }
                     });
@@ -6109,31 +6477,63 @@ impl MopperApp {
     }
 
     /// Inline Caution-accented warning card at the top of the checklist when
-    /// `history.txt` can't be read or a history write failed.
+    /// `history.txt` can't be read, saved, or forgotten.
     fn history_warning_card(&self, ui: &mut Ui, c: &mut Clicks) {
-        let (title, body, show_forget, secondary_err, alert_phase) =
-            match (&self.history.state, &self.history.save_error) {
-                (history::Loaded::Unreadable(why), err) => {
-                    let body = format!(
+        enum ThirdAction {
+            None,
+            Forget,
+            KeepHistory,
+            Dismiss,
+        }
+        let state = &self.history.state;
+        let error = &self.history.error;
+        let (title, body, third_action, secondary_err, alert_phase) = match (state, error) {
+            (history::Loaded::On(_), Some(HistoryError::Delete(err))) => (
+                "History · couldn't be forgotten",
+                format!("{err} Recording is paused until you try again or keep history."),
+                ThirdAction::KeepHistory,
+                None,
+                4,
+            ),
+            (
+                history::Loaded::Off | history::Loaded::Unreadable(_),
+                Some(HistoryError::Delete(err)),
+            ) => (
+                "History · couldn't be forgotten",
+                err.clone(),
+                ThirdAction::Dismiss,
+                None,
+                4,
+            ),
+            (history::Loaded::Unreadable(why), err) => {
+                let body = format!(
                     "Mopper found a history file it can't use: {why}. The file was left as it is."
                 );
-                    (
-                        "History · can't be read",
-                        body,
-                        true,
-                        err.as_deref(),
-                        if err.is_some() { 2 } else { 1 },
-                    )
-                }
-                (_, Some(err)) => (
-                    "History · couldn't be saved",
-                    err.clone(),
-                    matches!(self.history.state, history::Loaded::On(_)),
-                    None,
-                    3,
-                ),
-                _ => return,
-            };
+                let secondary = match err {
+                    Some(HistoryError::Save(e)) => Some(e.as_str()),
+                    _ => None,
+                };
+                (
+                    "History · can't be read",
+                    body,
+                    ThirdAction::Forget,
+                    secondary,
+                    if secondary.is_some() { 2 } else { 1 },
+                )
+            }
+            (_, Some(HistoryError::Save(err))) => (
+                "History · couldn't be saved",
+                err.clone(),
+                if matches!(self.history.state, history::Loaded::On(_)) {
+                    ThirdAction::Forget
+                } else {
+                    ThirdAction::None
+                },
+                None,
+                3,
+            ),
+            _ => return,
+        };
         let mut text_rect = Rect::NOTHING;
         let resp = Frame::new()
             .fill(DEEP)
@@ -6148,6 +6548,7 @@ impl MopperApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let title_r = ui.label(RichText::new(title).size(15.0).family(semi()).color(FOAM));
+                a11y::heading(&title_r, title, 2);
                 ui.add_space(4.0);
                 let body_r =
                     ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
@@ -6167,8 +6568,23 @@ impl MopperApp {
                     if link(ui, "Try again", 13.0) {
                         c.history_retry = true;
                     }
-                    if show_forget && link(ui, "Forget history", 13.0) {
-                        c.history_forget = true;
+                    match third_action {
+                        ThirdAction::None => {}
+                        ThirdAction::Forget => {
+                            if link(ui, "Forget history", 13.0) {
+                                c.history_forget = true;
+                            }
+                        }
+                        ThirdAction::KeepHistory => {
+                            if link(ui, "Keep history", 13.0) {
+                                c.history_cancel_forget = true;
+                            }
+                        }
+                        ThirdAction::Dismiss => {
+                            if link(ui, "Dismiss", 13.0) {
+                                c.history_cancel_forget = true;
+                            }
+                        }
                     }
                 });
             });
@@ -6327,6 +6743,16 @@ impl MopperApp {
             .count()
     }
 
+    fn drives_pending_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for (i, d) in self.drives.iter().enumerate() {
+            if i < 64 && matches!(d.status, DriveStatus::Queued | DriveStatus::Scanning(_)) {
+                mask |= 1u64 << i;
+            }
+        }
+        mask
+    }
+
     fn visible_apps_cache_matches(&self, cache: &VisibleAppsCache) -> bool {
         cache.key.apps_view_rev == self.apps_view_rev
             && cache.key.apps_view_len == self.apps_view.len()
@@ -6335,6 +6761,7 @@ impl MopperApp {
             && cache.key.apps_all == self.apps_all
             && cache.key.apps_query == self.apps_query
             && cache.key.uninstall_app.as_ref() == self.uninstall.as_ref().map(|j| &j.app)
+            && cache.key.drives_pending_mask == self.drives_pending_mask()
     }
 
     fn visible_apps_key(&self) -> VisibleAppsKey {
@@ -6346,6 +6773,7 @@ impl MopperApp {
             apps_sort: self.apps_sort,
             apps_all: self.apps_all,
             uninstall_app: self.uninstall.as_ref().map(|j| j.app.clone()),
+            drives_pending_mask: self.drives_pending_mask(),
         }
     }
 
@@ -6359,6 +6787,20 @@ impl MopperApp {
             .uninstall
             .as_ref()
             .and_then(|j| self.apps_view.iter().position(|r| r.app == j.app));
+
+        let mut active_count = 0usize;
+        let mut measured_bytes = 0u64;
+        let mut has_unmeasured_settled = false;
+        for r in &self.apps_view {
+            if !r.gone {
+                active_count += 1;
+                if let Some((bytes, _)) = r.size {
+                    measured_bytes = measured_bytes.saturating_add(bytes);
+                } else if !self.app_drive_pending(r) {
+                    has_unmeasured_settled = true;
+                }
+            }
+        }
 
         let mut indices: Vec<usize> = (0..total)
             .filter(|&k| {
@@ -6408,6 +6850,9 @@ impl MopperApp {
             total,
             filtering,
             job_row,
+            active_count,
+            measured_bytes,
+            has_unmeasured_settled,
         }
     }
 
@@ -6562,22 +7007,19 @@ impl MopperApp {
     /// uninstaller, then clean what it left, all in place under its row.
     fn apps_block(&self, ui: &mut Ui, c: &mut Clicks) {
         let open = self.apps_open;
-        let count = match self.apps_count() {
+        let visible_open = open.then(|| self.visible_apps_cached());
+        let active_count = match &visible_open {
+            Some(v) => v.active_count,
+            None => self.apps_count(),
+        };
+        let count = match active_count {
             0 => " · none left to uninstall".to_string(),
             1 => " · 1 app".to_string(),
             n => format!(" · {} apps", fmt_count(n as u64)),
         };
-        let size = open
-            .then(|| {
-                let measured: u64 = self
-                    .apps_view
-                    .iter()
-                    .filter(|r| !r.gone)
-                    .filter_map(|r| r.size.map(|s| s.0))
-                    .sum();
-                (measured > 0).then(|| amount(measured))
-            })
-            .flatten();
+        let size = visible_open
+            .as_ref()
+            .and_then(|v| (v.measured_bytes > 0).then(|| amount(v.measured_bytes)));
         let line = "Uninstall one with its own uninstaller, then clean what it leaves behind";
         let a11y_label = format!("Installed apps{count}");
         let header = CardHeader {
@@ -6588,9 +7030,16 @@ impl MopperApp {
             a11y_label: &a11y_label,
         };
         if collapsible_card(ui, self.motion(), open, &header, |ui| {
-            let visible = self.visible_apps_cached();
+            let fallback;
+            let visible: &VisibleApps = match &visible_open {
+                Some(v) => v.as_ref(),
+                None => {
+                    fallback = self.visible_apps_cached();
+                    fallback.as_ref()
+                }
+            };
             hline(ui);
-            self.apps_toolbar(ui, &visible, c);
+            self.apps_toolbar(ui, visible, c);
             if visible.filtering && visible.matches == 0 {
                 hline(ui);
                 ui.add_space(10.0);
@@ -6613,13 +7062,54 @@ impl MopperApp {
             let ready = (self.auto_done || self.scan_stopped)
                 && self.scans_running == 0
                 && !self.restarting;
-            for &k in &visible.rows {
-                let r = &self.apps_view[k];
-                hline(ui);
-                self.app_row(ui, k, r, ready, c);
-                if visible.job_row == Some(k) {
-                    self.uninstall_panel(ui, c);
+            let stride = 1.0 + (ROW_H + 8.0) + 2.0 * ui.spacing().item_spacing.y;
+            let render_culled_rows = |ui: &mut Ui, slice: &[usize], c: &mut Clicks| {
+                let count = slice.len();
+                if count == 0 {
+                    return;
                 }
+                let list_top = ui.cursor().min.y;
+                let clip = ui.clip_rect();
+                let (first, last) = if !clip.is_positive() {
+                    (0, 0)
+                } else {
+                    let first =
+                        (((clip.min.y - list_top) / stride).floor() - 1.0).max(0.0) as usize;
+                    let last = ((((clip.max.y - list_top) / stride).ceil() + 1.0).max(0.0)
+                        as usize)
+                        .min(count);
+                    (first.min(last), last)
+                };
+                if first > 0 {
+                    ui.add_space(first as f32 * stride);
+                }
+                for &k in &slice[first..last] {
+                    ui.push_id(k, |ui| {
+                        hline(ui);
+                        self.app_row(ui, k, &self.apps_view[k], ready, c);
+                    });
+                }
+                // Keep later auto ids (Show all, footnote, widgets below)
+                // independent of how many rows scrolling left on screen.
+                ui.skip_ahead_auto_ids(count - (last - first));
+                if last < count {
+                    ui.add_space((count - last) as f32 * stride);
+                }
+            };
+            let job_pos = visible
+                .job_row
+                .and_then(|jr| visible.rows.iter().position(|&k| k == jr));
+            if let Some(jp) = job_pos {
+                render_culled_rows(ui, &visible.rows[..jp], c);
+                let k = visible.rows[jp];
+                ui.push_id(k, |ui| {
+                    hline(ui);
+                    self.app_row(ui, k, &self.apps_view[k], ready, c);
+                    self.uninstall_panel(ui, c);
+                });
+                render_culled_rows(ui, &visible.rows[jp + 1..], c);
+            } else {
+                render_culled_rows(ui, &visible.rows, c);
             }
             if !visible.filtering && self.apps_view.len() > APPS_SHOWN {
                 hline(ui);
@@ -6637,11 +7127,7 @@ impl MopperApp {
                 });
                 ui.add_space(8.0);
             }
-            if self
-                .apps_view
-                .iter()
-                .any(|r| r.size.is_none() && !r.gone && !self.app_drive_pending(r))
-            {
+            if visible.has_unmeasured_settled {
                 hline(ui);
                 ui.add_space(6.0);
                 small_wrapped(
@@ -6688,18 +7174,18 @@ impl MopperApp {
             false,
         );
         let name_elided = tg.elided;
-        let about = if r.gone {
-            "Uninstalled".to_string()
+        let about: &str = if r.gone {
+            "Uninstalled"
         } else if r.app.source == AppSource::Store {
-            "Microsoft Store app · uninstalled in Settings".to_string()
+            "Microsoft Store app · uninstalled in Settings"
         } else {
-            r.app.publisher.clone()
+            &r.app.publisher
         };
         let about_x = 28.0 + title_w + 12.0;
         let about_w = row_mid_width(width, about_x, link_w);
         let mut about_elided = false;
         let ag = if about_w > ROW_MID_MIN_W && !about.is_empty() {
-            let g = trunc(p, &about, 13.0, MIST, about_w, false);
+            let g = trunc(p, about, 13.0, MIST, about_w, false);
             about_elided = g.elided;
             Some(g)
         } else {
@@ -6708,7 +7194,7 @@ impl MopperApp {
             }
             None
         };
-        let tip = app_row_tooltip(&r.app.name, &about, name_elided, about_elided);
+        let tip = app_row_tooltip(&r.app.name, about, name_elided, about_elided);
         let sense = if tip.is_some() {
             Sense::focusable_noninteractive()
         } else {
@@ -6741,7 +7227,7 @@ impl MopperApp {
         if !size.is_empty() {
             size_text(p, rect, &size, if r.size.is_some() { FOAM } else { MIST });
         }
-        a11y::row_summary(&resp, &[&r.app.name, &about, &size]);
+        a11y::row_summary(&resp, &[&r.app.name, about, &size]);
         if let Some(tip) = tip {
             accessible_tooltip(&resp, &tip);
         }
@@ -6767,13 +7253,12 @@ impl MopperApp {
             } else {
                 Some("Available once the scan finishes.")
             };
-            let resp = link_in_rect(
+            let resp = link_in_rect_galley(
                 ui,
                 hit,
                 uninstall_link_id(k),
-                action_label,
+                g,
                 &format!("{action_label} {}", r.app.name),
-                13.0,
                 color,
                 enabled,
                 desc,
@@ -6851,8 +7336,14 @@ impl MopperApp {
                         }
                     });
                 }
-                Stage::Looking(_) => {
+                Stage::Looking { stopping, .. } => {
                     say(ui, &format!("Windows no longer lists {name}. Looking for what it left…"));
+                    ui.add_space(2.0);
+                    if *stopping {
+                        small(ui, "Stopping");
+                    } else if link(ui, "Stop looking", 13.0) {
+                        c.uninstall_stop = true;
+                    }
                 }
                 Stage::Found {
                     rows,
@@ -7164,7 +7655,8 @@ impl MopperApp {
         let title = |ui: &mut Ui, t: &str| {
             ui.horizontal(|ui| {
                 ui.add_space(indent);
-                ui.label(RichText::new(t).size(13.0).family(semi()).color(FOAM));
+                let r = ui.label(RichText::new(t).size(13.0).family(semi()).color(FOAM));
+                a11y::heading(&r, t, 2);
             });
             ui.add_space(2.0);
         };
@@ -7211,7 +7703,12 @@ impl MopperApp {
                     .iter()
                     .filter(|c| c.drive == self.drive_sel)
                     .collect();
-                let status = if self.scan_stopped && !self.history.recorded_once {
+                let status = if self.history.has_delete_error() {
+                    "Deletion failed, so recording is paused until you try again or keep history."
+                        .to_string()
+                } else if self.history.forget_in_flight() {
+                    "Deleting history file; recording is paused.".to_string()
+                } else if self.scan_stopped && !self.history.recorded_once {
                     "Stopped scans aren't added to history. Run a full scan to record this one."
                         .to_string()
                 } else if !self.history.recorded_once {
@@ -7247,7 +7744,18 @@ impl MopperApp {
                     }
                 }
                 ui.add_space(4.0);
-                if action(ui, "Forget history") {
+                if self.history.has_delete_error() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(indent);
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        if link(ui, "Try again", 13.0) {
+                            c.history_retry = true;
+                        }
+                        if link(ui, "Keep history", 13.0) {
+                            c.history_cancel_forget = true;
+                        }
+                    });
+                } else if action(ui, "Forget history") {
                     c.history_forget = true;
                 }
             }
@@ -7264,13 +7772,17 @@ impl MopperApp {
                     if link(ui, "Try again", 13.0) {
                         c.history_retry = true;
                     }
-                    if link(ui, "Forget history", 13.0) {
+                    if self.history.has_delete_error() {
+                        if link(ui, "Dismiss", 13.0) {
+                            c.history_cancel_forget = true;
+                        }
+                    } else if link(ui, "Forget history", 13.0) {
                         c.history_forget = true;
                     }
                 });
             }
         }
-        if let Some(err) = &self.history.save_error {
+        if let Some(err) = self.history.error_message() {
             ui.add_space(4.0);
             small_wrapped(ui, err, indent);
         }
@@ -7402,9 +7914,13 @@ impl MopperApp {
         let mut total = 0u64;
         let mut rec_total = 0usize;
         let mut rec_on = 0usize;
+        let mut checked_count = 0usize;
         for i in self.on_drive_iter(g) {
             has_items = true;
             total += self.reclaimable(i);
+            if self.checked[i] && self.is_row_selectable(i) {
+                checked_count += 1;
+            }
             if g == Group::CachesTemp
                 && self.findings[i].default_selected()
                 && self.is_row_selectable(i)
@@ -7464,29 +7980,68 @@ impl MopperApp {
                 c.group_box = Some(g);
             }
         }
-        let p = ui.painter();
-        p.text(
-            Pos2::new(rect.min.x + 50.0, rect.min.y + 18.0),
-            Align2::LEFT_CENTER,
-            name,
-            FontId::new(15.0, semi()),
+        let p = ui.painter().clone();
+        let title_g = p.layout_no_wrap(name.into(), FontId::new(15.0, semi()), FOAM);
+        let title_max_x = rect.min.x + 50.0 + title_g.size().x;
+        p.galley(
+            Pos2::new(
+                rect.min.x + 50.0,
+                rect.min.y + 18.0 - title_g.size().y / 2.0,
+            ),
+            title_g,
             FOAM,
         );
-        let w = rect.width() - 50.0 - SIZE_COL - 52.0;
+        let total_text = has_items.then(|| amount(total));
+        let total_min_x = if let Some(t) = &total_text {
+            let tg = layout_tabular(&p, t, FontId::new(15.0, semi()), FOAM);
+            let tr = Align2::RIGHT_CENTER
+                .anchor_size(Pos2::new(rect.max.x - 40.0, rect.center().y), tg.size());
+            p.galley(tr.min, tg, FOAM);
+            tr.min.x
+        } else {
+            rect.max.x - 40.0
+        };
+        let show_clear = checked_count > 0 && matches!(self.clean_state, CleanState::Idle);
+        let clear_link = show_clear.then(|| {
+            let cg = p.layout_no_wrap("Clear".into(), FontId::proportional(13.0), SHALLOWS);
+            let clear_max_x = (total_min_x - 12.0).min(rect.max.x - SIZE_COL - 40.0);
+            let clear_min_x = clear_max_x - cg.size().x;
+            (cg, clear_min_x)
+        });
+        let clear_link = clear_link.filter(|&(_, clear_min_x)| clear_min_x >= title_max_x + 12.0);
+        let sub_max_x = match &clear_link {
+            Some((_, clear_min_x)) => (*clear_min_x - 12.0).min(rect.max.x - SIZE_COL - 52.0),
+            None => rect.max.x - SIZE_COL - 52.0,
+        };
+        let w = (sub_max_x - (rect.min.x + 50.0)).max(0.0);
         p.galley(
             Pos2::new(rect.min.x + 50.0, rect.min.y + 30.0),
-            trunc(p, sub, 13.0, MIST, w, false),
+            trunc(&p, sub, 13.0, MIST, w, false),
             MIST,
         );
-        let total_text = has_items.then(|| amount(total));
-        if let Some(t) = &total_text {
-            size_text(p, rect, t, FOAM);
-        }
         let hdr_label = match &total_text {
             Some(t) => format!("{name}, {sub}, {t}"),
             None => format!("{name}, {sub}"),
         };
-        a11y::heading(&hdr_resp, &hdr_label);
+        a11y::heading(&hdr_resp, &hdr_label, 2);
+        if let Some((cg, clear_min_x)) = clear_link {
+            let lr = Rect::from_min_size(
+                Pos2::new(clear_min_x, rect.center().y - cg.size().y / 2.0),
+                cg.size(),
+            );
+            p.galley(lr.min, cg, SHALLOWS);
+            let hit = lr.expand(4.0);
+            let r = ui.interact(
+                hit,
+                ui.scope_id().with(("gclear", g as usize)),
+                Sense::click(),
+            );
+            paint_focus_ring(ui, hit, 4.0, &r);
+            a11y::link(&r, &format!("Clear {name}"));
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                c.clear_group = Some(g);
+            }
+        }
 
         if !has_items {
             hline(ui);
@@ -7543,7 +8098,7 @@ impl MopperApp {
             hline(ui);
             let text = if more {
                 "Show fewer".to_string()
-            } else if g == Group::CachesTemp {
+            } else if g == Group::CachesTemp || hidden.2 > 0 {
                 format!(
                     "Show {} more · {} of {} selected",
                     hidden.0,
@@ -7625,7 +8180,8 @@ impl MopperApp {
                     }
                     ui.add(egui::Label::new(RichText::new(opened_sentence(f, kept, self.kept_label(i).as_deref())).size(15.0).color(FOAM)).wrap());
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
+                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
+                    a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                     for e in &f.evidence {
                         bullet(ui, e);
                     }
@@ -8824,7 +9380,12 @@ enum DriveRowAction {
 }
 
 /// Shared accessible drive row in the left column / narrow details.
-fn drive_row(ui: &mut Ui, idx: usize, d: &DriveState) -> DriveRowAction {
+fn drive_row(
+    ui: &mut Ui,
+    idx: usize,
+    d: &DriveState,
+    scan_blocker: Option<&str>,
+) -> DriveRowAction {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
     let can_scan = matches!(
         d.status,
@@ -8894,6 +9455,7 @@ fn drive_row(ui: &mut Ui, idx: usize, d: &DriveState) -> DriveRowAction {
         } else {
             "Scan"
         };
+        let enabled = scan_blocker.is_none();
         let scan_resp = link_in_rect(
             ui,
             sr,
@@ -8901,11 +9463,14 @@ fn drive_row(ui: &mut Ui, idx: usize, d: &DriveState) -> DriveRowAction {
             lbl,
             &format!("{lbl} {letter}"),
             13.0,
-            SHALLOWS,
-            true,
-            None,
+            if enabled { SHALLOWS } else { MIST },
+            enabled,
+            scan_blocker,
         );
-        if scan_resp.clicked() {
+        if let Some(reason) = scan_blocker {
+            accessible_tooltip(&scan_resp, reason);
+        }
+        if enabled && scan_resp.clicked() {
             return DriveRowAction::Scan;
         }
     }
@@ -9270,6 +9835,7 @@ fn small_note(ui: &mut Ui, text: &str, indent: f32) {
 /// auto-hide timeout, and dismisses on Escape without moving keyboard focus
 /// off the trigger widget or leaking Escape to unrelated handlers.
 fn accessible_tooltip(resp: &egui::Response, text: &str) {
+    a11y::describe(resp, text);
     let ctx = &resp.ctx;
     let id = resp.id;
     let dismiss_key = id.with("accessible_tooltip_dismissed");
@@ -9488,14 +10054,20 @@ fn paint_button(
         return;
     }
     if filled {
-        let fill = if state.pressed {
-            WATER_PRESSED
+        let (fill, border) = if state.pressed {
+            (WATER_PRESSED, OUTLINE)
         } else if state.hovered {
-            WATER_HOVER
+            (WATER_HOVER, MIST)
         } else {
-            WATER
+            (WATER, OUTLINE)
         };
         p.rect_filled(rect, 8.0, fill);
+        p.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
     } else {
         if state.pressed {
             p.rect_filled(rect, 8.0, ABYSS);
@@ -9719,6 +10291,25 @@ fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
     enabled && r.clicked()
 }
 
+fn button_with_blocker(ui: &mut Ui, text: &str, filled: bool, blocker: Option<&str>) -> bool {
+    let enabled = blocker.is_none();
+    let font = if filled {
+        FontId::new(15.0, semi())
+    } else {
+        FontId::proportional(15.0)
+    };
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.into(), font, if enabled { FOAM } else { MIST });
+    let (b, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), Sense::hover());
+    let id = ui.scope_id().with(("btn", text));
+    let r = button_in_rect(ui, b, id, text, filled, enabled, blocker);
+    if let Some(reason) = blocker {
+        accessible_tooltip(&r, reason);
+    }
+    enabled && r.clicked()
+}
+
 fn bullet(ui: &mut Ui, text: &str) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -9818,22 +10409,16 @@ fn link(ui: &mut Ui, text: &str, size: f32) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn link_in_rect(
+fn link_in_rect_galley(
     ui: &mut Ui,
     rect: Rect,
     id: egui::Id,
-    text: &str,
+    g: Arc<egui::Galley>,
     accessible_label: &str,
-    size: f32,
     color: Color32,
     enabled: bool,
     description: Option<&str>,
 ) -> egui::Response {
-    let g = ui.painter().layout_no_wrap(
-        text.into(),
-        FontId::proportional(size),
-        Color32::PLACEHOLDER,
-    );
     let r = ui.interact(
         rect,
         id,
@@ -9864,6 +10449,66 @@ fn link_in_rect(
     }
     a11y::button(&r, accessible_label, enabled, description);
     r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_in_rect(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+    color: Color32,
+    enabled: bool,
+    description: Option<&str>,
+) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(
+        text.into(),
+        FontId::proportional(size),
+        Color32::PLACEHOLDER,
+    );
+    link_in_rect_galley(
+        ui,
+        rect,
+        id,
+        g,
+        accessible_label,
+        color,
+        enabled,
+        description,
+    )
+}
+
+fn link_with_blocker(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &str,
+    size: f32,
+    blocker: Option<&str>,
+) -> bool {
+    let enabled = blocker.is_none();
+    let g = ui.painter().layout_no_wrap(
+        text.into(),
+        FontId::proportional(size),
+        Color32::PLACEHOLDER,
+    );
+    let (rect, _) = ui.allocate_exact_size(link_hit_size(g.size()), Sense::hover());
+    let r = link_in_rect(
+        ui,
+        rect,
+        id,
+        text,
+        text,
+        size,
+        if enabled { SHALLOWS } else { MIST },
+        enabled,
+        blocker,
+    );
+    if let Some(reason) = blocker {
+        accessible_tooltip(&r, reason);
+    }
+    enabled && r.clicked()
 }
 
 fn recovery_link(ui: &mut Ui, action: RecoveryAction, size: f32, c: &mut Clicks) -> bool {
@@ -10733,7 +11378,7 @@ mod tests {
         app.poll_uninstall();
         assert!(matches!(
             app.uninstall.as_ref().unwrap().stage,
-            Stage::Looking(_)
+            Stage::Looking { .. }
         ));
         poll_until(&mut app, |s| matches!(s, Stage::Found { .. }));
         let found = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
@@ -11695,6 +12340,657 @@ mod tests {
     }
 
     #[test]
+    fn apps_block_culls_offscreen_rows_and_preserves_height_click_id_and_toggle() {
+        const TOTAL: usize = 600;
+        const STRIDE: f32 = 1.0 + ROW_H + 8.0; // 49.0 px with checklist item_spacing.y = 0.0
+
+        fn collect_texts_with_pos(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    out.push((t.galley.text().to_string(), rect));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts_with_pos(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        let apps: Vec<InstalledApp> = (0..TOTAL)
+            .map(|i| InstalledApp {
+                name: format!("App {i:04}"),
+                publisher: format!("Publisher {i:04}"),
+                removable: true,
+                ..Default::default()
+            })
+            .collect();
+        events.send(ScanEvent::InstalledApps(apps)).unwrap();
+        app.drain_events();
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(app.apps_open);
+        assert!(!app.apps_all);
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 420.0));
+        let base_input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        let render_scroll = |app: &MopperApp,
+                             input: egui::RawInput,
+                             scroll_y: Option<f32>|
+         -> (egui::FullOutput, f32, Clicks, egui::Id) {
+            let mut content_h = 0.0f32;
+            let mut clicks = Clicks::default();
+            let mut after_id = egui::Id::NULL;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt("list")
+                        .auto_shrink([false, false])
+                        .max_height(380.0);
+                    if let Some(y) = scroll_y {
+                        sa = sa.vertical_scroll_offset(y);
+                    }
+                    let sr = sa.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.set_width(ui.available_width() - 6.0);
+                        app.apps_block(ui, &mut clicks);
+                        after_id = ui.label("After apps_block").id;
+                    });
+                    content_h = sr.content_size.y;
+                });
+            });
+            out.textures_delta.clear();
+            (out, content_h, clicks, after_id)
+        };
+
+        // 1. Collapsed (APPS_SHOWN rows): settle layout and record baseline content height.
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (_, collapsed_h, _, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+
+        // 2. Expand to Show all (600 rows).
+        app.apply(Clicks {
+            apps_all: true,
+            ..Default::default()
+        });
+        assert!(app.apps_all);
+
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (out_top, expanded_h, _, id_top) = render_scroll(&app, base_input.clone(), Some(0.0));
+        let expected_h = collapsed_h + (TOTAL - APPS_SHOWN) as f32 * STRIDE;
+        assert!(
+            (expanded_h - expected_h).abs() <= 0.5,
+            "expected expanded height {expected_h}, got {expanded_h} (collapsed={collapsed_h})"
+        );
+
+        let mut top_texts = Vec::new();
+        for c in &out_top.shapes {
+            collect_texts_with_pos(&c.shape, &mut top_texts);
+        }
+        let top_app_rows: Vec<&str> = top_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("App ").then_some(t.as_str()))
+            .collect();
+        assert!(
+            top_app_rows.contains(&"App 0000"),
+            "expected first row at top, got {top_app_rows:?}"
+        );
+        assert!(
+            top_app_rows.len() <= 20,
+            "expected culled rows (<= 20) in 380 px viewport, got {}",
+            top_app_rows.len()
+        );
+        assert!(!top_app_rows.contains(&"App 0300"));
+
+        // 3. Scroll down to row 300, verify culling, auto-ID stability, and Uninstall click hit-testing.
+        let scroll_mid = 300.0 * STRIDE;
+        let _ = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        let (out_mid, mid_h, _, id_mid) = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        assert!((mid_h - expected_h).abs() <= 0.5);
+        assert_eq!(
+            id_top, id_mid,
+            "auto-ID for widget after apps_block must stay stable when scrolled"
+        );
+
+        let mut mid_texts = Vec::new();
+        for c in &out_mid.shapes {
+            collect_texts_with_pos(&c.shape, &mut mid_texts);
+        }
+        let mid_app_rows: Vec<&str> = mid_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("App ").then_some(t.as_str()))
+            .collect();
+        assert!(
+            mid_app_rows.len() <= 20,
+            "expected culled rows (<= 20) when scrolled to middle, got {}",
+            mid_app_rows.len()
+        );
+        assert!(!mid_app_rows.contains(&"App 0000"));
+        assert!(!mid_app_rows.contains(&"App 0599"));
+
+        let (_, target_name_rect) = mid_texts
+            .iter()
+            .find(|(t, _)| t == "App 0300")
+            .expect("App 0300 should be visible at scroll_mid");
+        let (_, uninstall_rect) = mid_texts
+            .iter()
+            .find(|(t, r)| {
+                t == "Uninstall" && (r.center().y - target_name_rect.center().y).abs() < 12.0
+            })
+            .expect("Uninstall link on App 0300 row should be visible");
+        let click_pos = uninstall_rect.center();
+
+        let mut press = base_input.clone();
+        press.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = render_scroll(&app, press, Some(scroll_mid));
+
+        let mut release = base_input.clone();
+        release.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let (_, _, clicks, _) = render_scroll(&app, release, Some(scroll_mid));
+        assert_eq!(clicks.uninstall_ask, Some(300));
+
+        // 4. Scroll to bottom: Show fewer, Not measured footnote, and auto-ID stay aligned.
+        let scroll_bottom = (expanded_h - 380.0).max(0.0);
+        let _ = render_scroll(&app, base_input.clone(), Some(scroll_bottom));
+        let (out_bot, bot_h, _, id_bot) =
+            render_scroll(&app, base_input.clone(), Some(scroll_bottom));
+        assert!((bot_h - expected_h).abs() <= 0.5);
+        assert_eq!(
+            id_top, id_bot,
+            "auto-ID for widget after apps_block must stay stable at bottom"
+        );
+        let mut bot_texts = Vec::new();
+        for c in &out_bot.shapes {
+            collect_texts_with_pos(&c.shape, &mut bot_texts);
+        }
+        assert!(bot_texts.iter().any(|(t, _)| t == "Show fewer"));
+        assert!(bot_texts
+            .iter()
+            .any(|(t, _)| t.starts_with("Not measured:")));
+
+        // 5. Toggle Show fewer restores APPS_SHOWN rows and collapsed height.
+        app.apply(Clicks {
+            apps_all: true,
+            ..Default::default()
+        });
+        assert!(!app.apps_all);
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (_, restored_h, _, _) = render_scroll(&app, base_input, Some(0.0));
+        assert!(
+            (restored_h - collapsed_h).abs() <= 0.5,
+            "expected restored height {collapsed_h}, got {restored_h}"
+        );
+    }
+
+    #[test]
+    fn apps_block_culling_handles_empty_clip_edges_and_open_uninstall_panel() {
+        const TOTAL: usize = 200;
+        const STRIDE: f32 = 1.0 + ROW_H + 8.0;
+
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let apps: Vec<InstalledApp> = (0..TOTAL)
+            .map(|i| InstalledApp {
+                name: format!("EdgeApp {i:03}"),
+                publisher: "Acme".into(),
+                removable: true,
+                ..Default::default()
+            })
+            .collect();
+        events.send(ScanEvent::InstalledApps(apps)).unwrap();
+        app.drain_events();
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            apps_all: true,
+            ..Default::default()
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 420.0))),
+            ..Default::default()
+        };
+
+        // Inverted / empty clip rect (Rect::NOTHING) must render zero rows without panic.
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            ui.set_clip_rect(Rect::NOTHING);
+            app.apps_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for s in &out.shapes {
+            collect_texts(&s.shape, &mut texts);
+        }
+        assert!(
+            !texts.iter().any(|t| t.starts_with("EdgeApp ")),
+            "Rect::NOTHING must render zero app rows"
+        );
+
+        // Clip rect completely above list (list starts far below clip.max.y).
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            ui.add_space(600.0);
+            ui.set_clip_rect(Rect::from_min_max(
+                Pos2::new(0.0, 0.0),
+                Pos2::new(760.0, 200.0),
+            ));
+            app.apps_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+        texts.clear();
+        for s in &out.shapes {
+            collect_texts(&s.shape, &mut texts);
+        }
+        assert!(
+            !texts.iter().any(|t| t.starts_with("EdgeApp ")),
+            "clip rect above list must render zero app rows"
+        );
+
+        // Clip rect completely below list (scrolled past all 200 rows).
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            ui.set_clip_rect(Rect::from_min_max(
+                Pos2::new(0.0, 50_000.0),
+                Pos2::new(760.0, 50_400.0),
+            ));
+            app.apps_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+        texts.clear();
+        for s in &out.shapes {
+            collect_texts(&s.shape, &mut texts);
+        }
+        assert!(
+            !texts.iter().any(|t| t.starts_with("EdgeApp ")),
+            "clip rect below list must render zero app rows"
+        );
+
+        // Open uninstall_panel at row 100 (visible.job_row = Some(100)).
+        app.apply(Clicks {
+            uninstall_ask: Some(100),
+            ..Default::default()
+        });
+        assert_eq!(app.visible_apps_cached().job_row, Some(100));
+
+        // Even when scrolled to top (0.0), row 100 and its uninstall_panel are rendered
+        // unconditionally, while off-screen rows before (e.g. 50) and after (e.g. 150) are culled.
+        let render_at = |scroll_y: f32| -> Vec<String> {
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("list_panel")
+                        .auto_shrink([false, false])
+                        .max_height(380.0)
+                        .vertical_scroll_offset(scroll_y)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            app.apps_block(ui, &mut Clicks::default());
+                        });
+                });
+            });
+            out.textures_delta.clear();
+            let mut t = Vec::new();
+            for s in &out.shapes {
+                collect_texts(&s.shape, &mut t);
+            }
+            t
+        };
+        let _ = render_at(0.0);
+        let top_texts = render_at(0.0);
+        assert!(top_texts.iter().any(|t| t == "EdgeApp 000"));
+        assert!(
+            top_texts.iter().any(|t| t == "EdgeApp 100"),
+            "job_row must render unconditionally even when off-screen"
+        );
+        assert!(
+            top_texts.iter().any(|t| t == "Uninstall EdgeApp 100"),
+            "uninstall_panel must render unconditionally at job_row"
+        );
+        assert!(!top_texts.iter().any(|t| t == "EdgeApp 050"));
+        assert!(!top_texts.iter().any(|t| t == "EdgeApp 150"));
+
+        // Scroll past row 100 + uninstall_panel to row 160: row 160 is visible,
+        // row 100 remains rendered, and rows 0 and 199 are culled.
+        let _ = render_at(160.0 * STRIDE);
+        let below_texts = render_at(160.0 * STRIDE);
+        assert!(below_texts.iter().any(|t| t == "EdgeApp 160"));
+        assert!(below_texts.iter().any(|t| t == "EdgeApp 100"));
+        assert!(!below_texts.iter().any(|t| t == "EdgeApp 000"));
+        assert!(!below_texts.iter().any(|t| t == "EdgeApp 199"));
+
+        // Empty visible.rows (search filter with zero matches) must not panic.
+        app.apply(Clicks {
+            uninstall_close: true,
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            apps_query: Some("no-such-app-matches".into()),
+            ..Default::default()
+        });
+        assert!(app.visible_apps_cached().rows.is_empty());
+        let mut out = ctx.run_ui(input, |ui| {
+            app.apps_block(ui, &mut Clicks::default());
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn apps_block_tab_focus_scrolls_into_overscan_rows() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let apps: Vec<InstalledApp> = (0..100)
+            .map(|i| InstalledApp {
+                name: format!("TabApp {i:03}"),
+                publisher: "Acme".into(),
+                removable: true,
+                ..Default::default()
+            })
+            .collect();
+        events.send(ScanEvent::InstalledApps(apps)).unwrap();
+        app.drain_events();
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            apps_all: true,
+            ..Default::default()
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(760.0, 320.0);
+        let run = |input: egui::RawInput| -> f32 {
+            let mut offset = 0.0f32;
+            let mut out = ctx.run_ui(input, |ui| {
+                update_keyboard_focus_mode(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let sr = egui::ScrollArea::vertical()
+                        .id_salt("list")
+                        .auto_shrink([false, false])
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            app.apps_block(ui, &mut Clicks::default());
+                        });
+                    offset = sr.state.clamped_offset().y;
+                });
+            });
+            out.textures_delta.clear();
+            offset
+        };
+
+        let mut last_offset = run(idle_input(size));
+        assert_eq!(last_offset, 0.0);
+
+        let mut t = 0.0f64;
+        for _ in 0..20 {
+            t += 0.25;
+            let mut tab = tab_input(size);
+            tab.time = Some(t);
+            let _ = run(tab);
+            t += 0.25;
+            let mut idle = idle_input(size);
+            idle.time = Some(t);
+            last_offset = run(idle);
+        }
+        assert!(
+            last_offset > 100.0,
+            "expected Tab navigation through virtualized app rows to scroll ScrollArea, offset={last_offset}"
+        );
+    }
+
+    #[test]
+    fn visible_apps_summary_invalidates_on_backfill_drive_completion_and_gone() {
+        let root_c = PathBuf::from(r"C:\");
+        let dirs = KnownDirs {
+            program_files: Some(root_c.join("Program Files")),
+            ..Default::default()
+        };
+        let (mut app, events) = bare_app(dirs);
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        let mut d_c = test_drive(&root_c);
+        d_c.kind = DriveKind::Internal;
+        events.send(ScanEvent::Drives(vec![d_c])).unwrap();
+        let app_a = InstalledApp {
+            name: "Alpha".into(),
+            publisher: "Acme".into(),
+            location: Some(root_c.join("Program Files").join("Alpha")),
+            removable: true,
+            ..Default::default()
+        };
+        let app_b = InstalledApp {
+            name: "Beta".into(),
+            publisher: "Acme".into(),
+            location: Some(root_c.join("Program Files").join("Beta")),
+            removable: true,
+            ..Default::default()
+        };
+        events
+            .send(ScanEvent::InstalledApps(vec![app_a.clone(), app_b.clone()]))
+            .unwrap();
+        app.drain_events();
+
+        // Open Installed apps while C: is still Queued (pending):
+        // active_count = 2, measured_bytes = 0, has_unmeasured_settled = false.
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        {
+            let v = app.visible_apps_cached();
+            assert!(matches!(v, std::borrow::Cow::Borrowed(_)));
+            assert_eq!(v.active_count, 2);
+            assert_eq!(v.measured_bytes, 0);
+            assert!(!v.has_unmeasured_settled);
+        }
+
+        // 1. Drive completes scanning without sizes for Alpha/Beta:
+        // drives_pending_mask changes so cache invalidates and has_unmeasured_settled becomes true.
+        app.drives[0].status = DriveStatus::Done(0.5);
+        {
+            let v = app.visible_apps_cached();
+            assert!(
+                matches!(v, std::borrow::Cow::Owned(_)),
+                "drive completion must invalidate cached VisibleApps via drives_pending_mask"
+            );
+            assert!(v.has_unmeasured_settled);
+        }
+        app.sync_visible_apps();
+        assert!(matches!(
+            app.visible_apps_cached(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        // 2. Backfilling app sizes updates apps_view_rev, clears cache, and updates measured_bytes.
+        let rev_before_backfill = app.apps_view_rev;
+        let mut pf = node("Program Files", 300 * MB_);
+        pf.children.push(node("Alpha", 200 * MB_));
+        let mut root_tree = node("", 300 * MB_);
+        root_tree.children.push(pf);
+        app.drives[0].tree = root_tree;
+        app.backfill_app_sizes();
+        assert_ne!(app.apps_view_rev, rev_before_backfill);
+        assert!(app.visible_apps_cache.is_none());
+        app.sync_visible_apps();
+        {
+            let v = app.visible_apps_cached();
+            assert_eq!(v.active_count, 2);
+            assert_eq!(v.measured_bytes, 200 * MB_);
+            assert!(
+                v.has_unmeasured_settled,
+                "Beta is still unmeasured and settled"
+            );
+        }
+
+        // 3. Marking Alpha gone via found() updates apps_view_rev, clears cache,
+        // decrements active_count, and excludes Alpha from measured_bytes.
+        let rev_before_gone = app.apps_view_rev;
+        let _ = app.found(
+            &app_a,
+            uninstall::Left {
+                apps: vec![app_b],
+                findings: vec![],
+                shared: vec![],
+                elsewhere: None,
+            },
+        );
+        assert_ne!(app.apps_view_rev, rev_before_gone);
+        assert!(app.visible_apps_cache.is_none());
+        app.sync_visible_apps();
+        {
+            let v = app.visible_apps_cached();
+            assert_eq!(v.active_count, 1);
+            assert_eq!(v.measured_bytes, 0);
+            assert!(v.has_unmeasured_settled);
+        }
+    }
+
+    #[test]
+    fn apps_block_culling_600_rows_viewport_bounded_benchmark() {
+        fn count_text_shapes(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Text(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_text_shapes).sum(),
+                _ => 0,
+            }
+        }
+
+        let measure = |total: usize| -> (usize, usize, std::time::Duration) {
+            let (mut app, events) = bare_app(KnownDirs::default());
+            app.auto_done = true;
+            app.scans_running = 0;
+            let apps: Vec<InstalledApp> = (0..total)
+                .map(|i| InstalledApp {
+                    name: format!("BenchApp {i:04}"),
+                    publisher: format!("Publisher {i:02}"),
+                    removable: true,
+                    ..Default::default()
+                })
+                .collect();
+            events.send(ScanEvent::InstalledApps(apps)).unwrap();
+            app.drain_events();
+            app.apply(Clicks {
+                apps_open: true,
+                ..Default::default()
+            });
+            app.apply(Clicks {
+                apps_all: true,
+                ..Default::default()
+            });
+
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 420.0))),
+                ..Default::default()
+            };
+
+            let run_frame = || -> (usize, usize) {
+                let mut out = ctx.run_ui(input.clone(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("bench_list")
+                            .auto_shrink([false, false])
+                            .max_height(380.0)
+                            .vertical_scroll_offset(0.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.set_width(ui.available_width() - 6.0);
+                                app.apps_block(ui, &mut Clicks::default());
+                            });
+                    });
+                });
+                out.textures_delta.clear();
+                let texts: usize = out.shapes.iter().map(|s| count_text_shapes(&s.shape)).sum();
+                let a11y_nodes = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .map_or(0, |u| u.nodes.len());
+                (texts, a11y_nodes)
+            };
+
+            // Warmup
+            let _ = run_frame();
+            let (texts, a11y_nodes) = run_frame();
+
+            let mut samples = Vec::with_capacity(21);
+            for _ in 0..21 {
+                let t0 = Instant::now();
+                let _ = run_frame();
+                samples.push(t0.elapsed());
+            }
+            samples.sort();
+            (texts, a11y_nodes, samples[samples.len() / 2])
+        };
+
+        let (texts_30, a11y_30, med_30) = measure(30);
+        let (texts_600, a11y_600, med_600) = measure(600);
+        eprintln!(
+            "apps_block viewport-culled benchmark (AccessKit on): 30 rows -> texts={texts_30} a11y={a11y_30} median={med_30:?}; 600 rows -> texts={texts_600} a11y={a11y_600} median={med_600:?}"
+        );
+        assert_eq!(
+            texts_30, texts_600,
+            "emitted text shapes must be independent of total row count"
+        );
+        assert_eq!(
+            a11y_30, a11y_600,
+            "AccessKit node count must be independent of total row count"
+        );
+    }
+
+    #[test]
     fn visible_apps_and_apps_block_cache_benchmark_400_apps() {
         let root_c = PathBuf::from(r"C:\");
         let root_d = PathBuf::from(r"D:\");
@@ -12054,7 +13350,7 @@ mod tests {
         app.poll_uninstall();
         assert!(matches!(
             app.uninstall.as_ref().unwrap().stage,
-            Stage::Looking(_)
+            Stage::Looking { .. }
         ));
         poll_until(&mut app, |s| matches!(s, Stage::Found { .. }));
         let Some(Stage::Found { rows, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else {
@@ -12486,6 +13782,7 @@ mod tests {
             let _ = rx.recv();
             CleanResult {
                 outcomes: vec![],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             }
@@ -12679,6 +13976,7 @@ mod tests {
         a.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: Vec::new(),
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -13440,6 +14738,7 @@ mod tests {
         }
         let handle = std::thread::spawn(|| CleanResult {
             outcomes: vec![],
+            removed_personal: std::collections::HashMap::new(),
             bin: None,
             stopped: false,
         });
@@ -14658,7 +15957,7 @@ mod tests {
             app.history.note.as_deref(),
             Some("1 cleaned item wasn't saved to history because Windows refused some subfolders inside it.")
         );
-        assert!(app.history.save_error.is_none());
+        assert!(app.history.error.is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -14674,11 +15973,11 @@ mod tests {
         std::fs::create_dir(dir.join("history.tmp")).unwrap();
         app.forget_history();
         app.flush_history();
-        assert!(app.history.forget_pending);
+        assert!(app.history.has_delete_error());
         std::fs::remove_dir(dir.join("history.tmp")).unwrap();
         app.retry_history();
         app.flush_history();
-        assert!(!app.history.forget_pending);
+        assert!(!app.history.recording_paused());
         assert!(matches!(app.history.state, history::Loaded::Off));
         assert!(!dir.join(history::FILE).exists());
         std::fs::remove_dir_all(base).unwrap();
@@ -14752,8 +16051,9 @@ mod tests {
             ..Default::default()
         });
         app.flush_history();
-        app.history.save_error =
-            Some("Mopper couldn't save this scan to its history: access denied.".into());
+        app.history.error = Some(HistoryError::Save(
+            "Mopper couldn't save this scan to its history: access denied.".into(),
+        ));
         app.history.kept_keys.clear();
 
         let text = painted(|ui| app.draw(ui)).join("\n");
@@ -14770,7 +16070,7 @@ mod tests {
             ..Default::default()
         });
         app.flush_history();
-        assert!(app.history.save_error.is_none());
+        assert!(app.history.error.is_none());
         assert!(app.history.kept_keys.contains("rule:thumbnails"));
         assert!(mopper.join(history::FILE).exists());
         let _ = std::fs::remove_dir_all(&base);
@@ -14825,18 +16125,17 @@ mod tests {
         app.flush_history();
         assert!(matches!(app.history.state, history::Loaded::Off));
         assert!(app.history.kept_keys.is_empty());
-        assert!(app
-            .history
-            .save_error
-            .as_deref()
-            .is_some_and(|e| e.starts_with("Mopper couldn't turn history on:")));
+        assert!(matches!(
+            &app.history.error,
+            Some(HistoryError::Save(e)) if e.starts_with("Mopper couldn't turn history on:")
+        ));
 
         // Remove the blocker and click Try again.
         std::fs::remove_file(&mopper).unwrap();
         app.retry_history();
         app.flush_history();
         assert!(matches!(app.history.state, history::Loaded::On(_)));
-        assert!(app.history.save_error.is_none());
+        assert!(app.history.error.is_none());
         assert!(app.history.kept_keys.contains("rule:thumbnails"));
         assert!(mopper.join(history::FILE).is_file());
         let _ = std::fs::remove_dir_all(&base);
@@ -14885,6 +16184,77 @@ mod tests {
     }
 
     #[test]
+    fn remember_merges_into_queued_turn_on_save_preserving_from_off_and_kind() {
+        let (base, dirs, ex) = setup("history-remember-merge-turn-on");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 180 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, false, 1);
+
+        app.history.worker.set_paused(true);
+        app.turn_history_on();
+        app.auto_done = true;
+        app.scans_running = 0;
+        app.remember();
+
+        assert!(matches!(
+            &app.history.pending,
+            Some(PendingOp::Save(p))
+                if p.from_off
+                    && p.kind == SaveKind::TurnOn
+                    && p.keys.iter().any(|k| k == "rule:thumbnails")
+        ));
+
+        app.history.worker.set_paused(false);
+        app.flush_history();
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert!(app.history.kept_keys.contains("rule:thumbnails"));
+        let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+        assert!(file.contains("\trule:thumbnails\n"), "{file}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remember_cleaned_merges_into_queued_turn_on_save_preserving_from_off_and_kind() {
+        let (base, dirs, ex) = setup("history-cleaned-merge-turn-on");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 200 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        app.history.worker.set_paused(true);
+        app.turn_history_on();
+        app.findings[0].bytes = 0;
+        app.remember_cleaned(&[(0, 200 * MB_)]);
+
+        assert!(matches!(
+            &app.history.pending,
+            Some(PendingOp::Save(p))
+                if p.from_off
+                    && p.kind == SaveKind::TurnOn
+                    && p.keys.iter().any(|k| k == "rule:thumbnails")
+                    && p.cleaned.len() == 1
+        ));
+
+        app.history.worker.set_paused(false);
+        app.flush_history();
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert!(app.history.kept_keys.contains("rule:thumbnails"));
+        let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+        assert!(file.contains("\trule:thumbnails\n"), "{file}");
+        assert!(
+            file.lines()
+                .any(|l| l.starts_with("c\t") && l.ends_with("\trule:thumbnails")),
+            "{file}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn forget_while_save_queued_leaves_no_file_and_discards_superseded_save() {
         let (base, dirs, ex) = setup("history-save-then-forget");
         let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
@@ -14902,7 +16272,7 @@ mod tests {
 
         assert!(!mopper.exists());
         assert!(matches!(app.history.state, history::Loaded::Off));
-        assert!(!app.history.forget_pending);
+        assert!(!app.history.recording_paused());
         assert!(app.history.kept_keys.is_empty());
         assert_eq!(
             app.history.note.as_deref(),
@@ -14928,14 +16298,15 @@ mod tests {
         std::fs::create_dir(mopper.join("history.tmp")).unwrap();
         app.forget_history();
         app.flush_history();
-        assert!(app.history.forget_pending);
-        assert!(app
-            .history
-            .save_error
-            .as_deref()
-            .is_some_and(|e| e.starts_with("Mopper couldn't delete its history file:")));
+        assert!(app.history.has_delete_error());
+        assert!(app.history.recording_paused());
+        assert!(matches!(
+            &app.history.error,
+            Some(HistoryError::Delete(e))
+                if e.starts_with("Mopper couldn't delete its history file:")
+        ));
 
-        // remember() must be blocked while forget_pending is true.
+        // remember() must be blocked while a delete error is active.
         app.remember();
         app.flush_history();
         assert_eq!(app.history.worker.save_count(), saves_before);
@@ -14943,9 +16314,178 @@ mod tests {
         std::fs::remove_dir(mopper.join("history.tmp")).unwrap();
         app.retry_history();
         app.flush_history();
-        assert!(!app.history.forget_pending);
+        assert!(!app.history.recording_paused());
+        assert!(app.history.error.is_none());
         assert!(matches!(app.history.state, history::Loaded::Off));
         assert!(!mopper.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_forget_persists_across_scan_again_and_blocks_recording() {
+        let (base, dirs, ex) = setup("history-forget-rescan");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 220 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        app.turn_history_on();
+        app.flush_history();
+        let saves_before = app.history.worker.save_count();
+
+        // Simulate a failed forget where history.txt remained on disk (Loaded::On).
+        app.history.error = Some(HistoryError::Delete(
+            "Mopper couldn't delete its history file: access denied.".into(),
+        ));
+        app.history.recorded_once = false;
+        app.history.kept_keys.clear();
+
+        // Warning card shows delete title and Keep history (not duplicate Forget history).
+        let card = painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(card.contains("History · couldn't be forgotten"), "{card}");
+        assert!(card.contains("Recording is paused"), "{card}");
+        assert!(
+            card.contains("Open folder")
+                && card.contains("Try again")
+                && card.contains("Keep history"),
+            "{card}"
+        );
+        assert!(!card.contains("Forget history"), "{card}");
+
+        // Rescanning must keep the delete error visible and pause recording.
+        app.scan_again();
+        assert!(app.history.has_delete_error());
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        let screen = painted(|ui| app.draw(ui)).join("\n");
+        assert!(
+            screen.contains("History · couldn't be forgotten"),
+            "{screen}"
+        );
+        let footer = painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            footer.contains("Deletion failed, so recording is paused"),
+            "{footer}"
+        );
+        assert!(
+            !footer.contains("Mopper adds this scan once it finishes."),
+            "{footer}"
+        );
+
+        app.remember();
+        app.remember_cleaned(&[(0, 220 * MB_)]);
+        app.flush_history();
+        assert_eq!(app.history.worker.save_count(), saves_before);
+
+        // By contrast, transient save errors are cleared on scan_again.
+        app.history.error = Some(HistoryError::Save("disk full".into()));
+        app.scan_again();
+        assert!(app.history.error.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keep_history_cancels_delete_error_and_resumes_recording() {
+        let (base, dirs, ex) = setup("history-keep-history");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 260 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        app.turn_history_on();
+        app.flush_history();
+        let saves_after_on = app.history.worker.save_count();
+
+        app.history.error = Some(HistoryError::Delete(
+            "Mopper couldn't delete its history file: file in use.".into(),
+        ));
+        app.history.kept_keys.clear();
+        app.history.recorded_once = false;
+
+        // Clicking Keep history clears the delete error and records the finished scan.
+        app.apply(Clicks {
+            history_cancel_forget: true,
+            ..Default::default()
+        });
+        app.flush_history();
+
+        assert!(app.history.error.is_none());
+        assert!(!app.history.recording_paused());
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert!(app.history.recorded_once);
+        assert!(app.history.kept_keys.contains("rule:thumbnails"));
+        assert_eq!(app.history.worker.save_count(), saves_after_on + 1);
+
+        // Subsequent cleanings also save normally.
+        app.findings[0].bytes = 0;
+        app.remember_cleaned(&[(0, 260 * MB_)]);
+        app.flush_history();
+        assert_eq!(app.history.worker.save_count(), saves_after_on + 2);
+        assert!(mopper.join(history::FILE).is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_forget_with_loaded_off_supports_dismiss_and_turn_on_history() {
+        let (base, dirs, ex) = setup("history-forget-loaded-off");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 190 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        app.turn_history_on();
+        app.flush_history();
+        // Blocking history.tmp lets history::forget delete history.txt and fail on history.tmp,
+        // so reload returns Loaded::Off with a Delete error.
+        std::fs::create_dir(mopper.join("history.tmp")).unwrap();
+        app.forget_history();
+        app.flush_history();
+
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        assert!(app.history.has_delete_error());
+
+        let card = painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(card.contains("History · couldn't be forgotten"), "{card}");
+        assert!(
+            card.contains("Open folder") && card.contains("Try again") && card.contains("Dismiss"),
+            "{card}"
+        );
+        assert!(!card.contains("Keep history"), "{card}");
+        assert!(!card.contains("Forget history"), "{card}");
+
+        // Dismiss clears the delete error and hides the warning card while keeping history Off.
+        app.apply(Clicks {
+            history_cancel_forget: true,
+            ..Default::default()
+        });
+        assert!(app.history.error.is_none());
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        let screen_after_dismiss = painted(|ui| app.draw(ui)).join("\n");
+        assert!(
+            !screen_after_dismiss.contains("History · couldn't be forgotten"),
+            "{screen_after_dismiss}"
+        );
+
+        // Recreate the settled Loaded::Off delete error, remove the blocker, and click Turn on history.
+        app.history.error = Some(HistoryError::Delete(
+            "Mopper couldn't delete its history file: temp file locked.".into(),
+        ));
+        std::fs::remove_dir(mopper.join("history.tmp")).unwrap();
+        app.apply(Clicks {
+            history_on: true,
+            ..Default::default()
+        });
+        app.flush_history();
+
+        assert!(app.history.error.is_none());
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert!(mopper.join(history::FILE).is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -15115,7 +16655,9 @@ mod tests {
         events_tx
             .send(ScanEvent::Finding(Box::new(row(&d, 200))))
             .unwrap();
-        events_tx.send(ScanEvent::Done).unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
         app.drain_events();
         app.clean_state = CleanState::Confirm;
         assert!(!app.can_scan_again(), "while a clean is being confirmed");
@@ -15205,6 +16747,22 @@ mod tests {
         collect_shapes(shapes)
             .into_iter()
             .any(|s| matches!(s, Shape::Rect(r) if r.stroke.color == color && r.stroke.width > 0.0))
+    }
+
+    fn has_inside_rect_stroke(
+        shapes: &[egui::epaint::ClippedShape],
+        color: Color32,
+        width: f32,
+    ) -> bool {
+        collect_shapes(shapes).into_iter().any(|s| {
+            matches!(
+                s,
+                Shape::Rect(r)
+                    if r.stroke.color == color
+                        && (r.stroke.width - width).abs() < 0.01
+                        && r.stroke_kind == egui::StrokeKind::Inside
+            )
+        })
     }
 
     fn has_line_color(shapes: &[egui::epaint::ClippedShape], color: Color32) -> bool {
@@ -16236,7 +17794,7 @@ mod tests {
     fn control_primitives_show_hover_press_focus_and_respect_disabled() {
         let size = Vec2::new(600.0, 200.0);
 
-        // 1. Filled enabled button: rest WATER, hover WATER_HOVER + PointingHand, press WATER_PRESSED, focus SHALLOWS ring.
+        // 1. Filled enabled button: rest WATER + 1px OUTLINE inside stroke, hover WATER_HOVER + 1px MIST inside stroke + PointingHand, press WATER_PRESSED + 1px OUTLINE inside stroke, focus SHALLOWS ring.
         {
             let ctx = egui::Context::default();
             setup_style(&ctx);
@@ -16246,6 +17804,8 @@ mod tests {
                 rect = ui.min_rect();
             });
             assert!(has_rect_fill(&rest.shapes, WATER));
+            assert!(has_inside_rect_stroke(&rest.shapes, OUTLINE, 1.0));
+            assert!(!has_inside_rect_stroke(&rest.shapes, MIST, 1.0));
             assert!(!has_focus_ring(&rest.shapes));
             assert_eq!(rest.platform_output.cursor_icon, egui::CursorIcon::Default);
 
@@ -16255,6 +17815,8 @@ mod tests {
                     button(ui, "Clean now", true, true);
                 });
             assert!(has_rect_fill(&hovered.shapes, WATER_HOVER));
+            assert!(has_inside_rect_stroke(&hovered.shapes, MIST, 1.0));
+            assert!(!has_inside_rect_stroke(&hovered.shapes, OUTLINE, 1.0));
             assert_eq!(
                 hovered.platform_output.cursor_icon,
                 egui::CursorIcon::PointingHand
@@ -16277,6 +17839,8 @@ mod tests {
                 },
             );
             assert!(has_rect_fill(&pressed.shapes, WATER_PRESSED));
+            assert!(has_inside_rect_stroke(&pressed.shapes, OUTLINE, 1.0));
+            assert!(!has_inside_rect_stroke(&pressed.shapes, MIST, 1.0));
 
             // Focus via Tab, then activate via Enter.
             let _ = run_frame_events(&ctx, size, vec![egui::Event::PointerGone], |ui| {
@@ -19174,10 +20738,14 @@ mod tests {
                 DEEP,
             ),
             (
-                "tank outline / unchecked box OUTLINE on DEEP",
+                "tank outline / unchecked box / filled button border OUTLINE on DEEP",
                 OUTLINE,
                 DEEP,
             ),
+            ("filled button border OUTLINE on CURRENT", OUTLINE, CURRENT),
+            ("filled button hover border MIST on CURRENT", MIST, CURRENT),
+            ("filled button hover border MIST on DEEP", MIST, DEEP),
+            ("filled button hover border MIST on ABYSS", MIST, ABYSS),
             (
                 "retry progress track RETRY_TRACK_STROKE on ABYSS",
                 RETRY_TRACK_STROKE,
@@ -19194,12 +20762,26 @@ mod tests {
             let ratio = contrast_ratio(fg, bg);
             assert!(ratio >= 3.0, "{name} contrast {ratio:.2}:1 is below 3.0:1");
         }
-        // Selected chip text must also meet WCAG AA normal text contrast (>= 4.5:1).
+        // Selected chip and primary filled button text must meet WCAG AA normal text contrast (>= 4.5:1).
         let chip_text = contrast_ratio(FOAM, CURRENT);
         assert!(
             chip_text >= 4.5,
             "selected chip FOAM on CURRENT contrast {chip_text:.2}:1 is below 4.5:1"
         );
+        for (name, bg) in [
+            ("WATER", WATER),
+            ("WATER_HOVER", WATER_HOVER),
+            ("WATER_PRESSED", WATER_PRESSED),
+        ] {
+            let ratio = contrast_ratio(FOAM, bg);
+            assert!(
+                ratio >= 4.5,
+                "primary button FOAM on {name} contrast {ratio:.2}:1 is below 4.5:1"
+            );
+        }
+        assert_ne!(WATER, WATER_HOVER);
+        assert_ne!(WATER, WATER_PRESSED);
+        assert_ne!(WATER_HOVER, WATER_PRESSED);
 
         // Verify setup_style() scrollbar fills meet >= 3.0:1 on both ABYSS and DEEP
         // and keep hover/active states visually distinct from inactive.
@@ -20426,6 +22008,8 @@ mod tests {
     fn focus_ring_color_meets_wcag_non_text_contrast() {
         for (name, bg) in [
             ("WATER", WATER),
+            ("WATER_HOVER", WATER_HOVER),
+            ("WATER_PRESSED", WATER_PRESSED),
             ("ABYSS", ABYSS),
             ("DEEP", DEEP),
             ("CURRENT", CURRENT),
@@ -20591,7 +22175,8 @@ mod tests {
             .iter()
             .find(|r| !r.hold.is_empty())
             .map(|r| r.id);
-        let selectable = make_finding("Selectable cache", None, r"C:\cache");
+        let mut selectable = make_finding("Selectable cache", None, r"C:\cache");
+        selectable.preselect = false;
         let non_selectable = make_finding("Non-selectable item", held_rule, r"C:\held");
         assert!(selectable.selectable());
         assert!(!non_selectable.selectable());
@@ -21643,7 +23228,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         app.uninstall = Some(UninstallJob {
             app: app_info,
-            stage: Stage::Looking(panicked),
+            stage: Stage::Looking {
+                handle: panicked,
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            },
         });
         poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
         let Some(Stage::Note { action, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else {
@@ -22359,6 +23948,323 @@ mod tests {
         assert_eq!(note_node.value(), None);
     }
 
+    fn a11y_tree_sized(size: Vec2, draw: impl FnMut(&mut Ui)) -> egui::accesskit::TreeUpdate {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, draw);
+        out.textures_delta.clear();
+        out.platform_output
+            .accesskit_update
+            .expect("accesskit update must be present")
+    }
+
+    fn find_a11y_with_id(
+        tree: &egui::accesskit::TreeUpdate,
+        pred: impl Fn(&egui::accesskit::Node) -> bool,
+    ) -> (egui::accesskit::NodeId, &egui::accesskit::Node) {
+        tree.nodes
+            .iter()
+            .find_map(|(id, n)| pred(n).then_some((*id, n)))
+            .unwrap_or_else(|| {
+                let summary: Vec<_> = tree
+                    .nodes
+                    .iter()
+                    .map(|(_, n)| (n.role(), n.level(), n.label().map(sp)))
+                    .collect();
+                panic!("expected AccessKit node not found; saw {summary:?}");
+            })
+    }
+
+    fn a11y_is_descendant(
+        tree: &egui::accesskit::TreeUpdate,
+        ancestor: egui::accesskit::NodeId,
+        target: egui::accesskit::NodeId,
+    ) -> bool {
+        let mut stack = vec![ancestor];
+        while let Some(id) = stack.pop() {
+            if let Some((_, node)) = tree.nodes.iter().find(|(nid, _)| *nid == id) {
+                for &child in node.children() {
+                    if child == target {
+                        return true;
+                    }
+                    stack.push(child);
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a11y_dashboard_landmarks_and_heading_hierarchy() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut d = test_drive(Path::new(r"C:\"));
+        d.total = 500 << 30;
+        d.free = 120 << 30;
+        tx.send(ScanEvent::Drives(vec![d])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.history.dir = Some(PathBuf::from(r"C:\Users\me\AppData\Local\Mopper"));
+        app.history.state = history::Loaded::Off;
+
+        let mut f = test_finding(
+            "Thumbnails",
+            "Rebuilt automatically.",
+            None,
+            200 << 20,
+            r"C:\thumbs",
+        );
+        f.evidence = vec!["Matched Windows thumbnail cache.".into()];
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+
+        // Wide layout: Header banner, Drive summary region, Cleanup checklist main, Clean actions region.
+        let wide = a11y_tree_sized(Vec2::new(1280.0, 1200.0), |ui| app.draw(ui));
+
+        let (banner_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Banner && n.label() == Some("Header")
+        });
+        let (mopper_id, mopper) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Mopper")
+        });
+        assert_eq!(mopper.level(), Some(0));
+        assert!(a11y_is_descendant(&wide, banner_id, mopper_id));
+        let (scan_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan again")
+        });
+        assert!(a11y_is_descendant(&wide, banner_id, scan_id));
+
+        let (summary_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Drive summary")
+        });
+        let free_label = format!("{} free", amount(120 << 30));
+        let (free_id, free_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some(free_label.as_str())
+        });
+        assert_eq!(free_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, summary_id, free_id));
+
+        let (largest_id, largest_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Largest on C: · file sizes")
+        });
+        assert_eq!(largest_h.level(), Some(2));
+        assert!(a11y_is_descendant(&wide, summary_id, largest_id));
+
+        let (main_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Main && n.label() == Some("Cleanup checklist")
+        });
+        let (caches_id, caches_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading
+                && n.label()
+                    .is_some_and(|l| l.starts_with("Caches & temporary files"))
+        });
+        assert_eq!(caches_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, main_id, caches_id));
+
+        let (ev_id, ev_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Why Mopper thinks this")
+        });
+        assert_eq!(ev_h.level(), Some(2));
+        assert!(a11y_is_descendant(&wide, main_id, ev_id));
+
+        let (hist_id, hist_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("History · off")
+        });
+        assert_eq!(hist_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, main_id, hist_id));
+
+        let (dock_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Clean actions")
+        });
+        let (clean_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Button && n.label().is_some_and(|l| l.starts_with("Free"))
+        });
+        assert!(a11y_is_descendant(&wide, dock_id, clean_id));
+
+        // Narrow layout: narrow_strip_with gets Drive summary region + level-2 free-space heading.
+        let narrow = a11y_tree_sized(Vec2::new(800.0, 1200.0), |ui| app.draw(ui));
+        let (n_summary_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Drive summary")
+        });
+        let (n_free_id, n_free_h) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some(free_label.as_str())
+        });
+        assert_eq!(n_free_h.level(), Some(1));
+        assert!(a11y_is_descendant(&narrow, n_summary_id, n_free_id));
+        let (n_main_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Main && n.label() == Some("Cleanup checklist")
+        });
+        let (n_caches_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Heading
+                && n.label()
+                    .is_some_and(|l| l.starts_with("Caches & temporary files"))
+        });
+        assert!(a11y_is_descendant(&narrow, n_main_id, n_caches_id));
+
+        // Card headings: drive_prompt_card (wide + narrow), history_warning_card, and inspected_block.
+        app.drives[0].status = DriveStatus::NotScanned;
+        let prompt_wide = a11y_tree_sized(Vec2::new(900.0, 400.0), |ui| {
+            app.drive_prompt_card(ui, &app.drives[0], &mut Clicks::default())
+        });
+        let pw_h = find_a11y(&prompt_wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("C: hasn't been scanned yet")
+        });
+        assert_eq!(pw_h.level(), Some(1));
+
+        let prompt_narrow = a11y_tree_sized(Vec2::new(260.0, 400.0), |ui| {
+            app.drive_prompt_card(ui, &app.drives[0], &mut Clicks::default())
+        });
+        let pn_h = find_a11y(&prompt_narrow, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("C: hasn't been scanned yet")
+        });
+        assert_eq!(pn_h.level(), Some(1));
+
+        app.history.state = history::Loaded::Unreadable("corrupt header".into());
+        let warn_tree = a11y_tree(|ui| app.history_warning_card(ui, &mut Clicks::default()));
+        let warn_h = find_a11y(&warn_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("History · can't be read")
+        });
+        assert_eq!(warn_h.level(), Some(1));
+
+        let mut root_node = node("DemoFolder", 50 << 20);
+        root_node.unreadable = 1;
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\DemoFolder"),
+            rel_path: Vec::new(),
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: Vec::new(),
+            },
+            cache: None,
+        });
+        let insp_tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let insp_h2 = find_a11y(&insp_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("DemoFolder")
+        });
+        assert_eq!(insp_h2.level(), Some(1));
+        let insp_h3 = find_a11y(&insp_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Why Mopper thinks this")
+        });
+        assert_eq!(insp_h3.level(), Some(2));
+    }
+
+    #[test]
+    fn a11y_painted_headings_do_not_block_adjacent_clicks() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.findings.push(test_finding(
+            "Thumbnails",
+            "Rebuilt automatically.",
+            None,
+            200 << 20,
+            r"C:\thumbs",
+        ));
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+
+        // Locate Scan again button rect from AccessKit tree and verify clicking it triggers scan_again.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let t0 = a11y_tree_at(&ctx, 0.0, |ui| {
+            app.header(ui, &mut Clicks::default());
+        });
+        let scan_btn = find_a11y(&t0, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan again")
+        });
+        let b = scan_btn.bounds().expect("Scan again must have bounds");
+        let click_pos = Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+        let mut clicks = Clicks::default();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| app.header(ui, &mut clicks),
+        );
+        assert!(
+            clicks.scan_again,
+            "clicking Scan again must not be blocked by Mopper heading"
+        );
+
+        // Locate group checkbox rect from AccessKit tree and verify clicking it triggers group_box.
+        let ctx2 = egui::Context::default();
+        setup_style(&ctx2);
+        let t1 = a11y_tree_at(&ctx2, 0.0, |ui| {
+            app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+        });
+        let gbox = find_a11y(&t1, |n| {
+            n.role() == a11y::Role::CheckBox
+                && n.label().is_some_and(|l| l.contains("verified caches"))
+        });
+        let gb = gbox.bounds().expect("group checkbox must have bounds");
+        let gb_pos = Pos2::new(
+            ((gb.x0 + gb.x1) * 0.5) as f32,
+            ((gb.y0 + gb.y1) * 0.5) as f32,
+        );
+        let mut g_clicks = Clicks::default();
+        let _ = ctx2.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(gb_pos),
+                    egui::Event::PointerButton {
+                        pos: gb_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: gb_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| app.group(ui, Group::CachesTemp, &mut g_clicks, false),
+        );
+        assert_eq!(
+            g_clicks.group_box,
+            Some(Group::CachesTemp),
+            "clicking group checkbox must not be blocked by group heading"
+        );
+    }
+
     #[test]
     fn stopping_a_scan_marks_drives_stopped_skips_history_and_allows_rescan() {
         let (base, mut dirs, ex) = setup("ui-stop-scan");
@@ -22483,6 +24389,7 @@ mod tests {
                 );
                 CleanResult {
                     outcomes: vec![(0, Ok(r))],
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: cancel_clone.load(Ordering::Relaxed),
                 }
@@ -22989,7 +24896,9 @@ mod tests {
                 denied: vec![],
             })
             .unwrap();
-        events_tx.send(ScanEvent::Done).unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
         app.drain_events();
         assert!(matches!(app.drives[1].status, DriveStatus::Done(_)));
 
@@ -23042,7 +24951,9 @@ mod tests {
                 reason: reason.into(),
             })
             .unwrap();
-        events_tx.send(ScanEvent::Done).unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
         app.drain_events();
 
         assert_eq!(app.drives[1].status, DriveStatus::Failed(reason.into()));
@@ -23447,9 +25358,14 @@ mod tests {
             .iter()
             .position(|(r, l)| *r == egui::accesskit::Role::Button && l == "Stop")
             .unwrap_or_else(|| panic!("expected Stop button in visited: {visited:?}"));
+        let pill_text = if crate::rules::DECISION_25 {
+            "Cleans only when you confirm"
+        } else {
+            "Cleans the thumbnail cache only"
+        };
         let i_ro = visited
             .iter()
-            .position(|(r, l)| *r != egui::accesskit::Role::Status && l.is_empty())
+            .position(|(r, l)| *r == egui::accesskit::Role::Label && l == pill_text)
             .unwrap_or_else(|| panic!("expected confirmation pill in visited: {visited:?}"));
         assert!(
             i_status < i_stop && i_stop < i_ro,
@@ -23755,6 +25671,7 @@ mod tests {
                 let _ = rx.recv();
                 CleanResult {
                     outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -23810,6 +25727,299 @@ mod tests {
             app.open_row,
             Some(0),
             "Escape on CloseGuard prompt must not leak to underlying open_row"
+        );
+
+        let _ = tx.send(());
+        app.finish_cleaning();
+    }
+
+    fn key_press_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn close_guard_traps_tab_and_shift_tab_without_focusing_backdrop() {
+        let mut app = showcase();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                let _ = rx.recv();
+                CleanResult {
+                    outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                }
+            })),
+            logs: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Open CloseGuard::Prompt and render one more frame so set_modal_layer takes effect.
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(close_guard_keep_id()));
+
+        // Forward Tab cycles strictly between Stop and close and Keep running (never backdrop or background).
+        let expected_forward = [
+            close_guard_stop_id(),
+            close_guard_keep_id(),
+            close_guard_stop_id(),
+            close_guard_keep_id(),
+            close_guard_stop_id(),
+            close_guard_keep_id(),
+        ];
+        for expected in expected_forward {
+            let _ = draw_frame(
+                &ctx,
+                &mut app,
+                false,
+                vec![key_press_event(egui::Key::Tab, egui::Modifiers::NONE)],
+            );
+            // Wrapping Tab from the last widget in the modal settles on the next pass.
+            let _ = draw_frame(&ctx, &mut app, false, vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(expected),
+                "Tab must stay trapped between Stop and close and Keep running"
+            );
+        }
+
+        // Backward Shift+Tab also cycles strictly between Keep running and Stop and close.
+        let expected_backward = [
+            close_guard_stop_id(),
+            close_guard_keep_id(),
+            close_guard_stop_id(),
+            close_guard_keep_id(),
+        ];
+        for expected in expected_backward {
+            let _ = draw_frame(
+                &ctx,
+                &mut app,
+                false,
+                vec![key_press_event(egui::Key::Tab, egui::Modifiers::SHIFT)],
+            );
+            // Shift+Tab transfers focus via widget_next_frame on the next pass.
+            let _ = draw_frame(&ctx, &mut app, false, vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(expected),
+                "Shift+Tab must stay trapped between Stop and close and Keep running"
+            );
+        }
+
+        // During CloseGuard::Draining (before Close anyway appears), Tab must not reach background controls.
+        app.apply_with_ctx(
+            Clicks {
+                close_guard: Some(CloseGuardClick::StopAndClose),
+                ..Default::default()
+            },
+            Some(&ctx),
+        );
+        assert!(matches!(app.close_guard, CloseGuard::Draining { .. }));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(
+            &ctx,
+            &mut app,
+            false,
+            vec![key_press_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            None,
+            "Tab during CloseGuard::Draining must not focus obscured background controls"
+        );
+
+        let _ = tx.send(());
+        app.finish_cleaning();
+    }
+
+    #[test]
+    fn close_guard_restores_focus_on_escape_keep_running_and_natural_completion() {
+        let mut app = showcase();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                let _ = rx.recv();
+                CleanResult {
+                    outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                }
+            })),
+            logs: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Render initial frame and Tab to a background control to establish prior focus.
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(
+            &ctx,
+            &mut app,
+            false,
+            vec![key_press_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        let prior_id = ctx
+            .memory(|m| m.focused())
+            .expect("Tab should focus a background widget before modal opens");
+        assert_ne!(prior_id, close_guard_keep_id());
+        assert_ne!(prior_id, close_guard_stop_id());
+
+        // 1. Escape dismissal restores focus to prior_id once the modal layer clears.
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(close_guard_keep_id()));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![esc_key_event()]);
+        assert_eq!(app.close_guard, CloseGuard::Idle);
+        // Repaints clear top_modal_layer, restore prior_id, and confirm it persists.
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(prior_id));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(prior_id),
+            "prior focus must persist after Escape dismissal settle frame"
+        );
+
+        // 2. KeepRunning dismissal (activating focused Keep running button with Enter) restores focus.
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(close_guard_keep_id()));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(
+            &ctx,
+            &mut app,
+            false,
+            vec![key_press_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert_eq!(app.close_guard, CloseGuard::Idle);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(prior_id));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(prior_id),
+            "prior focus must persist after Keep running dismissal settle frame"
+        );
+
+        // 3. Natural work completion during Prompt restores focus to prior_id.
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(close_guard_keep_id()));
+        let _ = tx.send(());
+        let start = Instant::now();
+        while app.close_guard != CloseGuard::Idle {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        }
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(prior_id));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(prior_id),
+            "prior focus must persist after natural work completion"
+        );
+    }
+
+    #[test]
+    fn close_guard_skips_focus_restore_when_no_prior_focus_or_draining() {
+        let mut app = showcase();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                let _ = rx.recv();
+                CleanResult {
+                    outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                }
+            })),
+            logs: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Open prompt with no prior focused widget.
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        assert_eq!(app.close_guard_return_focus, None);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+
+        // Dismiss via Escape: focus clears cleanly without forcing an unrelated widget.
+        let _ = draw_frame(&ctx, &mut app, false, vec![esc_key_event()]);
+        assert_eq!(app.close_guard, CloseGuard::Idle);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            None,
+            "dismissing with no prior focus must leave focus unset"
+        );
+
+        // If the saved widget is no longer rendered after dismissal, focus clears cleanly.
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        app.close_guard_return_focus = Some(egui::Id::unique("vanished-prior-widget"));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![esc_key_event()]);
+        assert_eq!(app.close_guard, CloseGuard::Idle);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            None,
+            "dismissing when the prior widget is no longer rendered must not force unrelated focus"
+        );
+
+        // Focus a widget, open prompt, then StopAndClose -> saved focus is cleared.
+        let _ = draw_frame(
+            &ctx,
+            &mut app,
+            false,
+            vec![key_press_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert!(app.close_guard_return_focus.is_some());
+        app.apply_with_ctx(
+            Clicks {
+                close_guard: Some(CloseGuardClick::StopAndClose),
+                ..Default::default()
+            },
+            Some(&ctx),
+        );
+        assert!(matches!(app.close_guard, CloseGuard::Draining { .. }));
+        assert_eq!(
+            app.close_guard_return_focus, None,
+            "entering Draining must clear saved return focus"
         );
 
         let _ = tx.send(());
@@ -23913,10 +26123,14 @@ mod tests {
 
         // Active Stage::Looking
         let (l_tx, l_rx) = std::sync::mpsc::channel::<()>();
-        let mut looking = uninstall_showcase(Stage::Looking(std::thread::spawn(move || {
-            let _ = l_rx.recv();
-            uninstall::Left::default()
-        })));
+        let mut looking = uninstall_showcase(Stage::Looking {
+            handle: std::thread::spawn(move || {
+                let _ = l_rx.recv();
+                uninstall::Left::default()
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        });
         let (cmds, _) = draw_frame(&ctx, &mut looking, true, vec![]);
         assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
         assert_eq!(looking.close_guard, CloseGuard::Idle);
@@ -23950,6 +26164,7 @@ mod tests {
                 drop(l);
                 CleanResult {
                     outcomes: vec![(0, Ok(Receipt::stopped_partway(finding_bytes, done)))],
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: true,
                 }
@@ -24141,6 +26356,7 @@ mod tests {
                 let _ = rx.recv();
                 CleanResult {
                     outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -24192,6 +26408,7 @@ mod tests {
                 let _ = rx.recv();
                 CleanResult {
                     outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: true,
                 }
@@ -24280,7 +26497,7 @@ mod tests {
         };
         r.deleted.files = 1_240;
         r.deleted.bytes = 412 * 1024 * 1024;
-        app.after_clean(0, &r);
+        app.after_clean(0, &r, &[]);
         app.outcome[0] = Some(Ok(r));
 
         assert!(!app.is_row_selectable(0));
@@ -24366,7 +26583,7 @@ mod tests {
             ..Default::default()
         };
         r0.deleted.bytes = 412 * 1024 * 1024;
-        app.after_clean(0, &r0);
+        app.after_clean(0, &r0, &[]);
         app.outcome[0] = Some(Ok(r0));
 
         // Toggling the group box ticks only row 1, never row 0.
@@ -24391,7 +26608,7 @@ mod tests {
             ..Default::default()
         };
         r1.deleted.bytes = 185 * 1024 * 1024;
-        app.after_clean(1, &r1);
+        app.after_clean(1, &r1, &[]);
         app.outcome[1] = Some(Ok(r1));
 
         // Group checkbox renders disabled in AccessKit with rec_total == 0.
@@ -24535,6 +26752,7 @@ mod tests {
                     let _ = c_rx.recv();
                     CleanResult {
                         outcomes: Vec::new(),
+                        removed_personal: std::collections::HashMap::new(),
                         bin: None,
                         stopped: true,
                     }
@@ -24633,7 +26851,7 @@ mod tests {
 
         let (mut app, _tx) = bare_app(KnownDirs::default());
         app.history.state = history::Loaded::Unreadable("corrupt header".into());
-        app.history.save_error = None;
+        app.history.error = None;
 
         let ctx = egui::Context::default();
         setup_style(&ctx);
@@ -24681,7 +26899,7 @@ mod tests {
         assert_eq!(alerts2[0].1.label(), Some(label1));
 
         // Add secondary save error while still unreadable: same NodeId, combined text.
-        app.history.save_error = Some("disk full".into());
+        app.history.error = Some(HistoryError::Save("disk full".into()));
         let u3 = run_a11y_panel(&ctx, Vec2::new(720.0, 240.0), 1.0, |ui| {
             app.history_warning_card(ui, &mut Clicks::default());
         });
@@ -24704,7 +26922,7 @@ mod tests {
 
         // Save-error-only state: same NodeId, save-error heading and reason.
         app.history.state = history::Loaded::Off;
-        app.history.save_error = Some("permission denied".into());
+        app.history.error = Some(HistoryError::Save("permission denied".into()));
         let u4 = run_a11y_panel(&ctx, Vec2::new(720.0, 240.0), 1.5, |ui| {
             app.history_warning_card(ui, &mut Clicks::default());
         });
@@ -24720,6 +26938,31 @@ mod tests {
         assert_eq!(
             alerts4[0].1.label(),
             Some("History · couldn't be saved. permission denied")
+        );
+
+        // Delete-error state: same NodeId, delete-error heading and paused recording notice.
+        app.history.state = history::Loaded::On(history::History::default());
+        app.history.error = Some(HistoryError::Delete(
+            "Mopper couldn't delete its history file: file locked.".into(),
+        ));
+        let u5 = run_a11y_panel(&ctx, Vec2::new(720.0, 240.0), 2.0, |ui| {
+            app.history_warning_card(ui, &mut Clicks::default());
+        });
+        let alerts5: Vec<_> = u5
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(alerts5.len(), 1);
+        assert_eq!(alerts5[0].0, *id1);
+        assert_eq!(alerts5[0].1.live(), Some(Live::Assertive));
+        assert!(alerts5[0].1.is_live_atomic());
+        let label5 = alerts5[0].1.label().unwrap();
+        assert!(
+            label5.contains("History · couldn't be forgotten")
+                && label5.contains("file locked")
+                && label5.contains("Recording is paused"),
+            "unexpected delete-error alert label: {label5:?}"
         );
     }
 
@@ -25029,6 +27272,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: vec![],
+                removed_personal: std::collections::HashMap::new(),
                 bin: Some(9_000),
                 stopped: false,
             })),
@@ -25096,7 +27340,7 @@ mod tests {
         });
 
         let row_texts: Vec<String> = painted_text_rects(Vec2::new(300.0, 80.0), |ui| {
-            let _ = drive_row(ui, 1, &app.drives[1]);
+            let _ = drive_row(ui, 1, &app.drives[1], None);
         })
         .into_iter()
         .map(|(t, _)| t)
@@ -25617,6 +27861,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: vec![],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -25639,6 +27884,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(5, Ok(r5))],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -25659,6 +27905,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(5, Ok(r5_mid))],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -25691,6 +27938,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: vec![],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -25722,6 +27970,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(5, Ok(r5)), (6, Ok(r6))],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -25747,6 +27996,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(6, Ok(r6))],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -25771,6 +28021,7 @@ mod tests {
                     (5, Ok(r5)),
                     (0, Ok(Receipt::stopped_partway(500, clean::Log::default()))),
                 ],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -26019,5 +28270,1601 @@ mod tests {
             "clean_left must reset Stage::Found::stopped to false"
         );
         app.finish_cleaning();
+    }
+
+    #[test]
+    fn per_drive_scan_busy_guards_block_dispatch_and_disable_all_ui_triggers() {
+        let (base, dirs, _ex) = setup("ui-scan-drive-busy-guards");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        e_drive.label = "USB".into();
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, e_drive]))
+            .unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let assert_blocked = |app: &mut MopperApp, expected_reason: &str, label: &str| {
+            assert_eq!(
+                app.scan_drive_blocker(),
+                Some(expected_reason),
+                "{label}: unexpected blocker"
+            );
+
+            // Dispatch layer rejects scan_drive without sending Command::ScanDrive or mutating state.
+            let prev_runs = app.scans_running;
+            let prev_stopping = app.stopping_scan;
+            app.apply(Clicks {
+                scan_drive: Some(1),
+                ..Default::default()
+            });
+            assert!(
+                commands_rx.try_recv().is_err(),
+                "{label}: blocked scan_drive must not send Command::ScanDrive"
+            );
+            assert_eq!(app.drives[1].status, DriveStatus::NotScanned, "{label}");
+            assert_eq!(app.scans_running, prev_runs, "{label}");
+            assert_eq!(app.stopping_scan, prev_stopping, "{label}");
+
+            // 1. other_drives (with C: selected so E: appears in other_drives).
+            app.drive_sel = 0;
+            let other_tree = a11y_tree(|ui| app.other_drives(ui, &mut Clicks::default()));
+            let other_btn = find_a11y(&other_tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some("Scan E:")
+            });
+            assert!(
+                other_btn.is_disabled(),
+                "{label}: other_drives must disable Scan E:"
+            );
+            assert_eq!(other_btn.description(), Some(expected_reason), "{label}");
+
+            // 2. largest, 3. narrow_strip, 4. drive_prompt_card (with E: selected).
+            app.drive_sel = 1;
+            let largest_tree =
+                a11y_tree(|ui| app.largest(ui, &app.drives[1], &mut Clicks::default()));
+            let largest_btn = find_a11y(&largest_tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some("Scan E:")
+            });
+            assert!(
+                largest_btn.is_disabled(),
+                "{label}: largest must disable Scan E:"
+            );
+            assert_eq!(largest_btn.description(), Some(expected_reason), "{label}");
+
+            let narrow_tree = a11y_tree(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+            let narrow_btn = find_a11y(&narrow_tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some("Scan E:")
+            });
+            assert!(
+                narrow_btn.is_disabled(),
+                "{label}: narrow_strip must disable Scan E:"
+            );
+            assert_eq!(narrow_btn.description(), Some(expected_reason), "{label}");
+
+            let prompt_tree =
+                a11y_tree(|ui| app.drive_prompt_card(ui, &app.drives[1], &mut Clicks::default()));
+            let prompt_btn = find_a11y(&prompt_tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some("Scan E:")
+            });
+            assert!(
+                prompt_btn.is_disabled(),
+                "{label}: drive_prompt_card must disable Scan E:"
+            );
+            assert_eq!(prompt_btn.description(), Some(expected_reason), "{label}");
+        };
+
+        // CleanState::Confirm
+        app.clean_state = CleanState::Confirm;
+        assert_blocked(
+            &mut app,
+            "Cancel or confirm the pending cleanup first.",
+            "CleanState::Confirm",
+        );
+
+        // CleanState::Running
+        app.clean_state = CleanState::Running {
+            handle: None,
+            logs: vec![],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        assert_blocked(
+            &mut app,
+            "Available once the cleaning that's running finishes.",
+            "CleanState::Running",
+        );
+        app.clean_state = CleanState::Idle;
+
+        // Active Retry as administrator
+        let (_retry_tx, retry_rx) = std::sync::mpsc::channel();
+        app.retry = Some(RetryState {
+            handle: None,
+            jobs: vec![],
+            rx: retry_rx,
+            results: vec![],
+            done: 0,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        assert_blocked(
+            &mut app,
+            "Available once measuring as administrator finishes.",
+            "RetryState",
+        );
+        app.retry = None;
+
+        // Active uninstall
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "DemoApp".into(),
+                removable: true,
+                ..Default::default()
+            },
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        assert_blocked(
+            &mut app,
+            "Available once the app being uninstalled is done.",
+            "UninstallJob",
+        );
+        app.uninstall = None;
+
+        // Restarting
+        app.restarting = true;
+        assert_blocked(
+            &mut app,
+            "Available once the scan that's running finishes.",
+            "restarting",
+        );
+        app.restarting = false;
+
+        // Stopping scan
+        app.stopping_scan = true;
+        assert_blocked(
+            &mut app,
+            "Available once the scan finishes stopping.",
+            "stopping_scan",
+        );
+        app.stopping_scan = false;
+
+        // Re-enabled when idle, and queuing remains allowed while another normal scan runs.
+        app.scans_running = 1;
+        assert_eq!(app.scan_drive_blocker(), None);
+        app.drive_sel = 1;
+        let prompt_tree =
+            a11y_tree(|ui| app.drive_prompt_card(ui, &app.drives[1], &mut Clicks::default()));
+        let prompt_btn = find_a11y(&prompt_tree, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan E:")
+        });
+        assert!(!prompt_btn.is_disabled());
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+        assert_eq!(app.scans_running, 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stop_then_queue_race_is_blocked_and_initial_stop_does_not_clobber_unrelated_drives() {
+        let (base, dirs, _ex) = setup("ui-stop-queue-race");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        let mut f_drive = test_drive(Path::new(r"F:\"));
+        f_drive.kind = DriveKind::Removable;
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, e_drive, f_drive]))
+            .unwrap();
+        app.drain_events();
+
+        // Queue E: while initial pass is still running on C:.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.scans_running, 2);
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+
+        // User stops the active scan.
+        app.apply(Clicks {
+            stop_scan: true,
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::Stop)));
+        assert!(app.stopping_scan);
+
+        // Attempting to queue F: while stopping must be rejected and must not clear stopping_scan.
+        app.apply(Clicks {
+            scan_drive: Some(2),
+            ..Default::default()
+        });
+        assert!(commands_rx.try_recv().is_err());
+        assert!(app.stopping_scan);
+        assert_eq!(app.drives[2].status, DriveStatus::NotScanned);
+        assert_eq!(app.scans_running, 2);
+
+        // Initial-pass Stopped marks only Internal C: as Stopped, not queued Removable E:.
+        events_tx.send(ScanEvent::Stopped).unwrap();
+        app.drain_events();
+        assert_eq!(app.drives[0].status, DriveStatus::Stopped);
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+        assert_eq!(app.drives[2].status, DriveStatus::NotScanned);
+        assert!(app.scan_stopped);
+        assert_eq!(app.scans_running, 1);
+        assert!(app.stopping_scan);
+
+        // Drive-scoped stop settles E: and clears stopping_scan.
+        events_tx
+            .send(ScanEvent::DriveScanStopped { drive: 1 })
+            .unwrap();
+        app.drain_events();
+        assert_eq!(app.drives[1].status, DriveStatus::Stopped);
+        assert_eq!(app.scans_running, 0);
+        assert!(!app.stopping_scan);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stopping_opt_in_drive_scan_preserves_initial_pass_history_and_empty_groups() {
+        let (base, dirs, _ex) = setup("ui-optin-stop-isolation");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        app.clock = || 1_765_000_000;
+        app.cal = history::utc_date;
+        app.history.dir = Some(base.join("Mopper"));
+        app.history.state = history::Loaded::On(history::History::new(1_765_000_000));
+
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, e_drive]))
+            .unwrap();
+        events_tx.send(ScanEvent::InstalledApps(vec![])).unwrap();
+        events_tx
+            .send(ScanEvent::DriveDone {
+                drive: 0,
+                seconds: 1.0,
+                files: 100,
+                dirs: 10,
+                bytes: 500 << 20,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert!(app.auto_done && !app.scan_stopped);
+
+        // Start opt-in scan of E:, then stop it.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        app.apply(Clicks {
+            stop_scan: true,
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::Stop)));
+        events_tx
+            .send(ScanEvent::DriveScanStopped { drive: 1 })
+            .unwrap();
+        app.drain_events();
+
+        // Only E: is Stopped; initial pass stays complete and scan_stopped stays false.
+        assert!(matches!(app.drives[0].status, DriveStatus::Done(_)));
+        assert_eq!(app.drives[1].status, DriveStatus::Stopped);
+        assert!(app.auto_done);
+        assert!(!app.scan_stopped);
+        assert_eq!(app.scans_running, 0);
+        assert!(!app.stopping_scan);
+
+        // History remains eligible for the completed internal drive C:.
+        let base_hist = history::History::new(1_765_000_000);
+        app.history.kept_keys.clear();
+        let prep = app.prepare_scan_measurements(&base_hist, &[]);
+        assert!(
+            prep.is_some(),
+            "stopping an opt-in drive must not block history recording"
+        );
+        let (_next, keys, _changes) = prep.unwrap();
+        assert!(
+            !keys.is_empty(),
+            "completed internal drive should produce history keys"
+        );
+
+        let hist_texts = painted(|ui| app.history_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            !hist_texts.contains("Stopped scans aren't added to history."),
+            "history_block must not claim initial scan stopped: {hist_texts}"
+        );
+
+        // Empty groups on completed C: show normal copy; on stopped E: show stopped copy.
+        app.drive_sel = 0;
+        for g in [Group::CachesTemp, Group::Leftovers] {
+            let texts = painted(|ui| app.group(ui, g, &mut Clicks::default(), false));
+            assert!(
+                texts.iter().any(|t| t == "Nothing found here."),
+                "completed internal drive C: should show normal empty-group copy for {g:?}: {texts:?}"
+            );
+        }
+        app.drive_sel = 1;
+        for g in [Group::CachesTemp, Group::Leftovers] {
+            let texts = painted(|ui| app.group(ui, g, &mut Clicks::default(), false));
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "Scan stopped before finishing E:."),
+                "stopped opt-in drive E: should show stopped copy for {g:?}: {texts:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn completing_single_drive_after_stopped_initial_pass_preserves_stopped_state_and_phase() {
+        let (base, dirs, _ex) = setup("ui-post-stop-single-drive");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let d_drive = test_drive(Path::new(r"D:\"));
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, d_drive]))
+            .unwrap();
+        events_tx.send(ScanEvent::Stopped).unwrap();
+        app.drain_events();
+        assert!(!app.auto_done && app.scan_stopped);
+        assert_eq!(app.drives[0].status, DriveStatus::Stopped);
+        assert_eq!(app.drives[1].status, DriveStatus::Stopped);
+
+        // Retry only D: after the stop settles.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+
+        events_tx
+            .send(ScanEvent::DriveChild {
+                drive: 1,
+                node: DirNode {
+                    name: "Projects".into(),
+                    bytes: 20 << 20,
+                    files: 42,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveDone {
+                drive: 1,
+                seconds: 1.5,
+                files: 42,
+                dirs: 5,
+                bytes: 20 << 20,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
+        app.drain_events();
+
+        // D: is Done, C: remains Stopped, initial pass is NOT marked auto_done, and phase is accurate.
+        assert_eq!(app.drives[0].status, DriveStatus::Stopped);
+        assert!(matches!(app.drives[1].status, DriveStatus::Done(_)));
+        assert!(!app.auto_done);
+        assert!(app.scan_stopped);
+        assert_eq!(app.scans_running, 0);
+        assert_eq!(app.phase, "Scan stopped");
+        assert_eq!(app.status_parts(), vec!["C: · stopped"]);
+        app.drive_sel = 1;
+        assert_eq!(app.status_parts(), vec!["D: · 42 files · 2 s"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn personal_folder_checks_run_on_cleaner_thread_and_handle_included_locked_excluded() {
+        let (base, dirs, roaming) = leftover_setup("personal-offload-cases");
+        let lo = roaming.join("OffloadApp");
+        write(&lo.join("cache").join("c.bin"), 100);
+        write(&lo.join("Saves").join("slot1.sav"), 40);
+        write(&lo.join("KeepMe").join("prefs.json"), 20);
+        // Existing directory outside `lo` simulates an included personal folder
+        // that could not be deleted (e.g. locked or access denied) and still
+        // exists on disk when the cleaner thread probes it.
+        let locked_dir = base.join("LockedSaves");
+        write(&locked_dir.join("locked.sav"), 30);
+        // Non-existent path for an excluded entry: proves neither the cleaner
+        // thread nor `after_clean` probes excluded personal folders.
+        let excluded_missing = lo.join("ExcludedMissing");
+        settle();
+
+        let personal = vec![
+            crate::model::PersonalData {
+                label: "Deleted saves".into(),
+                path: lo.join("Saves"),
+                bytes: 40,
+            },
+            crate::model::PersonalData {
+                label: "Locked saves".into(),
+                path: locked_dir.clone(),
+                bytes: 30,
+            },
+            crate::model::PersonalData {
+                label: "Excluded present".into(),
+                path: lo.join("KeepMe"),
+                bytes: 20,
+            },
+            crate::model::PersonalData {
+                label: "Excluded missing".into(),
+                path: excluded_missing,
+                bytes: 0,
+            },
+        ];
+        let f = leftover(&lo, personal);
+        let mut app = app_with(dirs, base.clone(), f);
+        // Include entries 0 (deleted) and 1 (locked/still on disk); leave 2 and 3 excluded.
+        app.include_personal.insert((0, 0));
+        app.include_personal.insert((0, 1));
+
+        clean_now(&mut app);
+
+        assert!(
+            !lo.join("Saves").exists(),
+            "included personal folder inside leftover should be cleaned; outcome={:?}",
+            app.outcome[0]
+        );
+        assert!(
+            locked_dir.exists(),
+            "simulated locked personal folder should remain on disk"
+        );
+        assert!(
+            lo.join("KeepMe").exists(),
+            "excluded personal folder should remain on disk"
+        );
+        let remaining_labels: Vec<&str> = app.findings[0]
+            .personal
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(
+            remaining_labels,
+            vec!["Locked saves", "Excluded present", "Excluded missing"],
+            "only deleted included personal folders should be removed from f.personal"
+        );
+        assert!(
+            app.include_personal.is_empty(),
+            "include_personal should be cleared for cleaned finding"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn personal_folder_checks_on_cooperative_stop_and_worker_panic() {
+        let root = PathBuf::from(r"C:\");
+        let make_personal_app = || {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.drives.push(DriveState {
+                info: test_drive(&root),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(1.0),
+                denied: vec![],
+            });
+            let mut f = sample_cache_finding("OldApp", 300, &root);
+            f.personal = vec![
+                crate::model::PersonalData {
+                    label: "Included gone".into(),
+                    path: root.join("missing_gone"),
+                    bytes: 100,
+                },
+                crate::model::PersonalData {
+                    label: "Included remaining".into(),
+                    path: root.join("missing_remaining"),
+                    bytes: 100,
+                },
+                crate::model::PersonalData {
+                    label: "Excluded".into(),
+                    path: root.join("missing_excluded"),
+                    bytes: 100,
+                },
+            ];
+            app.order[Group::CachesTemp as usize].push(0);
+            app.checked.push(true);
+            app.outcome.push(None);
+            app.findings.push(f);
+            app.include_personal.insert((0, 0));
+            app.include_personal.insert((0, 1));
+            app
+        };
+
+        // 1. Cooperative Stop completion: only precomputed removed index (0) is dropped;
+        //    included index 1 (still on disk when Stop happened) and excluded index 2 stay.
+        let mut app = make_personal_app();
+        let mut removed = std::collections::HashMap::new();
+        removed.insert(0, vec![0]);
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(0, Ok(Receipt::stopped_partway(300, clean::Log::default())))],
+                removed_personal: removed,
+                bin: None,
+                stopped: true,
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+        let labels_after_stop: Vec<&str> = app.findings[0]
+            .personal
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(
+            labels_after_stop,
+            vec!["Included remaining", "Excluded"],
+            "cooperative Stop should only drop precomputed missing included entries"
+        );
+        assert!(app.include_personal.is_empty());
+
+        // 2. Worker panic routes through after_stop and keeps f.personal unchanged
+        //    without doing any UI-thread symlink_metadata probes.
+        let mut app = make_personal_app();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(|| -> CleanResult {
+                panic!("simulated cleaner panic");
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.finish_cleaning();
+        let labels_after_panic: Vec<&str> = app.findings[0]
+            .personal
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(
+            labels_after_panic,
+            vec!["Included gone", "Included remaining", "Excluded"],
+            "after_stop must keep f.personal unchanged without UI-thread metadata probes"
+        );
+        assert!(app.include_personal.is_empty());
+    }
+
+    #[test]
+    fn finish_cleaning_with_1000_personal_entries_runs_in_memory() {
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let mut f = sample_cache_finding("LargePersonalApp", 1_000_000, &root);
+        // 1,000 personal entries: 200 included (indices 0..200), 800 excluded (200..1000).
+        // All paths are non-existent so any synchronous symlink_metadata probe on excluded
+        // entries would erroneously drop them.
+        f.personal = (0..1_000)
+            .map(|k| crate::model::PersonalData {
+                label: format!("Personal {k}"),
+                path: root.join(format!("nonexistent_personal_{k}")),
+                bytes: 1_000,
+            })
+            .collect();
+        app.order[Group::CachesTemp as usize].push(0);
+        app.checked.push(true);
+        app.outcome.push(None);
+        app.findings.push(f);
+        for k in 0..200 {
+            app.include_personal.insert((0, k));
+        }
+
+        let mut removed = std::collections::HashMap::new();
+        removed.insert(0, (0..200).collect::<Vec<usize>>());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = done.clone();
+        let mut receipt = Receipt {
+            measured: 1_000_000,
+            ..Default::default()
+        };
+        receipt.recycled.bytes = 200_000;
+        receipt.recycled.files = 200;
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                let res = CleanResult {
+                    outcomes: vec![(0, Ok(receipt))],
+                    removed_personal: removed,
+                    bin: None,
+                    stopped: false,
+                };
+                done_worker.store(true, Ordering::Release);
+                res
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        while !done.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let t0 = Instant::now();
+        app.finish_cleaning();
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "finish_cleaning (1,000 personal entries, 200 removed) elapsed: {:?}",
+            elapsed
+        );
+
+        assert_eq!(app.findings[0].personal.len(), 800);
+        assert_eq!(app.findings[0].personal[0].label, "Personal 200");
+        assert_eq!(app.findings[0].personal[799].label, "Personal 999");
+        assert!(app.include_personal.is_empty());
+    }
+
+    #[test]
+    fn stop_looking_cancels_leftover_scan_and_unblocks_app() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let app_info = InstalledApp {
+            name: "ZzqPaint".into(),
+            publisher: "ZzqLabs".into(),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps = vec![app_info.clone()];
+        app.apps_view = app.app_rows();
+        assert_eq!(app.apps_view.len(), 1);
+        assert!(!app.apps_view[0].gone);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = rx.recv();
+            // Even if the worker returns a finding right as Stop looking is clicked,
+            // poll_uninstall must treat the job as cancelled and skip inserting it.
+            let mut f = crate::clean::tests::finding_for(
+                vec![PathBuf::from("/fake/Roaming/ZzqPaint")],
+                "leftover",
+            );
+            f.group = Group::Leftovers;
+            f.bytes = 4096;
+            f.left_by = Some("ZzqPaint".into());
+            uninstall::Left {
+                findings: vec![f],
+                ..Default::default()
+            }
+        });
+        app.uninstall = Some(UninstallJob {
+            app: app_info,
+            stage: Stage::Looking {
+                handle,
+                cancel: cancel.clone(),
+                stopping: false,
+            },
+        });
+
+        // While looking: Stop looking is shown, and Clean / Scan again are blocked.
+        let looking_panel =
+            painted_at(1280.0, |ui| app.uninstall_panel(ui, &mut Clicks::default()));
+        assert!(
+            looking_panel.iter().any(|t| t == "Stop looking"),
+            "{looking_panel:?}"
+        );
+        assert!(app.uninstall_busy());
+        assert!(app.scan_again_blocker().is_some());
+        assert!(app.clean_blocker().is_some());
+
+        // Clicking Stop looking sets cancel and stopping, keeps busy until worker exits.
+        let c = click_text(1280.0, "Stop looking", |ui, c| app.uninstall_panel(ui, c));
+        assert!(c.uninstall_stop);
+        app.apply(c);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!app.scan.shutdown.load(Ordering::Relaxed));
+        assert!(matches!(
+            app.uninstall.as_ref().map(|j| &j.stage),
+            Some(Stage::Looking { stopping: true, .. })
+        ));
+        let stopping_panel =
+            painted_at(1280.0, |ui| app.uninstall_panel(ui, &mut Clicks::default()));
+        assert!(
+            stopping_panel.iter().any(|t| t == "Stopping"),
+            "{stopping_panel:?}"
+        );
+        assert!(
+            !stopping_panel.iter().any(|t| t == "Stop looking"),
+            "{stopping_panel:?}"
+        );
+        assert!(app.uninstall_busy());
+        assert!(app.scan_again_blocker().is_some());
+        assert!(app.clean_blocker().is_some());
+
+        // Once the worker exits, poll_uninstall marks the app gone, skips partial
+        // findings, moves to Stage::Note with ScanAgain, and unblocks Clean / Scan again.
+        let rev_before = app.apps_view_rev;
+        tx.send(()).unwrap();
+        poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
+        let Some(Stage::Note { text, action }) = app.uninstall.as_ref().map(|j| &j.stage) else {
+            unreachable!()
+        };
+        assert!(text.contains("Stopped looking"), "{text}");
+        assert_ne!(
+            app.apps_view_rev, rev_before,
+            "marking the app gone must invalidate the cached apps header summary"
+        );
+        assert!(app.visible_apps_cache.is_none());
+        assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+        assert!(
+            app.findings.is_empty(),
+            "cancelled leftover scan must not insert partial findings"
+        );
+        assert!(app.apps_view[0].gone);
+        assert!(!app.uninstall_busy());
+        assert_eq!(app.scan_again_blocker(), None);
+        assert_eq!(app.clean_blocker(), None);
+    }
+
+    #[test]
+    fn on_exit_signals_active_looking_cancel_flag() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = rx.recv();
+            uninstall::Left::default()
+        });
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "ZzqPaint".into(),
+                removable: true,
+                ..Default::default()
+            },
+            stage: Stage::Looking {
+                handle,
+                cancel: cancel.clone(),
+                stopping: false,
+            },
+        });
+
+        eframe::App::on_exit(&mut app, None);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!app.scan.shutdown.load(Ordering::Relaxed));
+        let _ = tx.send(());
+    }
+
+    fn sample_leftover_finding(title: &str, bytes: u64, root: &Path) -> Finding {
+        let mut f = sample_cache_finding(title, bytes, root);
+        f.group = Group::Leftovers;
+        f.confidence = Confidence::Possible;
+        f.action = Action::Recycle;
+        f.preselect = false;
+        f.rule = Some("leftover");
+        f.personal = vec![PersonalData {
+            label: "Saved games".into(),
+            path: root.join(title).join("Saves"),
+            bytes: 10 * 1024 * 1024,
+        }];
+        f
+    }
+
+    fn push_test_finding(app: &mut MopperApp, f: Finding, checked: bool) -> usize {
+        let i = app.findings.len();
+        app.order[f.group as usize].push(i);
+        app.checked.push(checked);
+        app.outcome.push(None);
+        app.findings.push(f);
+        i
+    }
+
+    #[test]
+    fn clear_group_clears_only_target_group_on_active_drive_and_personal_data() {
+        let c_root = PathBuf::from(r"C:\");
+        let d_root = PathBuf::from(r"D:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        for root in [&c_root, &d_root] {
+            app.drives.push(DriveState {
+                info: test_drive(root),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(1.0),
+                denied: vec![],
+            });
+        }
+        let c_verified = push_test_finding(
+            &mut app,
+            sample_cache_finding("Chrome cache", 250 * 1024 * 1024, &c_root),
+            true,
+        );
+        let mut possible_f = sample_cache_finding("Unknown cache", 180 * 1024 * 1024, &c_root);
+        possible_f.confidence = Confidence::Possible;
+        possible_f.preselect = false;
+        let c_possible = push_test_finding(&mut app, possible_f, true);
+        let c_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("OldApp", 300 * 1024 * 1024, &c_root),
+            true,
+        );
+        let d_cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("D cache", 220 * 1024 * 1024, &d_root),
+            true,
+        );
+        let d_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("D OldApp", 260 * 1024 * 1024, &d_root),
+            true,
+        );
+        app.include_personal.insert((c_leftover, 0));
+        app.include_personal.insert((d_leftover, 0));
+        app.drive_sel = 0;
+
+        // Clearing Leftovers on C: clears C: leftover and its personal data, leaving C: caches and D: intact.
+        app.apply(Clicks {
+            clear_group: Some(Group::Leftovers),
+            ..Default::default()
+        });
+        assert!(!app.checked[c_leftover]);
+        assert!(!app.include_personal.contains(&(c_leftover, 0)));
+        assert!(app.checked[c_verified]);
+        assert!(app.checked[c_possible]);
+        assert!(app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+
+        // Clearing CachesTemp on C: clears both verified and manually checked Possible caches, leaving D: intact.
+        app.apply(Clicks {
+            clear_group: Some(Group::CachesTemp),
+            ..Default::default()
+        });
+        assert!(!app.checked[c_verified]);
+        assert!(!app.checked[c_possible]);
+        assert!(app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+    }
+
+    #[test]
+    fn clear_selection_and_reset_selection_respect_decision_9_and_drive_isolation() {
+        let c_root = PathBuf::from(r"C:\");
+        let d_root = PathBuf::from(r"D:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        for root in [&c_root, &d_root] {
+            app.drives.push(DriveState {
+                info: test_drive(root),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(1.0),
+                denied: vec![],
+            });
+        }
+        let c_default = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &c_root),
+            true,
+        );
+        let mut no_preselect = sample_cache_finding("Crash dumps", 150 * 1024 * 1024, &c_root);
+        no_preselect.preselect = false;
+        let c_no_preselect = push_test_finding(&mut app, no_preselect, true);
+
+        let mut possible_f = sample_cache_finding("Possible cache", 160 * 1024 * 1024, &c_root);
+        possible_f.confidence = Confidence::Possible;
+        possible_f.preselect = true;
+        let c_possible = push_test_finding(&mut app, possible_f, true);
+
+        let mut held_f = sample_cache_finding("Spotify offline cache", 200 * 1024 * 1024, &c_root);
+        held_f.rule = Some("spotify");
+        assert!(!held_f.selectable());
+        let c_held = push_test_finding(&mut app, held_f, false);
+
+        let c_cleaned = push_test_finding(
+            &mut app,
+            sample_cache_finding("Already cleaned", 180 * 1024 * 1024, &c_root),
+            false,
+        );
+        let mut r = Receipt {
+            measured: 180 * 1024 * 1024,
+            ..Default::default()
+        };
+        r.deleted.bytes = 180 * 1024 * 1024;
+        app.outcome[c_cleaned] = Some(Ok(r));
+
+        let c_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("OldApp", 240 * 1024 * 1024, &c_root),
+            true,
+        );
+        let d_cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("D cache", 210 * 1024 * 1024, &d_root),
+            false,
+        );
+        let d_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("D OldApp", 220 * 1024 * 1024, &d_root),
+            true,
+        );
+        app.include_personal.insert((c_leftover, 0));
+        app.include_personal.insert((d_leftover, 0));
+        app.drive_sel = 0;
+
+        // Clear selection on C: unchecks all C: rows and personal data, leaving D: unchanged.
+        app.apply(Clicks {
+            clear_selection: true,
+            ..Default::default()
+        });
+        for i in [
+            c_default,
+            c_no_preselect,
+            c_possible,
+            c_held,
+            c_cleaned,
+            c_leftover,
+        ] {
+            assert!(!app.checked[i], "row {i} on C: should be cleared");
+        }
+        assert!(!app.include_personal.contains(&(c_leftover, 0)));
+        assert!(!app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+
+        // Re-check non-default rows and include personal data, then reset to recommended.
+        app.checked[c_no_preselect] = true;
+        app.checked[c_possible] = true;
+        app.checked[c_leftover] = true;
+        app.include_personal.insert((c_leftover, 0));
+
+        app.apply(Clicks {
+            reset_selection: true,
+            ..Default::default()
+        });
+        assert!(
+            app.checked[c_default],
+            "default_selected cache must be ticked"
+        );
+        assert!(
+            !app.checked[c_no_preselect],
+            "preselect: false must stay unticked"
+        );
+        assert!(
+            !app.checked[c_possible],
+            "Confidence::Possible must stay unticked (decision 9)"
+        );
+        assert!(!app.checked[c_held], "unselectable row must stay unticked");
+        assert!(
+            !app.checked[c_cleaned],
+            "already-cleaned row must stay unticked"
+        );
+        assert!(
+            !app.checked[c_leftover],
+            "Group::Leftovers must stay unticked (decision 9)"
+        );
+        assert!(!app.include_personal.contains(&(c_leftover, 0)));
+        // Drive D: remains untouched.
+        assert!(!app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+    }
+
+    #[test]
+    fn bulk_selection_actions_withdraw_confirm_and_clear_last_clean() {
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let _ = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &root),
+            true,
+        );
+
+        let make_last_clean = || Cleaned {
+            drive: 0,
+            deleted: 100,
+            recycled: 0,
+            left: 0,
+            problems: 0,
+            refused: 0,
+            first_issue: None,
+            stopped: false,
+        };
+
+        for clicks in [
+            Clicks {
+                clear_group: Some(Group::CachesTemp),
+                ..Default::default()
+            },
+            Clicks {
+                clear_selection: true,
+                ..Default::default()
+            },
+            Clicks {
+                reset_selection: true,
+                ..Default::default()
+            },
+        ] {
+            app.clean_state = CleanState::Confirm;
+            app.last_clean = Some(make_last_clean());
+            app.apply(clicks);
+            assert!(matches!(app.clean_state, CleanState::Idle));
+            assert!(app.last_clean.is_none());
+        }
+    }
+
+    #[test]
+    fn group_header_clear_links_and_leftovers_hidden_summary() {
+        use egui::accesskit::Role;
+
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let _cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &root),
+            true,
+        );
+        let _big_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("BigOldApp", 250 * 1024 * 1024, &root),
+            false,
+        );
+        let _small_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("SmallOldApp", 40 * 1024 * 1024, &root),
+            true,
+        );
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.apps_loaded = true;
+
+        // AccessKit exposes Clear links for both groups when checked and idle.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let out = step(&ctx, frame_input(), &mut app);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let links: Vec<String> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                (n.role() == Role::Link)
+                    .then(|| n.label().map(str::to_string))
+                    .flatten()
+            })
+            .collect();
+        assert!(
+            links.iter().any(|l| l == "Clear Caches & temporary files"),
+            "expected CachesTemp Clear link in {links:?}"
+        );
+        assert!(
+            links.iter().any(|l| l == "Clear App leftovers"),
+            "expected Leftovers Clear link in {links:?}"
+        );
+
+        // Collapsed Leftovers summary includes selected bytes when hidden.2 > 0.
+        let leftovers_texts = painted_at(900.0, |ui| {
+            app.group(ui, Group::Leftovers, &mut Clicks::default(), false);
+        });
+        assert!(
+            leftovers_texts
+                .iter()
+                .any(|t| t.contains("Show 1 more ·") && t.contains("selected")),
+            "expected selected count in collapsed Leftovers summary: {leftovers_texts:?}"
+        );
+
+        // Clicking Clear in Leftovers header produces clear_group: Some(Group::Leftovers).
+        let c = click_text(900.0, "Clear", |ui, c| {
+            app.group(ui, Group::Leftovers, c, false);
+        });
+        assert_eq!(c.clear_group, Some(Group::Leftovers));
+        app.apply(c);
+
+        // After clearing, Leftovers header hides Clear and collapsed summary omits "selected".
+        let after_texts = painted_at(900.0, |ui| {
+            app.group(ui, Group::Leftovers, &mut Clicks::default(), false);
+        });
+        assert!(!after_texts.iter().any(|t| t == "Clear"), "{after_texts:?}");
+        assert!(
+            after_texts
+                .iter()
+                .any(|t| t.contains("Show 1 more ·") && !t.contains("selected")),
+            "collapsed Leftovers summary should drop selected text once cleared: {after_texts:?}"
+        );
+
+        // Bulk controls are hidden during CleanState::Confirm.
+        app.clean_state = CleanState::Confirm;
+        let confirm_texts = painted_at(900.0, |ui| {
+            app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+        });
+        assert!(
+            !confirm_texts.iter().any(|t| t == "Clear"),
+            "group Clear link must hide during Confirm: {confirm_texts:?}"
+        );
+    }
+
+    #[test]
+    fn dock_clear_and_reset_links_visibility_and_narrow_width_dropping() {
+        use egui::accesskit::Role;
+
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let _cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &root),
+            true,
+        );
+        let leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("OldApp", 200 * 1024 * 1024, &root),
+            false,
+        );
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        let dock_texts = |app: &MopperApp, width: f32| {
+            let sel = app.selection();
+            painted_at(width, |ui| {
+                ui.set_min_height(72.0);
+                app.dock_with(ui, &mut Clicks::default(), sel);
+            })
+        };
+
+        // At recommended defaults: Clear selection is shown, Reset to recommended is hidden.
+        let t = dock_texts(&app, 1100.0);
+        assert!(t.iter().any(|s| s == "Clear selection"), "{t:?}");
+        assert!(!t.iter().any(|s| s == "Reset to recommended"), "{t:?}");
+
+        // Verify AccessKit registers Clear selection as Role::Link.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let out = step(&ctx, frame_input(), &mut app);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == Role::Link && n.label() == Some("Clear selection")),
+            "Clear selection must be registered via a11y::link"
+        );
+
+        // Clicking Clear selection hides Clear selection and reveals Reset to recommended.
+        let sel = app.selection();
+        let c = click_text(1100.0, "Clear selection", |ui, c| {
+            ui.set_min_height(72.0);
+            app.dock_with(ui, c, sel);
+        });
+        assert!(c.clear_selection);
+        app.apply(c);
+        let t = dock_texts(&app, 1100.0);
+        assert!(!t.iter().any(|s| s == "Clear selection"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Reset to recommended"), "{t:?}");
+
+        // Ticking a leftover shows both Clear selection and Reset to recommended.
+        app.checked[leftover] = true;
+        let t = dock_texts(&app, 1100.0);
+        assert!(t.iter().any(|s| s == "Clear selection"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Reset to recommended"), "{t:?}");
+
+        // Narrow window drops dock links before clipping totals.
+        let narrow = dock_texts(&app, 360.0);
+        assert!(
+            !narrow.iter().any(|s| s == "Clear selection"),
+            "narrow dock must drop Clear selection: {narrow:?}"
+        );
+        assert!(
+            !narrow.iter().any(|s| s == "Reset to recommended"),
+            "narrow dock must drop Reset to recommended: {narrow:?}"
+        );
+        assert!(
+            narrow.iter().any(|s| s.contains("selected")),
+            "narrow dock must keep selected total visible: {narrow:?}"
+        );
+
+        // Clicking Reset to recommended sets reset_selection and restores defaults.
+        let sel = app.selection();
+        let c = click_text(1100.0, "Reset to recommended", |ui, c| {
+            ui.set_min_height(72.0);
+            app.dock_with(ui, c, sel);
+        });
+        assert!(c.reset_selection);
+        app.apply(c);
+        assert!(!app.checked[leftover]);
+
+        // Bulk links are hidden during CleanState::Confirm.
+        app.clean_state = CleanState::Confirm;
+        let confirm_t = dock_texts(&app, 1100.0);
+        assert!(!confirm_t.iter().any(|s| s == "Clear selection"));
+        assert!(!confirm_t.iter().any(|s| s == "Reset to recommended"));
+    }
+
+    #[test]
+    fn installed_apps_view_and_count_exclude_non_removable_store_packages() {
+        let dirs = KnownDirs {
+            windir: Some(PathBuf::from(r"C:\Windows")),
+            program_files: Some(PathBuf::from(r"C:\Program Files")),
+            ..Default::default()
+        };
+        let (mut app, _events) = bare_app(dirs);
+        app.apps = vec![
+            InstalledApp {
+                name: "Win32 App".into(),
+                publisher: "Contoso".into(),
+                location: Some(PathBuf::from(r"C:\Program Files\Contoso\Win32 App")),
+                source: AppSource::Programs,
+                entry: None,
+                removable: true,
+            },
+            InstalledApp {
+                name: "Calculator".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: true,
+            },
+            InstalledApp {
+                name: "VCLibs.140.00".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: false,
+            },
+            InstalledApp {
+                name: "StartMenuExperienceHost".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: false,
+            },
+        ];
+
+        assert_eq!(app.apps_count(), 2);
+        let rows = app.app_rows();
+        let names: Vec<&str> = rows.iter().map(|r| r.app.name.as_str()).collect();
+        assert_eq!(names, vec!["Calculator", "Win32 App"]);
+    }
+
+    #[test]
+    fn header_confirmation_pill_exposes_accesskit_label_and_description() {
+        let root = PathBuf::from("/c");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives = vec![DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        }];
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        let expected_label = if crate::rules::DECISION_25 {
+            "Cleans only when you confirm"
+        } else {
+            "Cleans the thumbnail cache only"
+        };
+        let expected_desc = if crate::rules::DECISION_25 {
+            "Mopper deletes for good only caches the app or Windows rebuilds. Everything else it cleans goes to the Recycle Bin, and your own files inside a leftover stay unless you include them. Nothing is cleaned until you confirm in the bar at the bottom."
+        } else {
+            "This build deletes only File Explorer's thumbnail and icon cache, and only after you confirm. Everything else is read-only."
+        };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let _ = step(&ctx, frame_input(), &mut app);
+
+        let mut focused_pill = false;
+        for _ in 0..10 {
+            let out = step(
+                &ctx,
+                key_input(egui::Key::Tab, egui::Modifiers::NONE),
+                &mut app,
+            );
+            let focused_id = ctx.memory(|m| m.focused());
+            if let (Some(fid), Some(update)) =
+                (focused_id, out.platform_output.accesskit_update.as_ref())
+            {
+                let ak_id = fid.accesskit_id();
+                if let Some((_, node)) = update.nodes.iter().find(|(id, _)| *id == ak_id) {
+                    if node.label() == Some(expected_label) {
+                        assert_eq!(node.role(), egui::accesskit::Role::Label);
+                        assert_eq!(node.description(), Some(expected_desc));
+                        assert!(
+                            has_shallows_focus_ring(&out.shapes),
+                            "header confirmation pill must show a 2 px SHALLOWS focus ring on focus"
+                        );
+                        focused_pill = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            focused_pill,
+            "Tab navigation must reach the header confirmation pill with label {expected_label:?}"
+        );
+    }
+
+    #[test]
+    fn accessible_tooltip_populates_trigger_accesskit_description() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let (_, r_trigger) =
+                ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::focusable_noninteractive());
+            a11y::static_text(&r_trigger, "Trigger label");
+            accessible_tooltip(&r_trigger, "Helpful explanation");
+
+            let (_, r_custom) = ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::hover());
+            a11y::button(
+                &r_custom,
+                "Disabled action",
+                false,
+                Some("Custom button description"),
+            );
+            accessible_tooltip(&r_custom, "Tooltip fallback");
+
+            let (_, r_same) =
+                ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::focusable_noninteractive());
+            a11y::static_text(&r_same, "Full status text");
+            accessible_tooltip(&r_same, "Full status text");
+        });
+        out.textures_delta.clear();
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let find = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then_some(n))
+                .unwrap_or_else(|| panic!("missing AccessKit node {label:?}"))
+        };
+
+        assert_eq!(
+            find("Trigger label").description(),
+            Some("Helpful explanation")
+        );
+        assert_eq!(
+            find("Disabled action").description(),
+            Some("Custom button description")
+        );
+        assert_eq!(find("Full status text").description(), None);
+    }
+
+    #[test]
+    fn folder_detail_consequence_label_paints_focus_ring_and_exposes_description() {
+        let root = PathBuf::from("/c");
+        let dirs = KnownDirs {
+            userprofile: Some(root.join("Users").join("a")),
+            local_appdata: Some(root.join("Users").join("a").join("AppData").join("Local")),
+            ..Default::default()
+        };
+        let (mut app, _tx) = bare_app(dirs);
+        app.apps_loaded = true;
+        let tree = DirNode {
+            children: vec![DirNode {
+                name: "Users".into(),
+                bytes: 2 << 30,
+                children: vec![DirNode {
+                    name: "a".into(),
+                    bytes: 2 << 30,
+                    children: vec![DirNode {
+                        name: "AppData".into(),
+                        bytes: 2 << 30,
+                        children: vec![DirNode {
+                            name: "Local".into(),
+                            bytes: 2 << 30,
+                            children: vec![DirNode {
+                                name: "D3DSCache".into(),
+                                bytes: 1 << 30,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let d = DriveState {
+            info: test_drive(&root),
+            tree,
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        };
+        let path: Vec<String> = ["Users", "a", "AppData", "Local", "D3DSCache"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let run_detail = |events: Vec<egui::Event>| -> egui::FullOutput {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let mut last = None;
+            for pass in 0..4 {
+                if pass > 0 {
+                    input.events.clear();
+                }
+                let mut out = ctx.run_ui(input.clone(), |ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.folder_detail(ui, &d, &path, &mut Clicks::default(), 1);
+                    });
+                });
+                out.textures_delta.clear();
+                let repaint = out
+                    .viewport_output
+                    .values()
+                    .any(|v| v.repaint_delay.is_zero());
+                last = Some(out);
+                if !repaint {
+                    break;
+                }
+            }
+            last.expect("at least one pass")
+        };
+
+        // Frame 1: unfocused, no focus ring.
+        let out0 = run_detail(vec![]);
+        let shapes0 = flatten_shapes(&out0);
+        assert!(
+            !shapes_have_focus_ring(&shapes0),
+            "unfocused folder_detail should not paint a focus ring"
+        );
+
+        // Frame 2: Tab focuses the consequence label -> paints 2 px SHALLOWS focus ring
+        // and exposes AccessKit description with badge + evidence.
+        let out1 = run_detail(vec![tooltip_key_event(
+            egui::Key::Tab,
+            egui::Modifiers::NONE,
+        )]);
+        let shapes1 = flatten_shapes(&out1);
+        assert!(
+            shapes_have_focus_ring(&shapes1),
+            "focused folder_detail consequence label must paint a 2 px SHALLOWS focus ring"
+        );
+        let focused_id = ctx
+            .memory(|m| m.focused())
+            .expect("Tab should focus the consequence label");
+        let update = out1
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let (_, node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == focused_id.accesskit_id())
+            .expect("focused consequence label must appear in AccessKit tree");
+        assert_eq!(node.role(), egui::accesskit::Role::Label);
+        assert!(
+            node.label()
+                .or_else(|| node.value())
+                .is_some_and(|l| l.contains("Games and apps rebuild shaders")),
+            "unexpected focused label={:?} value={:?}",
+            node.label(),
+            node.value()
+        );
+        assert!(
+            node.description().is_some_and(|desc| {
+                desc.contains("DirectX shader cache")
+                    && desc.contains("DirectX stores compiled shaders in D3DSCache")
+            }),
+            "consequence label AccessKit description should contain badge and evidence, got {:?}",
+            node.description()
+        );
     }
 }
