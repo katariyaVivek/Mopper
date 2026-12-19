@@ -3532,7 +3532,10 @@ impl MopperApp {
                     .inner_margin(Margin::symmetric(16, 0))
                     .stroke(Stroke::new(1.0, SHORE)),
             )
-            .show(ui, |ui| self.header(ui, &mut c));
+            .show(ui, |ui| {
+                let header_resp = ui.scope(|ui| self.header(ui, &mut c));
+                a11y::landmark(&header_resp.response, a11y::Role::Banner, "Header");
+            });
         // Draw the main area before the dock so Tab/Shift+Tab and AccessKit
         // traverse Header -> Left column -> Checklist -> Dock in visual reading order.
         egui::CentralPanel::default()
@@ -3565,15 +3568,24 @@ impl MopperApp {
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = 18.0;
                                     let down = egui::Layout::top_down(egui::Align::Min);
-                                    ui.allocate_ui_with_layout(Vec2::new(300.0, h), down, |ui| {
-                                        ui.set_width(300.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("left")
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                self.left_column_with(ui, &mut c, sel);
-                                            });
-                                    });
+                                    let left_resp = ui.allocate_ui_with_layout(
+                                        Vec2::new(300.0, h),
+                                        down,
+                                        |ui| {
+                                            ui.set_width(300.0);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("left")
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    self.left_column_with(ui, &mut c, sel);
+                                                });
+                                        },
+                                    );
+                                    a11y::landmark(
+                                        &left_resp.response,
+                                        a11y::Role::Region,
+                                        "Drive summary",
+                                    );
                                     ui.allocate_ui_with_layout(
                                         Vec2::new(ui.available_width(), h),
                                         down,
@@ -3581,23 +3593,31 @@ impl MopperApp {
                                     );
                                 });
                             } else {
-                                self.narrow_strip_with(ui, &mut c, sel);
+                                let strip_resp =
+                                    ui.scope(|ui| self.narrow_strip_with(ui, &mut c, sel));
+                                a11y::landmark(
+                                    &strip_resp.response,
+                                    a11y::Role::Region,
+                                    "Drive summary",
+                                );
                                 self.checklist(ui, &mut c, true);
                             }
                         });
                 });
 
-                ui.scope_builder(egui::UiBuilder::new().max_rect(dock_rect), |ui| {
-                    ui.shrink_clip_rect(dock_rect);
-                    Frame::new()
-                        .fill(DEEP)
-                        .inner_margin(Margin::symmetric(16, 0))
-                        .stroke(Stroke::new(1.0, SHORE))
-                        .show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            self.dock_with(ui, &mut c, sel);
-                        });
-                });
+                let dock_resp =
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(dock_rect), |ui| {
+                        ui.shrink_clip_rect(dock_rect);
+                        Frame::new()
+                            .fill(DEEP)
+                            .inner_margin(Margin::symmetric(16, 0))
+                            .stroke(Stroke::new(1.0, SHORE))
+                            .show(ui, |ui| {
+                                ui.set_min_size(ui.available_size());
+                                self.dock_with(ui, &mut c, sel);
+                            });
+                    });
+                a11y::landmark(&dock_resp.response, a11y::Role::Region, "Clean actions");
             });
         if modal_open {
             self.close_guard_overlay(ui.ctx(), &mut c);
@@ -4360,6 +4380,8 @@ impl MopperApp {
             FontId::new(15.0, semi()),
             FOAM,
         );
+        let title_resp = ui.interact(name, ui.scope_id().with("app-title"), Sense::hover());
+        a11y::heading(&title_resp, "Mopper", 1);
 
         // Reserve a fixed slot for Scan again immediately to the right of Mopper whenever idle.
         let mut left_end = name.max.x;
@@ -5099,12 +5121,13 @@ impl MopperApp {
                 _ => "Not scanned".into(),
             }
         };
-        ui.label(
-            RichText::new(headline)
+        let headline_resp = ui.label(
+            RichText::new(&headline)
                 .size(28.0)
                 .family(display())
                 .color(FOAM),
         );
+        a11y::heading(&headline_resp, &headline, 2);
         let after = if now > 0 {
             format!("about {} after cleaning", amount(d.info.free + now))
         } else if d.info.total == 0 && matches!(d.status, DriveStatus::NotScanned) {
@@ -5289,7 +5312,8 @@ impl MopperApp {
             }
             DriveStatus::NotScanned | DriveStatus::Failed(_) => format!("Largest on {letter}"),
         };
-        ui.label(RichText::new(title).size(12.0).color(MIST));
+        let title_resp = ui.label(RichText::new(&title).size(12.0).color(MIST));
+        a11y::heading(&title_resp, &title, 3);
         ui.add_space(4.0);
         let scan_blocker = self.scan_drive_blocker();
         match &d.status {
@@ -5809,12 +5833,13 @@ impl MopperApp {
                                         _ => "Not scanned".into(),
                                     }
                                 };
-                                ui.label(
-                                    RichText::new(headline)
+                                let headline_resp = ui.label(
+                                    RichText::new(&headline)
                                         .size(28.0)
                                         .family(display())
                                         .color(FOAM),
                                 );
+                                a11y::heading(&headline_resp, &headline, 2);
                                 let after = if now > 0 {
                                     format!(
                                         "about {} after cleaning · {}",
@@ -5926,54 +5951,57 @@ impl MopperApp {
     // ---------------------------------------------------------- checklist --
 
     fn checklist(&self, ui: &mut Ui, c: &mut Clicks, narrow: bool) {
-        egui::ScrollArea::vertical()
-            .id_salt("list")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.set_width(ui.available_width() - 6.0);
-                if self.inspected.is_some() {
-                    self.inspected_block(ui, c);
-                    ui.add_space(10.0);
-                }
-                if let Some(d) = self.drives.get(self.drive_sel) {
-                    if matches!(
-                        d.status,
-                        DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
-                    ) {
-                        self.drive_prompt_card(ui, d, c);
+        let main_resp = ui.scope(|ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("list")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_width(ui.available_width() - 6.0);
+                    if self.inspected.is_some() {
+                        self.inspected_block(ui, c);
                         ui.add_space(10.0);
                     }
-                }
-                if matches!(self.history.state, history::Loaded::Unreadable(_))
-                    || self.history.error.is_some()
-                {
-                    self.history_warning_card(ui, c);
+                    if let Some(d) = self.drives.get(self.drive_sel) {
+                        if matches!(
+                            d.status,
+                            DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
+                        ) {
+                            self.drive_prompt_card(ui, d, c);
+                            ui.add_space(10.0);
+                        }
+                    }
+                    if matches!(self.history.state, history::Loaded::Unreadable(_))
+                        || self.history.error.is_some()
+                    {
+                        self.history_warning_card(ui, c);
+                        ui.add_space(10.0);
+                    }
+                    let grew = self.grew_rows();
+                    if !grew.is_empty() {
+                        self.grew_block(ui, &grew, c);
+                        ui.add_space(10.0);
+                    }
+                    let managed = self.managed();
+                    if !managed.is_empty() {
+                        self.managed_block(ui, &managed, c);
+                        ui.add_space(10.0);
+                    }
+                    self.group(ui, Group::CachesTemp, c, narrow);
                     ui.add_space(10.0);
-                }
-                let grew = self.grew_rows();
-                if !grew.is_empty() {
-                    self.grew_block(ui, &grew, c);
+                    self.group(ui, Group::Leftovers, c, narrow);
                     ui.add_space(10.0);
-                }
-                let managed = self.managed();
-                if !managed.is_empty() {
-                    self.managed_block(ui, &managed, c);
-                    ui.add_space(10.0);
-                }
-                self.group(ui, Group::CachesTemp, c, narrow);
-                ui.add_space(10.0);
-                self.group(ui, Group::Leftovers, c, narrow);
-                ui.add_space(10.0);
-                // Stays while open, so what an uninstalled last app left is shown.
-                if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
-                    self.apps_block(ui, c);
-                    ui.add_space(10.0);
-                }
-                ui.add_space(6.0);
-                self.history_block(ui, c);
-                ui.add_space(16.0);
-            });
+                    // Stays while open, so what an uninstalled last app left is shown.
+                    if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
+                        self.apps_block(ui, c);
+                        ui.add_space(10.0);
+                    }
+                    ui.add_space(6.0);
+                    self.history_block(ui, c);
+                    ui.add_space(16.0);
+                });
+        });
+        a11y::landmark(&main_resp.response, a11y::Role::Main, "Cleanup checklist");
     }
 
     /// *Inspected folder*: read-only, unlimited-depth inspection card at the
@@ -6077,7 +6105,8 @@ impl MopperApp {
                         egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                            ui.add(egui::Label::new(RichText::new(&title).size(18.0).family(semi()).color(FOAM)).wrap());
+                            let title_resp = ui.add(egui::Label::new(RichText::new(&title).size(18.0).family(semi()).color(FOAM)).wrap());
+                            a11y::heading(&title_resp, &title, 2);
                             if matches!(insp.stage, InspectStage::Ready { .. } | InspectStage::Measuring { .. } | InspectStage::File { .. }) {
                                 Frame::new()
                                     .fill(CURRENT)
@@ -6153,7 +6182,8 @@ impl MopperApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    ui.label(RichText::new("Why Mopper thinks this").size(12.0).family(semi()).color(FOAM));
+                                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).family(semi()).color(FOAM));
+                                    a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                                     for line in &ex.evidence {
                                         ui.add(egui::Label::new(RichText::new(line).size(12.0).color(MIST)).wrap());
                                     }
@@ -6335,12 +6365,13 @@ impl MopperApp {
                         let text_col = ui.vertical(|ui| {
                             ui.set_width((avail - btn_w - 16.0).max(160.0));
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            ui.label(
+                            let h_resp = ui.label(
                                 RichText::new(&heading)
                                     .size(15.0)
                                     .family(semi())
                                     .color(heading_color),
                             );
+                            a11y::heading(&h_resp, &heading, 2);
                             ui.add(
                                 egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
                             );
@@ -6359,6 +6390,7 @@ impl MopperApp {
                                 .family(semi())
                                 .color(heading_color),
                         );
+                        a11y::heading(&h_resp, &heading, 2);
                         let b_resp = ui.add(
                             egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
                         );
@@ -6457,6 +6489,7 @@ impl MopperApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let title_r = ui.label(RichText::new(title).size(15.0).family(semi()).color(FOAM));
+                a11y::heading(&title_r, title, 2);
                 ui.add_space(4.0);
                 let body_r =
                     ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
@@ -7563,7 +7596,8 @@ impl MopperApp {
         let title = |ui: &mut Ui, t: &str| {
             ui.horizontal(|ui| {
                 ui.add_space(indent);
-                ui.label(RichText::new(t).size(13.0).family(semi()).color(FOAM));
+                let r = ui.label(RichText::new(t).size(13.0).family(semi()).color(FOAM));
+                a11y::heading(&r, t, 2);
             });
             ui.add_space(2.0);
         };
@@ -7905,7 +7939,7 @@ impl MopperApp {
             Some(t) => format!("{name}, {sub}, {t}"),
             None => format!("{name}, {sub}"),
         };
-        a11y::heading(&hdr_resp, &hdr_label);
+        a11y::heading(&hdr_resp, &hdr_label, 2);
 
         if !has_items {
             hline(ui);
@@ -8044,7 +8078,8 @@ impl MopperApp {
                     }
                     ui.add(egui::Label::new(RichText::new(opened_sentence(f, kept, self.kept_label(i).as_deref())).size(15.0).color(FOAM)).wrap());
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
+                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
+                    a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                     for e in &f.evidence {
                         bullet(ui, e);
                     }
@@ -23736,6 +23771,323 @@ mod tests {
             n.role() == a11y::Role::Label && n.label() == Some("Scan D: to check this drive.")
         });
         assert_eq!(note_node.value(), None);
+    }
+
+    fn a11y_tree_sized(size: Vec2, draw: impl FnMut(&mut Ui)) -> egui::accesskit::TreeUpdate {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, draw);
+        out.textures_delta.clear();
+        out.platform_output
+            .accesskit_update
+            .expect("accesskit update must be present")
+    }
+
+    fn find_a11y_with_id(
+        tree: &egui::accesskit::TreeUpdate,
+        pred: impl Fn(&egui::accesskit::Node) -> bool,
+    ) -> (egui::accesskit::NodeId, &egui::accesskit::Node) {
+        tree.nodes
+            .iter()
+            .find_map(|(id, n)| pred(n).then_some((*id, n)))
+            .unwrap_or_else(|| {
+                let summary: Vec<_> = tree
+                    .nodes
+                    .iter()
+                    .map(|(_, n)| (n.role(), n.level(), n.label().map(sp)))
+                    .collect();
+                panic!("expected AccessKit node not found; saw {summary:?}");
+            })
+    }
+
+    fn a11y_is_descendant(
+        tree: &egui::accesskit::TreeUpdate,
+        ancestor: egui::accesskit::NodeId,
+        target: egui::accesskit::NodeId,
+    ) -> bool {
+        let mut stack = vec![ancestor];
+        while let Some(id) = stack.pop() {
+            if let Some((_, node)) = tree.nodes.iter().find(|(nid, _)| *nid == id) {
+                for &child in node.children() {
+                    if child == target {
+                        return true;
+                    }
+                    stack.push(child);
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a11y_dashboard_landmarks_and_heading_hierarchy() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut d = test_drive(Path::new(r"C:\"));
+        d.total = 500 << 30;
+        d.free = 120 << 30;
+        tx.send(ScanEvent::Drives(vec![d])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.history.dir = Some(PathBuf::from(r"C:\Users\me\AppData\Local\Mopper"));
+        app.history.state = history::Loaded::Off;
+
+        let mut f = test_finding(
+            "Thumbnails",
+            "Rebuilt automatically.",
+            None,
+            200 << 20,
+            r"C:\thumbs",
+        );
+        f.evidence = vec!["Matched Windows thumbnail cache.".into()];
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+
+        // Wide layout: Header banner, Drive summary region, Cleanup checklist main, Clean actions region.
+        let wide = a11y_tree_sized(Vec2::new(1280.0, 1200.0), |ui| app.draw(ui));
+
+        let (banner_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Banner && n.label() == Some("Header")
+        });
+        let (mopper_id, mopper) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Mopper")
+        });
+        assert_eq!(mopper.level(), Some(0));
+        assert!(a11y_is_descendant(&wide, banner_id, mopper_id));
+        let (scan_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan again")
+        });
+        assert!(a11y_is_descendant(&wide, banner_id, scan_id));
+
+        let (summary_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Drive summary")
+        });
+        let free_label = format!("{} free", amount(120 << 30));
+        let (free_id, free_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some(free_label.as_str())
+        });
+        assert_eq!(free_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, summary_id, free_id));
+
+        let (largest_id, largest_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Largest on C: · file sizes")
+        });
+        assert_eq!(largest_h.level(), Some(2));
+        assert!(a11y_is_descendant(&wide, summary_id, largest_id));
+
+        let (main_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Main && n.label() == Some("Cleanup checklist")
+        });
+        let (caches_id, caches_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading
+                && n.label()
+                    .is_some_and(|l| l.starts_with("Caches & temporary files"))
+        });
+        assert_eq!(caches_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, main_id, caches_id));
+
+        let (ev_id, ev_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Why Mopper thinks this")
+        });
+        assert_eq!(ev_h.level(), Some(2));
+        assert!(a11y_is_descendant(&wide, main_id, ev_id));
+
+        let (hist_id, hist_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("History · off")
+        });
+        assert_eq!(hist_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, main_id, hist_id));
+
+        let (dock_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Clean actions")
+        });
+        let (clean_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Button && n.label().is_some_and(|l| l.starts_with("Free"))
+        });
+        assert!(a11y_is_descendant(&wide, dock_id, clean_id));
+
+        // Narrow layout: narrow_strip_with gets Drive summary region + level-2 free-space heading.
+        let narrow = a11y_tree_sized(Vec2::new(800.0, 1200.0), |ui| app.draw(ui));
+        let (n_summary_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Drive summary")
+        });
+        let (n_free_id, n_free_h) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some(free_label.as_str())
+        });
+        assert_eq!(n_free_h.level(), Some(1));
+        assert!(a11y_is_descendant(&narrow, n_summary_id, n_free_id));
+        let (n_main_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Main && n.label() == Some("Cleanup checklist")
+        });
+        let (n_caches_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Heading
+                && n.label()
+                    .is_some_and(|l| l.starts_with("Caches & temporary files"))
+        });
+        assert!(a11y_is_descendant(&narrow, n_main_id, n_caches_id));
+
+        // Card headings: drive_prompt_card (wide + narrow), history_warning_card, and inspected_block.
+        app.drives[0].status = DriveStatus::NotScanned;
+        let prompt_wide = a11y_tree_sized(Vec2::new(900.0, 400.0), |ui| {
+            app.drive_prompt_card(ui, &app.drives[0], &mut Clicks::default())
+        });
+        let pw_h = find_a11y(&prompt_wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("C: hasn't been scanned yet")
+        });
+        assert_eq!(pw_h.level(), Some(1));
+
+        let prompt_narrow = a11y_tree_sized(Vec2::new(260.0, 400.0), |ui| {
+            app.drive_prompt_card(ui, &app.drives[0], &mut Clicks::default())
+        });
+        let pn_h = find_a11y(&prompt_narrow, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("C: hasn't been scanned yet")
+        });
+        assert_eq!(pn_h.level(), Some(1));
+
+        app.history.state = history::Loaded::Unreadable("corrupt header".into());
+        let warn_tree = a11y_tree(|ui| app.history_warning_card(ui, &mut Clicks::default()));
+        let warn_h = find_a11y(&warn_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("History · can't be read")
+        });
+        assert_eq!(warn_h.level(), Some(1));
+
+        let mut root_node = node("DemoFolder", 50 << 20);
+        root_node.unreadable = 1;
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\DemoFolder"),
+            rel_path: Vec::new(),
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: Vec::new(),
+            },
+            cache: None,
+        });
+        let insp_tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let insp_h2 = find_a11y(&insp_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("DemoFolder")
+        });
+        assert_eq!(insp_h2.level(), Some(1));
+        let insp_h3 = find_a11y(&insp_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Why Mopper thinks this")
+        });
+        assert_eq!(insp_h3.level(), Some(2));
+    }
+
+    #[test]
+    fn a11y_painted_headings_do_not_block_adjacent_clicks() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.findings.push(test_finding(
+            "Thumbnails",
+            "Rebuilt automatically.",
+            None,
+            200 << 20,
+            r"C:\thumbs",
+        ));
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+
+        // Locate Scan again button rect from AccessKit tree and verify clicking it triggers scan_again.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let t0 = a11y_tree_at(&ctx, 0.0, |ui| {
+            app.header(ui, &mut Clicks::default());
+        });
+        let scan_btn = find_a11y(&t0, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan again")
+        });
+        let b = scan_btn.bounds().expect("Scan again must have bounds");
+        let click_pos = Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+        let mut clicks = Clicks::default();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| app.header(ui, &mut clicks),
+        );
+        assert!(
+            clicks.scan_again,
+            "clicking Scan again must not be blocked by Mopper heading"
+        );
+
+        // Locate group checkbox rect from AccessKit tree and verify clicking it triggers group_box.
+        let ctx2 = egui::Context::default();
+        setup_style(&ctx2);
+        let t1 = a11y_tree_at(&ctx2, 0.0, |ui| {
+            app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+        });
+        let gbox = find_a11y(&t1, |n| {
+            n.role() == a11y::Role::CheckBox
+                && n.label().is_some_and(|l| l.contains("verified caches"))
+        });
+        let gb = gbox.bounds().expect("group checkbox must have bounds");
+        let gb_pos = Pos2::new(
+            ((gb.x0 + gb.x1) * 0.5) as f32,
+            ((gb.y0 + gb.y1) * 0.5) as f32,
+        );
+        let mut g_clicks = Clicks::default();
+        let _ = ctx2.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(gb_pos),
+                    egui::Event::PointerButton {
+                        pos: gb_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: gb_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| app.group(ui, Group::CachesTemp, &mut g_clicks, false),
+        );
+        assert_eq!(
+            g_clicks.group_box,
+            Some(Group::CachesTemp),
+            "clicking group checkbox must not be blocked by group heading"
+        );
     }
 
     #[test]
