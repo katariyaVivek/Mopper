@@ -4566,6 +4566,7 @@ impl MopperApp {
             ui.scope_id().with("ro"),
             Sense::focusable_noninteractive(),
         );
+        a11y::static_text(&pill_resp, pill_text);
         paint_focus_ring(ui, pill, 11.0, &pill_resp);
         accessible_tooltip(
             &pill_resp,
@@ -5756,6 +5757,7 @@ impl MopperApp {
                     ui.add(label);
                 } else {
                     let resp = ui.add(label.sense(Sense::focusable_noninteractive()));
+                    paint_focus_ring(ui, resp.rect.expand(2.0), 3.0, &resp);
                     accessible_tooltip(
                         &resp,
                         &format!("{}\n\n{}", ex.badge, ex.evidence.join("\n")),
@@ -9867,6 +9869,7 @@ fn small_note(ui: &mut Ui, text: &str, indent: f32) {
 /// auto-hide timeout, and dismisses on Escape without moving keyboard focus
 /// off the trigger widget or leaking Escape to unrelated handlers.
 fn accessible_tooltip(resp: &egui::Response, text: &str) {
+    a11y::describe(resp, text);
     let ctx = &resp.ctx;
     let id = resp.id;
     let dismiss_key = id.with("accessible_tooltip_dismissed");
@@ -25318,9 +25321,14 @@ mod tests {
             .iter()
             .position(|(r, l)| *r == egui::accesskit::Role::Button && l == "Stop")
             .unwrap_or_else(|| panic!("expected Stop button in visited: {visited:?}"));
+        let pill_text = if crate::rules::DECISION_25 {
+            "Cleans only when you confirm"
+        } else {
+            "Cleans the thumbnail cache only"
+        };
         let i_ro = visited
             .iter()
-            .position(|(r, l)| *r != egui::accesskit::Role::Status && l.is_empty())
+            .position(|(r, l)| *r == egui::accesskit::Role::Label && l == pill_text)
             .unwrap_or_else(|| panic!("expected confirmation pill in visited: {visited:?}"));
         assert!(
             i_status < i_stop && i_stop < i_ro,
@@ -29568,5 +29576,258 @@ mod tests {
         let rows = app.app_rows();
         let names: Vec<&str> = rows.iter().map(|r| r.app.name.as_str()).collect();
         assert_eq!(names, vec!["Calculator", "Win32 App"]);
+    }
+
+    #[test]
+    fn header_confirmation_pill_exposes_accesskit_label_and_description() {
+        let root = PathBuf::from("/c");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives = vec![DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        }];
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        let expected_label = if crate::rules::DECISION_25 {
+            "Cleans only when you confirm"
+        } else {
+            "Cleans the thumbnail cache only"
+        };
+        let expected_desc = if crate::rules::DECISION_25 {
+            "Mopper deletes for good only caches the app or Windows rebuilds. Everything else it cleans goes to the Recycle Bin, and your own files inside a leftover stay unless you include them. Nothing is cleaned until you confirm in the bar at the bottom."
+        } else {
+            "This build deletes only File Explorer's thumbnail and icon cache, and only after you confirm. Everything else is read-only."
+        };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let _ = step(&ctx, frame_input(), &mut app);
+
+        let mut focused_pill = false;
+        for _ in 0..10 {
+            let out = step(
+                &ctx,
+                key_input(egui::Key::Tab, egui::Modifiers::NONE),
+                &mut app,
+            );
+            let focused_id = ctx.memory(|m| m.focused());
+            if let (Some(fid), Some(update)) =
+                (focused_id, out.platform_output.accesskit_update.as_ref())
+            {
+                let ak_id = fid.accesskit_id();
+                if let Some((_, node)) = update.nodes.iter().find(|(id, _)| *id == ak_id) {
+                    if node.label() == Some(expected_label) {
+                        assert_eq!(node.role(), egui::accesskit::Role::Label);
+                        assert_eq!(node.description(), Some(expected_desc));
+                        assert!(
+                            has_shallows_focus_ring(&out.shapes),
+                            "header confirmation pill must show a 2 px SHALLOWS focus ring on focus"
+                        );
+                        focused_pill = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            focused_pill,
+            "Tab navigation must reach the header confirmation pill with label {expected_label:?}"
+        );
+    }
+
+    #[test]
+    fn accessible_tooltip_populates_trigger_accesskit_description() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let (_, r_trigger) =
+                ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::focusable_noninteractive());
+            a11y::static_text(&r_trigger, "Trigger label");
+            accessible_tooltip(&r_trigger, "Helpful explanation");
+
+            let (_, r_custom) = ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::hover());
+            a11y::button(
+                &r_custom,
+                "Disabled action",
+                false,
+                Some("Custom button description"),
+            );
+            accessible_tooltip(&r_custom, "Tooltip fallback");
+
+            let (_, r_same) =
+                ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::focusable_noninteractive());
+            a11y::static_text(&r_same, "Full status text");
+            accessible_tooltip(&r_same, "Full status text");
+        });
+        out.textures_delta.clear();
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let find = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then_some(n))
+                .unwrap_or_else(|| panic!("missing AccessKit node {label:?}"))
+        };
+
+        assert_eq!(
+            find("Trigger label").description(),
+            Some("Helpful explanation")
+        );
+        assert_eq!(
+            find("Disabled action").description(),
+            Some("Custom button description")
+        );
+        assert_eq!(find("Full status text").description(), None);
+    }
+
+    #[test]
+    fn folder_detail_consequence_label_paints_focus_ring_and_exposes_description() {
+        let root = PathBuf::from("/c");
+        let dirs = KnownDirs {
+            userprofile: Some(root.join("Users").join("a")),
+            local_appdata: Some(root.join("Users").join("a").join("AppData").join("Local")),
+            ..Default::default()
+        };
+        let (mut app, _tx) = bare_app(dirs);
+        app.apps_loaded = true;
+        let tree = DirNode {
+            children: vec![DirNode {
+                name: "Users".into(),
+                bytes: 2 << 30,
+                children: vec![DirNode {
+                    name: "a".into(),
+                    bytes: 2 << 30,
+                    children: vec![DirNode {
+                        name: "AppData".into(),
+                        bytes: 2 << 30,
+                        children: vec![DirNode {
+                            name: "Local".into(),
+                            bytes: 2 << 30,
+                            children: vec![DirNode {
+                                name: "D3DSCache".into(),
+                                bytes: 1 << 30,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let d = DriveState {
+            info: test_drive(&root),
+            tree,
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        };
+        let path: Vec<String> = ["Users", "a", "AppData", "Local", "D3DSCache"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let run_detail = |events: Vec<egui::Event>| -> egui::FullOutput {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let mut last = None;
+            for pass in 0..4 {
+                if pass > 0 {
+                    input.events.clear();
+                }
+                let mut out = ctx.run_ui(input.clone(), |ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.folder_detail(ui, &d, &path, &mut Clicks::default(), 1);
+                    });
+                });
+                out.textures_delta.clear();
+                let repaint = out
+                    .viewport_output
+                    .values()
+                    .any(|v| v.repaint_delay.is_zero());
+                last = Some(out);
+                if !repaint {
+                    break;
+                }
+            }
+            last.expect("at least one pass")
+        };
+
+        // Frame 1: unfocused, no focus ring.
+        let out0 = run_detail(vec![]);
+        let shapes0 = flatten_shapes(&out0);
+        assert!(
+            !shapes_have_focus_ring(&shapes0),
+            "unfocused folder_detail should not paint a focus ring"
+        );
+
+        // Frame 2: Tab focuses the consequence label -> paints 2 px SHALLOWS focus ring
+        // and exposes AccessKit description with badge + evidence.
+        let out1 = run_detail(vec![tooltip_key_event(
+            egui::Key::Tab,
+            egui::Modifiers::NONE,
+        )]);
+        let shapes1 = flatten_shapes(&out1);
+        assert!(
+            shapes_have_focus_ring(&shapes1),
+            "focused folder_detail consequence label must paint a 2 px SHALLOWS focus ring"
+        );
+        let focused_id = ctx
+            .memory(|m| m.focused())
+            .expect("Tab should focus the consequence label");
+        let update = out1
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let (_, node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == focused_id.accesskit_id())
+            .expect("focused consequence label must appear in AccessKit tree");
+        assert_eq!(node.role(), egui::accesskit::Role::Label);
+        assert!(
+            node.label()
+                .or_else(|| node.value())
+                .is_some_and(|l| l.contains("Games and apps rebuild shaders")),
+            "unexpected focused label={:?} value={:?}",
+            node.label(),
+            node.value()
+        );
+        assert!(
+            node.description().is_some_and(|desc| {
+                desc.contains("DirectX shader cache")
+                    && desc.contains("DirectX stores compiled shaders in D3DSCache")
+            }),
+            "consequence label AccessKit description should contain badge and evidence, got {:?}",
+            node.description()
+        );
     }
 }
