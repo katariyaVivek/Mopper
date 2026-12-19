@@ -2691,6 +2691,11 @@ pub(crate) mod tests {
         #[cfg(not(windows))]
         let (src, args, env): (PathBuf, Vec<&str>, Option<(&str, &str)>) =
             (PathBuf::from("/bin/sleep"), vec!["60"], None);
+        // Copy and start under one lock: on Linux another test thread forking
+        // while the copy's writable handle is open would make the spawn fail
+        // with ETXTBSY ("Text file busy").
+        static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+        let spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         fs::copy(&src, &exe).unwrap();
         before(&exe);
         let mut cmd = std::process::Command::new(&exe);
@@ -2701,6 +2706,7 @@ pub(crate) mod tests {
             cmd.env(k, v);
         }
         let child = cmd.spawn().unwrap();
+        drop(spawn_guard);
         // Until Windows lists it, it isn't "running" to Mopper either.
         let start = std::time::Instant::now();
         while !platform::running_processes()
@@ -6350,5 +6356,172 @@ pub(crate) mod tests {
 
         unlink(&linked_parent);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    mod recycle_around_busy_tests {
+        use super::*;
+
+        #[test]
+        fn busy_rule_root_leaves_everything_and_reports_root_path() {
+            let (base, dirs, _) = leftover_setup("ra-busy-root");
+            let dumps = dirs.local_appdata.as_ref().unwrap().join("CrashDumps");
+            write(&dumps.join("root.dmp"), 50);
+            write(&dumps.join("sub").join("nested.dmp"), 80);
+            let child = run_as(&dumps, "zzq_ra_busy_root.exe");
+            settle();
+
+            let mut f = finding(vec![dumps.clone()], "crash-dumps");
+            scan(&mut f);
+            assert_eq!(f.action, Action::Recycle);
+            assert_eq!(f.scope.min_age_days, 0);
+
+            let res = clean(&f, &dirs, &base);
+            stop(child);
+            let r = res.unwrap();
+
+            eprintln!(
+                "RECYCLE AROUND BUSY ROOT: recycled {:?}; problems {}",
+                r.recycled,
+                rel_text(&format!("{:?}", r.problems))
+            );
+            assert!(r.recycled.is_empty());
+            assert!(r.deleted.is_empty());
+            assert!(dumps.exists());
+            assert!(dumps.join("root.dmp").exists());
+            assert!(dumps.join("sub").join("nested.dmp").exists());
+            assert!(dumps.join("zzq_ra_busy_root.exe").exists());
+            assert_eq!(
+                r.problems,
+                vec![format!(
+                    "{} was left: a program running now was started from there.",
+                    dumps.display()
+                )]
+            );
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn nested_busy_subfolder_preserves_busy_leaf_and_recycles_siblings() {
+            let (base, dirs, _) = leftover_setup("ra-busy-nested");
+            let dumps = dirs.local_appdata.as_ref().unwrap().join("CrashDumps");
+            let outer = dumps.join("outer");
+            let busy_leaf = outer.join("busy_leaf");
+            write(&dumps.join("top.dmp"), 30);
+            write(&dumps.join("top_dir").join("a.dmp"), 40);
+            write(&outer.join("outer_sibling.dmp"), 25);
+            write(&outer.join("clean_sub").join("b.dmp"), 60);
+            write(&busy_leaf.join("keep.dmp"), 35);
+            write(&busy_leaf.join("deep").join("stay.dmp"), 45);
+            let child = run_as(&busy_leaf, "zzq_ra_busy_nested.exe");
+            settle();
+
+            let mut f = finding(vec![dumps.clone()], "crash-dumps");
+            scan(&mut f);
+            assert_eq!(f.action, Action::Recycle);
+            assert_eq!(f.scope.min_age_days, 0);
+
+            let res = clean(&f, &dirs, &base);
+            stop(child);
+            let r = res.unwrap();
+
+            eprintln!(
+                "RECYCLE AROUND BUSY NESTED: recycled {:?}; problems {}",
+                r.recycled,
+                rel_text(&format!("{:?}", r.problems))
+            );
+            assert!(dumps.exists());
+            assert!(outer.exists());
+            assert!(busy_leaf.exists());
+            assert!(busy_leaf.join("keep.dmp").exists());
+            assert!(busy_leaf.join("deep").join("stay.dmp").exists());
+            assert!(busy_leaf.join("zzq_ra_busy_nested.exe").exists());
+
+            assert!(!dumps.join("top.dmp").exists());
+            assert!(!dumps.join("top_dir").exists());
+            assert!(!outer.join("outer_sibling.dmp").exists());
+            assert!(!outer.join("clean_sub").exists());
+
+            assert_eq!(
+                (r.recycled.count, r.recycled.files, r.recycled.bytes),
+                (4, 4, 155)
+            );
+            assert!(r.recycled.has("top.dmp"));
+            assert!(r.recycled.has("top_dir"));
+            assert!(r.recycled.has(&sep("outer/outer_sibling.dmp")));
+            assert!(r.recycled.has(&sep("outer/clean_sub")));
+
+            let expected_rel = format!("outer{}busy_leaf", std::path::MAIN_SEPARATOR);
+            assert_eq!(
+                r.problems,
+                vec![format!(
+                    "{expected_rel} was left: a program running now was started from there."
+                )]
+            );
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn combines_excluded_paths_with_nested_busy_subfolder() {
+            let (base, dirs, _) = leftover_setup("ra-busy-exclude");
+            let dumps = dirs.local_appdata.as_ref().unwrap().join("CrashDumps");
+            let outer = dumps.join("outer");
+            let busy_leaf = outer.join("busy_leaf");
+            let excl_dir = outer.join("excluded_sub");
+            let excl_file = dumps.join("excluded.dmp");
+            write(&excl_file, 20);
+            write(&excl_dir.join("keep.dmp"), 30);
+            write(&busy_leaf.join("active.dmp"), 40);
+            write(&outer.join("drop_in_outer.dmp"), 25);
+            write(&dumps.join("drop_root.dmp"), 50);
+            write(&dumps.join("drop_dir").join("old.dmp"), 65);
+            let child = run_as(&busy_leaf, "zzq_ra_busy_exclude.exe");
+            settle();
+
+            let mut f = finding(vec![dumps.clone()], "crash-dumps");
+            scan(&mut f);
+            f.exclude = vec![excl_dir.clone(), excl_file.clone()];
+            assert_eq!(f.action, Action::Recycle);
+            assert_eq!(f.scope.min_age_days, 0);
+
+            let res = clean(&f, &dirs, &base);
+            stop(child);
+            let r = res.unwrap();
+
+            eprintln!(
+                "RECYCLE AROUND BUSY EXCLUDE: recycled {:?}; kept {:?}; problems {}",
+                r.recycled,
+                r.kept,
+                rel_text(&format!("{:?}", r.problems))
+            );
+            assert!(dumps.exists());
+            assert!(excl_file.exists());
+            assert!(excl_dir.join("keep.dmp").exists());
+            assert!(r.kept.is_empty());
+
+            assert!(busy_leaf.exists());
+            assert!(busy_leaf.join("active.dmp").exists());
+            assert!(busy_leaf.join("zzq_ra_busy_exclude.exe").exists());
+
+            assert!(!dumps.join("drop_root.dmp").exists());
+            assert!(!dumps.join("drop_dir").exists());
+            assert!(!outer.join("drop_in_outer.dmp").exists());
+
+            assert_eq!(
+                (r.recycled.count, r.recycled.files, r.recycled.bytes),
+                (3, 3, 140)
+            );
+            assert!(r.recycled.has("drop_root.dmp"));
+            assert!(r.recycled.has("drop_dir"));
+            assert!(r.recycled.has(&sep("outer/drop_in_outer.dmp")));
+
+            let expected_rel = format!("outer{}busy_leaf", std::path::MAIN_SEPARATOR);
+            assert_eq!(
+                r.problems,
+                vec![format!(
+                    "{expected_rel} was left: a program running now was started from there."
+                )]
+            );
+            fs::remove_dir_all(&base).unwrap();
+        }
     }
 }
