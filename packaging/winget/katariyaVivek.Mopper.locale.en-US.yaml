@@ -1,0 +1,30 @@
+# Created as a baseline WinGet defaultLocale manifest template for katariyaVivek/Mopper.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+
+PackageIdentifier: katariyaVivek.Mopper
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: katariyaVivek
+PublisherUrl: https://github.com/katariyaVivek
+PublisherSupportUrl: https://github.com/katariyaVivek/Mopper/issues
+PackageName: Mopper
+PackageUrl: https://github.com/katariyaVivek/Mopper
+License: MIT
+LicenseUrl: https://github.com/katariyaVivek/Mopper/blob/v0.1.0/LICENSE
+ShortDescription: Understand what's using your disk, and what removing it would do.
+Description: >-
+  Mopper is a single portable Windows desktop executable that explains what is
+  using your disk space, shows the consequence of removing each item, and cleans
+  only what you explicitly select and confirm. There is no installer and no
+  background service.
+Moniker: mopper
+Tags:
+  - cleaner
+  - disk-cleanup
+  - disk-usage
+  - portable
+  - storage
+  - windows
+ReleaseNotesUrl: https://github.com/katariyaVivek/Mopper/releases/tag/v0.1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0
