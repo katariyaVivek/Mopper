@@ -166,8 +166,11 @@ enclosures), iSCSI, Fibre Channel, a disk image (VHD), "unknown", no answer,
 or a bus newer than Mopper knows. The drive Windows runs from is always
 scanned. Known folders such as AppData that live on a waiting drive are not
 listed, and its Recycle Bin is not measured, until you click *Scan* for it.
-Before that, Mopper reads only the drive's size, free space, name and bus
-type (Windows volume queries, no folder is opened). Known folders on no
+Before that, Mopper reads only the drive's bus type and, for local/removable
+drives, its size, free space and name (Windows volume queries, no folder is
+opened). Mapped network drives defer volume space and label queries too until
+you click *Scan*, so an offline share never stalls startup; internal drives'
+Recycle Bins are measured asynchronously on the scanner thread pool. Known folders on no
 listed drive, e.g. AppData on a network path (`\\server\share`) without a
 drive letter, are never read; the window says *Not counted* and names them.
 *Scan again* asks again: a drive you clicked *Scan* for waits for another

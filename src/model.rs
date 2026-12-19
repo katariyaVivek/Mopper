@@ -238,10 +238,19 @@ pub enum ScanEvent {
         reason: String,
     },
     InstalledApps(Vec<crate::platform::InstalledApp>),
-    /// A drive's Recycle Bin, measured once the user opted in to the drive.
+    /// A drive's Recycle Bin, measured asynchronously for internal drives
+    /// and on opt-in for removable drives.
     RecycleBin {
         drive: usize,
         bytes: u64,
+    },
+    /// Volume details for a drive whose volume queries were deferred until
+    /// opt-in (mapped network drives).
+    DriveInfo {
+        drive: usize,
+        label: String,
+        total: u64,
+        free: u64,
     },
     /// Known folders on none of the listed drives (e.g. a `\\server\share`
     /// path). Mopper never reads them; the window says so.

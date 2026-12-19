@@ -122,6 +122,18 @@ pub fn run(out_path: &str, include_paths: bool) -> std::io::Result<()> {
                     d.recycle_bin = bytes;
                 }
             }
+            ScanEvent::DriveInfo {
+                drive,
+                label,
+                total,
+                free,
+            } => {
+                if let Some(d) = drives.get_mut(drive) {
+                    d.label = label;
+                    d.total = total;
+                    d.free = free;
+                }
+            }
             ScanEvent::DriveDone {
                 drive,
                 seconds,
@@ -222,41 +234,7 @@ fn format_report(data: &ReportData, dirs: &KnownDirs, include_paths: bool) -> St
     );
     let _ = writeln!(s, "\nDrives:");
     for d in &data.drives {
-        // Only internal drives are read without asking (decision 7); the
-        // report never opts in, so other drives show volume details only.
-        let bin = if d.kind == DriveKind::Internal {
-            fmt_bytes(d.recycle_bin)
-        } else {
-            "not read (not scanned)".into()
-        };
-        // What Windows said about the bus, so a real USB, Thunderbolt or
-        // FireWire drive's classification can be checked from the report.
-        let how = match (d.bus, d.hotplug) {
-            (None, None) => String::new(),
-            (b, hp) => format!(
-                " ({}, {})",
-                crate::platform::bus_name(b),
-                match hp {
-                    Some(true) => "can be unplugged while running",
-                    Some(false) => "can't be unplugged while running",
-                    None => "unplug answer not reported",
-                }
-            ),
-        };
-        let wait = if d.kind == DriveKind::Internal {
-            ""
-        } else {
-            ", waits until you click Scan"
-        };
-        let _ = writeln!(
-            s,
-            "  {} {:?}{how}{wait} {} total, {} free, Recycle Bin {}",
-            format_root(&d.root, dirs, include_paths),
-            d.kind,
-            fmt_bytes(d.total),
-            fmt_bytes(d.free),
-            bin
-        );
+        let _ = writeln!(s, "  {}", format_drive_line(d, dirs, include_paths));
     }
     if !data.unlisted.is_empty() {
         let _ = writeln!(
@@ -316,6 +294,51 @@ fn format_report(data: &ReportData, dirs: &KnownDirs, include_paths: bool) -> St
         }
     }
     s
+}
+
+/// Format one line under `Drives:` in the scan report.
+fn format_drive_line(d: &Drive, dirs: &KnownDirs, include_paths: bool) -> String {
+    // Only internal drives are read without asking (decision 7); the
+    // report never opts in, so other drives show volume details only,
+    // and network drives defer volume queries until opt-in.
+    let bin = if d.kind == DriveKind::Internal {
+        fmt_bytes(d.recycle_bin)
+    } else {
+        "not read (not scanned)".into()
+    };
+    // What Windows said about the bus, so a real USB, Thunderbolt or
+    // FireWire drive's classification can be checked from the report.
+    let how = match (d.bus, d.hotplug) {
+        (None, None) => String::new(),
+        (b, hp) => format!(
+            " ({}, {})",
+            crate::platform::bus_name(b),
+            match hp {
+                Some(true) => "can be unplugged while running",
+                Some(false) => "can't be unplugged while running",
+                None => "unplug answer not reported",
+            }
+        ),
+    };
+    let wait = if d.kind == DriveKind::Internal {
+        ""
+    } else {
+        ", waits until you click Scan"
+    };
+    let root = format_root(&d.root, dirs, include_paths);
+    if d.total == 0 && d.kind == DriveKind::Network {
+        format!(
+            "{root} {:?}{how}{wait}, space not read (not scanned), Recycle Bin {bin}",
+            d.kind,
+        )
+    } else {
+        format!(
+            "{root} {:?}{how}{wait} {} total, {} free, Recycle Bin {bin}",
+            d.kind,
+            fmt_bytes(d.total),
+            fmt_bytes(d.free),
+        )
+    }
 }
 
 /// Opens a new report file that must not exist yet: the report is the one
@@ -460,6 +483,44 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "first");
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn format_drive_line_marks_unscanned_network_space_not_read() {
+        let dirs = sample_dirs();
+        let net = Drive {
+            root: PathBuf::from(r"Z:\"),
+            label: String::new(),
+            kind: DriveKind::Network,
+            total: 0,
+            free: 0,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        let line = super::format_drive_line(&net, &dirs, false);
+        assert!(line.contains("space not read (not scanned)"), "{line}");
+        assert!(
+            line.contains("Recycle Bin not read (not scanned)"),
+            "{line}"
+        );
+        assert!(!line.contains("0 B total"), "{line}");
+        assert!(!line.contains("0 B free"), "{line}");
+
+        let internal = Drive {
+            root: PathBuf::from(r"C:\"),
+            label: "Windows".into(),
+            kind: DriveKind::Internal,
+            total: 500_000_000_000,
+            free: 120_000_000_000,
+            recycle_bin: 256 * 1024 * 1024,
+            bus: None,
+            hotplug: None,
+        };
+        let line = super::format_drive_line(&internal, &dirs, false);
+        assert!(line.contains("total"), "{line}");
+        assert!(line.contains("free"), "{line}");
+        assert!(line.contains("Recycle Bin 256 MB"), "{line}");
     }
 
     #[test]
