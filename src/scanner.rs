@@ -467,6 +467,17 @@ fn size_paths(cx: &Ctx, paths: &[PathBuf], m: Measure) -> Sized {
     measure_paths(paths, m.scope, &cx.cancel)
 }
 
+/// Maximum `DirNode` child depth needed by `measure_paths`: depth 1 for
+/// single-path rules (to list top-level subfolders in `inside`) and depth 0
+/// otherwise (where `inside` lists only the root paths).
+fn measure_paths_max_depth(path_count: usize) -> usize {
+    if path_count == 1 {
+        1
+    } else {
+        0
+    }
+}
+
 /// How the scan measures a rule's folders: only the named files directly
 /// inside (`only_files`), or everything below, within the rule's age limit.
 /// Cleanup's tests measure with this same function.
@@ -484,7 +495,7 @@ pub(crate) fn measure_paths(
         cancel,
         counters: &scratch,
         keep_min: MB,
-        max_depth: usize::MAX,
+        max_depth: measure_paths_max_depth(paths.len()),
         older_than: scope.cutoff(),
         denied: Some(&denied),
     };
@@ -2321,5 +2332,186 @@ pub(crate) mod tests {
         drop(scan);
         h.join().unwrap();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn measure_paths_max_depth_bounds_by_path_count() {
+        assert_eq!(measure_paths_max_depth(1), 1);
+        assert_eq!(measure_paths_max_depth(0), 0);
+        assert_eq!(measure_paths_max_depth(2), 0);
+        assert_eq!(measure_paths_max_depth(8), 0);
+    }
+
+    #[test]
+    fn measure_paths_nested_folders_preserve_totals_and_inside() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-measure-paths-depth-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // Root A has depth-1 folders >= 1 MB with deeper >= 1 MB descendants,
+        // plus a small depth-1 folder and a root file folded into other_bytes.
+        let root_a = base.join("root_a");
+        fs::create_dir_all(root_a.join("alpha/deep/leaf")).unwrap();
+        fs::create_dir_all(root_a.join("beta/sub")).unwrap();
+        fs::create_dir_all(root_a.join("small")).unwrap();
+        let mb = MB as usize;
+        fs::write(root_a.join("root.bin"), vec![0u8; 200_000]).unwrap();
+        fs::write(root_a.join("small/tiny.bin"), vec![0u8; 100_000]).unwrap();
+        fs::write(root_a.join("alpha/top.bin"), vec![0u8; mb]).unwrap();
+        fs::write(root_a.join("alpha/deep/mid.bin"), vec![0u8; mb + 50_000]).unwrap();
+        fs::write(
+            root_a.join("alpha/deep/leaf/end.bin"),
+            vec![0u8; mb + 10_000],
+        )
+        .unwrap();
+        fs::write(root_a.join("beta/sub/data.bin"), vec![0u8; mb + 20_000]).unwrap();
+
+        // Root B has a nested >= 1 MB folder for multi-path measurement.
+        let root_b = base.join("root_b");
+        fs::create_dir_all(root_b.join("nested/inner")).unwrap();
+        fs::write(
+            root_b.join("nested/inner/cache.bin"),
+            vec![0u8; mb + 30_000],
+        )
+        .unwrap();
+
+        let alpha_bytes = 3 * MB + 60_000;
+        let beta_bytes = MB + 20_000;
+        let other_a_bytes = 300_000;
+        let total_a = alpha_bytes + beta_bytes + other_a_bytes;
+        let total_b = MB + 30_000;
+
+        let cancel = AtomicBool::new(false);
+        let all_scope = WHOLE_FOLDER.scope;
+
+        // Single-path call: depth-1 children >= 1 MB + "Files and small folders".
+        let single = measure_paths(std::slice::from_ref(&root_a), all_scope, &cancel);
+        assert_eq!(single.bytes, total_a);
+        assert_eq!(single.files, 6);
+        assert!(single.newest > 0);
+        assert_eq!(single.per_path, vec![total_a]);
+        assert_eq!(single.unreadable, 0);
+        assert_eq!(single.too_new, 0);
+        assert_eq!(
+            single.inside,
+            vec![
+                ("alpha".to_string(), alpha_bytes),
+                ("beta".to_string(), beta_bytes),
+                ("Files and small folders".to_string(), other_a_bytes),
+            ]
+        );
+
+        // Multi-path call (including an unreadable missing path): depth-0 labels only.
+        let missing = base.join("does_not_exist");
+        let multi = measure_paths(
+            &[root_b.clone(), root_a.clone(), missing.clone()],
+            all_scope,
+            &cancel,
+        );
+        assert_eq!(multi.bytes, total_a + total_b);
+        assert_eq!(multi.files, 7);
+        assert!(multi.newest >= single.newest);
+        assert_eq!(multi.per_path, vec![total_b, total_a, 0]);
+        assert_eq!(multi.unreadable, 1);
+        assert_eq!(multi.too_new, 0);
+        assert_eq!(
+            multi.inside,
+            vec![
+                (short_label(&root_a), total_a),
+                (short_label(&root_b), total_b),
+                (short_label(&missing), 0),
+            ]
+        );
+
+        // Age-limited scope: freshly written files at all depths count in too_new.
+        let aged_scope = Scope {
+            min_age_days: 7,
+            only_files: &[],
+        };
+        let aged_single = measure_paths(std::slice::from_ref(&root_a), aged_scope, &cancel);
+        assert_eq!(aged_single.bytes, 0);
+        assert_eq!(aged_single.files, 0);
+        assert_eq!(aged_single.per_path, vec![0]);
+        assert_eq!(aged_single.too_new, total_a);
+        assert!(aged_single.inside.is_empty());
+
+        let aged_multi = measure_paths(&[root_a, root_b], aged_scope, &cancel);
+        assert_eq!(aged_multi.bytes, 0);
+        assert_eq!(aged_multi.files, 0);
+        assert_eq!(aged_multi.per_path, vec![0, 0]);
+        assert_eq!(aged_multi.too_new, total_a + total_b);
+
+        // Empty slice: zero totals and empty inside.
+        let empty = measure_paths(&[], all_scope, &cancel);
+        assert_eq!(empty.bytes, 0);
+        assert_eq!(empty.files, 0);
+        assert_eq!(empty.newest, 0);
+        assert!(empty.per_path.is_empty());
+        assert!(empty.inside.is_empty());
+        assert_eq!(empty.unreadable, 0);
+        assert_eq!(empty.too_new, 0);
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn walker_respects_measure_paths_max_depth_tree_shape() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-walker-tree-shape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("alpha/deep/leaf")).unwrap();
+        fs::create_dir_all(base.join("beta/sub")).unwrap();
+        let mb = MB as usize;
+        fs::write(base.join("alpha/top.bin"), vec![0u8; mb]).unwrap();
+        fs::write(base.join("alpha/deep/mid.bin"), vec![0u8; mb]).unwrap();
+        fs::write(base.join("alpha/deep/leaf/end.bin"), vec![0u8; mb]).unwrap();
+        fs::write(base.join("beta/sub/data.bin"), vec![0u8; mb]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let walk_with = |max_depth: usize| {
+            let counters = Counters::default();
+            let w = Walker {
+                cancel: &cancel,
+                counters: &counters,
+                keep_min: MB,
+                max_depth,
+                older_than: 0,
+                denied: None,
+            };
+            w.walk(&base, "root".into())
+        };
+
+        let unbounded = walk_with(usize::MAX);
+        assert_eq!(unbounded.children.len(), 2);
+        assert!(
+            !unbounded.children[0].children.is_empty(),
+            "control walk should retain depth-2 children"
+        );
+
+        let depth_one = walk_with(measure_paths_max_depth(1));
+        assert_eq!(depth_one.bytes, unbounded.bytes);
+        assert_eq!(depth_one.files, unbounded.files);
+        assert_eq!(depth_one.newest, unbounded.newest);
+        assert_eq!(depth_one.children.len(), 2);
+        for child in &depth_one.children {
+            assert!(
+                child.children.is_empty(),
+                "depth-1 child '{}' must not retain deeper DirNodes at max_depth=1",
+                child.name
+            );
+            assert_eq!(child.other_bytes, child.bytes);
+        }
+
+        let depth_zero = walk_with(measure_paths_max_depth(2));
+        assert_eq!(depth_zero.bytes, unbounded.bytes);
+        assert_eq!(depth_zero.files, unbounded.files);
+        assert_eq!(depth_zero.newest, unbounded.newest);
+        assert!(
+            depth_zero.children.is_empty(),
+            "root must not retain children at max_depth=0"
+        );
+        assert_eq!(depth_zero.other_bytes, depth_zero.bytes);
+
+        fs::remove_dir_all(&base).unwrap();
     }
 }
