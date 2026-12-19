@@ -322,8 +322,9 @@ Once the baseline manifest is merged and `WINGET_TOKEN` is configured:
   `workflow_dispatch` and provide the `release_tag` input (for example,
   `v0.1.0`).
 - If `WINGET_TOKEN` is not configured or the baseline manifest has not yet been
-  merged into `microsoft/winget-pkgs`, the workflow fails fast in its
-  pre-flight check with an actionable error message.
+  merged into `microsoft/winget-pkgs`, a release-triggered run skips the
+  submission with a notice (so publishing a GitHub Release never turns red),
+  and a manual `workflow_dispatch` run fails fast with an actionable error.
 
 Until Authenticode code signing is adopted separately, `mopper.exe` remains
 unsigned and WinGet users may still see Windows SmartScreen prompts when running

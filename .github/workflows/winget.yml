@@ -33,9 +33,21 @@ jobs:
           RELEASE_TAG: ${{ github.event.inputs.release_tag || github.event.release.tag_name }}
           PACKAGE_IDENTIFIER: katariyaVivek.Mopper
         run: |
-          if [ -z "$WINGET_TOKEN" ]; then
-            echo "::error::WINGET_TOKEN secret is not configured. Publishing to microsoft/winget-pkgs requires an explicit owner decision (superseding Decision 21 / separate from Decision 29), a fork of microsoft/winget-pkgs, and a classic PAT with 'public_repo' and 'workflow' scopes stored as the WINGET_TOKEN repository secret. See docs/building.md." >&2
+          # A published release must not turn red while WinGet publishing is
+          # still switched off (no owner decision, token or baseline yet):
+          # skip with a notice there, and fail only on a manual run.
+          not_ready() {
+            if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+              echo "::notice::Skipping WinGet submission: $1"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::$1" >&2
             exit 1
+          }
+
+          if [ -z "$WINGET_TOKEN" ]; then
+            not_ready "WINGET_TOKEN secret is not configured. Publishing to microsoft/winget-pkgs requires an explicit owner decision (superseding Decision 21 / separate from Decision 29), a fork of microsoft/winget-pkgs, and a classic PAT with 'public_repo' and 'workflow' scopes stored as the WINGET_TOKEN repository secret. See docs/building.md."
           fi
 
           if [ -z "$RELEASE_TAG" ]; then
@@ -54,8 +66,7 @@ jobs:
             "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/k/katariyaVivek/Mopper")
 
           if [ "$http_status" = "404" ]; then
-            echo "::error::Initial baseline manifest for '$PACKAGE_IDENTIFIER' has not yet been merged into microsoft/winget-pkgs (HTTP 404). vedantmgoyal9/winget-releaser only updates existing packages. Submit the one-time initial baseline PR using the templates under packaging/winget/ first (see docs/building.md)." >&2
-            exit 1
+            not_ready "Initial baseline manifest for '$PACKAGE_IDENTIFIER' has not yet been merged into microsoft/winget-pkgs (HTTP 404). vedantmgoyal9/winget-releaser only updates existing packages. Submit the one-time initial baseline PR using the templates under packaging/winget/ first (see docs/building.md)."
           elif [ "$http_status" != "200" ]; then
             echo "::error::Failed to verify baseline manifest in microsoft/winget-pkgs (HTTP $http_status). Check WINGET_TOKEN permissions or retry." >&2
             exit 1
@@ -65,6 +76,7 @@ jobs:
 
       - name: Submit package update to microsoft/winget-pkgs
         id: winget
+        if: steps.preflight.outputs.skip != 'true'
         uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
           identifier: katariyaVivek.Mopper
