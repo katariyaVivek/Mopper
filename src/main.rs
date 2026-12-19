@@ -45,16 +45,23 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(String::as_str) == Some("--measure-as-admin") {
         std::process::exit(elevated::helper_main(&args[2..]));
     }
-    if args.get(1).map(String::as_str) == Some("--report") {
-        let out = args
-            .get(2)
-            .cloned()
-            .unwrap_or_else(|| "mopper-report.txt".into());
-        if let Err(e) = report::run(&out) {
+    if let Some(parsed) = parse_report_args(&args) {
+        platform::attach_parent_console();
+        let report_args = match parsed {
+            Ok(a) => a,
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = report::run(&report_args.out_path, report_args.include_paths) {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
-                eprintln!("{out} already exists. Mopper never replaces a file; choose a new name.");
+                eprintln!(
+                    "{} already exists. Mopper never replaces a file; choose a new name.",
+                    report_args.out_path
+                );
             } else {
-                eprintln!("Could not write {out}: {e}");
+                eprintln!("Could not write {}: {e}", report_args.out_path);
             }
             std::process::exit(1);
         }
@@ -84,6 +91,42 @@ fn main() -> eframe::Result<()> {
 }
 
 const APP_ICON_ICO: &[u8] = include_bytes!("../packaging/mopper.ico");
+
+#[derive(Debug, PartialEq, Eq)]
+struct ReportArgs {
+    out_path: String,
+    include_paths: bool,
+}
+
+fn parse_report_args(args: &[String]) -> Option<Result<ReportArgs, String>> {
+    let rest = match (
+        args.get(1).map(String::as_str),
+        args.get(2).map(String::as_str),
+    ) {
+        (Some("--report"), _) => &args[2..],
+        (Some("--include-paths"), Some("--report")) => &args[3..],
+        _ => return None,
+    };
+    let mut include_paths = args.get(1).map(String::as_str) == Some("--include-paths");
+    let mut out_path: Option<String> = None;
+    for arg in rest {
+        if arg == "--include-paths" {
+            include_paths = true;
+        } else if arg.starts_with('-') {
+            return Some(Err(format!("Unknown option for --report: {arg}")));
+        } else if out_path.is_none() {
+            out_path = Some(arg.clone());
+        } else {
+            return Some(Err(format!(
+                "Unexpected extra argument for --report: {arg}"
+            )));
+        }
+    }
+    Some(Ok(ReportArgs {
+        out_path: out_path.unwrap_or_else(|| "mopper-report.txt".into()),
+        include_paths,
+    }))
+}
 
 fn is_version_flag(args: &[String]) -> bool {
     matches!(args.get(1).map(String::as_str), Some("--version" | "-V"))
@@ -213,7 +256,67 @@ fn choose_renderer(options: &mut eframe::NativeOptions) {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_ico_dib, is_version_flag, load_app_icon, version_string};
+    use super::{
+        decode_ico_dib, is_version_flag, load_app_icon, parse_report_args, version_string,
+        ReportArgs,
+    };
+
+    #[test]
+    fn report_args_parses_default_and_include_paths() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_report_args(&s(&["mopper"])), None);
+        assert_eq!(parse_report_args(&s(&["mopper", "--version"])), None);
+        assert_eq!(
+            parse_report_args(&s(&["mopper", "--report"])),
+            Some(Ok(ReportArgs {
+                out_path: "mopper-report.txt".into(),
+                include_paths: false,
+            }))
+        );
+        assert_eq!(
+            parse_report_args(&s(&["mopper", "--report", "out.txt"])),
+            Some(Ok(ReportArgs {
+                out_path: "out.txt".into(),
+                include_paths: false,
+            }))
+        );
+        assert_eq!(
+            parse_report_args(&s(&["mopper", "--report", "out.txt", "--include-paths"])),
+            Some(Ok(ReportArgs {
+                out_path: "out.txt".into(),
+                include_paths: true,
+            }))
+        );
+        assert_eq!(
+            parse_report_args(&s(&["mopper", "--report", "--include-paths", "out.txt"])),
+            Some(Ok(ReportArgs {
+                out_path: "out.txt".into(),
+                include_paths: true,
+            }))
+        );
+        assert_eq!(
+            parse_report_args(&s(&["mopper", "--report", "--include-paths"])),
+            Some(Ok(ReportArgs {
+                out_path: "mopper-report.txt".into(),
+                include_paths: true,
+            }))
+        );
+        assert_eq!(
+            parse_report_args(&s(&["mopper", "--include-paths", "--report", "out.txt"])),
+            Some(Ok(ReportArgs {
+                out_path: "out.txt".into(),
+                include_paths: true,
+            }))
+        );
+        assert!(matches!(
+            parse_report_args(&s(&["mopper", "--report", "out.txt", "--unknown"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_report_args(&s(&["mopper", "--report", "a.txt", "b.txt"])),
+            Some(Err(_))
+        ));
+    }
 
     #[test]
     fn version_flag_recognizes_long_and_short_forms() {

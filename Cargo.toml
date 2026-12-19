@@ -38,7 +38,7 @@ windows-sys = { version = "0.101", features = [
     # Startup search-path hardening (SetDllDirectoryW and BASE_SEARCH_PATH_* in src/platform.rs).
     "Win32_System_LibraryLoader",
     "Win32_System_WindowsProgramming",
-    # Attach to parent console when printing --version from a GUI subsystem binary.
+    # Attach to parent console when handling CLI flags (--version, --report) from a GUI subsystem binary.
     "Win32_System_Console",
 ] }
 # Only for the Recycle Bin: the shell's IFileOperation and the progress
