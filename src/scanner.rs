@@ -202,7 +202,7 @@ pub(crate) fn serve(
         match commands.recv_timeout(Duration::from_millis(250)) {
             Ok(Command::ScanDrive(i)) => {
                 if cx.cancelled() {
-                    cx.send(ScanEvent::Stopped);
+                    cx.send(ScanEvent::DriveScanStopped { drive: i });
                     continue;
                 }
                 if let Some(d) = drives.get(i) {
@@ -213,9 +213,9 @@ pub(crate) fn serve(
                 // Sent even for a drive that isn't listed, so the window
                 // never waits for a scan that won't happen.
                 if cx.cancelled() {
-                    cx.send(ScanEvent::Stopped);
+                    cx.send(ScanEvent::DriveScanStopped { drive: i });
                 } else {
-                    cx.send(ScanEvent::Done);
+                    cx.send(ScanEvent::DriveScanDone { drive: i });
                 }
             }
             Ok(Command::Rescan) => {
@@ -1112,6 +1112,23 @@ pub(crate) mod tests {
         }
     }
 
+    fn until_drive_done(rx: &std::sync::mpsc::Receiver<ScanEvent>, drive: usize) -> Vec<ScanEvent> {
+        let start = Instant::now();
+        let mut v = Vec::new();
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "no DriveScanDone({drive}) after {:?}",
+                summary(&v)
+            );
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(ScanEvent::DriveScanDone { drive: d }) if d == drive => return v,
+                Ok(e) => v.push(e),
+                Err(_) => {}
+            }
+        }
+    }
+
     fn thumbs(events: &[ScanEvent]) -> Vec<u64> {
         events
             .iter()
@@ -1159,7 +1176,7 @@ pub(crate) mod tests {
         scan.commands.send(Command::Rescan).unwrap();
         let second = until_done(&scan.events);
         scan.commands.send(Command::ScanDrive(7)).unwrap();
-        let missing = until_done(&scan.events);
+        let missing = until_drive_done(&scan.events, 7);
         // The drive's path is the test folder's: not printed (public CI logs).
         // `summary` writes phases unescaped, so Windows' backslashes match.
         let path = base.display().to_string();
@@ -1223,6 +1240,10 @@ pub(crate) mod tests {
                 }
                 ScanEvent::Done => "Done".into(),
                 ScanEvent::Stopped => "Stopped".into(),
+                ScanEvent::DriveScanDone { drive } => format!("DriveScanDone {{ drive: {drive} }}"),
+                ScanEvent::DriveScanStopped { drive } => {
+                    format!("DriveScanStopped {{ drive: {drive} }}")
+                }
                 ScanEvent::Restarted => "Restarted".into(),
             })
             .collect()
@@ -2214,5 +2235,91 @@ pub(crate) mod tests {
             "offline drive must emit DriveFailed: {:?}",
             summary(&events)
         );
+    }
+
+    #[test]
+    fn scan_drive_emits_drive_scoped_done_and_stopped_events() {
+        let base = std::env::temp_dir().join(format!("mopper-drive-events-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let int = base.join("int");
+        let usb = base.join("usb");
+        fs::create_dir_all(int.join("Data")).unwrap();
+        fs::create_dir_all(usb.join("Photos")).unwrap();
+        fs::write(
+            usb.join("Photos").join("img.bin"),
+            vec![0u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
+
+        let drive = |root: PathBuf, kind| Drive {
+            root,
+            label: String::new(),
+            kind,
+            total: 1 << 30,
+            free: 1 << 29,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        let (scan, h) = serving(
+            vec![
+                drive(int, DriveKind::Internal),
+                drive(usb, DriveKind::Removable),
+            ],
+            KnownDirs::default(),
+        );
+        let _initial = until_done(&scan.events);
+
+        // 1. Completing a per-drive scan emits DriveScanDone { drive: 1 } and never global Done/Stopped.
+        scan.commands.send(Command::ScanDrive(1)).unwrap();
+        let completed = until_drive_done(&scan.events, 1);
+        assert!(
+            completed
+                .iter()
+                .any(|e| matches!(e, ScanEvent::DriveDone { drive: 1, .. })),
+            "expected DriveDone for drive 1: {:?}",
+            summary(&completed)
+        );
+        assert!(
+            !completed
+                .iter()
+                .any(|e| matches!(e, ScanEvent::Done | ScanEvent::Stopped)),
+            "per-drive scan must not emit global Done/Stopped: {:?}",
+            summary(&completed)
+        );
+
+        // 2. Stopping a per-drive scan emits DriveScanStopped { drive: 1 } and never global Done/Stopped.
+        scan.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        scan.commands.send(Command::ScanDrive(1)).unwrap();
+        scan.commands.send(Command::Stop).unwrap();
+        let start = Instant::now();
+        let mut stopped_evs = Vec::new();
+        let mut saw_drive_stopped = false;
+        while !saw_drive_stopped {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no DriveScanStopped(1) after {:?}",
+                summary(&stopped_evs)
+            );
+            if let Ok(e) = scan.events.recv_timeout(Duration::from_millis(20)) {
+                if matches!(e, ScanEvent::DriveScanStopped { drive: 1 }) {
+                    saw_drive_stopped = true;
+                } else {
+                    stopped_evs.push(e);
+                }
+            }
+        }
+        assert!(
+            !stopped_evs
+                .iter()
+                .any(|e| matches!(e, ScanEvent::Done | ScanEvent::Stopped)),
+            "stopped per-drive scan must not emit global Done/Stopped: {:?}",
+            summary(&stopped_evs)
+        );
+
+        drop(scan);
+        h.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 }
