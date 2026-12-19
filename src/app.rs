@@ -41,7 +41,7 @@ const RETRY_TRACK_STROKE: Color32 = OUTLINE;
 const FOAM: Color32 = Color32::from_rgb(0xEA, 0xF3, 0xFA);
 const MIST: Color32 = Color32::from_rgb(0x93, 0xAE, 0xC4);
 const WATER: Color32 = Color32::from_rgb(0x0B, 0x70, 0xA4);
-const WATER_HOVER: Color32 = Color32::from_rgb(0x0F, 0x7E, 0xB8);
+const WATER_HOVER: Color32 = Color32::from_rgb(0x09, 0x63, 0x91);
 const WATER_PRESSED: Color32 = Color32::from_rgb(0x08, 0x57, 0x80);
 const SHALLOWS: Color32 = Color32::from_rgb(0x8F, 0xD8, 0xFF);
 const SAFE: Color32 = Color32::from_rgb(0x3C, 0xCB, 0x9A);
@@ -9916,14 +9916,20 @@ fn paint_button(
         return;
     }
     if filled {
-        let fill = if state.pressed {
-            WATER_PRESSED
+        let (fill, border) = if state.pressed {
+            (WATER_PRESSED, OUTLINE)
         } else if state.hovered {
-            WATER_HOVER
+            (WATER_HOVER, MIST)
         } else {
-            WATER
+            (WATER, OUTLINE)
         };
         p.rect_filled(rect, 8.0, fill);
+        p.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
     } else {
         if state.pressed {
             p.rect_filled(rect, 8.0, ABYSS);
@@ -16534,6 +16540,22 @@ mod tests {
             .any(|s| matches!(s, Shape::Rect(r) if r.stroke.color == color && r.stroke.width > 0.0))
     }
 
+    fn has_inside_rect_stroke(
+        shapes: &[egui::epaint::ClippedShape],
+        color: Color32,
+        width: f32,
+    ) -> bool {
+        collect_shapes(shapes).into_iter().any(|s| {
+            matches!(
+                s,
+                Shape::Rect(r)
+                    if r.stroke.color == color
+                        && (r.stroke.width - width).abs() < 0.01
+                        && r.stroke_kind == egui::StrokeKind::Inside
+            )
+        })
+    }
+
     fn has_line_color(shapes: &[egui::epaint::ClippedShape], color: Color32) -> bool {
         collect_shapes(shapes)
             .into_iter()
@@ -17563,7 +17585,7 @@ mod tests {
     fn control_primitives_show_hover_press_focus_and_respect_disabled() {
         let size = Vec2::new(600.0, 200.0);
 
-        // 1. Filled enabled button: rest WATER, hover WATER_HOVER + PointingHand, press WATER_PRESSED, focus SHALLOWS ring.
+        // 1. Filled enabled button: rest WATER + 1px OUTLINE inside stroke, hover WATER_HOVER + 1px MIST inside stroke + PointingHand, press WATER_PRESSED + 1px OUTLINE inside stroke, focus SHALLOWS ring.
         {
             let ctx = egui::Context::default();
             setup_style(&ctx);
@@ -17573,6 +17595,8 @@ mod tests {
                 rect = ui.min_rect();
             });
             assert!(has_rect_fill(&rest.shapes, WATER));
+            assert!(has_inside_rect_stroke(&rest.shapes, OUTLINE, 1.0));
+            assert!(!has_inside_rect_stroke(&rest.shapes, MIST, 1.0));
             assert!(!has_focus_ring(&rest.shapes));
             assert_eq!(rest.platform_output.cursor_icon, egui::CursorIcon::Default);
 
@@ -17582,6 +17606,8 @@ mod tests {
                     button(ui, "Clean now", true, true);
                 });
             assert!(has_rect_fill(&hovered.shapes, WATER_HOVER));
+            assert!(has_inside_rect_stroke(&hovered.shapes, MIST, 1.0));
+            assert!(!has_inside_rect_stroke(&hovered.shapes, OUTLINE, 1.0));
             assert_eq!(
                 hovered.platform_output.cursor_icon,
                 egui::CursorIcon::PointingHand
@@ -17604,6 +17630,8 @@ mod tests {
                 },
             );
             assert!(has_rect_fill(&pressed.shapes, WATER_PRESSED));
+            assert!(has_inside_rect_stroke(&pressed.shapes, OUTLINE, 1.0));
+            assert!(!has_inside_rect_stroke(&pressed.shapes, MIST, 1.0));
 
             // Focus via Tab, then activate via Enter.
             let _ = run_frame_events(&ctx, size, vec![egui::Event::PointerGone], |ui| {
@@ -20501,10 +20529,14 @@ mod tests {
                 DEEP,
             ),
             (
-                "tank outline / unchecked box OUTLINE on DEEP",
+                "tank outline / unchecked box / filled button border OUTLINE on DEEP",
                 OUTLINE,
                 DEEP,
             ),
+            ("filled button border OUTLINE on CURRENT", OUTLINE, CURRENT),
+            ("filled button hover border MIST on CURRENT", MIST, CURRENT),
+            ("filled button hover border MIST on DEEP", MIST, DEEP),
+            ("filled button hover border MIST on ABYSS", MIST, ABYSS),
             (
                 "retry progress track RETRY_TRACK_STROKE on ABYSS",
                 RETRY_TRACK_STROKE,
@@ -20521,12 +20553,26 @@ mod tests {
             let ratio = contrast_ratio(fg, bg);
             assert!(ratio >= 3.0, "{name} contrast {ratio:.2}:1 is below 3.0:1");
         }
-        // Selected chip text must also meet WCAG AA normal text contrast (>= 4.5:1).
+        // Selected chip and primary filled button text must meet WCAG AA normal text contrast (>= 4.5:1).
         let chip_text = contrast_ratio(FOAM, CURRENT);
         assert!(
             chip_text >= 4.5,
             "selected chip FOAM on CURRENT contrast {chip_text:.2}:1 is below 4.5:1"
         );
+        for (name, bg) in [
+            ("WATER", WATER),
+            ("WATER_HOVER", WATER_HOVER),
+            ("WATER_PRESSED", WATER_PRESSED),
+        ] {
+            let ratio = contrast_ratio(FOAM, bg);
+            assert!(
+                ratio >= 4.5,
+                "primary button FOAM on {name} contrast {ratio:.2}:1 is below 4.5:1"
+            );
+        }
+        assert_ne!(WATER, WATER_HOVER);
+        assert_ne!(WATER, WATER_PRESSED);
+        assert_ne!(WATER_HOVER, WATER_PRESSED);
 
         // Verify setup_style() scrollbar fills meet >= 3.0:1 on both ABYSS and DEEP
         // and keep hover/active states visually distinct from inactive.
@@ -21753,6 +21799,8 @@ mod tests {
     fn focus_ring_color_meets_wcag_non_text_contrast() {
         for (name, bg) in [
             ("WATER", WATER),
+            ("WATER_HOVER", WATER_HOVER),
+            ("WATER_PRESSED", WATER_PRESSED),
             ("ABYSS", ABYSS),
             ("DEEP", DEEP),
             ("CURRENT", CURRENT),
