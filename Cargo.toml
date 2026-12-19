@@ -5,6 +5,8 @@ edition = "2021"
 rust-version = "1.95"
 description = "Mopper: understand what's using your disk, and what removing it would do."
 license = "MIT"
+repository = "https://github.com/katariyaVivek/Mopper"
+homepage = "https://github.com/katariyaVivek/Mopper#readme"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
