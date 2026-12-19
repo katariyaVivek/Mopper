@@ -4012,13 +4012,20 @@ pub(crate) mod tests {
         write(&root.join("b").join("two.tmp"), 20);
 
         let cancel = AtomicBool::new(true);
-        let listed_start = crate::walk::LISTED.lock().unwrap().len();
         assert!(measure(&root, Some(&cancel)).is_none());
         assert!(measure_tree(&root, &[], &cancel).is_none());
-        let listed_after = crate::walk::LISTED.lock().unwrap().len();
-        assert_eq!(
-            listed_after, listed_start,
-            "cancelled measure/measure_tree must not walk directories"
+        // `LISTED` is shared by every test running in parallel (and some
+        // clear it), so check only for folders under this test's own root.
+        let listed_here: Vec<PathBuf> = crate::walk::LISTED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| is_within(p, &root))
+            .cloned()
+            .collect();
+        assert!(
+            listed_here.is_empty(),
+            "cancelled measure/measure_tree must not walk directories: {listed_here:?}"
         );
 
         // Uncancelled walk still succeeds and returns full totals.
