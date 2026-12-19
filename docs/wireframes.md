@@ -170,11 +170,12 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 | Deep | `#0C1E2E` | panels |
 | Current | `#12293D` | hover, opened rows |
 | Shoreline | `#1E3A52` | decorative hairlines |
-| Outline | `#597C98` | tank outline, unchecked boxes (3.84:1 on Deep) |
+| Outline | `#597C98` | tank outline, unchecked boxes, 1 px primary button rest/pressed border (3.38:1 on Current, 3.84:1 on Deep, 4.24:1 on Abyss) |
 | Foam | `#EAF3FA` | primary text, checkmarks, measured level |
-| Mist | `#93AEC4` | secondary text (7.33:1 on Deep) |
-| Water | `#0B70A4` | tank fill (Foam on it 4.83:1) |
-| Shallows | `#8FD8FF` | projection, links (3.47:1 on Water) |
+| Mist | `#93AEC4` | secondary text, 1 px primary button hover border (6.45:1 on Current, 7.33:1 on Deep, 8.10:1 on Abyss) |
+| Water | `#0B70A4` | tank fill, primary button rest (Foam on it 4.83:1) |
+| Water hover | `#096391` | primary button hover (Foam on it 5.83:1) |
+| Shallows | `#8FD8FF` | projection, links, 2 px focus ring (3.47:1 on Water, 4.19:1 on Water hover) |
 | Safe | `#3CCB9A` | caches group stripe |
 | Caution | `#F2B453` | leftovers group stripe, *Possible leftover* |
 

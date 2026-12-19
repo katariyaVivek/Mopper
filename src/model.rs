@@ -255,9 +255,18 @@ pub enum ScanEvent {
     /// Known folders on none of the listed drives (e.g. a `\\server\share`
     /// path). Mopper never reads them; the window says so.
     Unlisted(Vec<(&'static str, std::path::PathBuf)>),
+    /// The initial automatic scan pass completed.
     Done,
-    /// The active scan pass stopped early at the user's request.
+    /// The initial automatic scan pass stopped early at the user's request.
     Stopped,
+    /// A per-drive scan (`Command::ScanDrive`) finished.
+    DriveScanDone {
+        drive: usize,
+    },
+    /// A per-drive scan (`Command::ScanDrive`) stopped early at the user's request.
+    DriveScanStopped {
+        drive: usize,
+    },
     /// *Scan again* has started: everything sent before this belongs to the
     /// previous scan.
     Restarted,

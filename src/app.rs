@@ -41,7 +41,7 @@ const RETRY_TRACK_STROKE: Color32 = OUTLINE;
 const FOAM: Color32 = Color32::from_rgb(0xEA, 0xF3, 0xFA);
 const MIST: Color32 = Color32::from_rgb(0x93, 0xAE, 0xC4);
 const WATER: Color32 = Color32::from_rgb(0x0B, 0x70, 0xA4);
-const WATER_HOVER: Color32 = Color32::from_rgb(0x0F, 0x7E, 0xB8);
+const WATER_HOVER: Color32 = Color32::from_rgb(0x09, 0x63, 0x91);
 const WATER_PRESSED: Color32 = Color32::from_rgb(0x08, 0x57, 0x80);
 const SHALLOWS: Color32 = Color32::from_rgb(0x8F, 0xD8, 0xFF);
 const SAFE: Color32 = Color32::from_rgb(0x3C, 0xCB, 0x9A);
@@ -1272,6 +1272,27 @@ impl MopperApp {
         }
     }
 
+    /// Why a per-drive *Scan* is currently unavailable, if anything blocks it.
+    /// Unlike `scan_again_blocker`, queuing a drive scan while another normal
+    /// (non-stopping) scan runs remains allowed.
+    fn scan_drive_blocker(&self) -> Option<&'static str> {
+        if self.restarting {
+            Some("Available once the scan that's running finishes.")
+        } else if self.stopping_scan {
+            Some("Available once the scan finishes stopping.")
+        } else if matches!(self.clean_state, CleanState::Running { .. }) {
+            Some("Available once the cleaning that's running finishes.")
+        } else if matches!(self.clean_state, CleanState::Confirm) {
+            Some("Cancel or confirm the pending cleanup first.")
+        } else if self.retry.is_some() {
+            Some("Available once measuring as administrator finishes.")
+        } else if self.uninstall_busy() {
+            Some("Available once the app being uninstalled is done.")
+        } else {
+            None
+        }
+    }
+
     /// Why Clean or Recycle is currently blocked by another background operation.
     fn clean_blocker(&self) -> Option<&'static str> {
         if matches!(self.clean_state, CleanState::Running { .. }) {
@@ -1808,14 +1829,16 @@ impl MopperApp {
                     self.scans_running = self.scans_running.saturating_sub(1);
                     if self.scans_running == 0 {
                         self.stopping_scan = false;
+                        self.phase = "Scan complete".into();
                     }
-                    self.phase = "Scan complete".into();
                     self.remember();
                 }
                 ScanEvent::Stopped => {
                     self.scans_running = self.scans_running.saturating_sub(1);
                     for d in &mut self.drives {
-                        if matches!(d.status, DriveStatus::Scanning(_) | DriveStatus::Queued) {
+                        if d.info.kind == DriveKind::Internal
+                            && matches!(d.status, DriveStatus::Scanning(_) | DriveStatus::Queued)
+                        {
                             d.status = DriveStatus::Stopped;
                         }
                     }
@@ -1823,6 +1846,39 @@ impl MopperApp {
                     if self.scans_running == 0 {
                         self.stopping_scan = false;
                         self.phase = "Scan stopped".into();
+                    }
+                }
+                ScanEvent::DriveScanDone { drive } => {
+                    self.scans_running = self.scans_running.saturating_sub(1);
+                    if self.scans_running == 0 {
+                        self.stopping_scan = false;
+                        self.phase = if self.auto_done {
+                            "Scan complete".into()
+                        } else if self.scan_stopped {
+                            "Scan stopped".into()
+                        } else {
+                            self.drives
+                                .get(drive)
+                                .map(|d| format!("{} scan complete", d.letter()))
+                                .unwrap_or_else(|| "Scan complete".into())
+                        };
+                    }
+                    self.remember();
+                }
+                ScanEvent::DriveScanStopped { drive } => {
+                    self.scans_running = self.scans_running.saturating_sub(1);
+                    if let Some(d) = self.drives.get_mut(drive) {
+                        if !matches!(d.status, DriveStatus::Failed(_)) {
+                            d.status = DriveStatus::Stopped;
+                        }
+                    }
+                    if self.scans_running == 0 {
+                        self.stopping_scan = false;
+                        self.phase = if self.auto_done {
+                            "Scan complete".into()
+                        } else {
+                            "Scan stopped".into()
+                        };
                     }
                 }
                 // Only expected while restarting, where it is handled above.
@@ -3488,7 +3544,10 @@ impl MopperApp {
                     .inner_margin(Margin::symmetric(16, 0))
                     .stroke(Stroke::new(1.0, SHORE)),
             )
-            .show(ui, |ui| self.header(ui, &mut c));
+            .show(ui, |ui| {
+                let header_resp = ui.scope(|ui| self.header(ui, &mut c));
+                a11y::landmark(&header_resp.response, a11y::Role::Banner, "Header");
+            });
         // Draw the main area before the dock so Tab/Shift+Tab and AccessKit
         // traverse Header -> Left column -> Checklist -> Dock in visual reading order.
         egui::CentralPanel::default()
@@ -3521,15 +3580,24 @@ impl MopperApp {
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = 18.0;
                                     let down = egui::Layout::top_down(egui::Align::Min);
-                                    ui.allocate_ui_with_layout(Vec2::new(300.0, h), down, |ui| {
-                                        ui.set_width(300.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("left")
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                self.left_column_with(ui, &mut c, sel);
-                                            });
-                                    });
+                                    let left_resp = ui.allocate_ui_with_layout(
+                                        Vec2::new(300.0, h),
+                                        down,
+                                        |ui| {
+                                            ui.set_width(300.0);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("left")
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    self.left_column_with(ui, &mut c, sel);
+                                                });
+                                        },
+                                    );
+                                    a11y::landmark(
+                                        &left_resp.response,
+                                        a11y::Role::Region,
+                                        "Drive summary",
+                                    );
                                     ui.allocate_ui_with_layout(
                                         Vec2::new(ui.available_width(), h),
                                         down,
@@ -3537,23 +3605,31 @@ impl MopperApp {
                                     );
                                 });
                             } else {
-                                self.narrow_strip_with(ui, &mut c, sel);
+                                let strip_resp =
+                                    ui.scope(|ui| self.narrow_strip_with(ui, &mut c, sel));
+                                a11y::landmark(
+                                    &strip_resp.response,
+                                    a11y::Role::Region,
+                                    "Drive summary",
+                                );
                                 self.checklist(ui, &mut c, true);
                             }
                         });
                 });
 
-                ui.scope_builder(egui::UiBuilder::new().max_rect(dock_rect), |ui| {
-                    ui.shrink_clip_rect(dock_rect);
-                    Frame::new()
-                        .fill(DEEP)
-                        .inner_margin(Margin::symmetric(16, 0))
-                        .stroke(Stroke::new(1.0, SHORE))
-                        .show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            self.dock_with(ui, &mut c, sel);
-                        });
-                });
+                let dock_resp =
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(dock_rect), |ui| {
+                        ui.shrink_clip_rect(dock_rect);
+                        Frame::new()
+                            .fill(DEEP)
+                            .inner_margin(Margin::symmetric(16, 0))
+                            .stroke(Stroke::new(1.0, SHORE))
+                            .show(ui, |ui| {
+                                ui.set_min_size(ui.available_size());
+                                self.dock_with(ui, &mut c, sel);
+                            });
+                    });
+                a11y::landmark(&dock_resp.response, a11y::Role::Region, "Clean actions");
             });
         if modal_open {
             self.close_guard_overlay(ui.ctx(), &mut c);
@@ -4157,21 +4233,22 @@ impl MopperApp {
             }
         }
         if let Some(d) = c.scan_drive {
-            if let Some(s) = self.drives.get_mut(d) {
-                if matches!(
-                    s.status,
-                    DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
-                ) && self.scan.commands.send(Command::ScanDrive(d)).is_ok()
-                {
-                    s.status = DriveStatus::Queued;
-                    s.tree = DirNode {
-                        name: s.info.root.display().to_string(),
-                        ..Default::default()
-                    };
-                    s.root_files.clear();
-                    s.denied.clear();
-                    self.scans_running += 1;
-                    self.stopping_scan = false;
+            if self.scan_drive_blocker().is_none() {
+                if let Some(s) = self.drives.get_mut(d) {
+                    if matches!(
+                        s.status,
+                        DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
+                    ) && self.scan.commands.send(Command::ScanDrive(d)).is_ok()
+                    {
+                        s.status = DriveStatus::Queued;
+                        s.tree = DirNode {
+                            name: s.info.root.display().to_string(),
+                            ..Default::default()
+                        };
+                        s.root_files.clear();
+                        s.denied.clear();
+                        self.scans_running += 1;
+                    }
                 }
             }
         }
@@ -4350,6 +4427,8 @@ impl MopperApp {
             FontId::new(15.0, semi()),
             FOAM,
         );
+        let title_resp = ui.interact(name, ui.scope_id().with("app-title"), Sense::hover());
+        a11y::heading(&title_resp, "Mopper", 1);
 
         // Reserve a fixed slot for Scan again immediately to the right of Mopper whenever idle.
         let mut left_end = name.max.x;
@@ -5133,12 +5212,13 @@ impl MopperApp {
                 _ => "Not scanned".into(),
             }
         };
-        ui.label(
-            RichText::new(headline)
+        let headline_resp = ui.label(
+            RichText::new(&headline)
                 .size(28.0)
                 .family(display())
                 .color(FOAM),
         );
+        a11y::heading(&headline_resp, &headline, 2);
         let after = if now > 0 {
             format!("about {} after cleaning", amount(d.info.free + now))
         } else if d.info.total == 0 && matches!(d.status, DriveStatus::NotScanned) {
@@ -5323,13 +5403,21 @@ impl MopperApp {
             }
             DriveStatus::NotScanned | DriveStatus::Failed(_) => format!("Largest on {letter}"),
         };
-        ui.label(RichText::new(title).size(12.0).color(MIST));
+        let title_resp = ui.label(RichText::new(&title).size(12.0).color(MIST));
+        a11y::heading(&title_resp, &title, 3);
         ui.add_space(4.0);
+        let scan_blocker = self.scan_drive_blocker();
         match &d.status {
             DriveStatus::NotScanned => {
                 ui.label(RichText::new("Not scanned yet").size(13.0).color(MIST));
                 ui.add_space(4.0);
-                if link(ui, &format!("Scan {letter}"), 13.0) {
+                if link_with_blocker(
+                    ui,
+                    ui.scope_id().with("largest-scan-drive"),
+                    &format!("Scan {letter}"),
+                    13.0,
+                    scan_blocker,
+                ) {
                     c.scan_drive = Some(self.drive_sel);
                 }
                 return;
@@ -5337,7 +5425,13 @@ impl MopperApp {
             DriveStatus::Failed(reason) => {
                 ui.add(egui::Label::new(RichText::new(reason).size(13.0).color(MIST)).wrap());
                 ui.add_space(4.0);
-                if link(ui, "Try scanning again", 13.0) {
+                if link_with_blocker(
+                    ui,
+                    ui.scope_id().with("largest-retry-drive"),
+                    "Try scanning again",
+                    13.0,
+                    scan_blocker,
+                ) {
                     c.scan_drive = Some(self.drive_sel);
                 }
                 return;
@@ -5374,7 +5468,13 @@ impl MopperApp {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(RichText::new("Scan stopped").size(13.0).color(MIST));
                         ui.label(RichText::new("·").size(13.0).color(MIST));
-                        if link(ui, &format!("Scan {letter}"), 13.0) {
+                        if link_with_blocker(
+                            ui,
+                            ui.scope_id().with("largest-scan-stopped"),
+                            &format!("Scan {letter}"),
+                            13.0,
+                            scan_blocker,
+                        ) {
                             c.scan_drive = Some(self.drive_sel);
                         }
                     });
@@ -5762,11 +5862,12 @@ impl MopperApp {
     }
 
     fn other_drives(&self, ui: &mut Ui, c: &mut Clicks) {
+        let scan_blocker = self.scan_drive_blocker();
         for (i, d) in self.drives.iter().enumerate() {
             if i == self.drive_sel {
                 continue;
             }
-            match drive_row(ui, i, d) {
+            match drive_row(ui, i, d, scan_blocker) {
                 DriveRowAction::Scan => c.scan_drive = Some(i),
                 DriveRowAction::Select => c.drive = Some(i),
                 DriveRowAction::None => {}
@@ -5823,12 +5924,13 @@ impl MopperApp {
                                         _ => "Not scanned".into(),
                                     }
                                 };
-                                ui.label(
-                                    RichText::new(headline)
+                                let headline_resp = ui.label(
+                                    RichText::new(&headline)
                                         .size(28.0)
                                         .family(display())
                                         .color(FOAM),
                                 );
+                                a11y::heading(&headline_resp, &headline, 2);
                                 let after = if now > 0 {
                                     format!(
                                         "about {} after cleaning · {}",
@@ -5846,7 +5948,13 @@ impl MopperApp {
                                         | DriveStatus::Stopped
                                 ) {
                                     ui.label(RichText::new("·").size(13.0).color(MIST));
-                                    if link(ui, &format!("Scan {}", d.letter()), 13.0) {
+                                    if link_with_blocker(
+                                        ui,
+                                        ui.scope_id().with("narrow-scan-drive"),
+                                        &format!("Scan {}", d.letter()),
+                                        13.0,
+                                        self.scan_drive_blocker(),
+                                    ) {
                                         c.scan_drive = Some(self.drive_sel);
                                     }
                                 }
@@ -5934,54 +6042,57 @@ impl MopperApp {
     // ---------------------------------------------------------- checklist --
 
     fn checklist(&self, ui: &mut Ui, c: &mut Clicks, narrow: bool) {
-        egui::ScrollArea::vertical()
-            .id_salt("list")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.set_width(ui.available_width() - 6.0);
-                if self.inspected.is_some() {
-                    self.inspected_block(ui, c);
-                    ui.add_space(10.0);
-                }
-                if let Some(d) = self.drives.get(self.drive_sel) {
-                    if matches!(
-                        d.status,
-                        DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
-                    ) {
-                        self.drive_prompt_card(ui, d, c);
+        let main_resp = ui.scope(|ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("list")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_width(ui.available_width() - 6.0);
+                    if self.inspected.is_some() {
+                        self.inspected_block(ui, c);
                         ui.add_space(10.0);
                     }
-                }
-                if matches!(self.history.state, history::Loaded::Unreadable(_))
-                    || self.history.error.is_some()
-                {
-                    self.history_warning_card(ui, c);
+                    if let Some(d) = self.drives.get(self.drive_sel) {
+                        if matches!(
+                            d.status,
+                            DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
+                        ) {
+                            self.drive_prompt_card(ui, d, c);
+                            ui.add_space(10.0);
+                        }
+                    }
+                    if matches!(self.history.state, history::Loaded::Unreadable(_))
+                        || self.history.error.is_some()
+                    {
+                        self.history_warning_card(ui, c);
+                        ui.add_space(10.0);
+                    }
+                    let grew = self.grew_rows();
+                    if !grew.is_empty() {
+                        self.grew_block(ui, &grew, c);
+                        ui.add_space(10.0);
+                    }
+                    let managed = self.managed();
+                    if !managed.is_empty() {
+                        self.managed_block(ui, &managed, c);
+                        ui.add_space(10.0);
+                    }
+                    self.group(ui, Group::CachesTemp, c, narrow);
                     ui.add_space(10.0);
-                }
-                let grew = self.grew_rows();
-                if !grew.is_empty() {
-                    self.grew_block(ui, &grew, c);
+                    self.group(ui, Group::Leftovers, c, narrow);
                     ui.add_space(10.0);
-                }
-                let managed = self.managed();
-                if !managed.is_empty() {
-                    self.managed_block(ui, &managed, c);
-                    ui.add_space(10.0);
-                }
-                self.group(ui, Group::CachesTemp, c, narrow);
-                ui.add_space(10.0);
-                self.group(ui, Group::Leftovers, c, narrow);
-                ui.add_space(10.0);
-                // Stays while open, so what an uninstalled last app left is shown.
-                if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
-                    self.apps_block(ui, c);
-                    ui.add_space(10.0);
-                }
-                ui.add_space(6.0);
-                self.history_block(ui, c);
-                ui.add_space(16.0);
-            });
+                    // Stays while open, so what an uninstalled last app left is shown.
+                    if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
+                        self.apps_block(ui, c);
+                        ui.add_space(10.0);
+                    }
+                    ui.add_space(6.0);
+                    self.history_block(ui, c);
+                    ui.add_space(16.0);
+                });
+        });
+        a11y::landmark(&main_resp.response, a11y::Role::Main, "Cleanup checklist");
     }
 
     /// *Inspected folder*: read-only, unlimited-depth inspection card at the
@@ -6085,7 +6196,8 @@ impl MopperApp {
                         egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                            ui.add(egui::Label::new(RichText::new(&title).size(18.0).family(semi()).color(FOAM)).wrap());
+                            let title_resp = ui.add(egui::Label::new(RichText::new(&title).size(18.0).family(semi()).color(FOAM)).wrap());
+                            a11y::heading(&title_resp, &title, 2);
                             if matches!(insp.stage, InspectStage::Ready { .. } | InspectStage::Measuring { .. } | InspectStage::File { .. }) {
                                 Frame::new()
                                     .fill(CURRENT)
@@ -6161,7 +6273,8 @@ impl MopperApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    ui.label(RichText::new("Why Mopper thinks this").size(12.0).family(semi()).color(FOAM));
+                                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).family(semi()).color(FOAM));
+                                    a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                                     for line in &ex.evidence {
                                         ui.add(egui::Label::new(RichText::new(line).size(12.0).color(MIST)).wrap());
                                     }
@@ -6321,6 +6434,7 @@ impl MopperApp {
             _ => return,
         };
         let is_failed = matches!(d.status, DriveStatus::Failed(_));
+        let scan_blocker = self.scan_drive_blocker();
         let mut text_rect = Rect::NOTHING;
         Frame::new()
             .fill(DEEP)
@@ -6342,18 +6456,19 @@ impl MopperApp {
                         let text_col = ui.vertical(|ui| {
                             ui.set_width((avail - btn_w - 16.0).max(160.0));
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            ui.label(
+                            let h_resp = ui.label(
                                 RichText::new(&heading)
                                     .size(15.0)
                                     .family(semi())
                                     .color(heading_color),
                             );
+                            a11y::heading(&h_resp, &heading, 2);
                             ui.add(
                                 egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
                             );
                         });
                         text_rect = text_col.response.rect;
-                        if button(ui, &cta, true, true) {
+                        if button_with_blocker(ui, &cta, true, scan_blocker) {
                             c.scan_drive = Some(self.drive_sel);
                         }
                     });
@@ -6366,12 +6481,13 @@ impl MopperApp {
                                 .family(semi())
                                 .color(heading_color),
                         );
+                        a11y::heading(&h_resp, &heading, 2);
                         let b_resp = ui.add(
                             egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
                         );
                         text_rect = h_resp.rect.union(b_resp.rect);
                         ui.add_space(6.0);
-                        if button(ui, &cta, true, true) {
+                        if button_with_blocker(ui, &cta, true, scan_blocker) {
                             c.scan_drive = Some(self.drive_sel);
                         }
                     });
@@ -6464,6 +6580,7 @@ impl MopperApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let title_r = ui.label(RichText::new(title).size(15.0).family(semi()).color(FOAM));
+                a11y::heading(&title_r, title, 2);
                 ui.add_space(4.0);
                 let body_r =
                     ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
@@ -7570,7 +7687,8 @@ impl MopperApp {
         let title = |ui: &mut Ui, t: &str| {
             ui.horizontal(|ui| {
                 ui.add_space(indent);
-                ui.label(RichText::new(t).size(13.0).family(semi()).color(FOAM));
+                let r = ui.label(RichText::new(t).size(13.0).family(semi()).color(FOAM));
+                a11y::heading(&r, t, 2);
             });
             ui.add_space(2.0);
         };
@@ -7937,7 +8055,7 @@ impl MopperApp {
             Some(t) => format!("{name}, {sub}, {t}"),
             None => format!("{name}, {sub}"),
         };
-        a11y::heading(&hdr_resp, &hdr_label);
+        a11y::heading(&hdr_resp, &hdr_label, 2);
         if let Some((cg, clear_min_x)) = clear_link {
             let lr = Rect::from_min_size(
                 Pos2::new(clear_min_x, rect.center().y - cg.size().y / 2.0),
@@ -8094,7 +8212,8 @@ impl MopperApp {
                     }
                     ui.add(egui::Label::new(RichText::new(opened_sentence(f, kept, self.kept_label(i).as_deref())).size(15.0).color(FOAM)).wrap());
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
+                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
+                    a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                     for e in &f.evidence {
                         bullet(ui, e);
                     }
@@ -9293,7 +9412,12 @@ enum DriveRowAction {
 }
 
 /// Shared accessible drive row in the left column / narrow details.
-fn drive_row(ui: &mut Ui, idx: usize, d: &DriveState) -> DriveRowAction {
+fn drive_row(
+    ui: &mut Ui,
+    idx: usize,
+    d: &DriveState,
+    scan_blocker: Option<&str>,
+) -> DriveRowAction {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
     let can_scan = matches!(
         d.status,
@@ -9363,6 +9487,7 @@ fn drive_row(ui: &mut Ui, idx: usize, d: &DriveState) -> DriveRowAction {
         } else {
             "Scan"
         };
+        let enabled = scan_blocker.is_none();
         let scan_resp = link_in_rect(
             ui,
             sr,
@@ -9370,11 +9495,14 @@ fn drive_row(ui: &mut Ui, idx: usize, d: &DriveState) -> DriveRowAction {
             lbl,
             &format!("{lbl} {letter}"),
             13.0,
-            SHALLOWS,
-            true,
-            None,
+            if enabled { SHALLOWS } else { MIST },
+            enabled,
+            scan_blocker,
         );
-        if scan_resp.clicked() {
+        if let Some(reason) = scan_blocker {
+            accessible_tooltip(&scan_resp, reason);
+        }
+        if enabled && scan_resp.clicked() {
             return DriveRowAction::Scan;
         }
     }
@@ -9957,14 +10085,20 @@ fn paint_button(
         return;
     }
     if filled {
-        let fill = if state.pressed {
-            WATER_PRESSED
+        let (fill, border) = if state.pressed {
+            (WATER_PRESSED, OUTLINE)
         } else if state.hovered {
-            WATER_HOVER
+            (WATER_HOVER, MIST)
         } else {
-            WATER
+            (WATER, OUTLINE)
         };
         p.rect_filled(rect, 8.0, fill);
+        p.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
     } else {
         if state.pressed {
             p.rect_filled(rect, 8.0, ABYSS);
@@ -10188,6 +10322,25 @@ fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
     enabled && r.clicked()
 }
 
+fn button_with_blocker(ui: &mut Ui, text: &str, filled: bool, blocker: Option<&str>) -> bool {
+    let enabled = blocker.is_none();
+    let font = if filled {
+        FontId::new(15.0, semi())
+    } else {
+        FontId::proportional(15.0)
+    };
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.into(), font, if enabled { FOAM } else { MIST });
+    let (b, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), Sense::hover());
+    let id = ui.scope_id().with(("btn", text));
+    let r = button_in_rect(ui, b, id, text, filled, enabled, blocker);
+    if let Some(reason) = blocker {
+        accessible_tooltip(&r, reason);
+    }
+    enabled && r.clicked()
+}
+
 fn bullet(ui: &mut Ui, text: &str) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -10356,6 +10509,37 @@ fn link_in_rect(
         enabled,
         description,
     )
+}
+
+fn link_with_blocker(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &str,
+    size: f32,
+    blocker: Option<&str>,
+) -> bool {
+    let enabled = blocker.is_none();
+    let g = ui.painter().layout_no_wrap(
+        text.into(),
+        FontId::proportional(size),
+        Color32::PLACEHOLDER,
+    );
+    let (rect, _) = ui.allocate_exact_size(link_hit_size(g.size()), Sense::hover());
+    let r = link_in_rect(
+        ui,
+        rect,
+        id,
+        text,
+        text,
+        size,
+        if enabled { SHALLOWS } else { MIST },
+        enabled,
+        blocker,
+    );
+    if let Some(reason) = blocker {
+        accessible_tooltip(&r, reason);
+    }
+    enabled && r.clicked()
 }
 
 fn recovery_link(ui: &mut Ui, action: RecoveryAction, size: f32, c: &mut Clicks) -> bool {
@@ -16431,7 +16615,9 @@ mod tests {
         events_tx
             .send(ScanEvent::Finding(Box::new(row(&d, 200))))
             .unwrap();
-        events_tx.send(ScanEvent::Done).unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
         app.drain_events();
         app.clean_state = CleanState::Confirm;
         assert!(!app.can_scan_again(), "while a clean is being confirmed");
@@ -16521,6 +16707,22 @@ mod tests {
         collect_shapes(shapes)
             .into_iter()
             .any(|s| matches!(s, Shape::Rect(r) if r.stroke.color == color && r.stroke.width > 0.0))
+    }
+
+    fn has_inside_rect_stroke(
+        shapes: &[egui::epaint::ClippedShape],
+        color: Color32,
+        width: f32,
+    ) -> bool {
+        collect_shapes(shapes).into_iter().any(|s| {
+            matches!(
+                s,
+                Shape::Rect(r)
+                    if r.stroke.color == color
+                        && (r.stroke.width - width).abs() < 0.01
+                        && r.stroke_kind == egui::StrokeKind::Inside
+            )
+        })
     }
 
     fn has_line_color(shapes: &[egui::epaint::ClippedShape], color: Color32) -> bool {
@@ -17552,7 +17754,7 @@ mod tests {
     fn control_primitives_show_hover_press_focus_and_respect_disabled() {
         let size = Vec2::new(600.0, 200.0);
 
-        // 1. Filled enabled button: rest WATER, hover WATER_HOVER + PointingHand, press WATER_PRESSED, focus SHALLOWS ring.
+        // 1. Filled enabled button: rest WATER + 1px OUTLINE inside stroke, hover WATER_HOVER + 1px MIST inside stroke + PointingHand, press WATER_PRESSED + 1px OUTLINE inside stroke, focus SHALLOWS ring.
         {
             let ctx = egui::Context::default();
             setup_style(&ctx);
@@ -17562,6 +17764,8 @@ mod tests {
                 rect = ui.min_rect();
             });
             assert!(has_rect_fill(&rest.shapes, WATER));
+            assert!(has_inside_rect_stroke(&rest.shapes, OUTLINE, 1.0));
+            assert!(!has_inside_rect_stroke(&rest.shapes, MIST, 1.0));
             assert!(!has_focus_ring(&rest.shapes));
             assert_eq!(rest.platform_output.cursor_icon, egui::CursorIcon::Default);
 
@@ -17571,6 +17775,8 @@ mod tests {
                     button(ui, "Clean now", true, true);
                 });
             assert!(has_rect_fill(&hovered.shapes, WATER_HOVER));
+            assert!(has_inside_rect_stroke(&hovered.shapes, MIST, 1.0));
+            assert!(!has_inside_rect_stroke(&hovered.shapes, OUTLINE, 1.0));
             assert_eq!(
                 hovered.platform_output.cursor_icon,
                 egui::CursorIcon::PointingHand
@@ -17593,6 +17799,8 @@ mod tests {
                 },
             );
             assert!(has_rect_fill(&pressed.shapes, WATER_PRESSED));
+            assert!(has_inside_rect_stroke(&pressed.shapes, OUTLINE, 1.0));
+            assert!(!has_inside_rect_stroke(&pressed.shapes, MIST, 1.0));
 
             // Focus via Tab, then activate via Enter.
             let _ = run_frame_events(&ctx, size, vec![egui::Event::PointerGone], |ui| {
@@ -20490,10 +20698,14 @@ mod tests {
                 DEEP,
             ),
             (
-                "tank outline / unchecked box OUTLINE on DEEP",
+                "tank outline / unchecked box / filled button border OUTLINE on DEEP",
                 OUTLINE,
                 DEEP,
             ),
+            ("filled button border OUTLINE on CURRENT", OUTLINE, CURRENT),
+            ("filled button hover border MIST on CURRENT", MIST, CURRENT),
+            ("filled button hover border MIST on DEEP", MIST, DEEP),
+            ("filled button hover border MIST on ABYSS", MIST, ABYSS),
             (
                 "retry progress track RETRY_TRACK_STROKE on ABYSS",
                 RETRY_TRACK_STROKE,
@@ -20510,12 +20722,26 @@ mod tests {
             let ratio = contrast_ratio(fg, bg);
             assert!(ratio >= 3.0, "{name} contrast {ratio:.2}:1 is below 3.0:1");
         }
-        // Selected chip text must also meet WCAG AA normal text contrast (>= 4.5:1).
+        // Selected chip and primary filled button text must meet WCAG AA normal text contrast (>= 4.5:1).
         let chip_text = contrast_ratio(FOAM, CURRENT);
         assert!(
             chip_text >= 4.5,
             "selected chip FOAM on CURRENT contrast {chip_text:.2}:1 is below 4.5:1"
         );
+        for (name, bg) in [
+            ("WATER", WATER),
+            ("WATER_HOVER", WATER_HOVER),
+            ("WATER_PRESSED", WATER_PRESSED),
+        ] {
+            let ratio = contrast_ratio(FOAM, bg);
+            assert!(
+                ratio >= 4.5,
+                "primary button FOAM on {name} contrast {ratio:.2}:1 is below 4.5:1"
+            );
+        }
+        assert_ne!(WATER, WATER_HOVER);
+        assert_ne!(WATER, WATER_PRESSED);
+        assert_ne!(WATER_HOVER, WATER_PRESSED);
 
         // Verify setup_style() scrollbar fills meet >= 3.0:1 on both ABYSS and DEEP
         // and keep hover/active states visually distinct from inactive.
@@ -21742,6 +21968,8 @@ mod tests {
     fn focus_ring_color_meets_wcag_non_text_contrast() {
         for (name, bg) in [
             ("WATER", WATER),
+            ("WATER_HOVER", WATER_HOVER),
+            ("WATER_PRESSED", WATER_PRESSED),
             ("ABYSS", ABYSS),
             ("DEEP", DEEP),
             ("CURRENT", CURRENT),
@@ -23680,6 +23908,323 @@ mod tests {
         assert_eq!(note_node.value(), None);
     }
 
+    fn a11y_tree_sized(size: Vec2, draw: impl FnMut(&mut Ui)) -> egui::accesskit::TreeUpdate {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, draw);
+        out.textures_delta.clear();
+        out.platform_output
+            .accesskit_update
+            .expect("accesskit update must be present")
+    }
+
+    fn find_a11y_with_id(
+        tree: &egui::accesskit::TreeUpdate,
+        pred: impl Fn(&egui::accesskit::Node) -> bool,
+    ) -> (egui::accesskit::NodeId, &egui::accesskit::Node) {
+        tree.nodes
+            .iter()
+            .find_map(|(id, n)| pred(n).then_some((*id, n)))
+            .unwrap_or_else(|| {
+                let summary: Vec<_> = tree
+                    .nodes
+                    .iter()
+                    .map(|(_, n)| (n.role(), n.level(), n.label().map(sp)))
+                    .collect();
+                panic!("expected AccessKit node not found; saw {summary:?}");
+            })
+    }
+
+    fn a11y_is_descendant(
+        tree: &egui::accesskit::TreeUpdate,
+        ancestor: egui::accesskit::NodeId,
+        target: egui::accesskit::NodeId,
+    ) -> bool {
+        let mut stack = vec![ancestor];
+        while let Some(id) = stack.pop() {
+            if let Some((_, node)) = tree.nodes.iter().find(|(nid, _)| *nid == id) {
+                for &child in node.children() {
+                    if child == target {
+                        return true;
+                    }
+                    stack.push(child);
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a11y_dashboard_landmarks_and_heading_hierarchy() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut d = test_drive(Path::new(r"C:\"));
+        d.total = 500 << 30;
+        d.free = 120 << 30;
+        tx.send(ScanEvent::Drives(vec![d])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.history.dir = Some(PathBuf::from(r"C:\Users\me\AppData\Local\Mopper"));
+        app.history.state = history::Loaded::Off;
+
+        let mut f = test_finding(
+            "Thumbnails",
+            "Rebuilt automatically.",
+            None,
+            200 << 20,
+            r"C:\thumbs",
+        );
+        f.evidence = vec!["Matched Windows thumbnail cache.".into()];
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+
+        // Wide layout: Header banner, Drive summary region, Cleanup checklist main, Clean actions region.
+        let wide = a11y_tree_sized(Vec2::new(1280.0, 1200.0), |ui| app.draw(ui));
+
+        let (banner_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Banner && n.label() == Some("Header")
+        });
+        let (mopper_id, mopper) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Mopper")
+        });
+        assert_eq!(mopper.level(), Some(0));
+        assert!(a11y_is_descendant(&wide, banner_id, mopper_id));
+        let (scan_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan again")
+        });
+        assert!(a11y_is_descendant(&wide, banner_id, scan_id));
+
+        let (summary_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Drive summary")
+        });
+        let free_label = format!("{} free", amount(120 << 30));
+        let (free_id, free_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some(free_label.as_str())
+        });
+        assert_eq!(free_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, summary_id, free_id));
+
+        let (largest_id, largest_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Largest on C: · file sizes")
+        });
+        assert_eq!(largest_h.level(), Some(2));
+        assert!(a11y_is_descendant(&wide, summary_id, largest_id));
+
+        let (main_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Main && n.label() == Some("Cleanup checklist")
+        });
+        let (caches_id, caches_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading
+                && n.label()
+                    .is_some_and(|l| l.starts_with("Caches & temporary files"))
+        });
+        assert_eq!(caches_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, main_id, caches_id));
+
+        let (ev_id, ev_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Why Mopper thinks this")
+        });
+        assert_eq!(ev_h.level(), Some(2));
+        assert!(a11y_is_descendant(&wide, main_id, ev_id));
+
+        let (hist_id, hist_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("History · off")
+        });
+        assert_eq!(hist_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, main_id, hist_id));
+
+        let (dock_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Clean actions")
+        });
+        let (clean_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Button && n.label().is_some_and(|l| l.starts_with("Free"))
+        });
+        assert!(a11y_is_descendant(&wide, dock_id, clean_id));
+
+        // Narrow layout: narrow_strip_with gets Drive summary region + level-2 free-space heading.
+        let narrow = a11y_tree_sized(Vec2::new(800.0, 1200.0), |ui| app.draw(ui));
+        let (n_summary_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Drive summary")
+        });
+        let (n_free_id, n_free_h) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some(free_label.as_str())
+        });
+        assert_eq!(n_free_h.level(), Some(1));
+        assert!(a11y_is_descendant(&narrow, n_summary_id, n_free_id));
+        let (n_main_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Main && n.label() == Some("Cleanup checklist")
+        });
+        let (n_caches_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Heading
+                && n.label()
+                    .is_some_and(|l| l.starts_with("Caches & temporary files"))
+        });
+        assert!(a11y_is_descendant(&narrow, n_main_id, n_caches_id));
+
+        // Card headings: drive_prompt_card (wide + narrow), history_warning_card, and inspected_block.
+        app.drives[0].status = DriveStatus::NotScanned;
+        let prompt_wide = a11y_tree_sized(Vec2::new(900.0, 400.0), |ui| {
+            app.drive_prompt_card(ui, &app.drives[0], &mut Clicks::default())
+        });
+        let pw_h = find_a11y(&prompt_wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("C: hasn't been scanned yet")
+        });
+        assert_eq!(pw_h.level(), Some(1));
+
+        let prompt_narrow = a11y_tree_sized(Vec2::new(260.0, 400.0), |ui| {
+            app.drive_prompt_card(ui, &app.drives[0], &mut Clicks::default())
+        });
+        let pn_h = find_a11y(&prompt_narrow, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("C: hasn't been scanned yet")
+        });
+        assert_eq!(pn_h.level(), Some(1));
+
+        app.history.state = history::Loaded::Unreadable("corrupt header".into());
+        let warn_tree = a11y_tree(|ui| app.history_warning_card(ui, &mut Clicks::default()));
+        let warn_h = find_a11y(&warn_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("History · can't be read")
+        });
+        assert_eq!(warn_h.level(), Some(1));
+
+        let mut root_node = node("DemoFolder", 50 << 20);
+        root_node.unreadable = 1;
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\DemoFolder"),
+            rel_path: Vec::new(),
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: Vec::new(),
+            },
+            cache: None,
+        });
+        let insp_tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let insp_h2 = find_a11y(&insp_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("DemoFolder")
+        });
+        assert_eq!(insp_h2.level(), Some(1));
+        let insp_h3 = find_a11y(&insp_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Why Mopper thinks this")
+        });
+        assert_eq!(insp_h3.level(), Some(2));
+    }
+
+    #[test]
+    fn a11y_painted_headings_do_not_block_adjacent_clicks() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.findings.push(test_finding(
+            "Thumbnails",
+            "Rebuilt automatically.",
+            None,
+            200 << 20,
+            r"C:\thumbs",
+        ));
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+
+        // Locate Scan again button rect from AccessKit tree and verify clicking it triggers scan_again.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let t0 = a11y_tree_at(&ctx, 0.0, |ui| {
+            app.header(ui, &mut Clicks::default());
+        });
+        let scan_btn = find_a11y(&t0, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan again")
+        });
+        let b = scan_btn.bounds().expect("Scan again must have bounds");
+        let click_pos = Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+        let mut clicks = Clicks::default();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| app.header(ui, &mut clicks),
+        );
+        assert!(
+            clicks.scan_again,
+            "clicking Scan again must not be blocked by Mopper heading"
+        );
+
+        // Locate group checkbox rect from AccessKit tree and verify clicking it triggers group_box.
+        let ctx2 = egui::Context::default();
+        setup_style(&ctx2);
+        let t1 = a11y_tree_at(&ctx2, 0.0, |ui| {
+            app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+        });
+        let gbox = find_a11y(&t1, |n| {
+            n.role() == a11y::Role::CheckBox
+                && n.label().is_some_and(|l| l.contains("verified caches"))
+        });
+        let gb = gbox.bounds().expect("group checkbox must have bounds");
+        let gb_pos = Pos2::new(
+            ((gb.x0 + gb.x1) * 0.5) as f32,
+            ((gb.y0 + gb.y1) * 0.5) as f32,
+        );
+        let mut g_clicks = Clicks::default();
+        let _ = ctx2.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(gb_pos),
+                    egui::Event::PointerButton {
+                        pos: gb_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: gb_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| app.group(ui, Group::CachesTemp, &mut g_clicks, false),
+        );
+        assert_eq!(
+            g_clicks.group_box,
+            Some(Group::CachesTemp),
+            "clicking group checkbox must not be blocked by group heading"
+        );
+    }
+
     #[test]
     fn stopping_a_scan_marks_drives_stopped_skips_history_and_allows_rescan() {
         let (base, mut dirs, ex) = setup("ui-stop-scan");
@@ -24311,7 +24856,9 @@ mod tests {
                 denied: vec![],
             })
             .unwrap();
-        events_tx.send(ScanEvent::Done).unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
         app.drain_events();
         assert!(matches!(app.drives[1].status, DriveStatus::Done(_)));
 
@@ -24364,7 +24911,9 @@ mod tests {
                 reason: reason.into(),
             })
             .unwrap();
-        events_tx.send(ScanEvent::Done).unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
         app.drain_events();
 
         assert_eq!(app.drives[1].status, DriveStatus::Failed(reason.into()));
@@ -26746,7 +27295,7 @@ mod tests {
         });
 
         let row_texts: Vec<String> = painted_text_rects(Vec2::new(300.0, 80.0), |ui| {
-            let _ = drive_row(ui, 1, &app.drives[1]);
+            let _ = drive_row(ui, 1, &app.drives[1], None);
         })
         .into_iter()
         .map(|(t, _)| t)
@@ -27679,6 +28228,451 @@ mod tests {
     }
 
     #[test]
+    fn per_drive_scan_busy_guards_block_dispatch_and_disable_all_ui_triggers() {
+        let (base, dirs, _ex) = setup("ui-scan-drive-busy-guards");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        e_drive.label = "USB".into();
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, e_drive]))
+            .unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let assert_blocked = |app: &mut MopperApp, expected_reason: &str, label: &str| {
+            assert_eq!(
+                app.scan_drive_blocker(),
+                Some(expected_reason),
+                "{label}: unexpected blocker"
+            );
+
+            // Dispatch layer rejects scan_drive without sending Command::ScanDrive or mutating state.
+            let prev_runs = app.scans_running;
+            let prev_stopping = app.stopping_scan;
+            app.apply(Clicks {
+                scan_drive: Some(1),
+                ..Default::default()
+            });
+            assert!(
+                commands_rx.try_recv().is_err(),
+                "{label}: blocked scan_drive must not send Command::ScanDrive"
+            );
+            assert_eq!(app.drives[1].status, DriveStatus::NotScanned, "{label}");
+            assert_eq!(app.scans_running, prev_runs, "{label}");
+            assert_eq!(app.stopping_scan, prev_stopping, "{label}");
+
+            // 1. other_drives (with C: selected so E: appears in other_drives).
+            app.drive_sel = 0;
+            let other_tree = a11y_tree(|ui| app.other_drives(ui, &mut Clicks::default()));
+            let other_btn = find_a11y(&other_tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some("Scan E:")
+            });
+            assert!(
+                other_btn.is_disabled(),
+                "{label}: other_drives must disable Scan E:"
+            );
+            assert_eq!(other_btn.description(), Some(expected_reason), "{label}");
+
+            // 2. largest, 3. narrow_strip, 4. drive_prompt_card (with E: selected).
+            app.drive_sel = 1;
+            let largest_tree =
+                a11y_tree(|ui| app.largest(ui, &app.drives[1], &mut Clicks::default()));
+            let largest_btn = find_a11y(&largest_tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some("Scan E:")
+            });
+            assert!(
+                largest_btn.is_disabled(),
+                "{label}: largest must disable Scan E:"
+            );
+            assert_eq!(largest_btn.description(), Some(expected_reason), "{label}");
+
+            let narrow_tree = a11y_tree(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+            let narrow_btn = find_a11y(&narrow_tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some("Scan E:")
+            });
+            assert!(
+                narrow_btn.is_disabled(),
+                "{label}: narrow_strip must disable Scan E:"
+            );
+            assert_eq!(narrow_btn.description(), Some(expected_reason), "{label}");
+
+            let prompt_tree =
+                a11y_tree(|ui| app.drive_prompt_card(ui, &app.drives[1], &mut Clicks::default()));
+            let prompt_btn = find_a11y(&prompt_tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some("Scan E:")
+            });
+            assert!(
+                prompt_btn.is_disabled(),
+                "{label}: drive_prompt_card must disable Scan E:"
+            );
+            assert_eq!(prompt_btn.description(), Some(expected_reason), "{label}");
+        };
+
+        // CleanState::Confirm
+        app.clean_state = CleanState::Confirm;
+        assert_blocked(
+            &mut app,
+            "Cancel or confirm the pending cleanup first.",
+            "CleanState::Confirm",
+        );
+
+        // CleanState::Running
+        app.clean_state = CleanState::Running {
+            handle: None,
+            logs: vec![],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        assert_blocked(
+            &mut app,
+            "Available once the cleaning that's running finishes.",
+            "CleanState::Running",
+        );
+        app.clean_state = CleanState::Idle;
+
+        // Active Retry as administrator
+        let (_retry_tx, retry_rx) = std::sync::mpsc::channel();
+        app.retry = Some(RetryState {
+            handle: None,
+            jobs: vec![],
+            rx: retry_rx,
+            results: vec![],
+            done: 0,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        assert_blocked(
+            &mut app,
+            "Available once measuring as administrator finishes.",
+            "RetryState",
+        );
+        app.retry = None;
+
+        // Active uninstall
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "DemoApp".into(),
+                removable: true,
+                ..Default::default()
+            },
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        assert_blocked(
+            &mut app,
+            "Available once the app being uninstalled is done.",
+            "UninstallJob",
+        );
+        app.uninstall = None;
+
+        // Restarting
+        app.restarting = true;
+        assert_blocked(
+            &mut app,
+            "Available once the scan that's running finishes.",
+            "restarting",
+        );
+        app.restarting = false;
+
+        // Stopping scan
+        app.stopping_scan = true;
+        assert_blocked(
+            &mut app,
+            "Available once the scan finishes stopping.",
+            "stopping_scan",
+        );
+        app.stopping_scan = false;
+
+        // Re-enabled when idle, and queuing remains allowed while another normal scan runs.
+        app.scans_running = 1;
+        assert_eq!(app.scan_drive_blocker(), None);
+        app.drive_sel = 1;
+        let prompt_tree =
+            a11y_tree(|ui| app.drive_prompt_card(ui, &app.drives[1], &mut Clicks::default()));
+        let prompt_btn = find_a11y(&prompt_tree, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan E:")
+        });
+        assert!(!prompt_btn.is_disabled());
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+        assert_eq!(app.scans_running, 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stop_then_queue_race_is_blocked_and_initial_stop_does_not_clobber_unrelated_drives() {
+        let (base, dirs, _ex) = setup("ui-stop-queue-race");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        let mut f_drive = test_drive(Path::new(r"F:\"));
+        f_drive.kind = DriveKind::Removable;
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, e_drive, f_drive]))
+            .unwrap();
+        app.drain_events();
+
+        // Queue E: while initial pass is still running on C:.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.scans_running, 2);
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+
+        // User stops the active scan.
+        app.apply(Clicks {
+            stop_scan: true,
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::Stop)));
+        assert!(app.stopping_scan);
+
+        // Attempting to queue F: while stopping must be rejected and must not clear stopping_scan.
+        app.apply(Clicks {
+            scan_drive: Some(2),
+            ..Default::default()
+        });
+        assert!(commands_rx.try_recv().is_err());
+        assert!(app.stopping_scan);
+        assert_eq!(app.drives[2].status, DriveStatus::NotScanned);
+        assert_eq!(app.scans_running, 2);
+
+        // Initial-pass Stopped marks only Internal C: as Stopped, not queued Removable E:.
+        events_tx.send(ScanEvent::Stopped).unwrap();
+        app.drain_events();
+        assert_eq!(app.drives[0].status, DriveStatus::Stopped);
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+        assert_eq!(app.drives[2].status, DriveStatus::NotScanned);
+        assert!(app.scan_stopped);
+        assert_eq!(app.scans_running, 1);
+        assert!(app.stopping_scan);
+
+        // Drive-scoped stop settles E: and clears stopping_scan.
+        events_tx
+            .send(ScanEvent::DriveScanStopped { drive: 1 })
+            .unwrap();
+        app.drain_events();
+        assert_eq!(app.drives[1].status, DriveStatus::Stopped);
+        assert_eq!(app.scans_running, 0);
+        assert!(!app.stopping_scan);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stopping_opt_in_drive_scan_preserves_initial_pass_history_and_empty_groups() {
+        let (base, dirs, _ex) = setup("ui-optin-stop-isolation");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        app.clock = || 1_765_000_000;
+        app.cal = history::utc_date;
+        app.history.dir = Some(base.join("Mopper"));
+        app.history.state = history::Loaded::On(history::History::new(1_765_000_000));
+
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, e_drive]))
+            .unwrap();
+        events_tx.send(ScanEvent::InstalledApps(vec![])).unwrap();
+        events_tx
+            .send(ScanEvent::DriveDone {
+                drive: 0,
+                seconds: 1.0,
+                files: 100,
+                dirs: 10,
+                bytes: 500 << 20,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert!(app.auto_done && !app.scan_stopped);
+
+        // Start opt-in scan of E:, then stop it.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        app.apply(Clicks {
+            stop_scan: true,
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::Stop)));
+        events_tx
+            .send(ScanEvent::DriveScanStopped { drive: 1 })
+            .unwrap();
+        app.drain_events();
+
+        // Only E: is Stopped; initial pass stays complete and scan_stopped stays false.
+        assert!(matches!(app.drives[0].status, DriveStatus::Done(_)));
+        assert_eq!(app.drives[1].status, DriveStatus::Stopped);
+        assert!(app.auto_done);
+        assert!(!app.scan_stopped);
+        assert_eq!(app.scans_running, 0);
+        assert!(!app.stopping_scan);
+
+        // History remains eligible for the completed internal drive C:.
+        let base_hist = history::History::new(1_765_000_000);
+        app.history.kept_keys.clear();
+        let prep = app.prepare_scan_measurements(&base_hist, &[]);
+        assert!(
+            prep.is_some(),
+            "stopping an opt-in drive must not block history recording"
+        );
+        let (_next, keys, _changes) = prep.unwrap();
+        assert!(
+            !keys.is_empty(),
+            "completed internal drive should produce history keys"
+        );
+
+        let hist_texts = painted(|ui| app.history_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            !hist_texts.contains("Stopped scans aren't added to history."),
+            "history_block must not claim initial scan stopped: {hist_texts}"
+        );
+
+        // Empty groups on completed C: show normal copy; on stopped E: show stopped copy.
+        app.drive_sel = 0;
+        for g in [Group::CachesTemp, Group::Leftovers] {
+            let texts = painted(|ui| app.group(ui, g, &mut Clicks::default(), false));
+            assert!(
+                texts.iter().any(|t| t == "Nothing found here."),
+                "completed internal drive C: should show normal empty-group copy for {g:?}: {texts:?}"
+            );
+        }
+        app.drive_sel = 1;
+        for g in [Group::CachesTemp, Group::Leftovers] {
+            let texts = painted(|ui| app.group(ui, g, &mut Clicks::default(), false));
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "Scan stopped before finishing E:."),
+                "stopped opt-in drive E: should show stopped copy for {g:?}: {texts:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn completing_single_drive_after_stopped_initial_pass_preserves_stopped_state_and_phase() {
+        let (base, dirs, _ex) = setup("ui-post-stop-single-drive");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let d_drive = test_drive(Path::new(r"D:\"));
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, d_drive]))
+            .unwrap();
+        events_tx.send(ScanEvent::Stopped).unwrap();
+        app.drain_events();
+        assert!(!app.auto_done && app.scan_stopped);
+        assert_eq!(app.drives[0].status, DriveStatus::Stopped);
+        assert_eq!(app.drives[1].status, DriveStatus::Stopped);
+
+        // Retry only D: after the stop settles.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+
+        events_tx
+            .send(ScanEvent::DriveChild {
+                drive: 1,
+                node: DirNode {
+                    name: "Projects".into(),
+                    bytes: 20 << 20,
+                    files: 42,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveDone {
+                drive: 1,
+                seconds: 1.5,
+                files: 42,
+                dirs: 5,
+                bytes: 20 << 20,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
+        app.drain_events();
+
+        // D: is Done, C: remains Stopped, initial pass is NOT marked auto_done, and phase is accurate.
+        assert_eq!(app.drives[0].status, DriveStatus::Stopped);
+        assert!(matches!(app.drives[1].status, DriveStatus::Done(_)));
+        assert!(!app.auto_done);
+        assert!(app.scan_stopped);
+        assert_eq!(app.scans_running, 0);
+        assert_eq!(app.phase, "Scan stopped");
+        assert_eq!(app.status_parts(), vec!["C: · stopped"]);
+        app.drive_sel = 1;
+        assert_eq!(app.status_parts(), vec!["D: · 42 files · 2 s"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn personal_folder_checks_run_on_cleaner_thread_and_handle_included_locked_excluded() {
         let (base, dirs, roaming) = leftover_setup("personal-offload-cases");
         let lo = roaming.join("OffloadApp");
@@ -28519,5 +29513,60 @@ mod tests {
         let confirm_t = dock_texts(&app, 1100.0);
         assert!(!confirm_t.iter().any(|s| s == "Clear selection"));
         assert!(!confirm_t.iter().any(|s| s == "Reset to recommended"));
+    }
+
+    #[test]
+    fn installed_apps_view_and_count_exclude_non_removable_store_packages() {
+        let dirs = KnownDirs {
+            windir: Some(PathBuf::from(r"C:\Windows")),
+            program_files: Some(PathBuf::from(r"C:\Program Files")),
+            ..Default::default()
+        };
+        let (mut app, _events) = bare_app(dirs);
+        app.apps = vec![
+            InstalledApp {
+                name: "Win32 App".into(),
+                publisher: "Contoso".into(),
+                location: Some(PathBuf::from(r"C:\Program Files\Contoso\Win32 App")),
+                source: AppSource::Programs,
+                entry: None,
+                removable: true,
+            },
+            InstalledApp {
+                name: "Calculator".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: true,
+            },
+            InstalledApp {
+                name: "VCLibs.140.00".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: false,
+            },
+            InstalledApp {
+                name: "StartMenuExperienceHost".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: false,
+            },
+        ];
+
+        assert_eq!(app.apps_count(), 2);
+        let rows = app.app_rows();
+        let names: Vec<&str> = rows.iter().map(|r| r.app.name.as_str()).collect();
+        assert_eq!(names, vec!["Calculator", "Win32 App"]);
     }
 }
