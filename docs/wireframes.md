@@ -65,7 +65,15 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   says what was added ("Measured 2 folders as administrator: 14.0 GB more.")
   and how many folders Windows still refused, or that permission wasn't
   given. A row Mopper never cleans with refused folders inside points there
-  from its receipt.
+  from its receipt. Once the drive is scanning, stopped or done, a
+  single-line *Search folders…* input (with an inline *Clear* link) sits
+  above the list and searches the drive's size tree in memory, matching
+  folder names and relative paths case-insensitively. While it has text the
+  list is replaced by a match count, a Mist note "Covers folders 1 MB or
+  larger", and the largest 10 matches (name, size reserved on the right,
+  relative path below when nested) with *Show N more* / *Show fewer*;
+  clicking a match opens it in *Inspected folder*. The query clears when
+  the drive changes or a scan restarts.
 - **Rows.** 40 px minimum: checkbox, title (15 px), consequence (13 px,
   never truncated: the row grows to two lines instead), size in a fixed 112 px right-aligned column,
   disclosure arrow. Checkmarks are neutral; confidence is shown by the group
@@ -101,7 +109,13 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   fixed 112 px size column, consequence first, a *Why Mopper thinks this*
   evidence box on Abyss, sorted child folders (clickable to any depth, paged
   with *Show all*), top `big_files`, *Files and small folders*, and *Show in
-  Explorer*. No checkboxes; never changes *Free now*. Links are refused without
+  Explorer*. A *Filter subfolders…* input (with *Clear* and a match count)
+  sits above the child folders once a measurement or preview with
+  subfolders is shown; while it has text, the rows become every matching
+  descendant folder (relative path, largest first, 12 until *Show all*),
+  clicking one opens it in the card, and the file rows are hidden. The
+  filter clears whenever the card opens, closes or moves to another folder.
+  No checkboxes; never changes *Free now*. Links are refused without
   reading their target; folders on unscanned external or network drives show an
   inline *Measure this folder* confirmation before reading.
 - **What grew** (decision 19; only with history on, and only when something
