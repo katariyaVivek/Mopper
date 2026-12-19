@@ -218,6 +218,9 @@ struct Clicks {
     /// scroll it into view on the next frame.
     scroll_to_open: bool,
     group_box: Option<Group>,
+    clear_group: Option<Group>,
+    clear_selection: bool,
+    reset_selection: bool,
     show_more: Option<Group>,
     managed: bool,
     directions: Option<&'static str>,
@@ -1919,6 +1922,15 @@ impl MopperApp {
     fn is_row_selectable(&self, i: usize) -> bool {
         self.findings.get(i).is_some_and(Finding::selectable)
             && !matches!(self.outcome.get(i), Some(Some(Ok(_))))
+    }
+
+    /// Whether finding `i` is checked under Mopper's recommended defaults
+    /// (decision 9: verified, preselected caches that can still be selected).
+    fn recommended_checked(&self, i: usize) -> bool {
+        self.findings
+            .get(i)
+            .is_some_and(|f| f.group == Group::CachesTemp && f.default_selected())
+            && self.is_row_selectable(i)
     }
 
     /// The ticked findings on the selected drive.
@@ -4036,6 +4048,9 @@ impl MopperApp {
         // The question names an amount; any change to what it covers withdraws it.
         let selection_changed = c.toggle_check.is_some()
             || c.group_box.is_some()
+            || c.clear_group.is_some()
+            || c.clear_selection
+            || c.reset_selection
             || c.personal.is_some()
             || c.drive.is_some_and(|d| d != self.drive_sel);
         if selection_changed && matches!(self.clean_state, CleanState::Confirm) {
@@ -4135,6 +4150,38 @@ impl MopperApp {
             let all = idx.iter().all(|&i| self.checked[i]);
             for i in idx {
                 self.checked[i] = !all;
+            }
+        }
+        if !matches!(self.clean_state, CleanState::Running { .. }) {
+            if let Some(g) = c.clear_group {
+                for i in self.on_drive(g) {
+                    self.checked[i] = false;
+                }
+                let mut personal = std::mem::take(&mut self.include_personal);
+                personal.retain(|&(i, _)| {
+                    self.finding_drive_of(i) != self.drive_sel || self.findings[i].group != g
+                });
+                self.include_personal = personal;
+            }
+            if c.clear_selection {
+                for i in 0..self.findings.len() {
+                    if self.finding_drive_of(i) == self.drive_sel {
+                        self.checked[i] = false;
+                    }
+                }
+                let mut personal = std::mem::take(&mut self.include_personal);
+                personal.retain(|&(i, _)| self.finding_drive_of(i) != self.drive_sel);
+                self.include_personal = personal;
+            }
+            if c.reset_selection {
+                for i in 0..self.findings.len() {
+                    if self.finding_drive_of(i) == self.drive_sel {
+                        self.checked[i] = self.recommended_checked(i);
+                    }
+                }
+                let mut personal = std::mem::take(&mut self.include_personal);
+                personal.retain(|&(i, _)| self.finding_drive_of(i) != self.drive_sel);
+                self.include_personal = personal;
             }
         }
         if let Some(g) = c.show_more {
@@ -4853,40 +4900,84 @@ impl MopperApp {
         if primary.size().x > room && room > 0.0 {
             primary = p.layout(primary.text().to_string(), primary_font, FOAM, room);
         }
+        #[derive(Clone, Copy)]
+        enum DockLink {
+            Recovery(RecoveryAction),
+            ClearSelection,
+            ResetSelection,
+        }
+        impl DockLink {
+            fn label(self) -> &'static str {
+                match self {
+                    DockLink::Recovery(a) => a.label(),
+                    DockLink::ClearSelection => "Clear selection",
+                    DockLink::ResetSelection => "Reset to recommended",
+                }
+            }
+            fn trigger(self, c: &mut Clicks) {
+                match self {
+                    DockLink::Recovery(a) => a.trigger(c),
+                    DockLink::ClearSelection => c.clear_selection = true,
+                    DockLink::ResetSelection => c.reset_selection = true,
+                }
+            }
+        }
         let sec_color = if caution { CAUTION } else { MIST };
-        let mut kept_actions: Vec<(RecoveryAction, Arc<egui::Galley>)> = Vec::new();
+        let mut kept_actions: Vec<(DockLink, Arc<egui::Galley>)> = Vec::new();
         let mut actions_w = 0.0f32;
+        let mut candidates: Vec<DockLink> = Vec::new();
         if let Some(l) = done.filter(|_| !confirm) {
-            let mut candidates: Vec<RecoveryAction> = Vec::new();
             if let Some(idx) = l.first_issue {
                 if l.refused > 0 || l.left > 0 || l.problems > 0 {
-                    candidates.push(RecoveryAction::OpenFinding(idx));
+                    candidates.push(DockLink::Recovery(RecoveryAction::OpenFinding(idx)));
                 }
             }
             if l.recycled > 0 {
-                candidates.push(RecoveryAction::Tool(WinTool::RecycleBin));
+                candidates.push(DockLink::Recovery(RecoveryAction::Tool(
+                    WinTool::RecycleBin,
+                )));
             }
-            if !candidates.is_empty() {
-                let base_w = secondary.first().map_or(0.0, |s| {
-                    p.layout_no_wrap(s.clone(), FontId::proportional(13.0), sec_color)
-                        .size()
-                        .x
-                });
-                let sep_w = p
-                    .layout_no_wrap(" · ".into(), FontId::proportional(13.0), MIST)
+        } else if !running && !confirm && done.is_none() {
+            let mut has_checked = false;
+            let mut differs_from_recommended = self
+                .include_personal
+                .iter()
+                .any(|&(i, _)| self.finding_drive_of(i) == self.drive_sel);
+            for i in 0..self.findings.len() {
+                if self.finding_drive_of(i) != self.drive_sel {
+                    continue;
+                }
+                if self.checked[i] && self.is_row_selectable(i) {
+                    has_checked = true;
+                }
+                if self.checked[i] != self.recommended_checked(i) {
+                    differs_from_recommended = true;
+                }
+            }
+            if has_checked {
+                candidates.push(DockLink::ClearSelection);
+            }
+            if differs_from_recommended {
+                candidates.push(DockLink::ResetSelection);
+            }
+        }
+        if !candidates.is_empty() {
+            let base_w = secondary.first().map_or(0.0, |s| {
+                p.layout_no_wrap(s.clone(), FontId::proportional(13.0), sec_color)
                     .size()
-                    .x;
-                for action in candidates {
-                    let ag = p.layout_no_wrap(
-                        action.label().into(),
-                        FontId::proportional(13.0),
-                        SHALLOWS,
-                    );
-                    let need = if kept_actions.is_empty() { 12.0 } else { sep_w } + ag.size().x;
-                    if base_w + actions_w + need <= room {
-                        actions_w += need;
-                        kept_actions.push((action, ag));
-                    }
+                    .x
+            });
+            let sep_w = p
+                .layout_no_wrap(" · ".into(), FontId::proportional(13.0), MIST)
+                .size()
+                .x;
+            for action in candidates {
+                let ag =
+                    p.layout_no_wrap(action.label().into(), FontId::proportional(13.0), SHALLOWS);
+                let need = if kept_actions.is_empty() { 12.0 } else { sep_w } + ag.size().x;
+                if base_w + actions_w + need <= room {
+                    actions_w += need;
+                    kept_actions.push((action, ag));
                 }
             }
         }
@@ -7855,9 +7946,13 @@ impl MopperApp {
         let mut total = 0u64;
         let mut rec_total = 0usize;
         let mut rec_on = 0usize;
+        let mut checked_count = 0usize;
         for i in self.on_drive_iter(g) {
             has_items = true;
             total += self.reclaimable(i);
+            if self.checked[i] && self.is_row_selectable(i) {
+                checked_count += 1;
+            }
             if g == Group::CachesTemp
                 && self.findings[i].default_selected()
                 && self.is_row_selectable(i)
@@ -7917,29 +8012,68 @@ impl MopperApp {
                 c.group_box = Some(g);
             }
         }
-        let p = ui.painter();
-        p.text(
-            Pos2::new(rect.min.x + 50.0, rect.min.y + 18.0),
-            Align2::LEFT_CENTER,
-            name,
-            FontId::new(15.0, semi()),
+        let p = ui.painter().clone();
+        let title_g = p.layout_no_wrap(name.into(), FontId::new(15.0, semi()), FOAM);
+        let title_max_x = rect.min.x + 50.0 + title_g.size().x;
+        p.galley(
+            Pos2::new(
+                rect.min.x + 50.0,
+                rect.min.y + 18.0 - title_g.size().y / 2.0,
+            ),
+            title_g,
             FOAM,
         );
-        let w = rect.width() - 50.0 - SIZE_COL - 52.0;
+        let total_text = has_items.then(|| amount(total));
+        let total_min_x = if let Some(t) = &total_text {
+            let tg = layout_tabular(&p, t, FontId::new(15.0, semi()), FOAM);
+            let tr = Align2::RIGHT_CENTER
+                .anchor_size(Pos2::new(rect.max.x - 40.0, rect.center().y), tg.size());
+            p.galley(tr.min, tg, FOAM);
+            tr.min.x
+        } else {
+            rect.max.x - 40.0
+        };
+        let show_clear = checked_count > 0 && matches!(self.clean_state, CleanState::Idle);
+        let clear_link = show_clear.then(|| {
+            let cg = p.layout_no_wrap("Clear".into(), FontId::proportional(13.0), SHALLOWS);
+            let clear_max_x = (total_min_x - 12.0).min(rect.max.x - SIZE_COL - 40.0);
+            let clear_min_x = clear_max_x - cg.size().x;
+            (cg, clear_min_x)
+        });
+        let clear_link = clear_link.filter(|&(_, clear_min_x)| clear_min_x >= title_max_x + 12.0);
+        let sub_max_x = match &clear_link {
+            Some((_, clear_min_x)) => (*clear_min_x - 12.0).min(rect.max.x - SIZE_COL - 52.0),
+            None => rect.max.x - SIZE_COL - 52.0,
+        };
+        let w = (sub_max_x - (rect.min.x + 50.0)).max(0.0);
         p.galley(
             Pos2::new(rect.min.x + 50.0, rect.min.y + 30.0),
-            trunc(p, sub, 13.0, MIST, w, false),
+            trunc(&p, sub, 13.0, MIST, w, false),
             MIST,
         );
-        let total_text = has_items.then(|| amount(total));
-        if let Some(t) = &total_text {
-            size_text(p, rect, t, FOAM);
-        }
         let hdr_label = match &total_text {
             Some(t) => format!("{name}, {sub}, {t}"),
             None => format!("{name}, {sub}"),
         };
         a11y::heading(&hdr_resp, &hdr_label, 2);
+        if let Some((cg, clear_min_x)) = clear_link {
+            let lr = Rect::from_min_size(
+                Pos2::new(clear_min_x, rect.center().y - cg.size().y / 2.0),
+                cg.size(),
+            );
+            p.galley(lr.min, cg, SHALLOWS);
+            let hit = lr.expand(4.0);
+            let r = ui.interact(
+                hit,
+                ui.scope_id().with(("gclear", g as usize)),
+                Sense::click(),
+            );
+            paint_focus_ring(ui, hit, 4.0, &r);
+            a11y::link(&r, &format!("Clear {name}"));
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                c.clear_group = Some(g);
+            }
+        }
 
         if !has_items {
             hline(ui);
@@ -7996,7 +8130,7 @@ impl MopperApp {
             hline(ui);
             let text = if more {
                 "Show fewer".to_string()
-            } else if g == Group::CachesTemp {
+            } else if g == Group::CachesTemp || hidden.2 > 0 {
                 format!(
                     "Show {} more · {} of {} selected",
                     hidden.0,
@@ -22001,7 +22135,8 @@ mod tests {
             .iter()
             .find(|r| !r.hold.is_empty())
             .map(|r| r.id);
-        let selectable = make_finding("Selectable cache", None, r"C:\cache");
+        let mut selectable = make_finding("Selectable cache", None, r"C:\cache");
+        selectable.preselect = false;
         let non_selectable = make_finding("Non-selectable item", held_rule, r"C:\held");
         assert!(selectable.selectable());
         assert!(!non_selectable.selectable());
@@ -28909,6 +29044,475 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         assert!(!app.scan.shutdown.load(Ordering::Relaxed));
         let _ = tx.send(());
+    }
+
+    fn sample_leftover_finding(title: &str, bytes: u64, root: &Path) -> Finding {
+        let mut f = sample_cache_finding(title, bytes, root);
+        f.group = Group::Leftovers;
+        f.confidence = Confidence::Possible;
+        f.action = Action::Recycle;
+        f.preselect = false;
+        f.rule = Some("leftover");
+        f.personal = vec![PersonalData {
+            label: "Saved games".into(),
+            path: root.join(title).join("Saves"),
+            bytes: 10 * 1024 * 1024,
+        }];
+        f
+    }
+
+    fn push_test_finding(app: &mut MopperApp, f: Finding, checked: bool) -> usize {
+        let i = app.findings.len();
+        app.order[f.group as usize].push(i);
+        app.checked.push(checked);
+        app.outcome.push(None);
+        app.findings.push(f);
+        i
+    }
+
+    #[test]
+    fn clear_group_clears_only_target_group_on_active_drive_and_personal_data() {
+        let c_root = PathBuf::from(r"C:\");
+        let d_root = PathBuf::from(r"D:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        for root in [&c_root, &d_root] {
+            app.drives.push(DriveState {
+                info: test_drive(root),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(1.0),
+                denied: vec![],
+            });
+        }
+        let c_verified = push_test_finding(
+            &mut app,
+            sample_cache_finding("Chrome cache", 250 * 1024 * 1024, &c_root),
+            true,
+        );
+        let mut possible_f = sample_cache_finding("Unknown cache", 180 * 1024 * 1024, &c_root);
+        possible_f.confidence = Confidence::Possible;
+        possible_f.preselect = false;
+        let c_possible = push_test_finding(&mut app, possible_f, true);
+        let c_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("OldApp", 300 * 1024 * 1024, &c_root),
+            true,
+        );
+        let d_cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("D cache", 220 * 1024 * 1024, &d_root),
+            true,
+        );
+        let d_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("D OldApp", 260 * 1024 * 1024, &d_root),
+            true,
+        );
+        app.include_personal.insert((c_leftover, 0));
+        app.include_personal.insert((d_leftover, 0));
+        app.drive_sel = 0;
+
+        // Clearing Leftovers on C: clears C: leftover and its personal data, leaving C: caches and D: intact.
+        app.apply(Clicks {
+            clear_group: Some(Group::Leftovers),
+            ..Default::default()
+        });
+        assert!(!app.checked[c_leftover]);
+        assert!(!app.include_personal.contains(&(c_leftover, 0)));
+        assert!(app.checked[c_verified]);
+        assert!(app.checked[c_possible]);
+        assert!(app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+
+        // Clearing CachesTemp on C: clears both verified and manually checked Possible caches, leaving D: intact.
+        app.apply(Clicks {
+            clear_group: Some(Group::CachesTemp),
+            ..Default::default()
+        });
+        assert!(!app.checked[c_verified]);
+        assert!(!app.checked[c_possible]);
+        assert!(app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+    }
+
+    #[test]
+    fn clear_selection_and_reset_selection_respect_decision_9_and_drive_isolation() {
+        let c_root = PathBuf::from(r"C:\");
+        let d_root = PathBuf::from(r"D:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        for root in [&c_root, &d_root] {
+            app.drives.push(DriveState {
+                info: test_drive(root),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(1.0),
+                denied: vec![],
+            });
+        }
+        let c_default = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &c_root),
+            true,
+        );
+        let mut no_preselect = sample_cache_finding("Crash dumps", 150 * 1024 * 1024, &c_root);
+        no_preselect.preselect = false;
+        let c_no_preselect = push_test_finding(&mut app, no_preselect, true);
+
+        let mut possible_f = sample_cache_finding("Possible cache", 160 * 1024 * 1024, &c_root);
+        possible_f.confidence = Confidence::Possible;
+        possible_f.preselect = true;
+        let c_possible = push_test_finding(&mut app, possible_f, true);
+
+        let mut held_f = sample_cache_finding("Spotify offline cache", 200 * 1024 * 1024, &c_root);
+        held_f.rule = Some("spotify");
+        assert!(!held_f.selectable());
+        let c_held = push_test_finding(&mut app, held_f, false);
+
+        let c_cleaned = push_test_finding(
+            &mut app,
+            sample_cache_finding("Already cleaned", 180 * 1024 * 1024, &c_root),
+            false,
+        );
+        let mut r = Receipt {
+            measured: 180 * 1024 * 1024,
+            ..Default::default()
+        };
+        r.deleted.bytes = 180 * 1024 * 1024;
+        app.outcome[c_cleaned] = Some(Ok(r));
+
+        let c_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("OldApp", 240 * 1024 * 1024, &c_root),
+            true,
+        );
+        let d_cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("D cache", 210 * 1024 * 1024, &d_root),
+            false,
+        );
+        let d_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("D OldApp", 220 * 1024 * 1024, &d_root),
+            true,
+        );
+        app.include_personal.insert((c_leftover, 0));
+        app.include_personal.insert((d_leftover, 0));
+        app.drive_sel = 0;
+
+        // Clear selection on C: unchecks all C: rows and personal data, leaving D: unchanged.
+        app.apply(Clicks {
+            clear_selection: true,
+            ..Default::default()
+        });
+        for i in [
+            c_default,
+            c_no_preselect,
+            c_possible,
+            c_held,
+            c_cleaned,
+            c_leftover,
+        ] {
+            assert!(!app.checked[i], "row {i} on C: should be cleared");
+        }
+        assert!(!app.include_personal.contains(&(c_leftover, 0)));
+        assert!(!app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+
+        // Re-check non-default rows and include personal data, then reset to recommended.
+        app.checked[c_no_preselect] = true;
+        app.checked[c_possible] = true;
+        app.checked[c_leftover] = true;
+        app.include_personal.insert((c_leftover, 0));
+
+        app.apply(Clicks {
+            reset_selection: true,
+            ..Default::default()
+        });
+        assert!(
+            app.checked[c_default],
+            "default_selected cache must be ticked"
+        );
+        assert!(
+            !app.checked[c_no_preselect],
+            "preselect: false must stay unticked"
+        );
+        assert!(
+            !app.checked[c_possible],
+            "Confidence::Possible must stay unticked (decision 9)"
+        );
+        assert!(!app.checked[c_held], "unselectable row must stay unticked");
+        assert!(
+            !app.checked[c_cleaned],
+            "already-cleaned row must stay unticked"
+        );
+        assert!(
+            !app.checked[c_leftover],
+            "Group::Leftovers must stay unticked (decision 9)"
+        );
+        assert!(!app.include_personal.contains(&(c_leftover, 0)));
+        // Drive D: remains untouched.
+        assert!(!app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+    }
+
+    #[test]
+    fn bulk_selection_actions_withdraw_confirm_and_clear_last_clean() {
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let _ = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &root),
+            true,
+        );
+
+        let make_last_clean = || Cleaned {
+            drive: 0,
+            deleted: 100,
+            recycled: 0,
+            left: 0,
+            problems: 0,
+            refused: 0,
+            first_issue: None,
+            stopped: false,
+        };
+
+        for clicks in [
+            Clicks {
+                clear_group: Some(Group::CachesTemp),
+                ..Default::default()
+            },
+            Clicks {
+                clear_selection: true,
+                ..Default::default()
+            },
+            Clicks {
+                reset_selection: true,
+                ..Default::default()
+            },
+        ] {
+            app.clean_state = CleanState::Confirm;
+            app.last_clean = Some(make_last_clean());
+            app.apply(clicks);
+            assert!(matches!(app.clean_state, CleanState::Idle));
+            assert!(app.last_clean.is_none());
+        }
+    }
+
+    #[test]
+    fn group_header_clear_links_and_leftovers_hidden_summary() {
+        use egui::accesskit::Role;
+
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let _cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &root),
+            true,
+        );
+        let _big_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("BigOldApp", 250 * 1024 * 1024, &root),
+            false,
+        );
+        let _small_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("SmallOldApp", 40 * 1024 * 1024, &root),
+            true,
+        );
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.apps_loaded = true;
+
+        // AccessKit exposes Clear links for both groups when checked and idle.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let out = step(&ctx, frame_input(), &mut app);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let links: Vec<String> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                (n.role() == Role::Link)
+                    .then(|| n.label().map(str::to_string))
+                    .flatten()
+            })
+            .collect();
+        assert!(
+            links.iter().any(|l| l == "Clear Caches & temporary files"),
+            "expected CachesTemp Clear link in {links:?}"
+        );
+        assert!(
+            links.iter().any(|l| l == "Clear App leftovers"),
+            "expected Leftovers Clear link in {links:?}"
+        );
+
+        // Collapsed Leftovers summary includes selected bytes when hidden.2 > 0.
+        let leftovers_texts = painted_at(900.0, |ui| {
+            app.group(ui, Group::Leftovers, &mut Clicks::default(), false);
+        });
+        assert!(
+            leftovers_texts
+                .iter()
+                .any(|t| t.contains("Show 1 more ·") && t.contains("selected")),
+            "expected selected count in collapsed Leftovers summary: {leftovers_texts:?}"
+        );
+
+        // Clicking Clear in Leftovers header produces clear_group: Some(Group::Leftovers).
+        let c = click_text(900.0, "Clear", |ui, c| {
+            app.group(ui, Group::Leftovers, c, false);
+        });
+        assert_eq!(c.clear_group, Some(Group::Leftovers));
+        app.apply(c);
+
+        // After clearing, Leftovers header hides Clear and collapsed summary omits "selected".
+        let after_texts = painted_at(900.0, |ui| {
+            app.group(ui, Group::Leftovers, &mut Clicks::default(), false);
+        });
+        assert!(!after_texts.iter().any(|t| t == "Clear"), "{after_texts:?}");
+        assert!(
+            after_texts
+                .iter()
+                .any(|t| t.contains("Show 1 more ·") && !t.contains("selected")),
+            "collapsed Leftovers summary should drop selected text once cleared: {after_texts:?}"
+        );
+
+        // Bulk controls are hidden during CleanState::Confirm.
+        app.clean_state = CleanState::Confirm;
+        let confirm_texts = painted_at(900.0, |ui| {
+            app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+        });
+        assert!(
+            !confirm_texts.iter().any(|t| t == "Clear"),
+            "group Clear link must hide during Confirm: {confirm_texts:?}"
+        );
+    }
+
+    #[test]
+    fn dock_clear_and_reset_links_visibility_and_narrow_width_dropping() {
+        use egui::accesskit::Role;
+
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let _cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &root),
+            true,
+        );
+        let leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("OldApp", 200 * 1024 * 1024, &root),
+            false,
+        );
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        let dock_texts = |app: &MopperApp, width: f32| {
+            let sel = app.selection();
+            painted_at(width, |ui| {
+                ui.set_min_height(72.0);
+                app.dock_with(ui, &mut Clicks::default(), sel);
+            })
+        };
+
+        // At recommended defaults: Clear selection is shown, Reset to recommended is hidden.
+        let t = dock_texts(&app, 1100.0);
+        assert!(t.iter().any(|s| s == "Clear selection"), "{t:?}");
+        assert!(!t.iter().any(|s| s == "Reset to recommended"), "{t:?}");
+
+        // Verify AccessKit registers Clear selection as Role::Link.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let out = step(&ctx, frame_input(), &mut app);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == Role::Link && n.label() == Some("Clear selection")),
+            "Clear selection must be registered via a11y::link"
+        );
+
+        // Clicking Clear selection hides Clear selection and reveals Reset to recommended.
+        let sel = app.selection();
+        let c = click_text(1100.0, "Clear selection", |ui, c| {
+            ui.set_min_height(72.0);
+            app.dock_with(ui, c, sel);
+        });
+        assert!(c.clear_selection);
+        app.apply(c);
+        let t = dock_texts(&app, 1100.0);
+        assert!(!t.iter().any(|s| s == "Clear selection"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Reset to recommended"), "{t:?}");
+
+        // Ticking a leftover shows both Clear selection and Reset to recommended.
+        app.checked[leftover] = true;
+        let t = dock_texts(&app, 1100.0);
+        assert!(t.iter().any(|s| s == "Clear selection"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Reset to recommended"), "{t:?}");
+
+        // Narrow window drops dock links before clipping totals.
+        let narrow = dock_texts(&app, 360.0);
+        assert!(
+            !narrow.iter().any(|s| s == "Clear selection"),
+            "narrow dock must drop Clear selection: {narrow:?}"
+        );
+        assert!(
+            !narrow.iter().any(|s| s == "Reset to recommended"),
+            "narrow dock must drop Reset to recommended: {narrow:?}"
+        );
+        assert!(
+            narrow.iter().any(|s| s.contains("selected")),
+            "narrow dock must keep selected total visible: {narrow:?}"
+        );
+
+        // Clicking Reset to recommended sets reset_selection and restores defaults.
+        let sel = app.selection();
+        let c = click_text(1100.0, "Reset to recommended", |ui, c| {
+            ui.set_min_height(72.0);
+            app.dock_with(ui, c, sel);
+        });
+        assert!(c.reset_selection);
+        app.apply(c);
+        assert!(!app.checked[leftover]);
+
+        // Bulk links are hidden during CleanState::Confirm.
+        app.clean_state = CleanState::Confirm;
+        let confirm_t = dock_texts(&app, 1100.0);
+        assert!(!confirm_t.iter().any(|s| s == "Clear selection"));
+        assert!(!confirm_t.iter().any(|s| s == "Reset to recommended"));
     }
 
     #[test]
