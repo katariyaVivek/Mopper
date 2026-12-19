@@ -16,7 +16,7 @@ use crate::leftovers::{self, squash, OwnerIndex};
 use crate::model::Finding;
 use crate::platform::{self, is_within, InstalledApp, KnownDirs, NotStarted};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How Mopper reaches Windows for this. Tests swap it.
 #[derive(Clone, Copy)]
@@ -103,6 +103,9 @@ pub fn left_behind(
     let mut now_index: Option<OwnerIndex<'_>> = None;
     let mut left = Left::default();
     for c in leftovers::candidates(dirs) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         if squash(&c.name).len() < 3 || mine_index.owner(&c.path, &c.name).is_none() {
             continue;
         }
@@ -122,8 +125,14 @@ pub fn left_behind(
         let Some(mut f) =
             crate::scanner::leftover_finding(&c, &now, listed_caches, dirs, cancel, 0)
         else {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             continue;
         };
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let how = match own.as_deref() {
             Some(l) if platform::norm(l) == platform::norm(&c.path) => {
                 "Windows gave this folder as where it was installed"
@@ -149,10 +158,12 @@ pub fn left_behind(
     drop(now_index);
     // An install folder Mopper doesn't look in (another drive, say) that is
     // still there: shown, never cleaned.
-    left.elsewhere = own
-        .filter(|l| !leftovers::roots(dirs).iter().any(|(r, _)| is_within(l, r)))
-        .filter(|l| std::fs::symlink_metadata(l).is_ok_and(|m| m.is_dir()))
-        .filter(|l| !left.findings.iter().any(|f| is_within(l, &f.paths[0])));
+    if !cancel.load(Ordering::Relaxed) {
+        left.elsewhere = own
+            .filter(|l| !leftovers::roots(dirs).iter().any(|(r, _)| is_within(l, r)))
+            .filter(|l| std::fs::symlink_metadata(l).is_ok_and(|m| m.is_dir()))
+            .filter(|l| !left.findings.iter().any(|f| is_within(l, &f.paths[0])));
+    }
     left.apps = now;
     left
 }
@@ -343,5 +354,30 @@ mod tests {
         ] {
             assert_eq!(own(shared), None, "{shared}");
         }
+    }
+
+    #[test]
+    fn left_behind_exits_early_when_cancelled() {
+        let base = std::env::temp_dir().join(format!(
+            "mopper-uninstall-left-cancel-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let roaming = base.join("Roaming");
+        let elsewhere = base.join("Elsewhere").join("ZzqPaint");
+        fs::create_dir_all(roaming.join("ZzqPaint")).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(roaming.join("ZzqPaint").join("data.bin"), vec![1u8; 4096]).unwrap();
+        let dirs = KnownDirs {
+            appdata: Some(roaming),
+            ..Default::default()
+        };
+        let paint = app("ZzqPaint", "ZzqLabs", Some(&elsewhere));
+
+        let left = left_behind(&paint, vec![], &dirs, &[], &AtomicBool::new(true));
+        assert!(left.findings.is_empty(), "{:?}", left.findings);
+        assert!(left.shared.is_empty(), "{:?}", left.shared);
+        assert!(left.elsewhere.is_none(), "{:?}", left.elsewhere);
+        fs::remove_dir_all(&base).unwrap();
     }
 }

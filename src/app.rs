@@ -503,7 +503,11 @@ enum Stage {
     /// Non-blocking: offers *Check again* and *Close*.
     StillListed { checked_again: bool },
     /// Windows no longer lists it; Mopper looks for what it left.
-    Looking(std::thread::JoinHandle<uninstall::Left>),
+    Looking {
+        handle: std::thread::JoinHandle<uninstall::Left>,
+        cancel: Arc<AtomicBool>,
+        stopping: bool,
+    },
     /// What it left (finding indices, also under App leftovers), folders
     /// kept because another app uses them, and an install folder Mopper only
     /// shows. Asks whether to recycle the rows.
@@ -1204,7 +1208,7 @@ impl MopperApp {
             || self.retry.is_some()
             || matches!(
                 self.uninstall.as_ref().map(|j| &j.stage),
-                Some(Stage::Starting(_) | Stage::Looking(_))
+                Some(Stage::Starting(_) | Stage::Looking { .. })
             )
     }
 
@@ -2735,7 +2739,7 @@ impl MopperApp {
     fn uninstall_busy(&self) -> bool {
         matches!(
             self.uninstall.as_ref().map(|j| &j.stage),
-            Some(Stage::Starting(_) | Stage::Waiting { .. } | Stage::Looking(_))
+            Some(Stage::Starting(_) | Stage::Waiting { .. } | Stage::Looking { .. })
         ) || self.cleaning_leftovers()
     }
 
@@ -2923,16 +2927,43 @@ impl MopperApp {
                     }
                 }
             }
-            Stage::Looking(h) if h.is_finished() => match h.join() {
-                Ok(left) => self.found(&job.app, left),
-                Err(_) => Stage::Note {
-                    text: format!("Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again."),
-                    action: Some(RecoveryAction::ScanAgain),
-                },
-            },
+            Stage::Looking {
+                handle,
+                cancel,
+                stopping,
+            } if handle.is_finished() => {
+                if stopping || cancel.load(Relaxed) {
+                    let _ = handle.join();
+                    let mut marked_gone = false;
+                    for r in self.apps_view.iter_mut().filter(|r| r.app == job.app) {
+                        if !r.gone {
+                            r.gone = true;
+                            marked_gone = true;
+                        }
+                    }
+                    // Same invalidation as `found()`: the cached header
+                    // count and total must stop counting the uninstalled app.
+                    if marked_gone {
+                        self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
+                        self.visible_apps_cache = None;
+                    }
+                    Stage::Note {
+                        text: format!("Windows no longer lists {name}. Stopped looking for what it left. Scan again looks again."),
+                        action: Some(RecoveryAction::ScanAgain),
+                    }
+                } else {
+                    match handle.join() {
+                        Ok(left) => self.found(&job.app, left),
+                        Err(_) => Stage::Note {
+                            text: format!("Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again."),
+                            action: Some(RecoveryAction::ScanAgain),
+                        },
+                    }
+                }
+            }
             stage => {
                 again = match stage {
-                    Stage::Starting(_) | Stage::Looking(_) => Some(Duration::from_millis(250)),
+                    Stage::Starting(_) | Stage::Looking { .. } => Some(Duration::from_millis(250)),
                     Stage::Waiting { .. } => Some(Duration::from_secs(1)),
                     _ => None,
                 };
@@ -2992,22 +3023,27 @@ impl MopperApp {
             .filter(|f| f.group == Group::CachesTemp)
             .flat_map(|f| f.paths.iter().map(|p| (p.clone(), None)))
             .collect();
-        let (app, apps_now, cancel, ctx) = (
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (app, apps_now, cancel_worker, ctx) = (
             app.clone(),
             self.os.apps,
-            self.scan.shutdown.clone(),
+            cancel.clone(),
             crate::UI_CTX.get().cloned(),
         );
         let name = app.name.clone();
         match std::thread::Builder::new().name("mopper-left".into()).spawn(move || {
             let now = apps_now(&dirs);
-            let left = uninstall::left_behind(&app, now, &dirs, &listed, &cancel);
+            let left = uninstall::left_behind(&app, now, &dirs, &listed, &cancel_worker);
             if let Some(c) = ctx {
                 c.request_repaint();
             }
             left
         }) {
-            Ok(h) => Stage::Looking(h),
+            Ok(handle) => Stage::Looking {
+                handle,
+                cancel,
+                stopping: false,
+            },
             Err(e) => Stage::Note {
                 text: format!("Windows no longer lists {name}. Mopper couldn't look for what it left ({e}); Scan again looks again."),
                 action: Some(RecoveryAction::ScanAgain),
@@ -3208,6 +3244,13 @@ impl eframe::App for MopperApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(UninstallJob {
+            stage: Stage::Looking { cancel, .. },
+            ..
+        }) = &self.uninstall
+        {
+            cancel.store(true, Relaxed);
+        }
         self.history.worker.shutdown();
     }
 }
@@ -4112,15 +4155,22 @@ impl MopperApp {
             self.go_uninstall();
         }
         if c.uninstall_stop {
-            if let Some(job) = self
-                .uninstall
-                .as_mut()
-                .filter(|j| matches!(j.stage, Stage::Waiting { .. }))
-            {
-                job.stage = Stage::Note {
-                    text: format!("Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.", job.app.name),
-                    action: Some(RecoveryAction::ScanAgain),
-                };
+            if let Some(job) = self.uninstall.as_mut() {
+                match &mut job.stage {
+                    Stage::Waiting { .. } => {
+                        job.stage = Stage::Note {
+                            text: format!("Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.", job.app.name),
+                            action: Some(RecoveryAction::ScanAgain),
+                        };
+                    }
+                    Stage::Looking {
+                        cancel, stopping, ..
+                    } => {
+                        cancel.store(true, Relaxed);
+                        *stopping = true;
+                    }
+                    _ => {}
+                }
             }
         }
         if c.uninstall_check {
@@ -7051,8 +7101,14 @@ impl MopperApp {
                         }
                     });
                 }
-                Stage::Looking(_) => {
+                Stage::Looking { stopping, .. } => {
                     say(ui, &format!("Windows no longer lists {name}. Looking for what it left…"));
+                    ui.add_space(2.0);
+                    if *stopping {
+                        small(ui, "Stopping");
+                    } else if link(ui, "Stop looking", 13.0) {
+                        c.uninstall_stop = true;
+                    }
                 }
                 Stage::Found {
                     rows,
@@ -10976,7 +11032,7 @@ mod tests {
         app.poll_uninstall();
         assert!(matches!(
             app.uninstall.as_ref().unwrap().stage,
-            Stage::Looking(_)
+            Stage::Looking { .. }
         ));
         poll_until(&mut app, |s| matches!(s, Stage::Found { .. }));
         let found = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
@@ -12948,7 +13004,7 @@ mod tests {
         app.poll_uninstall();
         assert!(matches!(
             app.uninstall.as_ref().unwrap().stage,
-            Stage::Looking(_)
+            Stage::Looking { .. }
         ));
         poll_until(&mut app, |s| matches!(s, Stage::Found { .. }));
         let Some(Stage::Found { rows, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else {
@@ -22707,7 +22763,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         app.uninstall = Some(UninstallJob {
             app: app_info,
-            stage: Stage::Looking(panicked),
+            stage: Stage::Looking {
+                handle: panicked,
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            },
         });
         poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
         let Some(Stage::Note { action, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else {
@@ -25267,10 +25327,14 @@ mod tests {
 
         // Active Stage::Looking
         let (l_tx, l_rx) = std::sync::mpsc::channel::<()>();
-        let mut looking = uninstall_showcase(Stage::Looking(std::thread::spawn(move || {
-            let _ = l_rx.recv();
-            uninstall::Left::default()
-        })));
+        let mut looking = uninstall_showcase(Stage::Looking {
+            handle: std::thread::spawn(move || {
+                let _ = l_rx.recv();
+                uninstall::Left::default()
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        });
         let (cmds, _) = draw_frame(&ctx, &mut looking, true, vec![]);
         assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
         assert_eq!(looking.close_guard, CloseGuard::Idle);
@@ -27398,5 +27462,136 @@ mod tests {
             "clean_left must reset Stage::Found::stopped to false"
         );
         app.finish_cleaning();
+    }
+
+    #[test]
+    fn stop_looking_cancels_leftover_scan_and_unblocks_app() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let app_info = InstalledApp {
+            name: "ZzqPaint".into(),
+            publisher: "ZzqLabs".into(),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps = vec![app_info.clone()];
+        app.apps_view = app.app_rows();
+        assert_eq!(app.apps_view.len(), 1);
+        assert!(!app.apps_view[0].gone);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = rx.recv();
+            // Even if the worker returns a finding right as Stop looking is clicked,
+            // poll_uninstall must treat the job as cancelled and skip inserting it.
+            let mut f = crate::clean::tests::finding_for(
+                vec![PathBuf::from("/fake/Roaming/ZzqPaint")],
+                "leftover",
+            );
+            f.group = Group::Leftovers;
+            f.bytes = 4096;
+            f.left_by = Some("ZzqPaint".into());
+            uninstall::Left {
+                findings: vec![f],
+                ..Default::default()
+            }
+        });
+        app.uninstall = Some(UninstallJob {
+            app: app_info,
+            stage: Stage::Looking {
+                handle,
+                cancel: cancel.clone(),
+                stopping: false,
+            },
+        });
+
+        // While looking: Stop looking is shown, and Clean / Scan again are blocked.
+        let looking_panel =
+            painted_at(1280.0, |ui| app.uninstall_panel(ui, &mut Clicks::default()));
+        assert!(
+            looking_panel.iter().any(|t| t == "Stop looking"),
+            "{looking_panel:?}"
+        );
+        assert!(app.uninstall_busy());
+        assert!(app.scan_again_blocker().is_some());
+        assert!(app.clean_blocker().is_some());
+
+        // Clicking Stop looking sets cancel and stopping, keeps busy until worker exits.
+        let c = click_text(1280.0, "Stop looking", |ui, c| app.uninstall_panel(ui, c));
+        assert!(c.uninstall_stop);
+        app.apply(c);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!app.scan.shutdown.load(Ordering::Relaxed));
+        assert!(matches!(
+            app.uninstall.as_ref().map(|j| &j.stage),
+            Some(Stage::Looking { stopping: true, .. })
+        ));
+        let stopping_panel =
+            painted_at(1280.0, |ui| app.uninstall_panel(ui, &mut Clicks::default()));
+        assert!(
+            stopping_panel.iter().any(|t| t == "Stopping"),
+            "{stopping_panel:?}"
+        );
+        assert!(
+            !stopping_panel.iter().any(|t| t == "Stop looking"),
+            "{stopping_panel:?}"
+        );
+        assert!(app.uninstall_busy());
+        assert!(app.scan_again_blocker().is_some());
+        assert!(app.clean_blocker().is_some());
+
+        // Once the worker exits, poll_uninstall marks the app gone, skips partial
+        // findings, moves to Stage::Note with ScanAgain, and unblocks Clean / Scan again.
+        let rev_before = app.apps_view_rev;
+        tx.send(()).unwrap();
+        poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
+        let Some(Stage::Note { text, action }) = app.uninstall.as_ref().map(|j| &j.stage) else {
+            unreachable!()
+        };
+        assert!(text.contains("Stopped looking"), "{text}");
+        assert_ne!(
+            app.apps_view_rev, rev_before,
+            "marking the app gone must invalidate the cached apps header summary"
+        );
+        assert!(app.visible_apps_cache.is_none());
+        assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+        assert!(
+            app.findings.is_empty(),
+            "cancelled leftover scan must not insert partial findings"
+        );
+        assert!(app.apps_view[0].gone);
+        assert!(!app.uninstall_busy());
+        assert_eq!(app.scan_again_blocker(), None);
+        assert_eq!(app.clean_blocker(), None);
+    }
+
+    #[test]
+    fn on_exit_signals_active_looking_cancel_flag() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = rx.recv();
+            uninstall::Left::default()
+        });
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "ZzqPaint".into(),
+                removable: true,
+                ..Default::default()
+            },
+            stage: Stage::Looking {
+                handle,
+                cancel: cancel.clone(),
+                stopping: false,
+            },
+        });
+
+        eframe::App::on_exit(&mut app, None);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!app.scan.shutdown.load(Ordering::Relaxed));
+        let _ = tx.send(());
     }
 }
