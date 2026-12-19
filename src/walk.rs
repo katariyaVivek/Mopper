@@ -147,9 +147,11 @@ impl Walker<'_> {
         if self.cancel.load(Relaxed) {
             return node;
         }
+        let keep_child_names = depth < self.max_depth && self.keep_min < u64::MAX;
         let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
         let mut files = 0u64;
         let mut seen = 0u64;
+        let mut too_new_bytes = 0u64;
         let res = list_dir(path, &mut |e| {
             seen += 1;
             // Links are never followed, and a link to a file holds nothing
@@ -158,11 +160,16 @@ impl Walker<'_> {
                 return;
             }
             if e.is_dir {
-                subdirs.push((e.join_to(path), e.name_to_string()));
+                let child_name = if keep_child_names {
+                    e.name_to_string()
+                } else {
+                    String::new()
+                };
+                subdirs.push((e.join_to(path), child_name));
                 return;
             }
             if !crate::rules::covers(&[], self.older_than, "", e.mtime, e.ctime) {
-                self.counters.too_new.fetch_add(e.size, Relaxed);
+                too_new_bytes += e.size;
                 return;
             }
             files += 1;
@@ -190,6 +197,9 @@ impl Walker<'_> {
         self.counters.files.fetch_add(files, Relaxed);
         self.counters.dirs.fetch_add(1, Relaxed);
         self.counters.bytes.fetch_add(node.bytes, Relaxed);
+        if too_new_bytes > 0 {
+            self.counters.too_new.fetch_add(too_new_bytes, Relaxed);
+        }
 
         let next_depth = depth.saturating_add(1);
         let children: Vec<DirNode> = if subdirs.len() > 1 {
@@ -712,5 +722,185 @@ mod tests {
             );
             assert_eq!(b.unreadable, 1);
         }
+    }
+
+    #[test]
+    fn preserves_root_name_and_totals_when_folding_all_or_bounded_depths() {
+        let dir = std::env::temp_dir().join(format!("mopper-fold-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("alpha/beta/gamma")).unwrap();
+        fs::create_dir_all(dir.join("delta/epsilon")).unwrap();
+        fs::write(dir.join("root.bin"), vec![0u8; 100]).unwrap();
+        fs::write(dir.join("alpha/a.bin"), vec![0u8; 200]).unwrap();
+        fs::write(dir.join("alpha/beta/b.bin"), vec![0u8; 300]).unwrap();
+        fs::write(dir.join("alpha/beta/gamma/c.bin"), vec![0u8; 400]).unwrap();
+        fs::write(dir.join("delta/d.bin"), vec![0u8; 150]).unwrap();
+        fs::write(dir.join("delta/epsilon/e.bin"), vec![0u8; 250]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+
+        // max_depth = 0: root name is preserved, all descendants folded into other_bytes.
+        let c_zero = Counters::default();
+        let w_zero = Walker {
+            cancel: &cancel,
+            counters: &c_zero,
+            keep_min: 1,
+            max_depth: 0,
+            older_than: 0,
+            denied: None,
+        };
+        let n_zero = w_zero.walk(&dir, "root-zero".into());
+        assert_eq!(n_zero.name, "root-zero");
+        assert!(n_zero.children.is_empty());
+        assert_eq!(n_zero.bytes, 1_400);
+        assert_eq!(n_zero.other_bytes, 1_400);
+        assert_eq!(n_zero.files, 6);
+        assert_eq!(c_zero.bytes.load(Relaxed), 1_400);
+        assert_eq!(c_zero.files.load(Relaxed), 6);
+        assert_eq!(c_zero.dirs.load(Relaxed), 6);
+        assert_eq!(c_zero.too_new.load(Relaxed), 0);
+
+        // max_depth = 1: root and depth-1 children keep names; depth >= 2 folded.
+        let c_one = Counters::default();
+        let w_one = Walker {
+            cancel: &cancel,
+            counters: &c_one,
+            keep_min: 1,
+            max_depth: 1,
+            older_than: 0,
+            denied: None,
+        };
+        let n_one = w_one.walk(&dir, "root-one".into());
+        assert_eq!(n_one.name, "root-one");
+        assert_eq!(n_one.bytes, 1_400);
+        assert_eq!(n_one.other_bytes, 100);
+        assert_eq!(n_one.files, 6);
+        assert_eq!(n_one.children.len(), 2);
+        // Children are sorted descending by bytes: alpha (900) then delta (400).
+        assert_eq!(n_one.children[0].name, "alpha");
+        assert_eq!(n_one.children[0].bytes, 900);
+        assert_eq!(n_one.children[0].other_bytes, 900);
+        assert_eq!(n_one.children[0].files, 3);
+        assert!(n_one.children[0].children.is_empty());
+        assert_eq!(n_one.children[1].name, "delta");
+        assert_eq!(n_one.children[1].bytes, 400);
+        assert_eq!(n_one.children[1].other_bytes, 400);
+        assert_eq!(n_one.children[1].files, 2);
+        assert!(n_one.children[1].children.is_empty());
+
+        // keep_min = u64::MAX: root name is preserved, all children folded regardless of max_depth.
+        let c_max = Counters::default();
+        let w_max = Walker {
+            cancel: &cancel,
+            counters: &c_max,
+            keep_min: u64::MAX,
+            max_depth: usize::MAX,
+            older_than: 0,
+            denied: None,
+        };
+        let n_max = w_max.walk(&dir, "root-max".into());
+        assert_eq!(n_max.name, "root-max");
+        assert!(n_max.children.is_empty());
+        assert_eq!(n_max.bytes, 1_400);
+        assert_eq!(n_max.other_bytes, 1_400);
+        assert_eq!(n_max.files, 6);
+        assert_eq!(c_max.bytes.load(Relaxed), 1_400);
+        assert_eq!(c_max.files.load(Relaxed), 6);
+        assert_eq!(c_max.dirs.load(Relaxed), 6);
+        assert_eq!(c_max.too_new.load(Relaxed), 0);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batches_too_new_across_multiple_directories() {
+        let dir = std::env::temp_dir().join(format!("mopper-age-multi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub1/nested")).unwrap();
+        fs::create_dir_all(dir.join("sub2")).unwrap();
+
+        let ten_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
+        let write_old = |path: PathBuf, len: usize| {
+            fs::write(&path, vec![0u8; len]).unwrap();
+            let f = fs::File::options().write(true).open(&path).unwrap();
+            let times = fs::FileTimes::new().set_modified(ten_days_ago);
+            #[cfg(windows)]
+            let times = std::os::windows::fs::FileTimesExt::set_created(times, ten_days_ago);
+            f.set_times(times).unwrap();
+        };
+
+        // Recent files across root, sub1, sub1/nested, and sub2.
+        fs::write(dir.join("new_root.tmp"), vec![0u8; 110]).unwrap();
+        fs::write(dir.join("sub1/new_a.tmp"), vec![0u8; 220]).unwrap();
+        fs::write(dir.join("sub1/new_b.tmp"), vec![0u8; 330]).unwrap();
+        fs::write(dir.join("sub1/nested/new_c.tmp"), vec![0u8; 440]).unwrap();
+        fs::write(dir.join("sub2/new_d.tmp"), vec![0u8; 550]).unwrap();
+        // Old files across sub1, sub1/nested, and sub2.
+        write_old(dir.join("sub1/old_a.tmp"), 700);
+        write_old(dir.join("sub1/nested/old_b.tmp"), 800);
+        write_old(dir.join("sub2/old_c.tmp"), 900);
+
+        let birth_known = fs::metadata(dir.join("sub1/old_a.tmp"))
+            .and_then(|m| m.created())
+            .is_ok();
+
+        let cancel = AtomicBool::new(false);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let counters = Counters::default();
+        let w = Walker {
+            cancel: &cancel,
+            counters: &counters,
+            keep_min: 1,
+            max_depth: 1,
+            older_than: now - 7 * 86_400,
+            denied: None,
+        };
+        let n = w.walk(&dir, "age-root".into());
+        assert_eq!(n.name, "age-root");
+        let recent_total = 110 + 220 + 330 + 440 + 550;
+        let old_total = 700 + 800 + 900;
+        let (exp_bytes, exp_files, exp_too_new) = match (cfg!(windows), birth_known) {
+            (true, _) | (false, false) => (old_total, 3, recent_total),
+            (false, true) => (0, 0, recent_total + old_total),
+        };
+        assert_eq!(n.bytes, exp_bytes);
+        assert_eq!(n.files, exp_files);
+        assert_eq!(counters.bytes.load(Relaxed), exp_bytes);
+        assert_eq!(counters.files.load(Relaxed), exp_files);
+        assert_eq!(counters.too_new.load(Relaxed), exp_too_new);
+        assert_eq!(counters.dirs.load(Relaxed), 4);
+        if exp_bytes > 0 {
+            assert_eq!(n.children.len(), 2);
+            assert_eq!(n.children[0].name, "sub1");
+            assert_eq!(n.children[0].bytes, 1_500);
+            assert_eq!(n.children[0].other_bytes, 1_500);
+            assert!(n.children[0].children.is_empty());
+            assert_eq!(n.children[1].name, "sub2");
+            assert_eq!(n.children[1].bytes, 900);
+        } else {
+            assert!(n.children.is_empty());
+        }
+
+        // Control walk with older_than = 0 counts all files and leaves too_new at 0.
+        let c_all = Counters::default();
+        let w_all = Walker {
+            cancel: &cancel,
+            counters: &c_all,
+            keep_min: 1,
+            max_depth: usize::MAX,
+            older_than: 0,
+            denied: None,
+        };
+        let n_all = w_all.walk(&dir, "age-root".into());
+        assert_eq!(n_all.bytes, recent_total + old_total);
+        assert_eq!(n_all.files, 8);
+        assert_eq!(c_all.too_new.load(Relaxed), 0);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
