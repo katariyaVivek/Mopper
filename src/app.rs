@@ -27916,4 +27916,59 @@ mod tests {
         assert!(!app.scan.shutdown.load(Ordering::Relaxed));
         let _ = tx.send(());
     }
+
+    #[test]
+    fn installed_apps_view_and_count_exclude_non_removable_store_packages() {
+        let dirs = KnownDirs {
+            windir: Some(PathBuf::from(r"C:\Windows")),
+            program_files: Some(PathBuf::from(r"C:\Program Files")),
+            ..Default::default()
+        };
+        let (mut app, _events) = bare_app(dirs);
+        app.apps = vec![
+            InstalledApp {
+                name: "Win32 App".into(),
+                publisher: "Contoso".into(),
+                location: Some(PathBuf::from(r"C:\Program Files\Contoso\Win32 App")),
+                source: AppSource::Programs,
+                entry: None,
+                removable: true,
+            },
+            InstalledApp {
+                name: "Calculator".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: true,
+            },
+            InstalledApp {
+                name: "VCLibs.140.00".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: false,
+            },
+            InstalledApp {
+                name: "StartMenuExperienceHost".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: false,
+            },
+        ];
+
+        assert_eq!(app.apps_count(), 2);
+        let rows = app.app_rows();
+        let names: Vec<&str> = rows.iter().map(|r| r.app.name.as_str()).collect();
+        assert_eq!(names, vec!["Calculator", "Win32 App"]);
+    }
 }

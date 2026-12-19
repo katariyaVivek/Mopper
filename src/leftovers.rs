@@ -904,4 +904,61 @@ mod tests {
         assert!(owner(&p, "Steam", &empty).is_none());
         assert!(empty_index.owner(&p, "Steam").is_none());
     }
+
+    #[test]
+    fn non_removable_store_packages_still_protect_folders_and_appear_in_compared_with() {
+        let apps = vec![
+            InstalledApp {
+                name: "VCLibs.140.00".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: false,
+            },
+            InstalledApp {
+                name: "StartMenuExperienceHost".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: false,
+            },
+            InstalledApp {
+                name: "Calculator".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: true,
+            },
+        ];
+
+        let idx = OwnerIndex::new(&apps);
+        let vclibs_dir = PathBuf::from(
+            r"C:\Program Files\WindowsApps\Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe",
+        );
+        assert_eq!(
+            owner(&vclibs_dir, "Microsoft.VCLibs.140.00", &apps).map(|a| a.name.as_str()),
+            Some("VCLibs.140.00")
+        );
+        assert_eq!(
+            idx.owner(&vclibs_dir, "Microsoft.VCLibs.140.00")
+                .map(|a| a.name.as_str()),
+            Some("VCLibs.140.00")
+        );
+        let start_dir = PathBuf::from(r"C:\Users\a\AppData\Local\StartMenuExperienceHost");
+        assert_eq!(
+            idx.owner(&start_dir, "StartMenuExperienceHost")
+                .map(|a| a.name.as_str()),
+            Some("StartMenuExperienceHost")
+        );
+        assert!(compared_with(&apps).contains("3 Store apps"));
+    }
 }
