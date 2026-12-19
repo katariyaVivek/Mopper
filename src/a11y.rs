@@ -88,6 +88,24 @@ pub fn static_text(resp: &Response, text: &str) {
     });
 }
 
+/// Attach an accessible description to `resp` (such as a tooltip explanation)
+/// when `description` is non-empty, preserving any existing non-empty
+/// description and skipping text identical to the node's own label.
+pub fn describe(resp: &Response, description: &str) {
+    if description.is_empty() {
+        return;
+    }
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        if node.description().is_some_and(|d| !d.is_empty()) {
+            return;
+        }
+        if node.label() == Some(description) || node.value() == Some(description) {
+            return;
+        }
+        node.set_description(description);
+    });
+}
+
 /// Expose a heading (`Role::Heading`) with a one-based hierarchical `level`
 /// (`1` = top-level `<h1>`, `2` = major section, `3` = subsection).
 ///
@@ -601,6 +619,74 @@ mod tests {
         assert!(
             is_descendant(&update, dock_id, clean_id),
             "Clean actions region must parent Clean now button"
+        );
+    }
+
+    #[test]
+    fn describe_sets_description_preserves_existing_and_skips_duplicates() {
+        let ctx = egui::Context::default();
+        let mut label_id = egui::Id::NULL;
+        let update = run_a11y(&ctx, 0.0, |ui| {
+            let (_, r_pill) =
+                ui.allocate_exact_size(Vec2::new(180.0, 22.0), Sense::focusable_noninteractive());
+            static_text(&r_pill, "Cleans only when you confirm");
+            describe(&r_pill, "Nothing is cleaned until you confirm.");
+
+            let (_, r_empty) =
+                ui.allocate_exact_size(Vec2::new(120.0, 22.0), Sense::focusable_noninteractive());
+            static_text(&r_empty, "Empty description target");
+            describe(&r_empty, "");
+
+            let (_, r_existing) = ui.allocate_exact_size(Vec2::new(100.0, 32.0), Sense::hover());
+            button(
+                &r_existing,
+                "Clean now",
+                false,
+                Some("Original disabled reason."),
+            );
+            describe(&r_existing, "Replacement tooltip text.");
+
+            let (_, r_dup) =
+                ui.allocate_exact_size(Vec2::new(160.0, 22.0), Sense::focusable_noninteractive());
+            static_text(&r_dup, "Scanning C: · 400 files");
+            describe(&r_dup, "Scanning C: · 400 files");
+
+            let r_label = ui.add(
+                egui::Label::new("Consequence summary").sense(Sense::focusable_noninteractive()),
+            );
+            label_id = r_label.id;
+            describe(&r_label, "DirectX shader cache\n\nRebuilt automatically.");
+        });
+
+        let pill = find_node(&update, "Cleans only when you confirm");
+        assert_eq!(pill.role(), Role::Label);
+        assert_eq!(
+            pill.description(),
+            Some("Nothing is cleaned until you confirm.")
+        );
+
+        let empty = find_node(&update, "Empty description target");
+        assert_eq!(empty.description(), None);
+
+        let existing = find_node(&update, "Clean now");
+        assert_eq!(existing.description(), Some("Original disabled reason."));
+
+        let dup = find_node(&update, "Scanning C: · 400 files");
+        assert_eq!(dup.description(), None);
+
+        let (_, label) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == label_id.accesskit_id())
+            .expect("egui::Label node must appear in AccessKit tree");
+        assert_eq!(label.role(), Role::Label);
+        assert_eq!(
+            label.label().or_else(|| label.value()),
+            Some("Consequence summary")
+        );
+        assert_eq!(
+            label.description(),
+            Some("DirectX shader cache\n\nRebuilt automatically.")
         );
     }
 }
