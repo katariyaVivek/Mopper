@@ -957,7 +957,9 @@ impl Run<'_> {
                     return;
                 }
                 self.set_at(dir);
-                let summaries = measure_tree(dir, &self.busy);
+                let Some(summaries) = measure_tree(dir, &self.busy, self.cancel) else {
+                    return;
+                };
                 self.recycle_tree(dir, "", 0, &summaries);
             }
         } else {
@@ -1096,7 +1098,15 @@ impl Run<'_> {
             return;
         }
         let (bytes, files) = if is_dir {
-            let m = measured.unwrap_or_else(|| measure(path));
+            let m = match measured {
+                Some(m) => m,
+                None => {
+                    let Some(m) = measure(path, Some(self.cancel)) else {
+                        return;
+                    };
+                    m
+                }
+            };
             // An empty folder has no times to check; it holds nothing new.
             let changed =
                 (m.files > 0 && !self.unchanged(m.newest_m, m.newest_c)) || m.bytes > self.budget;
@@ -1106,7 +1116,9 @@ impl Run<'_> {
                 // cloud-only files, and anything changed or over budget.
                 let rel = if depth == 0 { "" } else { shown.as_str() };
                 if self.cutoff > 0 {
-                    let summaries = measure_tree(path, &self.busy);
+                    let Some(summaries) = measure_tree(path, &self.busy, self.cancel) else {
+                        return;
+                    };
                     self.recycle_tree(path, rel, depth.max(1), &summaries);
                 } else {
                     self.recycle_around(path, rel, &[], depth.max(1));
@@ -1234,12 +1246,20 @@ struct Measured {
 }
 
 /// Reads all of `dir`, without following links (a link inside moves with
-/// the folder as a link; what it points to is not touched).
-fn measure(dir: &Path) -> Measured {
+/// the folder as a link; what it points to is not touched). Returns `None`
+/// if `cancel` is triggered before the walk completes.
+fn measure(dir: &Path, cancel: Option<&AtomicBool>) -> Option<Measured> {
+    let cancelled = || cancel.is_some_and(|c| c.load(Relaxed));
     let mut m = Measured::default();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
+        if cancelled() {
+            return None;
+        }
         let listed = list_dir(&d, &mut |e| {
+            if cancelled() {
+                return;
+            }
             if e.is_link {
                 m.links += 1;
                 return;
@@ -1261,27 +1281,44 @@ fn measure(dir: &Path) -> Measured {
             m.newest_m = m.newest_m.max(e.mtime);
             m.newest_c = m.newest_c.max(e.ctime);
         });
+        if cancelled() {
+            return None;
+        }
         if listed.is_err() {
             m.unreadable += 1;
         }
     }
-    m
+    Some(m)
 }
 
 /// Measures every non-busy folder under `root` in one iterative bottom-up pass
 /// without following links, folding child totals into each parent directory.
-fn measure_tree(root: &Path, busy: &[PathBuf]) -> HashMap<PathBuf, Measured> {
+/// Returns `None` if `cancel` is triggered before the walk completes.
+fn measure_tree(
+    root: &Path,
+    busy: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Option<HashMap<PathBuf, Measured>> {
+    if cancel.load(Relaxed) {
+        return None;
+    }
     let busy_norm: Vec<String> = busy.iter().map(|b| norm(b)).collect();
     let is_busy = |p: &Path| !busy_norm.is_empty() && busy_norm.iter().any(|b| *b == norm(p));
     if is_busy(root) {
-        return HashMap::new();
+        return Some(HashMap::new());
     }
     let mut nodes: Vec<(PathBuf, Option<usize>, Measured)> = Vec::new();
     let mut stack: Vec<(PathBuf, Option<usize>)> = vec![(root.to_path_buf(), None)];
     while let Some((d, parent)) = stack.pop() {
+        if cancel.load(Relaxed) {
+            return None;
+        }
         let idx = nodes.len();
         let mut m = Measured::default();
         let listed = list_dir(&d, &mut |e| {
+            if cancel.load(Relaxed) {
+                return;
+            }
             if e.is_link {
                 m.links += 1;
                 return;
@@ -1293,12 +1330,22 @@ fn measure_tree(root: &Path, busy: &[PathBuf]) -> HashMap<PathBuf, Measured> {
                 }
                 return;
             }
-            m.cloud |= e.cloud;
+            m.cloud |= e.cloud || is_test_cloud(&e);
+            if !e.cloud {
+                match hard_link_count(&e.join_to(&d)) {
+                    Ok(n) if n > 1 => m.hard_links += 1,
+                    Ok(_) => {}
+                    Err(_) => m.unreadable += 1,
+                }
+            }
             m.files += 1;
             m.bytes += e.size;
             m.newest_m = m.newest_m.max(e.mtime);
             m.newest_c = m.newest_c.max(e.ctime);
         });
+        if cancel.load(Relaxed) {
+            return None;
+        }
         if listed.is_err() {
             m.unreadable += 1;
         }
@@ -1315,9 +1362,10 @@ fn measure_tree(root: &Path, busy: &[PathBuf]) -> HashMap<PathBuf, Measured> {
             par.cloud |= child.cloud;
             par.unreadable += child.unreadable;
             par.links += child.links;
+            par.hard_links += child.hard_links;
         }
     }
-    nodes.into_iter().map(|(path, _, m)| (path, m)).collect()
+    Some(nodes.into_iter().map(|(path, _, m)| (path, m)).collect())
 }
 
 /// Metadata read without following links, with the handle closed immediately.
@@ -1476,7 +1524,9 @@ fn validate_recycle_item(
                 ))
             }
         }
-        let m = measure(item_path);
+        let Some(m) = measure(item_path, None) else {
+            return RecycleCheck::Changed(0);
+        };
         if m.hard_links > 0 {
             return RecycleCheck::Linked;
         }
@@ -3720,7 +3770,7 @@ pub(crate) mod tests {
 
         let listed_start = crate::walk::LISTED.lock().unwrap().len();
         let t0 = std::time::Instant::now();
-        let summaries = measure_tree(&temp, &run.busy);
+        let summaries = measure_tree(&temp, &run.busy, run.cancel).unwrap();
         run.recycle_tree(&temp, "", 0, &summaries);
         let elapsed = t0.elapsed();
 
@@ -3788,6 +3838,203 @@ pub(crate) mod tests {
             );
         }
         unlink(&link_path);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn measure_tree_detects_hard_links_and_rolls_up_to_parents() {
+        let (base, _, _) = leftover_setup("measure-tree-hardlink");
+        let root = base.join("Temp");
+        let parent = root.join("parent");
+        let nested = parent.join("nested");
+        let clean_sib = parent.join("clean_sib");
+        write(&nested.join("normal.tmp"), 30);
+        write(&clean_sib.join("ok.tmp"), 20);
+        let outside = base.join("precious.bin");
+        fs::write(&outside, vec![7u8; 50]).unwrap();
+        fs::hard_link(&outside, nested.join("linked.tmp")).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let summaries = measure_tree(&root, &[], &cancel).expect("not cancelled");
+        assert_eq!(summaries[&nested].hard_links, 1);
+        assert_eq!(summaries[&parent].hard_links, 1);
+        assert_eq!(summaries[&root].hard_links, 1);
+        assert_eq!(summaries[&clean_sib].hard_links, 0);
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn measure_tree_detects_test_cloud_and_rolls_up_to_parents() {
+        let (base, _, _) = leftover_setup("measure-tree-cloud");
+        let root = base.join("Temp");
+        let parent = root.join("parent");
+        let nested = parent.join("nested");
+        let clean_sib = parent.join("clean_sib");
+        write(&nested.join("local.tmp"), 30);
+        write(&nested.join("cloud.tmp"), 40);
+        write(&clean_sib.join("ok.tmp"), 20);
+
+        CLOUD_OF.with(|c| *c.borrow_mut() = Some("cloud.tmp".into()));
+        let cancel = AtomicBool::new(false);
+        let summaries = measure_tree(&root, &[], &cancel).expect("not cancelled");
+        clear_faults();
+
+        assert!(summaries[&nested].cloud);
+        assert!(summaries[&parent].cloud);
+        assert!(summaries[&root].cloud);
+        assert!(!summaries[&clean_sib].cloud);
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn user_temp_subfolder_with_nested_hard_link_descends_and_recycles_siblings() {
+        let (base, mut dirs, _) = leftover_setup("temp-nested-hardlink");
+        let temp = base.join("Temp");
+        dirs.temp = Some(temp.clone());
+        let sub = temp.join("olddir");
+        let nested = sub.join("nested");
+        let clean_sib = sub.join("clean_sib");
+        let outside = base.join("precious.bin");
+        fs::write(&outside, vec![9u8; 60]).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        fs::hard_link(&outside, nested.join("linked.tmp")).unwrap();
+        write(&nested.join("normal.tmp"), 35);
+        write(&clean_sib.join("ok.tmp"), 25);
+        make_old(&nested.join("linked.tmp"));
+        make_old(&nested.join("normal.tmp"));
+        make_old(&clean_sib.join("ok.tmp"));
+        settle();
+
+        let now = now_unix();
+        let mut f = finding(vec![temp.clone()], "user-temp");
+        f.bytes = 120;
+        f.files = 3;
+        f.measured_at = now + 120;
+
+        let log = Mutex::new(Log::default());
+        let cancel = AtomicBool::new(false);
+        let mut run = Run {
+            f: &f,
+            r: Receipt {
+                measured: f.bytes,
+                ..Default::default()
+            },
+            budget: f.bytes,
+            cutoff: now + 60,
+            log: &log,
+            cancel: &cancel,
+            at: temp.clone(),
+            busy: Vec::new(),
+            recycler: None,
+        };
+
+        run.recycle();
+
+        assert_eq!((run.r.recycled.files, run.r.recycled.bytes), (2, 60));
+        assert!(!nested.join("normal.tmp").exists());
+        assert!(!clean_sib.exists());
+        assert!(nested.join("linked.tmp").exists());
+        assert_eq!(fs::read(&outside).unwrap(), vec![9u8; 60]);
+        assert_eq!(run.r.problems.len(), 1, "{:?}", run.r.problems);
+        assert!(
+            run.r.problems[0].contains("linked.tmp") && run.r.problems[0].contains("hard link"),
+            "{:?}",
+            run.r.problems
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn user_temp_subfolder_with_test_cloud_recycles_local_siblings() {
+        let (base, mut dirs, _) = leftover_setup("temp-cloud-descend");
+        let temp = base.join("Temp");
+        dirs.temp = Some(temp.clone());
+        let sub = temp.join("olddir");
+        let nested = sub.join("nested");
+        let clean_sib = sub.join("clean_sib");
+        write(&nested.join("local.tmp"), 35);
+        write(&nested.join("cloud.tmp"), 45);
+        write(&clean_sib.join("ok.tmp"), 25);
+        make_old(&nested.join("local.tmp"));
+        make_old(&nested.join("cloud.tmp"));
+        make_old(&clean_sib.join("ok.tmp"));
+        settle();
+
+        let now = now_unix();
+        let mut f = finding(vec![temp.clone()], "user-temp");
+        f.bytes = 105;
+        f.files = 3;
+        f.measured_at = now + 120;
+
+        let log = Mutex::new(Log::default());
+        let cancel = AtomicBool::new(false);
+        let mut run = Run {
+            f: &f,
+            r: Receipt {
+                measured: f.bytes,
+                ..Default::default()
+            },
+            budget: f.bytes,
+            cutoff: now + 60,
+            log: &log,
+            cancel: &cancel,
+            at: temp.clone(),
+            busy: Vec::new(),
+            recycler: None,
+        };
+
+        CLOUD_OF.with(|c| *c.borrow_mut() = Some("cloud.tmp".into()));
+        run.recycle();
+        clear_faults();
+
+        assert_eq!((run.r.recycled.files, run.r.recycled.bytes), (2, 60));
+        assert!(!nested.join("local.tmp").exists());
+        assert!(!clean_sib.exists());
+        assert!(nested.join("cloud.tmp").exists());
+        assert!(
+            run.r
+                .problems
+                .iter()
+                .any(|p| p.contains("cloud (OneDrive)")),
+            "{:?}",
+            run.r.problems
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn measure_and_measure_tree_exit_early_when_cancelled() {
+        let (base, _, _) = leftover_setup("measure-cancel");
+        let root = base.join("Temp");
+        write(&root.join("a").join("one.tmp"), 10);
+        write(&root.join("b").join("two.tmp"), 20);
+
+        let cancel = AtomicBool::new(true);
+        assert!(measure(&root, Some(&cancel)).is_none());
+        assert!(measure_tree(&root, &[], &cancel).is_none());
+        // `LISTED` is shared by every test running in parallel (and some
+        // clear it), so check only for folders under this test's own root.
+        let listed_here: Vec<PathBuf> = crate::walk::LISTED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| is_within(p, &root))
+            .cloned()
+            .collect();
+        assert!(
+            listed_here.is_empty(),
+            "cancelled measure/measure_tree must not walk directories: {listed_here:?}"
+        );
+
+        // Uncancelled walk still succeeds and returns full totals.
+        cancel.store(false, Relaxed);
+        let m = measure(&root, Some(&cancel)).expect("uncancelled measure");
+        assert_eq!((m.files, m.bytes), (2, 30));
+        let summaries = measure_tree(&root, &[], &cancel).expect("uncancelled measure_tree");
+        assert_eq!((summaries[&root].files, summaries[&root].bytes), (2, 30));
+
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -4651,7 +4898,7 @@ pub(crate) mod tests {
                 r.recycled,
                 rel_text(&format!("{:?}", r.problems))
             );
-            assert_eq!(r.recycled.files, 0);
+            assert_eq!((r.recycled.files, r.recycled.bytes), (1, 40));
             assert_eq!(
                 r.problems.len(),
                 1,
@@ -4659,12 +4906,12 @@ pub(crate) mod tests {
                 rel_text(&format!("{:?}", r.problems))
             );
             assert!(
-                r.problems[0].contains("hard link"),
+                r.problems[0].contains("linked.tmp") && r.problems[0].contains("hard link"),
                 "{}",
                 rel_text(&format!("{:?}", r.problems))
             );
             assert!(temp.join("olddir").join("linked.tmp").exists());
-            assert!(temp.join("olddir").join("normal.tmp").exists());
+            assert!(!temp.join("olddir").join("normal.tmp").exists());
             assert_eq!(fs::read(&outside).unwrap(), vec![9u8; 60]);
             fs::remove_dir_all(&base).unwrap();
         }
