@@ -614,6 +614,9 @@ impl CleanError {
 /// What the cleaner thread hands back.
 struct CleanResult {
     outcomes: Vec<(usize, Result<Receipt, CleanError>)>,
+    /// Indices into `Finding::personal` for included personal folders that are
+    /// gone after cleaning, keyed by finding index.
+    removed_personal: std::collections::HashMap<usize, Vec<usize>>,
     /// The drive's Recycle Bin, read again after something was recycled.
     bin: Option<u64>,
     /// True if cleanup was cooperatively stopped by the user.
@@ -1957,11 +1960,31 @@ impl MopperApp {
     /// Cleans these findings (the dock's selection, or what an uninstalled
     /// app left) on the cleaner thread.
     fn start_cleaning_these(&mut self, which: Vec<usize>) {
-        let jobs: Vec<(usize, Finding)> =
-            which.into_iter().map(|i| (i, self.to_clean(i))).collect();
+        struct CleanJob {
+            index: usize,
+            finding: Finding,
+            included_personal: Vec<(usize, PathBuf)>,
+        }
+        let jobs: Vec<CleanJob> = which
+            .into_iter()
+            .map(|i| {
+                let included_personal: Vec<(usize, PathBuf)> = self.findings[i]
+                    .personal
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| self.include_personal.contains(&(i, *k)))
+                    .map(|(k, p)| (k, p.path.clone()))
+                    .collect();
+                CleanJob {
+                    index: i,
+                    finding: self.to_clean(i),
+                    included_personal,
+                }
+            })
+            .collect();
         let drive = jobs
             .first()
-            .map_or(self.drive_sel, |(i, _)| self.finding_drive_of(*i));
+            .map_or(self.drive_sel, |j| self.finding_drive_of(j.index));
         let Some(root) = self.drives.get(drive).map(|d| d.info.root.clone()) else {
             return;
         };
@@ -1971,8 +1994,10 @@ impl MopperApp {
         }
         let dirs = self.dirs.clone();
         let ctx = crate::UI_CTX.get().cloned();
-        let logs: Vec<(usize, CleanLog)> =
-            jobs.iter().map(|j| (j.0, CleanLog::default())).collect();
+        let logs: Vec<(usize, CleanLog)> = jobs
+            .iter()
+            .map(|j| (j.index, CleanLog::default()))
+            .collect();
         let theirs: Vec<CleanLog> = logs.iter().map(|l| l.1.clone()).collect();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = cancel.clone();
@@ -1982,16 +2007,28 @@ impl MopperApp {
                 let mut batch = clean::CleanBatch::new();
                 let mut outcomes: Vec<(usize, Result<Receipt, CleanError>)> =
                     Vec::with_capacity(jobs.len());
-                for ((i, f), log) in jobs.into_iter().zip(theirs) {
+                let mut removed_personal: std::collections::HashMap<usize, Vec<usize>> =
+                    std::collections::HashMap::new();
+                for (job, log) in jobs.into_iter().zip(theirs) {
                     if cancel_worker.load(Relaxed) {
                         break;
                     }
-                    outcomes.push((
-                        i,
-                        batch
-                            .clean_logged(&f, &dirs, &root, &log, &cancel_worker)
-                            .map_err(CleanError::Refused),
-                    ));
+                    let res = batch
+                        .clean_logged(&job.finding, &dirs, &root, &log, &cancel_worker)
+                        .map_err(CleanError::Refused);
+                    if res.is_ok() && !job.included_personal.is_empty() {
+                        let removed: Vec<usize> = job
+                            .included_personal
+                            .into_iter()
+                            .filter_map(|(k, path)| {
+                                std::fs::symlink_metadata(&path).is_err().then_some(k)
+                            })
+                            .collect();
+                        if !removed.is_empty() {
+                            removed_personal.insert(job.index, removed);
+                        }
+                    }
+                    outcomes.push((job.index, res));
                 }
                 let recycled = outcomes
                     .iter()
@@ -2002,6 +2039,7 @@ impl MopperApp {
                 }
                 CleanResult {
                     outcomes,
+                    removed_personal,
                     bin,
                     stopped: cancel_worker.load(Relaxed),
                 }
@@ -2073,11 +2111,13 @@ impl MopperApp {
         let mut first_refused: Option<usize> = None;
         let mut first_problem: Option<usize> = None;
         let mut cleaned = Vec::new();
+        let mut removed_personal = result.removed_personal;
         for (i, res) in result.outcomes {
             match &res {
                 Ok(r) => {
                     cleaned.push((i, self.findings[i].bytes));
-                    let d = self.after_clean(i, r);
+                    let removed = removed_personal.remove(&i).unwrap_or_default();
+                    let d = self.after_clean(i, r, &removed);
                     if let Some(dr) = self.drives.get_mut(d) {
                         // Move by the measured change, so the tank and "free" stay
                         // consistent with the reading taken at scan time.
@@ -2123,16 +2163,35 @@ impl MopperApp {
     /// A finding after cleaning: it loses exactly what was deleted or
     /// recycled, keeps its place (decision 12), and is unticked so a second
     /// click can't act on stale numbers. Returns its drive.
-    fn after_clean(&mut self, i: usize, r: &Receipt) -> usize {
+    fn after_clean(&mut self, i: usize, r: &Receipt, removed_personal: &[usize]) -> usize {
         let d = self.finding_drive_of(i);
         let f = &mut self.findings[i];
         f.bytes = f.bytes.saturating_sub(r.deleted.bytes + r.recycled.bytes);
         f.files = f.files.saturating_sub(r.deleted.files + r.recycled.files);
         let gone = |name: &str| r.deleted.has(name) || r.recycled.has(name);
         f.seen.retain(|s| !gone(&s.0));
-        // Personal data that was included and is now gone is no longer here.
-        f.personal
-            .retain(|p| std::fs::symlink_metadata(&p.path).is_ok());
+        // Personal data that was included and verified gone on the cleaner thread
+        // is dropped here without touching the filesystem on the UI thread.
+        if !removed_personal.is_empty() {
+            let mut k = 0;
+            if removed_personal.windows(2).all(|w| w[0] < w[1]) {
+                let mut next = 0;
+                f.personal.retain(|_| {
+                    let remove = removed_personal.get(next) == Some(&k);
+                    if remove {
+                        next += 1;
+                    }
+                    k += 1;
+                    !remove
+                });
+            } else {
+                f.personal.retain(|_| {
+                    let keep = !removed_personal.contains(&k);
+                    k += 1;
+                    keep
+                });
+            }
+        }
         self.include_personal.retain(|(j, _)| *j != i);
         if r.stopped {
             f.inside.retain(|s| !gone(&s.0));
@@ -2164,7 +2223,7 @@ impl MopperApp {
         for (i, log) in logs {
             let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
             let r = Receipt::stopped_partway(self.findings[*i].bytes, done);
-            let d = self.after_clean(*i, &r);
+            let d = self.after_clean(*i, &r, &[]);
             if let Some(dr) = self.drives.get_mut(d) {
                 dr.info.free = dr.info.free.saturating_add(r.deleted.bytes);
             }
@@ -13436,6 +13495,7 @@ mod tests {
             let _ = rx.recv();
             CleanResult {
                 outcomes: vec![],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             }
@@ -13629,6 +13689,7 @@ mod tests {
         a.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: Vec::new(),
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -14390,6 +14451,7 @@ mod tests {
         }
         let handle = std::thread::spawn(|| CleanResult {
             outcomes: vec![],
+            removed_personal: std::collections::HashMap::new(),
             bin: None,
             stopped: false,
         });
@@ -23607,6 +23669,7 @@ mod tests {
                 );
                 CleanResult {
                     outcomes: vec![(0, Ok(r))],
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: cancel_clone.load(Ordering::Relaxed),
                 }
@@ -24879,6 +24942,7 @@ mod tests {
                 let _ = rx.recv();
                 CleanResult {
                     outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -24959,6 +25023,7 @@ mod tests {
                 let _ = rx.recv();
                 CleanResult {
                     outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -25061,6 +25126,7 @@ mod tests {
                 let _ = rx.recv();
                 CleanResult {
                     outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -25157,6 +25223,7 @@ mod tests {
                 let _ = rx.recv();
                 CleanResult {
                     outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -25368,6 +25435,7 @@ mod tests {
                 drop(l);
                 CleanResult {
                     outcomes: vec![(0, Ok(Receipt::stopped_partway(finding_bytes, done)))],
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: true,
                 }
@@ -25559,6 +25627,7 @@ mod tests {
                 let _ = rx.recv();
                 CleanResult {
                     outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -25610,6 +25679,7 @@ mod tests {
                 let _ = rx.recv();
                 CleanResult {
                     outcomes: Vec::new(),
+                    removed_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: true,
                 }
@@ -25698,7 +25768,7 @@ mod tests {
         };
         r.deleted.files = 1_240;
         r.deleted.bytes = 412 * 1024 * 1024;
-        app.after_clean(0, &r);
+        app.after_clean(0, &r, &[]);
         app.outcome[0] = Some(Ok(r));
 
         assert!(!app.is_row_selectable(0));
@@ -25784,7 +25854,7 @@ mod tests {
             ..Default::default()
         };
         r0.deleted.bytes = 412 * 1024 * 1024;
-        app.after_clean(0, &r0);
+        app.after_clean(0, &r0, &[]);
         app.outcome[0] = Some(Ok(r0));
 
         // Toggling the group box ticks only row 1, never row 0.
@@ -25809,7 +25879,7 @@ mod tests {
             ..Default::default()
         };
         r1.deleted.bytes = 185 * 1024 * 1024;
-        app.after_clean(1, &r1);
+        app.after_clean(1, &r1, &[]);
         app.outcome[1] = Some(Ok(r1));
 
         // Group checkbox renders disabled in AccessKit with rec_total == 0.
@@ -25953,6 +26023,7 @@ mod tests {
                     let _ = c_rx.recv();
                     CleanResult {
                         outcomes: Vec::new(),
+                        removed_personal: std::collections::HashMap::new(),
                         bin: None,
                         stopped: true,
                     }
@@ -26472,6 +26543,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: vec![],
+                removed_personal: std::collections::HashMap::new(),
                 bin: Some(9_000),
                 stopped: false,
             })),
@@ -27060,6 +27132,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: vec![],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -27082,6 +27155,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(5, Ok(r5))],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -27102,6 +27176,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(5, Ok(r5_mid))],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -27134,6 +27209,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: vec![],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -27165,6 +27241,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(5, Ok(r5)), (6, Ok(r6))],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -27190,6 +27267,7 @@ mod tests {
         app.clean_state = CleanState::Running {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(6, Ok(r6))],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -27214,6 +27292,7 @@ mod tests {
                     (5, Ok(r5)),
                     (0, Ok(Receipt::stopped_partway(500, clean::Log::default()))),
                 ],
+                removed_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -27462,6 +27541,249 @@ mod tests {
             "clean_left must reset Stage::Found::stopped to false"
         );
         app.finish_cleaning();
+    }
+
+    #[test]
+    fn personal_folder_checks_run_on_cleaner_thread_and_handle_included_locked_excluded() {
+        let (base, dirs, roaming) = leftover_setup("personal-offload-cases");
+        let lo = roaming.join("OffloadApp");
+        write(&lo.join("cache").join("c.bin"), 100);
+        write(&lo.join("Saves").join("slot1.sav"), 40);
+        write(&lo.join("KeepMe").join("prefs.json"), 20);
+        // Existing directory outside `lo` simulates an included personal folder
+        // that could not be deleted (e.g. locked or access denied) and still
+        // exists on disk when the cleaner thread probes it.
+        let locked_dir = base.join("LockedSaves");
+        write(&locked_dir.join("locked.sav"), 30);
+        // Non-existent path for an excluded entry: proves neither the cleaner
+        // thread nor `after_clean` probes excluded personal folders.
+        let excluded_missing = lo.join("ExcludedMissing");
+        settle();
+
+        let personal = vec![
+            crate::model::PersonalData {
+                label: "Deleted saves".into(),
+                path: lo.join("Saves"),
+                bytes: 40,
+            },
+            crate::model::PersonalData {
+                label: "Locked saves".into(),
+                path: locked_dir.clone(),
+                bytes: 30,
+            },
+            crate::model::PersonalData {
+                label: "Excluded present".into(),
+                path: lo.join("KeepMe"),
+                bytes: 20,
+            },
+            crate::model::PersonalData {
+                label: "Excluded missing".into(),
+                path: excluded_missing,
+                bytes: 0,
+            },
+        ];
+        let f = leftover(&lo, personal);
+        let mut app = app_with(dirs, base.clone(), f);
+        // Include entries 0 (deleted) and 1 (locked/still on disk); leave 2 and 3 excluded.
+        app.include_personal.insert((0, 0));
+        app.include_personal.insert((0, 1));
+
+        clean_now(&mut app);
+
+        assert!(
+            !lo.join("Saves").exists(),
+            "included personal folder inside leftover should be cleaned; outcome={:?}",
+            app.outcome[0]
+        );
+        assert!(
+            locked_dir.exists(),
+            "simulated locked personal folder should remain on disk"
+        );
+        assert!(
+            lo.join("KeepMe").exists(),
+            "excluded personal folder should remain on disk"
+        );
+        let remaining_labels: Vec<&str> = app.findings[0]
+            .personal
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(
+            remaining_labels,
+            vec!["Locked saves", "Excluded present", "Excluded missing"],
+            "only deleted included personal folders should be removed from f.personal"
+        );
+        assert!(
+            app.include_personal.is_empty(),
+            "include_personal should be cleared for cleaned finding"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn personal_folder_checks_on_cooperative_stop_and_worker_panic() {
+        let root = PathBuf::from(r"C:\");
+        let make_personal_app = || {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.drives.push(DriveState {
+                info: test_drive(&root),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(1.0),
+                denied: vec![],
+            });
+            let mut f = sample_cache_finding("OldApp", 300, &root);
+            f.personal = vec![
+                crate::model::PersonalData {
+                    label: "Included gone".into(),
+                    path: root.join("missing_gone"),
+                    bytes: 100,
+                },
+                crate::model::PersonalData {
+                    label: "Included remaining".into(),
+                    path: root.join("missing_remaining"),
+                    bytes: 100,
+                },
+                crate::model::PersonalData {
+                    label: "Excluded".into(),
+                    path: root.join("missing_excluded"),
+                    bytes: 100,
+                },
+            ];
+            app.order[Group::CachesTemp as usize].push(0);
+            app.checked.push(true);
+            app.outcome.push(None);
+            app.findings.push(f);
+            app.include_personal.insert((0, 0));
+            app.include_personal.insert((0, 1));
+            app
+        };
+
+        // 1. Cooperative Stop completion: only precomputed removed index (0) is dropped;
+        //    included index 1 (still on disk when Stop happened) and excluded index 2 stay.
+        let mut app = make_personal_app();
+        let mut removed = std::collections::HashMap::new();
+        removed.insert(0, vec![0]);
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(0, Ok(Receipt::stopped_partway(300, clean::Log::default())))],
+                removed_personal: removed,
+                bin: None,
+                stopped: true,
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+        let labels_after_stop: Vec<&str> = app.findings[0]
+            .personal
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(
+            labels_after_stop,
+            vec!["Included remaining", "Excluded"],
+            "cooperative Stop should only drop precomputed missing included entries"
+        );
+        assert!(app.include_personal.is_empty());
+
+        // 2. Worker panic routes through after_stop and keeps f.personal unchanged
+        //    without doing any UI-thread symlink_metadata probes.
+        let mut app = make_personal_app();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(|| -> CleanResult {
+                panic!("simulated cleaner panic");
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.finish_cleaning();
+        let labels_after_panic: Vec<&str> = app.findings[0]
+            .personal
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(
+            labels_after_panic,
+            vec!["Included gone", "Included remaining", "Excluded"],
+            "after_stop must keep f.personal unchanged without UI-thread metadata probes"
+        );
+        assert!(app.include_personal.is_empty());
+    }
+
+    #[test]
+    fn finish_cleaning_with_1000_personal_entries_runs_in_memory() {
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let mut f = sample_cache_finding("LargePersonalApp", 1_000_000, &root);
+        // 1,000 personal entries: 200 included (indices 0..200), 800 excluded (200..1000).
+        // All paths are non-existent so any synchronous symlink_metadata probe on excluded
+        // entries would erroneously drop them.
+        f.personal = (0..1_000)
+            .map(|k| crate::model::PersonalData {
+                label: format!("Personal {k}"),
+                path: root.join(format!("nonexistent_personal_{k}")),
+                bytes: 1_000,
+            })
+            .collect();
+        app.order[Group::CachesTemp as usize].push(0);
+        app.checked.push(true);
+        app.outcome.push(None);
+        app.findings.push(f);
+        for k in 0..200 {
+            app.include_personal.insert((0, k));
+        }
+
+        let mut removed = std::collections::HashMap::new();
+        removed.insert(0, (0..200).collect::<Vec<usize>>());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = done.clone();
+        let mut receipt = Receipt {
+            measured: 1_000_000,
+            ..Default::default()
+        };
+        receipt.recycled.bytes = 200_000;
+        receipt.recycled.files = 200;
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                let res = CleanResult {
+                    outcomes: vec![(0, Ok(receipt))],
+                    removed_personal: removed,
+                    bin: None,
+                    stopped: false,
+                };
+                done_worker.store(true, Ordering::Release);
+                res
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        while !done.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let t0 = Instant::now();
+        app.finish_cleaning();
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "finish_cleaning (1,000 personal entries, 200 removed) elapsed: {:?}",
+            elapsed
+        );
+
+        assert_eq!(app.findings[0].personal.len(), 800);
+        assert_eq!(app.findings[0].personal[0].label, "Personal 200");
+        assert_eq!(app.findings[0].personal[799].label, "Personal 999");
+        assert!(app.include_personal.is_empty());
     }
 
     #[test]
