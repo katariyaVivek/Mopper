@@ -105,13 +105,16 @@ The scan is ordered for **time to first useful result** (decision 6A):
    (decision 7). Known folders on no listed drive are sent as
    `ScanEvent::Unlisted`; the window shows them as *Not counted* under the
    drive list (and in the narrow layout's strip), and `--report` lists them.
-2. **Caches & temporary files** — expand the catalog rules from `rules.rs` and
-   Chromium cache locations upfront, reserving non-overlapping paths in rule
-   priority order so earlier rules keep ownership. Non-recursive named-file
-   checks (such as the thumbnail cache) are queued ahead of recursive walks
-   and all reserved tasks run concurrently on the scanner thread pool,
-   streaming each finding as soon as it finishes so the first finding usually
-   appears in well under a second even when temporary folders are large.
+2. **Caches & temporary files** — expand the catalog rules from `rules.rs`
+   (up to the last named-file rule) and reserve non-overlapping paths in rule
+   priority order so earlier rules keep ownership (paths are normalized once
+   when reserved). Non-recursive named-file checks (such as the thumbnail
+   cache) run first; only then are the remaining rules (including wildcard
+   ones such as Store app caches) and Chromium cache locations expanded and
+   reserved, still in the same priority order. The recursive tasks then run
+   concurrently on the scanner thread pool, streaming each finding as soon as
+   it finishes so the first finding usually appears in well under a second
+   even when temporary folders are large.
 3. **App leftovers** — read the installed-programs list, Store packages and
    Start menu shortcuts, then compare them with folders in `AppData`,
    `ProgramData` and `Program Files`. Cache bytes inside a leftover are
