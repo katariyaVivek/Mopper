@@ -774,6 +774,9 @@ pub struct MopperApp {
     outcome: Vec<Option<Result<Receipt, CleanError>>>,
     clean_state: CleanState,
     close_guard: CloseGuard,
+    /// Widget that held keyboard focus before `CloseGuard::Prompt` opened,
+    /// restored when the prompt dismisses back to `CloseGuard::Idle`.
+    close_guard_return_focus: Option<egui::Id>,
     retry_only: Option<usize>,
     last_clean: Option<Cleaned>,
     /// Drive roots whose Recycle Bin size a finished clean re-measured since
@@ -892,6 +895,7 @@ impl MopperApp {
             outcome: vec![],
             clean_state: CleanState::Idle,
             close_guard: CloseGuard::Idle,
+            close_guard_return_focus: None,
             retry_only: None,
             last_clean: None,
             bin_after_clean: Vec::new(),
@@ -3237,6 +3241,7 @@ impl MopperApp {
             CloseGuard::Draining { started } => {
                 if !self.has_guarded_work() {
                     self.close_guard = CloseGuard::ReadyToClose;
+                    self.close_guard_return_focus = None;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
                     if close_requested {
@@ -3256,6 +3261,7 @@ impl MopperApp {
             CloseGuard::Prompt => {
                 if !self.has_guarded_work() {
                     self.close_guard = CloseGuard::Idle;
+                    ui.ctx().request_repaint();
                 } else if close_requested {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3265,10 +3271,22 @@ impl MopperApp {
                 if close_requested && self.has_guarded_work() {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.close_guard_return_focus = self
+                        .close_guard_return_focus
+                        .or_else(|| ui.ctx().memory(|m| m.focused()));
                     self.close_guard = CloseGuard::Prompt;
                     focus_after = Some(close_guard_keep_id());
                     ui.ctx().request_repaint();
                 }
+            }
+        }
+        // Restore prior focus once the modal layer from the previous frame has cleared,
+        // so background widgets are interactive and egui's dead-man's-switch preserves focus.
+        if matches!(self.close_guard, CloseGuard::Idle) && self.close_guard_return_focus.is_some() {
+            if ui.ctx().memory(|m| m.top_modal_layer()).is_none() {
+                focus_after = self.close_guard_return_focus.take();
+            } else {
+                ui.ctx().request_repaint();
             }
         }
         if let Some(after) = self.poll_uninstall() {
@@ -3514,6 +3532,7 @@ impl MopperApp {
             }
         }
         self.close_guard = CloseGuard::ReadyToClose;
+        self.close_guard_return_focus = None;
         if let Some(ctx) = ctx {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ctx.request_repaint();
@@ -3559,12 +3578,14 @@ impl MopperApp {
             )
         });
 
-        egui::Area::new(egui::Id::unique("close-guard-overlay"))
+        let area = egui::Area::new(egui::Id::unique("close-guard-overlay"))
+            .kind(egui::UiKind::Modal)
             .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                ui.set_min_size(screen.size());
-                let (bg_rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            .fixed_pos(screen.min);
+        ctx.memory_mut(|m| m.set_modal_layer(area.layer()));
+        area.show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            let (bg_rect, _) = ui.allocate_exact_size(screen.size(), Sense::CLICK | Sense::DRAG);
                 ui.painter().rect_filled(
                     bg_rect,
                     0.0,
@@ -3782,9 +3803,13 @@ impl MopperApp {
                 CloseGuardClick::KeepRunning => {
                     if matches!(self.close_guard, CloseGuard::Prompt) {
                         self.close_guard = CloseGuard::Idle;
+                        if let Some(ctx) = ctx {
+                            ctx.request_repaint();
+                        }
                     }
                 }
                 CloseGuardClick::StopAndClose => {
+                    self.close_guard_return_focus = None;
                     if let CleanState::Running {
                         cancel, stopping, ..
                     } = &mut self.clean_state
@@ -24092,6 +24117,296 @@ mod tests {
             app.open_row,
             Some(0),
             "Escape on CloseGuard prompt must not leak to underlying open_row"
+        );
+
+        let _ = tx.send(());
+        app.finish_cleaning();
+    }
+
+    fn key_press_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn close_guard_traps_tab_and_shift_tab_without_focusing_backdrop() {
+        let mut app = showcase();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                let _ = rx.recv();
+                CleanResult {
+                    outcomes: Vec::new(),
+                    bin: None,
+                    stopped: false,
+                }
+            })),
+            logs: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Open CloseGuard::Prompt and render one more frame so set_modal_layer takes effect.
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(close_guard_keep_id()));
+
+        // Forward Tab cycles strictly between Stop and close and Keep running (never backdrop or background).
+        let expected_forward = [
+            close_guard_stop_id(),
+            close_guard_keep_id(),
+            close_guard_stop_id(),
+            close_guard_keep_id(),
+            close_guard_stop_id(),
+            close_guard_keep_id(),
+        ];
+        for expected in expected_forward {
+            let _ = draw_frame(
+                &ctx,
+                &mut app,
+                false,
+                vec![key_press_event(egui::Key::Tab, egui::Modifiers::NONE)],
+            );
+            // Wrapping Tab from the last widget in the modal settles on the next pass.
+            let _ = draw_frame(&ctx, &mut app, false, vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(expected),
+                "Tab must stay trapped between Stop and close and Keep running"
+            );
+        }
+
+        // Backward Shift+Tab also cycles strictly between Keep running and Stop and close.
+        let expected_backward = [
+            close_guard_stop_id(),
+            close_guard_keep_id(),
+            close_guard_stop_id(),
+            close_guard_keep_id(),
+        ];
+        for expected in expected_backward {
+            let _ = draw_frame(
+                &ctx,
+                &mut app,
+                false,
+                vec![key_press_event(egui::Key::Tab, egui::Modifiers::SHIFT)],
+            );
+            // Shift+Tab transfers focus via widget_next_frame on the next pass.
+            let _ = draw_frame(&ctx, &mut app, false, vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(expected),
+                "Shift+Tab must stay trapped between Stop and close and Keep running"
+            );
+        }
+
+        // During CloseGuard::Draining (before Close anyway appears), Tab must not reach background controls.
+        app.apply_with_ctx(
+            Clicks {
+                close_guard: Some(CloseGuardClick::StopAndClose),
+                ..Default::default()
+            },
+            Some(&ctx),
+        );
+        assert!(matches!(app.close_guard, CloseGuard::Draining { .. }));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(
+            &ctx,
+            &mut app,
+            false,
+            vec![key_press_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            None,
+            "Tab during CloseGuard::Draining must not focus obscured background controls"
+        );
+
+        let _ = tx.send(());
+        app.finish_cleaning();
+    }
+
+    #[test]
+    fn close_guard_restores_focus_on_escape_keep_running_and_natural_completion() {
+        let mut app = showcase();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                let _ = rx.recv();
+                CleanResult {
+                    outcomes: Vec::new(),
+                    bin: None,
+                    stopped: false,
+                }
+            })),
+            logs: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Render initial frame and Tab to a background control to establish prior focus.
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(
+            &ctx,
+            &mut app,
+            false,
+            vec![key_press_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        let prior_id = ctx
+            .memory(|m| m.focused())
+            .expect("Tab should focus a background widget before modal opens");
+        assert_ne!(prior_id, close_guard_keep_id());
+        assert_ne!(prior_id, close_guard_stop_id());
+
+        // 1. Escape dismissal restores focus to prior_id once the modal layer clears.
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(close_guard_keep_id()));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![esc_key_event()]);
+        assert_eq!(app.close_guard, CloseGuard::Idle);
+        // Repaints clear top_modal_layer, restore prior_id, and confirm it persists.
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(prior_id));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(prior_id),
+            "prior focus must persist after Escape dismissal settle frame"
+        );
+
+        // 2. KeepRunning dismissal (activating focused Keep running button with Enter) restores focus.
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(close_guard_keep_id()));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(
+            &ctx,
+            &mut app,
+            false,
+            vec![key_press_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert_eq!(app.close_guard, CloseGuard::Idle);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(prior_id));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(prior_id),
+            "prior focus must persist after Keep running dismissal settle frame"
+        );
+
+        // 3. Natural work completion during Prompt restores focus to prior_id.
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(close_guard_keep_id()));
+        let _ = tx.send(());
+        let start = Instant::now();
+        while app.close_guard != CloseGuard::Idle {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        }
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(prior_id));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(prior_id),
+            "prior focus must persist after natural work completion"
+        );
+    }
+
+    #[test]
+    fn close_guard_skips_focus_restore_when_no_prior_focus_or_draining() {
+        let mut app = showcase();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || {
+                let _ = rx.recv();
+                CleanResult {
+                    outcomes: Vec::new(),
+                    bin: None,
+                    stopped: false,
+                }
+            })),
+            logs: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Open prompt with no prior focused widget.
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        assert_eq!(app.close_guard_return_focus, None);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+
+        // Dismiss via Escape: focus clears cleanly without forcing an unrelated widget.
+        let _ = draw_frame(&ctx, &mut app, false, vec![esc_key_event()]);
+        assert_eq!(app.close_guard, CloseGuard::Idle);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            None,
+            "dismissing with no prior focus must leave focus unset"
+        );
+
+        // If the saved widget is no longer rendered after dismissal, focus clears cleanly.
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert_eq!(app.close_guard, CloseGuard::Prompt);
+        app.close_guard_return_focus = Some(egui::Id::unique("vanished-prior-widget"));
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![esc_key_event()]);
+        assert_eq!(app.close_guard, CloseGuard::Idle);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        let _ = draw_frame(&ctx, &mut app, false, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            None,
+            "dismissing when the prior widget is no longer rendered must not force unrelated focus"
+        );
+
+        // Focus a widget, open prompt, then StopAndClose -> saved focus is cleared.
+        let _ = draw_frame(
+            &ctx,
+            &mut app,
+            false,
+            vec![key_press_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        let _ = draw_frame(&ctx, &mut app, true, vec![]);
+        assert!(app.close_guard_return_focus.is_some());
+        app.apply_with_ctx(
+            Clicks {
+                close_guard: Some(CloseGuardClick::StopAndClose),
+                ..Default::default()
+            },
+            Some(&ctx),
+        );
+        assert!(matches!(app.close_guard, CloseGuard::Draining { .. }));
+        assert_eq!(
+            app.close_guard_return_focus, None,
+            "entering Draining must clear saved return focus"
         );
 
         let _ = tx.send(());
