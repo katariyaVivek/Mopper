@@ -2691,6 +2691,11 @@ pub(crate) mod tests {
         #[cfg(not(windows))]
         let (src, args, env): (PathBuf, Vec<&str>, Option<(&str, &str)>) =
             (PathBuf::from("/bin/sleep"), vec!["60"], None);
+        // Copy and start under one lock: on Linux another test thread forking
+        // while the copy's writable handle is open would make the spawn fail
+        // with ETXTBSY ("Text file busy").
+        static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+        let spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         fs::copy(&src, &exe).unwrap();
         before(&exe);
         let mut cmd = std::process::Command::new(&exe);
@@ -2701,6 +2706,7 @@ pub(crate) mod tests {
             cmd.env(k, v);
         }
         let child = cmd.spawn().unwrap();
+        drop(spawn_guard);
         // Until Windows lists it, it isn't "running" to Mopper either.
         let start = std::time::Instant::now();
         while !platform::running_processes()
@@ -6355,23 +6361,13 @@ pub(crate) mod tests {
     mod recycle_around_busy_tests {
         use super::*;
 
-        // Serialize copying and spawning dummy executables so parallel test
-        // threads on Linux do not race fork() against an open writable fd and
-        // hit ETXTBSY ("Text file busy").
-        static SPAWN_LOCK: Mutex<()> = Mutex::new(());
-
-        fn start_busy(dir: &Path, name: &str) -> std::process::Child {
-            let _guard = SPAWN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-            run_as(dir, name)
-        }
-
         #[test]
         fn busy_rule_root_leaves_everything_and_reports_root_path() {
             let (base, dirs, _) = leftover_setup("ra-busy-root");
             let dumps = dirs.local_appdata.as_ref().unwrap().join("CrashDumps");
             write(&dumps.join("root.dmp"), 50);
             write(&dumps.join("sub").join("nested.dmp"), 80);
-            let child = start_busy(&dumps, "zzq_ra_busy_root.exe");
+            let child = run_as(&dumps, "zzq_ra_busy_root.exe");
             settle();
 
             let mut f = finding(vec![dumps.clone()], "crash-dumps");
@@ -6416,7 +6412,7 @@ pub(crate) mod tests {
             write(&outer.join("clean_sub").join("b.dmp"), 60);
             write(&busy_leaf.join("keep.dmp"), 35);
             write(&busy_leaf.join("deep").join("stay.dmp"), 45);
-            let child = start_busy(&busy_leaf, "zzq_ra_busy_nested.exe");
+            let child = run_as(&busy_leaf, "zzq_ra_busy_nested.exe");
             settle();
 
             let mut f = finding(vec![dumps.clone()], "crash-dumps");
@@ -6478,7 +6474,7 @@ pub(crate) mod tests {
             write(&outer.join("drop_in_outer.dmp"), 25);
             write(&dumps.join("drop_root.dmp"), 50);
             write(&dumps.join("drop_dir").join("old.dmp"), 65);
-            let child = start_busy(&busy_leaf, "zzq_ra_busy_exclude.exe");
+            let child = run_as(&busy_leaf, "zzq_ra_busy_exclude.exe");
             settle();
 
             let mut f = finding(vec![dumps.clone()], "crash-dumps");
