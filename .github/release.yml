@@ -1,0 +1,29 @@
+# GitHub automatically generated release notes configuration.
+# Used by `gh release create --generate-notes` in `.github/workflows/release.yml`.
+# See docs/release-notes-template.md for the pull request labeling guide.
+
+changelog:
+  exclude:
+    labels:
+      - dependencies
+    authors:
+      - dependabot[bot]
+  categories:
+    - title: New Features
+      labels:
+        - feature
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Security
+      labels:
+        - security
+    - title: Documentation
+      labels:
+        - documentation
+    - title: Maintenance
+      labels:
+        - maintenance
+    - title: Other Changes
+      labels:
+        - "*"
