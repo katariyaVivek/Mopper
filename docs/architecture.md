@@ -88,8 +88,11 @@ the frame, so drawing code only reads state.
 
 The scan is ordered for **time to first useful result** (decision 6A):
 
-1. **Drives** — list drives, sizes, free space; Recycle Bin size for
-   internal drives. Instant. `platform::fixed_disk_kind` is an allow-list: a
+1. **Drives** — list drives, sizes and free space for local/removable drives;
+   mapped network drives defer volume space and label queries until opt-in so
+   offline shares never stall startup. Instant. Internal drives' Recycle Bin
+   sizes are measured asynchronously on the scanner thread pool after
+   `ScanEvent::Drives` is sent and complete before `ScanEvent::Done`. `platform::fixed_disk_kind` is an allow-list: a
    "fixed" drive is internal only on a bus inside the PC (SATA, ATA, ATAPI,
    SAS, SCSI, SSA, RAID, Storage Spaces, SCM, UFS, a VM's virtual disk) or
    an NVMe that Windows says can't be hot-plugged. Anything else (USB, SD,
@@ -116,10 +119,13 @@ The scan is ordered for **time to first useful result** (decision 6A):
 4. **Full drive walk** — C: first, then other internal drives (decision 7A).
    Each top-level folder appears in *Largest on C:* as soon as it finishes.
 5. **On request** — when you click Scan for a USB or network drive
-   (`Command::ScanDrive`), Mopper reads its Recycle Bin (not for network
-   drives), runs phases 2–3 for known folders on that drive, then walks it.
-   Before that click, the only things read about such a drive are its
-   volume details (size, free space, name) and its bus type. Known folders
+   (`Command::ScanDrive`), Mopper first queries a network drive's volume label,
+   total capacity and free space (`platform::drive_volume_info`, emitting
+   `ScanEvent::DriveInfo`), walks the drive, then reads its Recycle Bin (not
+   for network drives) and runs phases 2–3 for known folders on that drive.
+   Before that click, the only things read about a USB drive are its volume
+   details (size, free space, name) and its bus type; for a mapped network
+   drive, only its drive letter and type (`DRIVE_REMOTE`) are read. Known folders
    on a `\\server\share` path are never read; there is no opt-in for
    them, and the window names them as *Not counted* (phase 1).
 6. **Scan again** (`Command::Rescan`, offered once nothing is being
