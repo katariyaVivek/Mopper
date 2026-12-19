@@ -279,16 +279,41 @@ struct Clicks {
     close_guard: Option<CloseGuardClick>,
 }
 
-type InspectResult = (DirNode, Vec<(String, u64)>);
+enum InspectOutcome {
+    Ready {
+        root_node: DirNode,
+        big_files: Vec<(String, u64)>,
+    },
+    Link,
+    File {
+        size: u64,
+    },
+    Error(String),
+}
 
 /// A running `mopper-inspect` thread. Dropping it cancels the walk.
 struct InspectWalk {
-    handle: Option<std::thread::JoinHandle<InspectResult>>,
+    handle: Option<std::thread::JoinHandle<InspectOutcome>>,
     cancel: Arc<AtomicBool>,
     counters: Arc<walk::Counters>,
 }
 
 impl Drop for InspectWalk {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+type BigFilesResult = (u64, Vec<(String, u64)>);
+
+/// A running `mopper-inspect-files` thread for `top_direct_files`.
+/// Dropping it cancels the refresh so stale results are ignored.
+struct BigFilesRefresh {
+    handle: Option<std::thread::JoinHandle<BigFilesResult>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for BigFilesRefresh {
     fn drop(&mut self) {
         self.cancel.store(true, Relaxed);
     }
@@ -333,6 +358,8 @@ struct InspectedFolder {
     show_all: bool,
     stage: InspectStage,
     cache: Option<InspectedCache>,
+    big_files_gen: u64,
+    big_files_refresh: Option<BigFilesRefresh>,
 }
 
 impl InspectedFolder {
@@ -356,14 +383,43 @@ impl InspectedFolder {
     }
 
     fn refresh_big_files(&mut self) {
+        self.big_files_gen = self.big_files_gen.wrapping_add(1);
+        let generation = self.big_files_gen;
+        // Dropping any prior handle sets its cancel flag.
+        self.big_files_refresh = None;
         let path = self.current_path();
-        if let InspectStage::Ready { big_files, .. } = &mut self.stage {
-            *big_files = top_direct_files(&path);
+        let InspectStage::Ready { big_files, .. } = &mut self.stage else {
+            return;
+        };
+        big_files.clear();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_flag = cancel.clone();
+        let repaint = repaint_window();
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("mopper-inspect-files".into())
+            .spawn(move || {
+                let files = if c_flag.load(Relaxed) {
+                    Vec::new()
+                } else {
+                    top_direct_files(&path)
+                };
+                repaint();
+                (generation, files)
+            })
+        {
+            self.big_files_refresh = Some(BigFilesRefresh {
+                handle: Some(handle),
+                cancel,
+            });
         }
     }
 
     fn is_measuring(&self) -> bool {
         matches!(self.stage, InspectStage::Measuring { .. })
+    }
+
+    fn is_refreshing_big_files(&self) -> bool {
+        self.big_files_refresh.is_some()
     }
 }
 
@@ -1162,81 +1218,96 @@ impl MopperApp {
                         drive_kind,
                     },
                     cache: None,
+                    big_files_gen: 0,
+                    big_files_refresh: None,
                 });
                 return;
             }
         }
-        // Check from the root down. Looking up the leaf first would follow
-        // a junction in an ancestor before we had a chance to refuse it.
-        let kind = if !path.is_absolute()
+        let stage = if !path.is_absolute()
             || path
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
         {
-            platform::PathKind::Unreadable(
-                "Choose an absolute path without parent traversal.".into(),
+            InspectStage::Error(
+                "Couldn't open that folder: Choose an absolute path without parent traversal."
+                    .into(),
             )
         } else {
-            let mut kind = platform::PathKind::Dir;
-            for entry in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-                kind = platform::inspect_path_kind(entry);
-                if !matches!(kind, platform::PathKind::Dir) {
-                    break;
-                }
-            }
-            kind
-        };
-        let stage = match kind {
-            platform::PathKind::Link => InspectStage::Link,
-            platform::PathKind::File(size) => InspectStage::File { size },
-            platform::PathKind::NotFound => InspectStage::Error("That folder wasn't found.".into()),
-            platform::PathKind::Unreadable(e) => {
-                InspectStage::Error(format!("Couldn't open that folder: {e}"))
-            }
-            platform::PathKind::Dir => {
-                let preview = self.cached_preview(&path);
-                let cancel = Arc::new(AtomicBool::new(false));
-                let counters = Arc::new(walk::Counters::default());
-                let c_flag = cancel.clone();
-                let c_cnt = counters.clone();
-                let walk_path = path.clone();
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                let repaint = repaint_window();
-                match std::thread::Builder::new()
-                    .name("mopper-inspect".into())
-                    .spawn(move || {
-                        let w = walk::Walker {
-                            cancel: &c_flag,
-                            counters: &c_cnt,
-                            keep_min: 0,
-                            max_depth: usize::MAX,
-                            older_than: 0,
-                            denied: None,
-                        };
-                        let node = w.walk(&walk_path, name);
-                        let big_files = if c_flag.load(Relaxed) {
-                            Vec::new()
-                        } else {
-                            top_direct_files(&walk_path)
-                        };
-                        repaint();
-                        (node, big_files)
-                    }) {
-                    Ok(handle) => InspectStage::Measuring {
-                        preview,
-                        walk: InspectWalk {
-                            handle: Some(handle),
-                            cancel,
-                            counters,
-                        },
-                    },
-                    Err(e) => {
-                        InspectStage::Error(format!("Couldn't start measuring that folder: {e}"))
+            let preview = self.cached_preview(&path);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let counters = Arc::new(walk::Counters::default());
+            let c_flag = cancel.clone();
+            let c_cnt = counters.clone();
+            let walk_path = path.clone();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let repaint = repaint_window();
+            match std::thread::Builder::new()
+                .name("mopper-inspect".into())
+                .spawn(move || {
+                    // Check from the root down off the UI thread. Looking up the
+                    // leaf first would follow a junction in an ancestor before we
+                    // had a chance to refuse it.
+                    let mut kind = platform::PathKind::Dir;
+                    for entry in walk_path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+                        if c_flag.load(Relaxed) {
+                            repaint();
+                            return InspectOutcome::Error(String::new());
+                        }
+                        kind = platform::inspect_path_kind(entry);
+                        if !matches!(kind, platform::PathKind::Dir) {
+                            break;
+                        }
                     }
-                }
+                    let outcome = match kind {
+                        platform::PathKind::Link => InspectOutcome::Link,
+                        platform::PathKind::File(size) => InspectOutcome::File { size },
+                        platform::PathKind::NotFound => {
+                            InspectOutcome::Error("That folder wasn't found.".into())
+                        }
+                        platform::PathKind::Unreadable(e) => {
+                            InspectOutcome::Error(format!("Couldn't open that folder: {e}"))
+                        }
+                        platform::PathKind::Dir => {
+                            if c_flag.load(Relaxed) {
+                                InspectOutcome::Error(String::new())
+                            } else {
+                                let w = walk::Walker {
+                                    cancel: &c_flag,
+                                    counters: &c_cnt,
+                                    keep_min: 0,
+                                    max_depth: usize::MAX,
+                                    older_than: 0,
+                                    denied: None,
+                                };
+                                let node = w.walk(&walk_path, name);
+                                let big_files = if c_flag.load(Relaxed) {
+                                    Vec::new()
+                                } else {
+                                    top_direct_files(&walk_path)
+                                };
+                                InspectOutcome::Ready {
+                                    root_node: node,
+                                    big_files,
+                                }
+                            }
+                        }
+                    };
+                    repaint();
+                    outcome
+                }) {
+                Ok(handle) => InspectStage::Measuring {
+                    preview,
+                    walk: InspectWalk {
+                        handle: Some(handle),
+                        cancel,
+                        counters,
+                    },
+                },
+                Err(e) => InspectStage::Error(format!("Couldn't start measuring that folder: {e}")),
             }
         };
         self.inspected = Some(InspectedFolder {
@@ -1245,6 +1316,8 @@ impl MopperApp {
             show_all: false,
             stage,
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
     }
 
@@ -1300,9 +1373,10 @@ impl MopperApp {
         }
     }
 
-    /// Poll the non-blocking folder picker and `mopper-inspect` thread.
-    /// Returns `Some(Duration)` only while a walk is actively running so idle
-    /// repaints stay at zero.
+    /// Poll the non-blocking folder picker, `mopper-inspect` walk thread, and
+    /// `mopper-inspect-files` direct-file refresh thread.
+    /// Returns `Some(Duration)` only while a walk or direct-file refresh is
+    /// actively running so idle repaints stay at zero.
     fn poll_inspect(&mut self) -> Option<Duration> {
         if self.picker.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(h) = self.picker.take() {
@@ -1311,29 +1385,62 @@ impl MopperApp {
                 }
             }
         }
-        let finished = matches!(
+        let walk_finished = matches!(
             &self.inspected,
             Some(InspectedFolder { stage: InspectStage::Measuring { walk, .. }, .. })
                 if walk.handle.as_ref().is_some_and(|h| h.is_finished())
         );
-        if finished {
+        if walk_finished {
             if let Some(insp) = self.inspected.as_mut() {
                 let old = std::mem::replace(&mut insp.stage, InspectStage::Error(String::new()));
                 if let InspectStage::Measuring { mut walk, .. } = old {
                     insp.stage = match walk.handle.take().map(|h| h.join()) {
-                        Some(Ok((root_node, big_files))) => InspectStage::Ready {
+                        Some(Ok(InspectOutcome::Ready {
+                            root_node,
+                            big_files,
+                        })) => InspectStage::Ready {
                             root_node,
                             big_files,
                         },
+                        Some(Ok(InspectOutcome::Link)) => InspectStage::Link,
+                        Some(Ok(InspectOutcome::File { size })) => InspectStage::File { size },
+                        Some(Ok(InspectOutcome::Error(msg))) => InspectStage::Error(msg),
                         _ => InspectStage::Error(
                             "Measuring that folder stopped unexpectedly.".into(),
                         ),
                     };
+                    insp.cache = None;
+                    if matches!(insp.stage, InspectStage::Ready { .. }) && !insp.rel_path.is_empty()
+                    {
+                        insp.refresh_big_files();
+                    }
                 }
             }
-            return None;
         }
-        if self.inspected.as_ref().is_some_and(|i| i.is_measuring()) {
+        let refresh_finished = self
+            .inspected
+            .as_ref()
+            .and_then(|i| i.big_files_refresh.as_ref())
+            .and_then(|r| r.handle.as_ref())
+            .is_some_and(|h| h.is_finished());
+        if refresh_finished {
+            if let Some(insp) = self.inspected.as_mut() {
+                if let Some(mut refresh) = insp.big_files_refresh.take() {
+                    if let Some(Ok((res_gen, files))) = refresh.handle.take().map(|h| h.join()) {
+                        if res_gen == insp.big_files_gen {
+                            if let InspectStage::Ready { big_files, .. } = &mut insp.stage {
+                                *big_files = files;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self
+            .inspected
+            .as_ref()
+            .is_some_and(|i| i.is_measuring() || i.is_refreshing_big_files())
+        {
             Some(Duration::from_millis(250))
         } else {
             None
@@ -17434,11 +17541,13 @@ mod tests {
 
         crate::walk::LISTED.lock().unwrap().clear();
         app.open_inspect(link_path.join("secret.bin"), false);
+        wait_inspect(&mut app);
         assert!(matches!(
             app.inspected.as_ref().map(|i| &i.stage),
             Some(InspectStage::Link)
         ));
         app.open_inspect(link_path.clone(), false);
+        wait_inspect(&mut app);
         assert!(matches!(
             app.inspected.as_ref().map(|i| &i.stage),
             Some(InspectStage::Link)
@@ -17619,6 +17728,7 @@ mod tests {
                 ..Default::default()
             });
         }
+        wait_inspect(&mut app);
         assert_eq!(app.inspected.as_ref().unwrap().current_path(), deep);
         assert_eq!(
             app.inspected
@@ -17627,12 +17737,20 @@ mod tests {
                 .map(|n| n.bytes),
             Some(512)
         );
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(big_files, &[("shader.bin".into(), 512)]);
+        } else {
+            panic!("expected Ready stage after drilling down");
+        }
 
         // Click ancestor breadcrumb back to `Blender`.
         app.apply(Clicks {
             inspect_breadcrumb: Some(app_dir.join("Blender")),
             ..Default::default()
         });
+        wait_inspect(&mut app);
         assert_eq!(
             app.inspected.as_ref().unwrap().current_path(),
             app_dir.join("Blender")
@@ -17643,6 +17761,10 @@ mod tests {
                 .and_then(|i| i.current_node())
                 .map(|n| n.bytes),
             Some(512)
+        );
+        assert!(
+            app.poll_inspect().is_none(),
+            "no idle repaints after breadcrumb refresh finishes"
         );
 
         // Close card: frees DirNode and returns to zero idle repaints.
@@ -17670,6 +17792,7 @@ mod tests {
         app.drain_events();
 
         app.open_inspect(file.clone(), false);
+        wait_inspect(&mut app);
         assert!(matches!(
             app.inspected.as_ref().map(|i| &i.stage),
             Some(InspectStage::File { size: 1536 })
@@ -17789,6 +17912,233 @@ mod tests {
                 .map(|n| n.bytes),
             Some(2048)
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Rapid subfolder and breadcrumb clicks discard stale direct-file listings
+    /// via the generation guard, cached-preview navigation during `Measuring`
+    /// refreshes `big_files` for `current_path()`, and idle repaints return to
+    /// zero once settled.
+    #[test]
+    fn inspect_rapid_navigation_discards_stale_big_files() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-inspect-rapid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Root");
+        let alpha = root.join("Alpha");
+        let beta = root.join("Beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::write(root.join("root_big.bin"), vec![0u8; 2048]).unwrap();
+        std::fs::write(alpha.join("alpha_big.bin"), vec![0u8; 4096]).unwrap();
+        std::fs::write(beta.join("beta_big.bin"), vec![0u8; 8192]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        app.drain_events();
+
+        app.open_inspect(root.clone(), false);
+        wait_inspect(&mut app);
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(big_files, &[("root_big.bin".into(), 2048)]);
+        } else {
+            panic!("expected Ready stage");
+        }
+
+        // Rapidly navigate Alpha -> Root (breadcrumb) -> Beta without waiting.
+        app.apply(Clicks {
+            inspect_child: Some("Alpha".into()),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            inspect_breadcrumb: Some(root.clone()),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            inspect_child: Some("Beta".into()),
+            ..Default::default()
+        });
+        wait_inspect(&mut app);
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(big_files, &[("beta_big.bin".into(), 8192)]);
+        } else {
+            panic!("expected Ready stage after rapid navigation");
+        }
+        assert!(app.poll_inspect().is_none(), "zero idle repaints when idle");
+
+        // Explicitly verify that a stale-generation result is discarded even if
+        // its thread finishes after a newer navigation.
+        {
+            let insp = app.inspected.as_mut().unwrap();
+            let stale_gen = insp.big_files_gen.wrapping_sub(1);
+            insp.big_files_refresh = Some(BigFilesRefresh {
+                handle: Some(std::thread::spawn(move || {
+                    (stale_gen, vec![("stale.bin".into(), 999_999)])
+                })),
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        wait_inspect(&mut app);
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(
+                big_files,
+                &[("beta_big.bin".into(), 8192)],
+                "stale generation must not overwrite current big_files"
+            );
+        } else {
+            panic!("expected Ready stage after stale refresh");
+        }
+
+        // Navigating inside a cached preview while `Measuring` is running must
+        // refresh `big_files` for `current_path()` when `Measuring` becomes `Ready`.
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let mut preview = node("Root", 14_336);
+        preview.children = vec![node("Alpha", 4096), node("Beta", 8192)];
+        let finished_root = preview.clone();
+        app.inspected = Some(InspectedFolder {
+            root_path: root.clone(),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Measuring {
+                preview: Some(preview),
+                walk: InspectWalk {
+                    handle: Some(std::thread::spawn(move || {
+                        let _ = gate_rx.recv();
+                        InspectOutcome::Ready {
+                            root_node: finished_root,
+                            big_files: vec![("root_big.bin".into(), 2048)],
+                        }
+                    })),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    counters: Arc::new(walk::Counters::default()),
+                },
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        app.apply(Clicks {
+            inspect_child: Some("Alpha".into()),
+            ..Default::default()
+        });
+        let _ = gate_tx.send(());
+        wait_inspect(&mut app);
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(
+                big_files,
+                &[("alpha_big.bin".into(), 4096)],
+                "transition from Measuring to Ready with non-empty rel_path must refresh big_files for current_path()"
+            );
+        } else {
+            panic!("expected Ready stage after preview transition");
+        }
+        assert!(app.poll_inspect().is_none(), "zero idle repaints when idle");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `open_inspect`, `inspect_child`, `inspect_descendant`, and
+    /// `inspect_breadcrumb` dispatch directory I/O to background threads rather
+    /// than blocking the UI caller thread.
+    #[test]
+    fn inspect_open_and_navigation_avoid_sync_io_on_caller_thread() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-inspect-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ManyEntries");
+        let sub = root.join("Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        for i in 0..400 {
+            std::fs::write(root.join(format!("r_{i:04}.txt")), b"abcd").unwrap();
+            std::fs::write(sub.join(format!("s_{i:04}.txt")), b"efgh").unwrap();
+        }
+        std::fs::write(sub.join("largest_sub.bin"), vec![0u8; 65_536]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        app.drain_events();
+
+        // Warm up thread spawning once before timing.
+        app.open_inspect(root.clone(), false);
+        wait_inspect(&mut app);
+
+        let t_open = Instant::now();
+        app.open_inspect(root.clone(), false);
+        let open_us = t_open.elapsed().as_micros();
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Measuring { .. })
+            ),
+            "open_inspect must return immediately in Measuring stage"
+        );
+        wait_inspect(&mut app);
+
+        let t_child = Instant::now();
+        app.apply(Clicks {
+            inspect_child: Some("Sub".into()),
+            ..Default::default()
+        });
+        let child_us = t_child.elapsed().as_micros();
+        {
+            let insp = app.inspected.as_ref().unwrap();
+            assert!(
+                insp.is_refreshing_big_files(),
+                "inspect_child must schedule background big_files refresh"
+            );
+            if let InspectStage::Ready { big_files, .. } = &insp.stage {
+                assert!(
+                    big_files.is_empty(),
+                    "inspect_child must clear big_files instead of running top_direct_files synchronously"
+                );
+            }
+        }
+        wait_inspect(&mut app);
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(big_files[0], ("largest_sub.bin".into(), 65_536));
+        }
+
+        let t_crumb = Instant::now();
+        app.apply(Clicks {
+            inspect_breadcrumb: Some(root.clone()),
+            ..Default::default()
+        });
+        let crumb_us = t_crumb.elapsed().as_micros();
+        {
+            let insp = app.inspected.as_ref().unwrap();
+            assert!(
+                insp.is_refreshing_big_files(),
+                "inspect_breadcrumb must schedule background big_files refresh"
+            );
+            if let InspectStage::Ready { big_files, .. } = &insp.stage {
+                assert!(big_files.is_empty());
+            }
+        }
+        wait_inspect(&mut app);
+        assert!(app.poll_inspect().is_none(), "zero idle repaints when idle");
+
+        eprintln!(
+            "INSPECT DISPATCH LATENCY (us): open_inspect={open_us}, inspect_child={child_us}, inspect_breadcrumb={crumb_us}"
+        );
+        let max_us = if cfg!(debug_assertions) {
+            25_000
+        } else {
+            5_000
+        };
+        assert!(open_us < max_us, "open_inspect took {open_us} us");
+        assert!(child_us < max_us, "inspect_child took {child_us} us");
+        assert!(crumb_us < max_us, "inspect_breadcrumb took {crumb_us} us");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -20779,6 +21129,8 @@ mod tests {
                 big_files: vec![],
             },
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
 
         // Direct `inspected_block` call with an empty cache falls back cleanly.
@@ -20985,6 +21337,8 @@ mod tests {
                 big_files: vec![("big.bin".into(), 50 * MB)],
             },
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
 
         let ctx = egui::Context::default();
@@ -21160,6 +21514,8 @@ mod tests {
                 big_files: vec![],
             },
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
 
         let ctx = egui::Context::default();
@@ -21228,6 +21584,8 @@ mod tests {
                 big_files: vec![],
             },
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
 
         let ctx = egui::Context::default();
@@ -24760,6 +25118,8 @@ mod tests {
                 big_files: Vec::new(),
             },
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
         let insp_tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
         let insp_h2 = find_a11y(&insp_tree, |n| {
@@ -26721,12 +27081,17 @@ mod tests {
                 walk: InspectWalk {
                     handle: Some(std::thread::spawn(move || {
                         let _ = rx.recv();
-                        (DirNode::default(), vec![])
+                        InspectOutcome::Ready {
+                            root_node: DirNode::default(),
+                            big_files: vec![],
+                        }
                     })),
                     cancel: Arc::new(AtomicBool::new(false)),
                     counters: Arc::new(walk::Counters::default()),
                 },
             },
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
         let (cmds, _) = draw_frame(&ctx, &mut inspecting, true, vec![]);
         assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
@@ -30836,6 +31201,8 @@ mod tests {
                 big_files: vec![],
             },
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
 
         // Filtering matches nested descendants across unlimited depth, sorted largest-first.
