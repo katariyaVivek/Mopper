@@ -54,6 +54,8 @@ const ROW_MID_MIN_W: f32 = 60.0;
 const APPS_SHOWN: usize = 12;
 /// *Inspected folder* shows its largest this many child folders until *Show all*.
 const INSPECT_CHILDREN_SHOWN: usize = 12;
+/// *Largest on C:* search shows its largest this many matches until *Show more*.
+const DRIVE_SEARCH_LIMIT: usize = 10;
 /// How long Windows must go on not listing an uninstalled app before Mopper
 /// looks for what it left, or how long an app must stay listed after its
 /// uninstaller process exits before Mopper stops blocking.
@@ -229,6 +231,8 @@ struct Clicks {
     explorer: Option<PathBuf>,
     folder: Option<Vec<String>>,
     largest_all: bool,
+    drive_query: Option<String>,
+    drive_search_all: bool,
     folder_children_all: Option<Vec<String>>,
     drive: Option<usize>,
     scan_drive: Option<usize>,
@@ -267,8 +271,11 @@ struct Clicks {
     inspect_confirm: bool,
     inspect_close: bool,
     inspect_child: Option<String>,
+    inspect_descendant: Option<Vec<String>>,
     inspect_breadcrumb: Option<PathBuf>,
     inspect_show_all: bool,
+    inspect_query: Option<String>,
+    inspect_search_all: bool,
     close_guard: Option<CloseGuardClick>,
 }
 
@@ -426,6 +433,121 @@ struct VisibleAppsKey {
 struct VisibleAppsCache {
     key: VisibleAppsKey,
     visible: VisibleApps,
+}
+
+/// One folder match returned by in-memory `DirNode` search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FolderMatch {
+    /// Path segments relative to the searched root node.
+    rel_path: Vec<String>,
+    /// Display relative path using the platform path separator.
+    rel_display: String,
+    /// Leaf folder name (last segment of `rel_path`).
+    name: String,
+    bytes: u64,
+    unreadable: u32,
+}
+
+/// Inputs that determine `MopperApp::drive_search_cache`.
+#[derive(Clone, PartialEq, Eq)]
+struct DriveSearchKey {
+    query: String,
+    drive_sel: usize,
+    tree_rev: u64,
+    tree_bytes: u64,
+    tree_children_len: usize,
+    tree_children_ptr: usize,
+}
+
+struct DriveSearchCache {
+    key: DriveSearchKey,
+    matches: Vec<FolderMatch>,
+}
+
+/// Inputs that determine `MopperApp::inspect_search_cache`.
+#[derive(Clone, PartialEq, Eq)]
+struct InspectSearchKey {
+    query: String,
+    root_path: PathBuf,
+    rel_path: Vec<String>,
+    stage_ready: bool,
+    node_bytes: u64,
+    node_children_len: usize,
+    node_children_ptr: usize,
+}
+
+struct InspectSearchCache {
+    key: InspectSearchKey,
+    matches: Vec<FolderMatch>,
+}
+
+/// Searches all descendant folders in `root` using case-insensitive substring
+/// matching against each folder name and relative path (normalizing `/` and
+/// `\`). Results are sorted largest-first, tie-breaking by relative path.
+fn search_dir_tree(root: &DirNode, query: &str) -> Vec<FolderMatch> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let q_slash = q.replace('\\', "/");
+    let sep = std::path::MAIN_SEPARATOR_STR;
+
+    struct SearchSpec<'a> {
+        q: &'a str,
+        q_slash: &'a str,
+        sep: &'a str,
+    }
+
+    fn walk_matches(
+        node: &DirNode,
+        spec: &SearchSpec<'_>,
+        prefix_segs: &mut Vec<String>,
+        prefix_display: &str,
+        prefix_norm: &str,
+        out: &mut Vec<FolderMatch>,
+    ) {
+        for child in &node.children {
+            prefix_segs.push(child.name.clone());
+            let rel_display = if prefix_display.is_empty() {
+                child.name.clone()
+            } else {
+                format!("{prefix_display}{}{}", spec.sep, child.name)
+            };
+            let rel_norm = if prefix_norm.is_empty() {
+                child.name.to_lowercase()
+            } else {
+                format!("{prefix_norm}/{}", child.name.to_lowercase())
+            };
+            if child.name.to_lowercase().contains(spec.q) || rel_norm.contains(spec.q_slash) {
+                out.push(FolderMatch {
+                    rel_path: prefix_segs.clone(),
+                    rel_display: rel_display.clone(),
+                    name: child.name.clone(),
+                    bytes: child.bytes,
+                    unreadable: child.unreadable,
+                });
+            }
+            if !child.children.is_empty() {
+                walk_matches(child, spec, prefix_segs, &rel_display, &rel_norm, out);
+            }
+            prefix_segs.pop();
+        }
+    }
+
+    let spec = SearchSpec {
+        q: &q,
+        q_slash: &q_slash,
+        sep,
+    };
+    let mut out = Vec::new();
+    let mut segs = Vec::new();
+    walk_matches(root, &spec, &mut segs, "", "", &mut out);
+    out.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.rel_display.cmp(&b.rel_display))
+    });
+    out
 }
 
 /// The drive index that holds `own`, falling back to drive 0 (matching
@@ -775,6 +897,13 @@ pub struct MopperApp {
     include_personal: std::collections::HashSet<(usize, usize)>,
     open_folder: Vec<String>,
     largest_all: bool,
+    /// Live search query inside *Largest on C:* (in-memory `d.tree` search).
+    drive_query: String,
+    drive_search_all: bool,
+    /// Monotonic revision bumped whenever any drive's `tree` is replaced or updated.
+    drive_tree_rev: u64,
+    /// Cached matches for `drive_query` against the active drive's `d.tree`.
+    drive_search_cache: Option<DriveSearchCache>,
     folder_children_all: std::collections::HashSet<Vec<String>>,
     /// Cached explanations for the active `open_folder` chain (up to depth 3).
     folder_explanations: std::collections::HashMap<PathBuf, knowledge::Explanation>,
@@ -851,6 +980,11 @@ pub struct MopperApp {
     reduced_motion: bool,
     /// On-demand folder inspector card (read-only, unlimited depth).
     inspected: Option<InspectedFolder>,
+    /// Live filter query inside *Inspected folder* (in-memory subtree search).
+    inspect_query: String,
+    inspect_search_all: bool,
+    /// Cached matches for `inspect_query` against the inspected `DirNode` subtree.
+    inspect_search_cache: Option<InspectSearchCache>,
     /// Non-blocking native folder picker thread (`mopper-pick`).
     picker: Option<std::thread::JoinHandle<Option<PathBuf>>>,
     /// How to pick a folder: `platform::pick_folder`; tests swap it.
@@ -899,6 +1033,10 @@ impl MopperApp {
             include_personal: Default::default(),
             open_folder: vec![],
             largest_all: false,
+            drive_query: String::new(),
+            drive_search_all: false,
+            drive_tree_rev: 0,
+            drive_search_cache: None,
             folder_children_all: Default::default(),
             folder_explanations: std::collections::HashMap::new(),
             folder_explanations_apps_loaded: false,
@@ -953,6 +1091,9 @@ impl MopperApp {
             reduced_motion: platform::reduced_motion(),
             copied: None,
             inspected: None,
+            inspect_query: String::new(),
+            inspect_search_all: false,
+            inspect_search_cache: None,
             picker: None,
             pick_fn: platform::pick_folder,
         }
@@ -1006,6 +1147,9 @@ impl MopperApp {
     /// previous inspection walk and frees its temporary `DirNode`.
     fn open_inspect(&mut self, raw_path: PathBuf, confirmed: bool) {
         self.inspected = None;
+        self.inspect_query.clear();
+        self.inspect_search_all = false;
+        self.inspect_search_cache = None;
         let path = platform::normalize_inspect_path(&raw_path);
         if !confirmed {
             if let Some((drive_label, drive_kind)) = self.drive_needs_consent(&path) {
@@ -1107,6 +1251,9 @@ impl MopperApp {
     fn close_inspect(&mut self) {
         // Dropping `InspectWalk` sets its cancel flag and frees any `DirNode`.
         self.inspected = None;
+        self.inspect_query.clear();
+        self.inspect_search_all = false;
+        self.inspect_search_cache = None;
     }
 
     fn navigate_breadcrumb(&mut self, target: PathBuf) {
@@ -1126,6 +1273,9 @@ impl MopperApp {
                 insp.show_all = false;
                 insp.cache = None;
                 insp.refresh_big_files();
+                self.inspect_query.clear();
+                self.inspect_search_all = false;
+                self.inspect_search_cache = None;
                 return;
             }
         }
@@ -1570,6 +1720,10 @@ impl MopperApp {
                 }
             }
         }
+        if !drive_done.is_empty() {
+            self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+            self.drive_search_cache = None;
+        }
         for (i, done) in drive_done {
             if let Some(d) = self.drives.get_mut(i) {
                 d.denied.retain(|p| !done.contains(p.as_path()));
@@ -1658,6 +1812,10 @@ impl MopperApp {
         self.include_personal.clear();
         self.open_folder.clear();
         self.largest_all = false;
+        self.drive_query.clear();
+        self.drive_search_all = false;
+        self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+        self.drive_search_cache = None;
         self.folder_children_all.clear();
         self.show_more = [false, false];
         self.outcome.clear();
@@ -1701,7 +1859,13 @@ impl MopperApp {
     fn drain_events(&mut self) {
         while let Ok(e) = self.scan.events.try_recv() {
             if self.restarting {
-                self.restarting = !matches!(e, ScanEvent::Restarted);
+                if matches!(e, ScanEvent::Restarted) {
+                    self.restarting = false;
+                    self.drive_query.clear();
+                    self.drive_search_all = false;
+                    self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+                    self.drive_search_cache = None;
+                }
                 continue;
             }
             match e {
@@ -1740,6 +1904,8 @@ impl MopperApp {
                     }
                     self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
                     self.visible_apps_cache = None;
+                    self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+                    self.drive_search_cache = None;
                 }
                 ScanEvent::Phase(p) => self.phase = p,
                 ScanEvent::Finding(f) => {
@@ -1774,6 +1940,7 @@ impl MopperApp {
                         d.tree.files += files.len() as u64;
                         d.tree.other_bytes += bytes;
                         d.root_files = files;
+                        self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                     }
                 }
                 ScanEvent::DriveChild { drive, node } => {
@@ -1783,6 +1950,7 @@ impl MopperApp {
                         d.tree.unreadable += node.unreadable;
                         d.tree.children.push(node);
                         d.tree.children.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+                        self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                     }
                 }
                 ScanEvent::RecycleBin { drive, bytes } => {
@@ -1882,7 +2050,12 @@ impl MopperApp {
                     }
                 }
                 // Only expected while restarting, where it is handled above.
-                ScanEvent::Restarted => {}
+                ScanEvent::Restarted => {
+                    self.drive_query.clear();
+                    self.drive_search_all = false;
+                    self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+                    self.drive_search_cache = None;
+                }
             }
         }
     }
@@ -3503,6 +3676,8 @@ impl MopperApp {
         self.sync_folder_explanations();
         self.sync_visible_apps();
         self.sync_inspected_cache();
+        self.sync_drive_search();
+        self.sync_inspect_search();
         let sel = self.selection();
         let mut c = Clicks::default();
         let modal_open = matches!(
@@ -4222,11 +4397,24 @@ impl MopperApp {
                 self.folder_children_all.insert(p);
             }
         }
+        if let Some(q) = c.drive_query {
+            if q != self.drive_query {
+                self.drive_query = q;
+                self.drive_search_all = false;
+                self.sync_drive_search();
+            }
+        }
+        if c.drive_search_all {
+            self.drive_search_all = !self.drive_search_all;
+        }
         if let Some(d) = c.drive {
             if d != self.drive_sel {
                 self.drive_sel = d;
                 self.open_folder.clear();
                 self.largest_all = false;
+                self.drive_query.clear();
+                self.drive_search_all = false;
+                self.drive_search_cache = None;
                 self.folder_children_all.clear();
                 self.open_row = None;
                 self.scroll_to_row = None;
@@ -4248,6 +4436,8 @@ impl MopperApp {
                         s.root_files.clear();
                         s.denied.clear();
                         self.scans_running += 1;
+                        self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+                        self.drive_search_cache = None;
                     }
                 }
             }
@@ -4389,6 +4579,20 @@ impl MopperApp {
                 insp.show_all = false;
                 insp.cache = None;
                 insp.refresh_big_files();
+                self.inspect_query.clear();
+                self.inspect_search_all = false;
+                self.inspect_search_cache = None;
+            }
+        }
+        if let Some(descendant) = c.inspect_descendant {
+            if let Some(insp) = self.inspected.as_mut() {
+                insp.rel_path.extend(descendant);
+                insp.show_all = false;
+                insp.cache = None;
+                insp.refresh_big_files();
+                self.inspect_query.clear();
+                self.inspect_search_all = false;
+                self.inspect_search_cache = None;
             }
         }
         if let Some(target) = c.inspect_breadcrumb {
@@ -4398,6 +4602,16 @@ impl MopperApp {
             if let Some(insp) = self.inspected.as_mut() {
                 insp.show_all = !insp.show_all;
             }
+        }
+        if let Some(q) = c.inspect_query {
+            if q != self.inspect_query {
+                self.inspect_query = q;
+                self.inspect_search_all = false;
+                self.sync_inspect_search();
+            }
+        }
+        if c.inspect_search_all {
+            self.inspect_search_all = !self.inspect_search_all;
         }
     }
 
@@ -5441,108 +5655,201 @@ impl MopperApp {
             | DriveStatus::Scanning(_)
             | DriveStatus::Done(_) => {}
         }
-        let mut items: Vec<(String, u64, bool, u32)> = d
-            .tree
-            .children
-            .iter()
-            .map(|n| (n.name.clone(), n.bytes, true, n.unreadable))
-            .collect();
-        items.extend(
-            d.root_files
-                .iter()
-                .filter(|f| f.1 >= 1 << 30)
-                .map(|f| (f.0.clone(), f.1, false, 0)),
+        let show_search = matches!(
+            d.status,
+            DriveStatus::Scanning(_) | DriveStatus::Stopped | DriveStatus::Done(_)
         );
-        items.sort_by_key(|a| std::cmp::Reverse(a.1));
-        if items.is_empty() {
-            match &d.status {
-                DriveStatus::Queued | DriveStatus::Scanning(_) => {
-                    ui.label(RichText::new("Scanning…").size(13.0).color(MIST));
-                }
-                DriveStatus::Done(_) => {
-                    ui.label(RichText::new("No large folders.").size(13.0).color(MIST));
-                }
-                DriveStatus::NotScanned | DriveStatus::Failed(_) => unreachable!(),
-                DriveStatus::Stopped => {
-                    ui.horizontal_wrapped(|ui| {
+        if show_search {
+            let mut query = self.drive_query.clone();
+            let has_text = !query.is_empty();
+            let avail = ui.available_width();
+            let frame_resp = Frame::new()
+                .fill(ABYSS)
+                .stroke(Stroke::new(1.0, SHORE))
+                .corner_radius(6.0)
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(MIN_TARGET);
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new("Scan stopped").size(13.0).color(MIST));
-                        ui.label(RichText::new("·").size(13.0).color(MIST));
-                        if link_with_blocker(
-                            ui,
-                            ui.scope_id().with("largest-scan-stopped"),
-                            &format!("Scan {letter}"),
-                            13.0,
-                            scan_blocker,
-                        ) {
-                            c.scan_drive = Some(self.drive_sel);
+                        let clear_w = if has_text { 42.0 } else { 0.0 };
+                        let edit_w = (avail - 18.0 - clear_w).max(60.0);
+                        let edit_resp = ui.add(
+                            egui::TextEdit::singleline(&mut query)
+                                .id_salt("drive_search")
+                                .hint_text(RichText::new("Search folders…").size(13.0).color(MIST))
+                                .font(FontId::proportional(13.0))
+                                .text_color(FOAM)
+                                .frame(Frame::NONE)
+                                .desired_width(edit_w),
+                        );
+                        if has_text && link(ui, "Clear", 12.0) {
+                            query.clear();
                         }
-                    });
-                }
+                        edit_resp
+                    })
+                    .inner
+                });
+            paint_focus_ring(ui, frame_resp.response.rect, 6.0, &frame_resp.inner);
+            if query != self.drive_query {
+                c.drive_query = Some(query);
             }
-        } else {
-            let m = self.motion();
-            const ROOT_LIMIT: usize = 5;
-            let visible = if self.largest_all {
-                items.len()
+            ui.add_space(4.0);
+        }
+        if show_search && !self.drive_query.trim().is_empty() {
+            let matches = self.drive_search_cached(d);
+            let summary = if matches.is_empty() {
+                "No matching folders".to_string()
             } else {
-                items.len().min(ROOT_LIMIT)
+                plural(matches.len() as u64, "folder", "folders")
             };
-            for (name, bytes, is_dir, unreadable) in &items[..visible] {
-                let path = vec![name.clone()];
-                let open = *is_dir && self.open_folder.first() == Some(name);
-                let disc_id = Id::unique(("folder_disc", self.drive_sel, &path));
-                let chev_t = if *is_dir {
-                    motion::animate_bool(ui.ctx(), disc_id.with("chev"), open, m.chevron())
-                } else {
-                    0.0
-                };
-                if folder_row(
-                    ui,
-                    FolderRow {
-                        name,
-                        bytes: *bytes,
-                        partial: *unreadable > 0,
-                        can_open: *is_dir,
-                        open,
-                        openness: chev_t,
-                        depth: 0,
-                    },
-                ) && *is_dir
-                {
-                    c.folder = Some(path.clone());
-                }
-                if *unreadable > 0 {
-                    small_note(
-                        ui,
-                        &format!(
-                            "{unreadable} folder{} couldn't be read",
-                            if *unreadable == 1 { "" } else { "s" }
-                        ),
-                        22.0,
-                    );
-                }
-                if *is_dir {
-                    reveal(ui, disc_id, open, m.disclosure(), |ui| {
-                        self.folder_detail(ui, d, &path, c, 1);
-                    });
-                }
+            ui.label(RichText::new(summary).size(12.0).color(MIST));
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Covers folders 1 MB or larger")
+                        .size(11.0)
+                        .color(MIST),
+                )
+                .wrap(),
+            );
+            ui.add_space(2.0);
+            let visible = if self.drive_search_all {
+                matches.len()
+            } else {
+                matches.len().min(DRIVE_SEARCH_LIMIT)
+            };
+            for (idx, m) in matches[..visible].iter().enumerate() {
+                ui.push_id(("drive_search_row", idx), |ui| {
+                    if drive_search_row(ui, m) {
+                        let mut full = d.info.root.clone();
+                        for seg in &m.rel_path {
+                            full.push(seg);
+                        }
+                        c.inspect = Some(full);
+                    }
+                });
             }
-            if items.len() > ROOT_LIMIT {
-                let text = if self.largest_all {
+            if matches.len() > DRIVE_SEARCH_LIMIT {
+                let text = if self.drive_search_all {
                     "Show fewer".to_string()
                 } else {
-                    let hidden = &items[ROOT_LIMIT..];
-                    let hidden_bytes: u64 = hidden.iter().map(|item| item.1).sum();
-                    format!("Show {} more · {}", hidden.len(), amount(hidden_bytes))
+                    format!(
+                        "Show {} more",
+                        fmt_count((matches.len() - DRIVE_SEARCH_LIMIT) as u64)
+                    )
                 };
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
                     if link(ui, &text, 12.0) {
-                        c.largest_all = true;
+                        c.drive_search_all = true;
                     }
                 });
+            }
+        } else {
+            let mut items: Vec<(String, u64, bool, u32)> = d
+                .tree
+                .children
+                .iter()
+                .map(|n| (n.name.clone(), n.bytes, true, n.unreadable))
+                .collect();
+            items.extend(
+                d.root_files
+                    .iter()
+                    .filter(|f| f.1 >= 1 << 30)
+                    .map(|f| (f.0.clone(), f.1, false, 0)),
+            );
+            items.sort_by_key(|a| std::cmp::Reverse(a.1));
+            if items.is_empty() {
+                match &d.status {
+                    DriveStatus::Queued | DriveStatus::Scanning(_) => {
+                        ui.label(RichText::new("Scanning…").size(13.0).color(MIST));
+                    }
+                    DriveStatus::Done(_) => {
+                        ui.label(RichText::new("No large folders.").size(13.0).color(MIST));
+                    }
+                    DriveStatus::NotScanned | DriveStatus::Failed(_) => unreachable!(),
+                    DriveStatus::Stopped => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Scan stopped").size(13.0).color(MIST));
+                            ui.label(RichText::new("·").size(13.0).color(MIST));
+                            if link_with_blocker(
+                                ui,
+                                ui.scope_id().with("largest-scan-stopped"),
+                                &format!("Scan {letter}"),
+                                13.0,
+                                scan_blocker,
+                            ) {
+                                c.scan_drive = Some(self.drive_sel);
+                            }
+                        });
+                    }
+                }
+            } else {
+                let m = self.motion();
+                const ROOT_LIMIT: usize = 5;
+                let visible = if self.largest_all {
+                    items.len()
+                } else {
+                    items.len().min(ROOT_LIMIT)
+                };
+                for (name, bytes, is_dir, unreadable) in &items[..visible] {
+                    let path = vec![name.clone()];
+                    let open = *is_dir && self.open_folder.first() == Some(name);
+                    let disc_id = Id::unique(("folder_disc", self.drive_sel, &path));
+                    let chev_t = if *is_dir {
+                        motion::animate_bool(ui.ctx(), disc_id.with("chev"), open, m.chevron())
+                    } else {
+                        0.0
+                    };
+                    if folder_row(
+                        ui,
+                        FolderRow {
+                            name,
+                            bytes: *bytes,
+                            partial: *unreadable > 0,
+                            can_open: *is_dir,
+                            open,
+                            openness: chev_t,
+                            depth: 0,
+                        },
+                    ) && *is_dir
+                    {
+                        c.folder = Some(path.clone());
+                    }
+                    if *unreadable > 0 {
+                        small_note(
+                            ui,
+                            &format!(
+                                "{unreadable} folder{} couldn't be read",
+                                if *unreadable == 1 { "" } else { "s" }
+                            ),
+                            22.0,
+                        );
+                    }
+                    if *is_dir {
+                        reveal(ui, disc_id, open, m.disclosure(), |ui| {
+                            self.folder_detail(ui, d, &path, c, 1);
+                        });
+                    }
+                }
+                if items.len() > ROOT_LIMIT {
+                    let text = if self.largest_all {
+                        "Show fewer".to_string()
+                    } else {
+                        let hidden = &items[ROOT_LIMIT..];
+                        let hidden_bytes: u64 = hidden.iter().map(|item| item.1).sum();
+                        format!("Show {} more · {}", hidden.len(), amount(hidden_bytes))
+                    };
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        if link(ui, &text, 12.0) {
+                            c.largest_all = true;
+                        }
+                    });
+                }
             }
         }
         ui.add_space(10.0);
@@ -5697,6 +6004,113 @@ impl MopperApp {
             explanation,
             crumbs,
         });
+    }
+
+    fn drive_search_key(&self, d: &DriveState) -> DriveSearchKey {
+        DriveSearchKey {
+            query: self.drive_query.trim().to_string(),
+            drive_sel: self.drive_sel,
+            tree_rev: self.drive_tree_rev,
+            tree_bytes: d.tree.bytes,
+            tree_children_len: d.tree.children.len(),
+            tree_children_ptr: d.tree.children.as_ptr() as usize,
+        }
+    }
+
+    /// Populates or refreshes `drive_search_cache` when `drive_query` is active
+    /// and the query, selected drive, or drive tree has changed.
+    fn sync_drive_search(&mut self) {
+        if self.drive_query.trim().is_empty() {
+            self.drive_search_cache = None;
+            return;
+        }
+        let Some(d) = self.drives.get(self.drive_sel) else {
+            self.drive_search_cache = None;
+            return;
+        };
+        let key = self.drive_search_key(d);
+        if self
+            .drive_search_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key)
+        {
+            return;
+        }
+        let matches = search_dir_tree(&d.tree, &self.drive_query);
+        self.drive_search_cache = Some(DriveSearchCache { key, matches });
+    }
+
+    /// Borrows cached drive search matches when valid, falling back to an
+    /// on-demand search when uninitialized or after direct mutation in tests.
+    fn drive_search_cached(&self, d: &DriveState) -> std::borrow::Cow<'_, [FolderMatch]> {
+        if self.drive_query.trim().is_empty() {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        let key = self.drive_search_key(d);
+        if let Some(cache) = &self.drive_search_cache {
+            if cache.key == key {
+                return std::borrow::Cow::Borrowed(&cache.matches);
+            }
+        }
+        std::borrow::Cow::Owned(search_dir_tree(&d.tree, &self.drive_query))
+    }
+
+    fn inspect_search_key(&self, insp: &InspectedFolder, node: &DirNode) -> InspectSearchKey {
+        InspectSearchKey {
+            query: self.inspect_query.trim().to_string(),
+            root_path: insp.root_path.clone(),
+            rel_path: insp.rel_path.clone(),
+            stage_ready: matches!(insp.stage, InspectStage::Ready { .. }),
+            node_bytes: node.bytes,
+            node_children_len: node.children.len(),
+            node_children_ptr: node.children.as_ptr() as usize,
+        }
+    }
+
+    /// Populates or refreshes `inspect_search_cache` when `inspect_query` is
+    /// active and the inspected subtree or query has changed.
+    fn sync_inspect_search(&mut self) {
+        if self.inspect_query.trim().is_empty() {
+            self.inspect_search_cache = None;
+            return;
+        }
+        let Some(insp) = &self.inspected else {
+            self.inspect_search_cache = None;
+            return;
+        };
+        let Some(node) = insp.current_node() else {
+            self.inspect_search_cache = None;
+            return;
+        };
+        let key = self.inspect_search_key(insp, node);
+        if self
+            .inspect_search_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key)
+        {
+            return;
+        }
+        let matches = search_dir_tree(node, &self.inspect_query);
+        self.inspect_search_cache = Some(InspectSearchCache { key, matches });
+    }
+
+    /// Borrows cached inspected-folder search matches when valid, falling back
+    /// to an on-demand search when uninitialized or after direct mutation in tests.
+    fn inspect_search_cached(
+        &self,
+        insp: &InspectedFolder,
+        node: &DirNode,
+    ) -> std::borrow::Cow<'_, [FolderMatch]> {
+        if self.inspect_query.trim().is_empty() {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        let key = self.inspect_search_key(insp, node);
+        if let Some(cache) = &self.inspect_search_cache {
+            if cache.key == key {
+                return std::borrow::Cow::Borrowed(&cache.matches);
+            }
+        }
+        std::borrow::Cow::Owned(search_dir_tree(node, &self.inspect_query))
     }
 
     fn folder_detail(
@@ -6307,82 +6721,215 @@ impl MopperApp {
 
                         // Child folders, top direct files, and Files and small folders summary
                         if let Some(node) = node_opt {
-                            let shown = if insp.show_all {
-                                node.children.len()
-                            } else {
-                                node.children.len().min(INSPECT_CHILDREN_SHOWN)
-                            };
-                            let big_files: &[(String, u64)] = match &insp.stage {
-                                InspectStage::Ready { big_files, .. } => big_files,
-                                _ => &[],
-                            };
-                            let big_sum: u64 = big_files.iter().map(|(_, b)| *b).sum();
-                            let rest_other = node.other_bytes.saturating_sub(big_sum);
-                            let has_rows = !node.children.is_empty() || !big_files.is_empty() || rest_other > 0;
-                            if has_rows {
-                                ui.add_space(2.0);
-                                let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
-                                let list_top = ui.cursor().min.y;
-                                let clip = ui.clip_rect();
-                                let (first, last) = if shown == 0 || !clip.is_positive() {
-                                    (0, 0)
-                                } else {
-                                    let first = (((clip.min.y - list_top) / stride).floor() - 1.0)
-                                        .max(0.0)
-                                        as usize;
-                                    let last = ((((clip.max.y - list_top) / stride).ceil() + 1.0)
-                                        .max(0.0)
-                                        as usize)
-                                        .min(shown);
-                                    (first.min(last), last)
-                                };
-                                if first > 0 {
-                                    ui.add_space(first as f32 * stride);
-                                }
-                                for (idx, child) in node.children[first..last].iter().enumerate() {
-                                    ui.push_id(first + idx, |ui| {
-                                        hline(ui);
-                                        let sz = if child.unreadable > 0 {
-                                            format!("≥\u{a0}{}", amount(child.bytes))
-                                        } else {
-                                            amount(child.bytes)
-                                        };
-                                        if inspect_item_row(ui, &child.name, &sz, true) {
-                                            c.inspect_child = Some(child.name.clone());
-                                        }
-                                    });
-                                }
-                                // Keep later auto ids (Show all, file rows, the
-                                // checklist below) independent of how many rows
-                                // scrolling left on screen: advance the counter as
-                                // if every row had been drawn.
-                                ui.skip_ahead_auto_ids(shown - (last - first));
-                                if last < shown {
-                                    ui.add_space((shown - last) as f32 * stride);
-                                }
-                                if node.children.len() > INSPECT_CHILDREN_SHOWN {
-                                    hline(ui);
-                                    ui.add_space(6.0);
-                                    let label = if insp.show_all {
-                                        "Show fewer".to_string()
-                                    } else {
-                                        format!("Show all {} folders", fmt_count(node.children.len() as u64))
-                                    };
-                                    if link(ui, &label, 12.0) {
-                                        c.inspect_show_all = true;
+                            let can_filter = matches!(
+                                insp.stage,
+                                InspectStage::Ready { .. }
+                                    | InspectStage::Measuring {
+                                        preview: Some(_),
+                                        ..
                                     }
-                                    ui.add_space(4.0);
+                            ) && (!node.children.is_empty() || !self.inspect_query.is_empty());
+                            if can_filter {
+                                ui.add_space(2.0);
+                                let mut query = self.inspect_query.clone();
+                                let has_text = !query.is_empty();
+                                let avail = ui.available_width();
+                                let input_w = 240.0f32.min((avail - 120.0).max(140.0));
+                                let filtering = !self.inspect_query.trim().is_empty();
+                                let matches = if filtering {
+                                    Some(self.inspect_search_cached(insp, node))
+                                } else {
+                                    None
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    let frame_resp = Frame::new()
+                                        .fill(ABYSS)
+                                        .stroke(Stroke::new(1.0, SHORE))
+                                        .corner_radius(6.0)
+                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.set_min_height(MIN_TARGET);
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let clear_w = if has_text { 36.0 } else { 0.0 };
+                                                let edit_w = (input_w - clear_w).max(96.0);
+                                                let edit_resp = ui.add(
+                                                    egui::TextEdit::singleline(&mut query)
+                                                        .id_salt("inspect_search")
+                                                        .hint_text(
+                                                            RichText::new("Filter subfolders…")
+                                                                .size(13.0)
+                                                                .color(MIST),
+                                                        )
+                                                        .font(FontId::proportional(13.0))
+                                                        .text_color(FOAM)
+                                                        .frame(Frame::NONE)
+                                                        .desired_width(edit_w),
+                                                );
+                                                if has_text && link(ui, "Clear", 12.0) {
+                                                    query.clear();
+                                                }
+                                                edit_resp
+                                            })
+                                            .inner
+                                        });
+                                    paint_focus_ring(
+                                        ui,
+                                        frame_resp.response.rect,
+                                        6.0,
+                                        &frame_resp.inner,
+                                    );
+                                    if let Some(ref m) = matches {
+                                        let summary = if m.is_empty() {
+                                            "No matching folders".to_string()
+                                        } else {
+                                            plural(m.len() as u64, "folder", "folders")
+                                        };
+                                        ui.label(RichText::new(summary).size(12.0).color(MIST));
+                                    }
+                                });
+                                if query != self.inspect_query {
+                                    c.inspect_query = Some(query);
                                 }
-                                for (fname, fbytes) in big_files {
-                                    hline(ui);
-                                    inspect_item_row(ui, fname, &amount(*fbytes), false);
+                                if let Some(matches) = matches {
+                                    if matches.is_empty() {
+                                        ui.label(
+                                            RichText::new("No matching subfolders.")
+                                                .size(12.0)
+                                                .color(MIST),
+                                        );
+                                    } else {
+                                        ui.add_space(2.0);
+                                        let shown = if self.inspect_search_all {
+                                            matches.len()
+                                        } else {
+                                            matches.len().min(INSPECT_CHILDREN_SHOWN)
+                                        };
+                                        for (idx, m) in matches[..shown].iter().enumerate() {
+                                            ui.push_id(("inspect_match", idx), |ui| {
+                                                hline(ui);
+                                                let sz = if m.unreadable > 0 {
+                                                    format!("≥\u{a0}{}", amount(m.bytes))
+                                                } else {
+                                                    amount(m.bytes)
+                                                };
+                                                if inspect_item_row(ui, &m.rel_display, &sz, true) {
+                                                    c.inspect_descendant = Some(m.rel_path.clone());
+                                                }
+                                            });
+                                        }
+                                        if matches.len() > INSPECT_CHILDREN_SHOWN {
+                                            hline(ui);
+                                            ui.add_space(6.0);
+                                            let label = if self.inspect_search_all {
+                                                "Show fewer".to_string()
+                                            } else {
+                                                format!(
+                                                    "Show all {} folders",
+                                                    fmt_count(matches.len() as u64)
+                                                )
+                                            };
+                                            if link(ui, &label, 12.0) {
+                                                c.inspect_search_all = true;
+                                            }
+                                            ui.add_space(4.0);
+                                        }
+                                    }
                                 }
-                                if rest_other > 0 {
-                                    hline(ui);
-                                    inspect_item_row(ui, "Files and small folders", &amount(rest_other), false);
+                            }
+                            if !can_filter || self.inspect_query.trim().is_empty() {
+                                let shown = if insp.show_all {
+                                    node.children.len()
+                                } else {
+                                    node.children.len().min(INSPECT_CHILDREN_SHOWN)
+                                };
+                                let big_files: &[(String, u64)] = match &insp.stage {
+                                    InspectStage::Ready { big_files, .. } => big_files,
+                                    _ => &[],
+                                };
+                                let big_sum: u64 = big_files.iter().map(|(_, b)| *b).sum();
+                                let rest_other = node.other_bytes.saturating_sub(big_sum);
+                                let has_rows = !node.children.is_empty()
+                                    || !big_files.is_empty()
+                                    || rest_other > 0;
+                                if has_rows {
+                                    ui.add_space(2.0);
+                                    let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
+                                    let list_top = ui.cursor().min.y;
+                                    let clip = ui.clip_rect();
+                                    let (first, last) = if shown == 0 || !clip.is_positive() {
+                                        (0, 0)
+                                    } else {
+                                        let first = (((clip.min.y - list_top) / stride).floor()
+                                            - 1.0)
+                                            .max(0.0)
+                                            as usize;
+                                        let last = ((((clip.max.y - list_top) / stride).ceil()
+                                            + 1.0)
+                                            .max(0.0)
+                                            as usize)
+                                            .min(shown);
+                                        (first.min(last), last)
+                                    };
+                                    if first > 0 {
+                                        ui.add_space(first as f32 * stride);
+                                    }
+                                    for (idx, child) in
+                                        node.children[first..last].iter().enumerate()
+                                    {
+                                        ui.push_id(first + idx, |ui| {
+                                            hline(ui);
+                                            let sz = if child.unreadable > 0 {
+                                                format!("≥\u{a0}{}", amount(child.bytes))
+                                            } else {
+                                                amount(child.bytes)
+                                            };
+                                            if inspect_item_row(ui, &child.name, &sz, true) {
+                                                c.inspect_child = Some(child.name.clone());
+                                            }
+                                        });
+                                    }
+                                    // Keep later auto ids (Show all, file rows, the
+                                    // checklist below) independent of how many rows
+                                    // scrolling left on screen: advance the counter as
+                                    // if every row had been drawn.
+                                    ui.skip_ahead_auto_ids(shown - (last - first));
+                                    if last < shown {
+                                        ui.add_space((shown - last) as f32 * stride);
+                                    }
+                                    if node.children.len() > INSPECT_CHILDREN_SHOWN {
+                                        hline(ui);
+                                        ui.add_space(6.0);
+                                        let label = if insp.show_all {
+                                            "Show fewer".to_string()
+                                        } else {
+                                            format!(
+                                                "Show all {} folders",
+                                                fmt_count(node.children.len() as u64)
+                                            )
+                                        };
+                                        if link(ui, &label, 12.0) {
+                                            c.inspect_show_all = true;
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                    for (fname, fbytes) in big_files {
+                                        hline(ui);
+                                        inspect_item_row(ui, fname, &amount(*fbytes), false);
+                                    }
+                                    if rest_other > 0 {
+                                        hline(ui);
+                                        inspect_item_row(
+                                            ui,
+                                            "Files and small folders",
+                                            &amount(rest_other),
+                                            false,
+                                        );
+                                    }
+                                } else if matches!(insp.stage, InspectStage::Ready { .. }) {
+                                    ui.label(RichText::new("Empty folder.").size(12.0).color(MIST));
                                 }
-                            } else if matches!(insp.stage, InspectStage::Ready { .. }) {
-                                ui.label(RichText::new("Empty folder.").size(12.0).color(MIST));
                             }
                         }
                     }
@@ -9591,6 +10138,71 @@ fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
         accessible_tooltip(&resp, name);
     }
     is_dir && resp.clicked()
+}
+
+/// One search-result row inside *Largest on C:*. Reserves the right-aligned
+/// size column first so sizes never clip, and shows the relative path underneath
+/// when the match is nested. Returns true when clicked.
+fn drive_search_row(ui: &mut Ui, m: &FolderMatch) -> bool {
+    let nested = m.rel_path.len() > 1;
+    let h = if nested { 38.0 } else { 28.0 };
+    let width = ui.available_width();
+    let size = format!(
+        "{}{}",
+        if m.unreadable > 0 { "≥\u{a0}" } else { "" },
+        amount(m.bytes)
+    );
+    let x_off = 6.0;
+    let (sg, ng, pg) = {
+        let p = ui.painter();
+        let sg = layout_tabular(p, &size, FontId::proportional(12.0), MIST);
+        let name_w = (width - 6.0 - sg.size().x - 8.0 - x_off).max(20.0);
+        let ng = trunc(p, &m.name, 13.0, FOAM, name_w, false);
+        let pg = if nested {
+            Some(trunc(
+                p,
+                &m.rel_display,
+                11.0,
+                MIST,
+                (width - 12.0).max(20.0),
+                false,
+            ))
+        } else {
+            None
+        };
+        (sg, ng, pg)
+    };
+    let cut = ng.elided || pg.as_ref().is_some_and(|g| g.elided);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    let state = ControlState::of(ui, &resp, true);
+    paint_row_bg(ui, rect, 6.0, false, true, &resp, state);
+    let p = ui.painter();
+    let top_y = if nested {
+        rect.min.y + 11.0
+    } else {
+        rect.center().y
+    };
+    p.galley(
+        Pos2::new(rect.min.x + x_off, top_y - ng.size().y / 2.0),
+        ng,
+        FOAM,
+    );
+    let size_rect = Align2::RIGHT_CENTER.anchor_size(Pos2::new(rect.max.x - 6.0, top_y), sg.size());
+    p.galley(size_rect.min, sg, MIST);
+    if let Some(pg) = pg {
+        p.galley(
+            Pos2::new(rect.min.x + x_off, rect.max.y - 4.0 - pg.size().y),
+            pg,
+            MIST,
+        );
+    }
+    if cut {
+        accessible_tooltip(&resp, &m.rel_display);
+    }
+    resp.clicked()
 }
 
 /// Water-styled drop overlay shown while dragging files/folders over Mopper.
@@ -29568,5 +30180,412 @@ mod tests {
         let rows = app.app_rows();
         let names: Vec<&str> = rows.iter().map(|r| r.app.name.as_str()).collect();
         assert_eq!(names, vec!["Calculator", "Win32 App"]);
+    }
+
+    #[test]
+    fn drive_search_matches_case_insensitively_past_depth_three_and_sorts_largest_first() {
+        let deep_target = DirNode {
+            name: "SteamLibrary".into(),
+            bytes: 12 * GB,
+            files: 100,
+            unreadable: 2,
+            ..Default::default()
+        };
+        let depth4 = DirNode {
+            name: "Local".into(),
+            bytes: 12 * GB,
+            children: vec![deep_target],
+            unreadable: 2,
+            ..Default::default()
+        };
+        let depth3 = DirNode {
+            name: "AppData".into(),
+            bytes: 12 * GB,
+            children: vec![depth4],
+            unreadable: 2,
+            ..Default::default()
+        };
+        let depth2 = DirNode {
+            name: "Alice".into(),
+            bytes: 12 * GB,
+            children: vec![depth3],
+            unreadable: 2,
+            ..Default::default()
+        };
+        let users = DirNode {
+            name: "Users".into(),
+            bytes: 12 * GB,
+            children: vec![depth2],
+            unreadable: 2,
+            ..Default::default()
+        };
+        let games = DirNode {
+            name: "Games".into(),
+            bytes: 30 * GB,
+            children: vec![DirNode {
+                name: "steamlibrary".into(),
+                bytes: 25 * GB,
+                files: 200,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let root = DirNode {
+            name: r"C:\".into(),
+            bytes: 42 * GB,
+            children: vec![games, users],
+            unreadable: 2,
+            ..Default::default()
+        };
+        let mut app = app_with_tree(root);
+        app.drives[0].status = DriveStatus::Done(1.0);
+
+        // Case-insensitive name match across depth 2 and depth 5, sorted largest-first.
+        app.apply(Clicks {
+            drive_query: Some("STEAMLIBRARY".into()),
+            ..Default::default()
+        });
+        let matches = app.drive_search_cached(&app.drives[0]);
+        assert!(matches!(matches, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].rel_path, vec!["Games", "steamlibrary"]);
+        assert_eq!(matches[0].bytes, 25 * GB);
+        assert_eq!(
+            matches[1].rel_path,
+            vec!["Users", "Alice", "AppData", "Local", "SteamLibrary"]
+        );
+        assert_eq!(matches[1].bytes, 12 * GB);
+        assert_eq!(matches[1].unreadable, 2);
+
+        // Painted output includes the 1 MB+ note, match count, and ≥ prefix for unreadable matches.
+        let text = painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default())).join("\n");
+        assert!(
+            text.contains("2 folders"),
+            "expected match count in: {text}"
+        );
+        assert!(
+            text.contains("Covers folders 1 MB or larger"),
+            "expected 1 MB+ note in: {text}"
+        );
+        assert!(text.contains("≥ 12.0 GB"), "expected ≥ prefix in: {text}");
+
+        // Relative path matching works with both / and \ separators.
+        let slash_matches = search_dir_tree(&app.drives[0].tree, "alice/appdata/local");
+        assert_eq!(slash_matches.len(), 2);
+        assert_eq!(
+            slash_matches[0].rel_path,
+            vec!["Users", "Alice", "AppData", "Local"]
+        );
+        let backslash_matches = search_dir_tree(&app.drives[0].tree, r"ALICE\APPDATA\LOCAL");
+        assert_eq!(backslash_matches, slash_matches);
+
+        // Clearing query restores default top-5 Largest view.
+        app.apply(Clicks {
+            drive_query: Some(String::new()),
+            ..Default::default()
+        });
+        assert!(app.drive_search_cache.is_none());
+        let restored =
+            painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default())).join("\n");
+        assert!(!restored.contains("Covers folders 1 MB or larger"));
+        assert!(restored.contains("Games"));
+        assert!(restored.contains("Users"));
+    }
+
+    #[test]
+    fn drive_search_cache_invalidates_on_drive_child_drive_switch_and_restart() {
+        let (mut app, events_tx) = bare_app(KnownDirs::default());
+        events_tx
+            .send(ScanEvent::Drives(vec![
+                Drive {
+                    root: PathBuf::from(r"C:\"),
+                    label: "OS".into(),
+                    kind: DriveKind::Internal,
+                    total: 500 * GB,
+                    free: 200 * GB,
+                    recycle_bin: 0,
+                    bus: None,
+                    hotplug: None,
+                },
+                Drive {
+                    root: PathBuf::from(r"D:\"),
+                    label: "Data".into(),
+                    kind: DriveKind::Internal,
+                    total: 500 * GB,
+                    free: 300 * GB,
+                    recycle_bin: 0,
+                    bus: None,
+                    hotplug: None,
+                },
+            ]))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveRootFiles {
+                drive: 0,
+                files: vec![],
+                bytes: 0,
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveChild {
+                drive: 0,
+                node: DirNode {
+                    name: "Alpha".into(),
+                    bytes: 2 * GB,
+                    children: vec![DirNode {
+                        name: "Node_Modules".into(),
+                        bytes: GB,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        app.drain_events();
+
+        // Initial query populates cache; steady lookup borrows from cache.
+        app.apply(Clicks {
+            drive_query: Some("node_modules".into()),
+            ..Default::default()
+        });
+        let rev_before = app.drive_tree_rev;
+        let first = app.drive_search_cached(&app.drives[0]);
+        assert!(matches!(first, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].bytes, GB);
+
+        // New DriveChild bumps revision and refreshes matches.
+        events_tx
+            .send(ScanEvent::DriveChild {
+                drive: 0,
+                node: DirNode {
+                    name: "Projects".into(),
+                    bytes: 8 * GB,
+                    children: vec![DirNode {
+                        name: "web".into(),
+                        bytes: 8 * GB,
+                        children: vec![DirNode {
+                            name: "node_modules".into(),
+                            bytes: 5 * GB,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        app.drain_events();
+        assert_ne!(app.drive_tree_rev, rev_before);
+        app.sync_drive_search();
+        let updated = app.drive_search_cached(&app.drives[0]);
+        assert!(matches!(updated, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0].rel_path, vec!["Projects", "web", "node_modules"]);
+        assert_eq!(updated[0].bytes, 5 * GB);
+
+        // Switching drives clears drive_query and cache.
+        app.apply(Clicks {
+            drive: Some(1),
+            ..Default::default()
+        });
+        assert!(app.drive_query.is_empty());
+        assert!(app.drive_search_cache.is_none());
+
+        // ScanEvent::Restarted clears drive_query and cache.
+        app.apply(Clicks {
+            drive_query: Some("node_modules".into()),
+            ..Default::default()
+        });
+        assert_eq!(app.drive_query, "node_modules");
+        events_tx.send(ScanEvent::Restarted).unwrap();
+        app.drain_events();
+        assert!(app.drive_query.is_empty());
+        assert!(app.drive_search_cache.is_none());
+    }
+
+    #[test]
+    fn drive_search_opens_inspected_folder_without_consent_on_scanned_drive() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mopper-drive-search-inspect-{}",
+            std::process::id()
+        ));
+        let nested = tmp.join("a").join("b").join("c").join("MysteryFolder");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: Drive {
+                root: tmp.clone(),
+                label: "Test".into(),
+                kind: DriveKind::Removable,
+                total: 100 * GB,
+                free: 50 * GB,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            },
+            tree: DirNode {
+                name: tmp.display().to_string(),
+                bytes: 4 * GB,
+                children: vec![DirNode {
+                    name: "a".into(),
+                    bytes: 4 * GB,
+                    children: vec![DirNode {
+                        name: "b".into(),
+                        bytes: 4 * GB,
+                        children: vec![DirNode {
+                            name: "c".into(),
+                            bytes: 4 * GB,
+                            children: vec![DirNode {
+                                name: "MysteryFolder".into(),
+                                bytes: 4 * GB,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+
+        app.apply(Clicks {
+            drive_query: Some("mystery".into()),
+            ..Default::default()
+        });
+        let matches = app.drive_search_cached(&app.drives[0]);
+        assert_eq!(matches.len(), 1);
+        let mut full = app.drives[0].info.root.clone();
+        for seg in &matches[0].rel_path {
+            full.push(seg);
+        }
+        assert_eq!(full, nested);
+
+        app.apply(Clicks {
+            inspect: Some(full),
+            ..Default::default()
+        });
+        let insp = app
+            .inspected
+            .as_ref()
+            .expect("inspected folder should open");
+        assert!(
+            !matches!(insp.stage, InspectStage::NeedConsent { .. }),
+            "already-scanned drive must not trigger consent prompt"
+        );
+        assert_eq!(
+            insp.current_path(),
+            platform::normalize_inspect_path(&nested)
+        );
+
+        app.close_inspect();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspected_folder_search_filters_descendants_navigates_and_clears() {
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+        let root_path = PathBuf::from(r"C:\Workspace");
+        let root_node = DirNode {
+            name: "Workspace".into(),
+            bytes: 20 * GB,
+            children: vec![
+                DirNode {
+                    name: "app-one".into(),
+                    bytes: 12 * GB,
+                    children: vec![DirNode {
+                        name: "build".into(),
+                        bytes: 9 * GB,
+                        children: vec![DirNode {
+                            name: "TargetCache".into(),
+                            bytes: 7 * GB,
+                            unreadable: 1,
+                            ..Default::default()
+                        }],
+                        unreadable: 1,
+                        ..Default::default()
+                    }],
+                    unreadable: 1,
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "app-two".into(),
+                    bytes: 8 * GB,
+                    children: vec![DirNode {
+                        name: "targetcache".into(),
+                        bytes: 3 * GB,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            unreadable: 1,
+            ..Default::default()
+        };
+
+        app.inspected = Some(InspectedFolder {
+            root_path: root_path.clone(),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+        });
+
+        // Filtering matches nested descendants across unlimited depth, sorted largest-first.
+        app.apply(Clicks {
+            inspect_query: Some("targetcache".into()),
+            ..Default::default()
+        });
+        let insp = app.inspected.as_ref().unwrap();
+        let node = insp.current_node().unwrap();
+        let matches = app.inspect_search_cached(insp, node);
+        assert!(matches!(matches, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].rel_path, vec!["app-one", "build", "TargetCache"]);
+        assert_eq!(matches[0].unreadable, 1);
+        assert_eq!(matches[1].rel_path, vec!["app-two", "targetcache"]);
+        let target_rel = matches[0].rel_path.clone();
+
+        // Painted inspected card displays match summary and ≥ prefix.
+        let text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            text.contains("2 folders"),
+            "expected match count in: {text}"
+        );
+        assert!(text.contains("≥ 7.00 GB"), "expected ≥ prefix in: {text}");
+
+        // Clicking a match navigates insp.rel_path directly to that nested folder and clears query.
+        app.apply(Clicks {
+            inspect_descendant: Some(target_rel),
+            ..Default::default()
+        });
+        assert!(app.inspect_query.is_empty());
+        assert!(app.inspect_search_cache.is_none());
+        let insp = app.inspected.as_ref().unwrap();
+        assert_eq!(insp.rel_path, vec!["app-one", "build", "TargetCache"]);
+        let crumbs = platform::ancestor_paths(&insp.current_path());
+        assert_eq!(
+            crumbs.last().map(|(label, _)| label.as_str()),
+            Some("TargetCache")
+        );
+
+        // Closing inspected folder clears any active filter.
+        app.apply(Clicks {
+            inspect_query: Some("anything".into()),
+            ..Default::default()
+        });
+        assert_eq!(app.inspect_query, "anything");
+        app.close_inspect();
+        assert!(app.inspect_query.is_empty());
+        assert!(app.inspect_search_cache.is_none());
     }
 }
