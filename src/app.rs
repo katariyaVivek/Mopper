@@ -31555,6 +31555,8 @@ mod tests {
                 big_files: vec![],
             },
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
 
         let ctx = egui::Context::default();
