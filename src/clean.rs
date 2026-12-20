@@ -1218,7 +1218,11 @@ impl Run<'_> {
         let outcome = match recycler {
             Ok(r) => r.recycle(path, validator),
             Err(err) => {
-                self.r.problems.push(err.clone());
+                // One note for the whole run, not the same nameless line
+                // once per item.
+                if !self.r.problems.contains(err) {
+                    self.r.problems.push(err.clone());
+                }
                 return;
             }
         };
@@ -3843,6 +3847,55 @@ pub(crate) mod tests {
             );
         }
         unlink(&link_path);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_recycle_bin_that_wont_start_is_noted_once_and_leaves_every_item() {
+        let (base, mut dirs, _) = leftover_setup("temp-no-recycler");
+        let temp = base.join("Temp");
+        dirs.temp = Some(temp.clone());
+        for name in ["a.tmp", "b.tmp", "c.tmp"] {
+            write(&temp.join(name), 10);
+            make_old(&temp.join(name));
+        }
+        settle();
+
+        let now = now_unix();
+        let mut f = finding(vec![temp.clone()], "user-temp");
+        f.bytes = 30;
+        f.files = 3;
+        f.measured_at = now + 120;
+
+        let log = Mutex::new(Log::default());
+        let cancel = AtomicBool::new(false);
+        let mut run = Run {
+            f: &f,
+            r: Receipt {
+                measured: f.bytes,
+                ..Default::default()
+            },
+            budget: f.bytes,
+            cutoff: now + 60,
+            log: &log,
+            cancel: &cancel,
+            at: temp.clone(),
+            busy: Vec::new(),
+            recycler: Some(Err(crate::errors::classify_io_error(
+                &std::io::Error::other("test: no recycler"),
+                crate::errors::IoContext::StartRecycleBin,
+            ))),
+        };
+
+        run.recycle();
+
+        assert!(run.r.recycled.is_empty(), "{:?}", run.r.recycled);
+        assert!(run.r.deleted.is_empty(), "{:?}", run.r.deleted);
+        assert_eq!(run.r.problems.len(), 1, "{:?}", run.r.problems);
+        assert!(run.r.problems[0].contains("Recycle Bin couldn't be started"));
+        for name in ["a.tmp", "b.tmp", "c.tmp"] {
+            assert!(temp.join(name).exists(), "{name} must be left");
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 
