@@ -6536,4 +6536,194 @@ pub(crate) mod tests {
             fs::remove_dir_all(&base).unwrap();
         }
     }
+
+    mod chromium_not_running_tests {
+        use super::*;
+
+        fn wait_for_process_exit(name: &str) {
+            let start = std::time::Instant::now();
+            while platform::running_processes()
+                .unwrap()
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(name))
+            {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(20),
+                    "{name} still listed as running after stop"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        #[test]
+        fn obsidian_running_refuses_preserves_files_and_cleans_after_exit() {
+            let (base, dirs, _) = setup("chromium-obsidian-running");
+            let local = dirs.local_appdata.as_ref().unwrap().clone();
+            let obsidian = local.join("Obsidian");
+            let cache_file = obsidian.join("Cache").join("data_1");
+            let gpu_file = obsidian.join("GPUCache").join("gpu.bin");
+            write(&cache_file, 120);
+            write(&gpu_file, 80);
+            settle();
+
+            let findings = chromium_findings_for(&dirs);
+            let f = findings
+                .into_iter()
+                .find(|f| f.rule == Some("chromium") && f.app == "Obsidian")
+                .expect("expected known chromium finding for Obsidian");
+            assert_eq!((f.files, f.bytes), (2, 200));
+
+            let child = run_as(&base.join("bin"), "obsidian.exe");
+            let refused = clean(&f, &dirs, &base);
+            let cache_kept = cache_file.exists();
+            let gpu_kept = gpu_file.exists();
+            stop(child);
+            wait_for_process_exit("obsidian.exe");
+
+            let after_exit = clean(&f, &dirs, &base);
+            eprintln!(
+                "CHROMIUM RUNNING (Obsidian): while open: {:?}; kept: ({cache_kept}, {gpu_kept}); after exit: {:?}",
+                refused.as_ref().map(|_| ()).map_err(|e| e.text()),
+                after_exit.as_ref().map(|r| (r.deleted.files, r.deleted.bytes))
+            );
+            assert!(
+                matches!(
+                    &refused,
+                    Err(Refused::AppRunning { app, exe })
+                        if app == "Obsidian" && exe.eq_ignore_ascii_case("obsidian.exe")
+                ),
+                "{refused:?}"
+            );
+            assert!(cache_kept && gpu_kept);
+
+            let report = after_exit.unwrap();
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            assert_eq!((report.deleted.files, report.deleted.bytes), (2, 200));
+            assert!(!cache_file.exists());
+            assert!(!gpu_file.exists());
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn figma_secondary_exe_refuses_figma_but_allows_notion_cleanup() {
+            let (base, dirs, _) = setup("chromium-figma-notion");
+            let local = dirs.local_appdata.as_ref().unwrap().clone();
+
+            let figma = local.join("Figma");
+            let figma_cache = figma.join("Cache").join("f_data");
+            let figma_gpu = figma.join("GPUCache").join("f_gpu.bin");
+            write(&figma_cache, 150);
+            write(&figma_gpu, 90);
+
+            let notion = local.join("Notion");
+            let notion_cache = notion.join("Cache").join("n_data");
+            let notion_gpu = notion.join("GPUCache").join("n_gpu.bin");
+            write(&notion_cache, 110);
+            write(&notion_gpu, 70);
+            settle();
+
+            let findings = chromium_findings_for(&dirs);
+            let f_figma = findings
+                .iter()
+                .find(|f| f.rule == Some("chromium") && f.app == "Figma")
+                .expect("expected known chromium finding for Figma")
+                .clone();
+            let f_notion = findings
+                .iter()
+                .find(|f| f.rule == Some("chromium") && f.app == "Notion")
+                .expect("expected known chromium finding for Notion")
+                .clone();
+            assert_eq!((f_figma.files, f_figma.bytes), (2, 240));
+            assert_eq!((f_notion.files, f_notion.bytes), (2, 180));
+
+            let child = run_as(&base.join("bin"), "figma_agent.exe");
+            let figma_refused = clean(&f_figma, &dirs, &base);
+            let figma_cache_kept = figma_cache.exists();
+            let figma_gpu_kept = figma_gpu.exists();
+            let notion_cleaned = clean(&f_notion, &dirs, &base);
+            let notion_cache_gone = !notion_cache.exists();
+            let notion_gpu_gone = !notion_gpu.exists();
+            stop(child);
+            wait_for_process_exit("figma_agent.exe");
+
+            let figma_after_exit = clean(&f_figma, &dirs, &base);
+            eprintln!(
+                "CHROMIUM MULTI-EXE (Figma/Notion): figma while agent open: {:?}; notion while agent open: {:?}; figma after exit: {:?}",
+                figma_refused.as_ref().map(|_| ()).map_err(|e| e.text()),
+                notion_cleaned.as_ref().map(|r| (r.deleted.files, r.deleted.bytes)),
+                figma_after_exit.as_ref().map(|r| (r.deleted.files, r.deleted.bytes))
+            );
+
+            assert!(
+                matches!(
+                    &figma_refused,
+                    Err(Refused::AppRunning { app, exe })
+                        if app == "Figma" && exe.eq_ignore_ascii_case("figma_agent.exe")
+                ),
+                "{figma_refused:?}"
+            );
+            assert!(figma_cache_kept && figma_gpu_kept);
+
+            let notion_report = notion_cleaned.unwrap();
+            assert!(
+                notion_report.problems.is_empty(),
+                "{:?}",
+                notion_report.problems
+            );
+            assert_eq!(
+                (notion_report.deleted.files, notion_report.deleted.bytes),
+                (2, 180)
+            );
+            assert!(notion_cache_gone && notion_gpu_gone);
+
+            let figma_report = figma_after_exit.unwrap();
+            assert!(
+                figma_report.problems.is_empty(),
+                "{:?}",
+                figma_report.problems
+            );
+            assert_eq!(
+                (figma_report.deleted.files, figma_report.deleted.bytes),
+                (2, 240)
+            );
+            assert!(!figma_cache.exists());
+            assert!(!figma_gpu.exists());
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn chromium_refuses_when_process_list_cannot_be_read() {
+            let (base, dirs, _) = setup("chromium-no-proc-list");
+            let local = dirs.local_appdata.as_ref().unwrap().clone();
+            let obsidian = local.join("Obsidian");
+            let cache_file = obsidian.join("Cache").join("data_1");
+            let gpu_file = obsidian.join("GPUCache").join("gpu.bin");
+            write(&cache_file, 130);
+            write(&gpu_file, 70);
+            settle();
+
+            let findings = chromium_findings_for(&dirs);
+            let f = findings
+                .into_iter()
+                .find(|f| f.rule == Some("chromium") && f.app == "Obsidian")
+                .expect("expected known chromium finding for Obsidian");
+            assert_eq!((f.files, f.bytes), (2, 200));
+
+            FAIL_PROCESS_LIST.with(|c| c.set(true));
+            let res = clean(&f, &dirs, &base);
+            clear_faults();
+
+            eprintln!(
+                "CHROMIUM NO PROCESS LIST: {:?}",
+                res.as_ref().map(|_| ()).map_err(|e| e.text())
+            );
+            assert!(
+                matches!(&res, Err(Refused::CantCheckRunning(e)) if e == "injected for a test"),
+                "{res:?}"
+            );
+            assert!(cache_file.exists());
+            assert!(gpu_file.exists());
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
 }
