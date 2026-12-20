@@ -84,6 +84,61 @@ fn display() -> FontFamily {
     FontFamily::Name("display".into())
 }
 
+/// Semantic typography tokens mapped strictly to Mopper's documented
+/// 28 / 15 / 13 / 12 px type ramp (`docs/wireframes.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypeRole {
+    /// 28 px display semibold (hero free-space readout).
+    Display,
+    /// 15 px semibold (card/modal titles, primary dock status, section headers, size totals).
+    Heading,
+    /// 13 px regular proportional (body copy, row labels, secondary dock text).
+    Body,
+    /// 12 px semibold (repeated section subheadings such as "Why Mopper thinks this").
+    Subheading,
+    /// 12 px regular proportional (captions, badges, coverage notes, match counts).
+    Caption,
+}
+
+impl TypeRole {
+    #[cfg(test)]
+    const ALL: [TypeRole; 5] = [
+        TypeRole::Display,
+        TypeRole::Heading,
+        TypeRole::Body,
+        TypeRole::Subheading,
+        TypeRole::Caption,
+    ];
+
+    const fn size(self) -> f32 {
+        match self {
+            TypeRole::Display => 28.0,
+            TypeRole::Heading => 15.0,
+            TypeRole::Body => 13.0,
+            TypeRole::Subheading | TypeRole::Caption => 12.0,
+        }
+    }
+
+    fn family(self) -> FontFamily {
+        match self {
+            TypeRole::Display => display(),
+            TypeRole::Heading | TypeRole::Subheading => semi(),
+            TypeRole::Body | TypeRole::Caption => FontFamily::Proportional,
+        }
+    }
+}
+
+fn role_font(role: TypeRole) -> FontId {
+    FontId::new(role.size(), role.family())
+}
+
+fn role_text(text: impl Into<String>, role: TypeRole, color: Color32) -> RichText {
+    RichText::new(text)
+        .size(role.size())
+        .family(role.family())
+        .color(color)
+}
+
 // --------------------------------------------------------------- state --
 
 #[derive(Clone, Debug, PartialEq)]
@@ -549,38 +604,40 @@ fn search_dir_tree(root: &DirNode, query: &str) -> Vec<FolderMatch> {
         sep: &'a str,
     }
 
-    fn walk_matches(
-        node: &DirNode,
+    fn walk_matches<'a>(
+        node: &'a DirNode,
         spec: &SearchSpec<'_>,
-        prefix_segs: &mut Vec<String>,
-        prefix_display: &str,
-        prefix_norm: &str,
+        prefix_segs: &mut Vec<&'a str>,
+        rel_norm: &mut String,
         out: &mut Vec<FolderMatch>,
     ) {
         for child in &node.children {
-            prefix_segs.push(child.name.clone());
-            let rel_display = if prefix_display.is_empty() {
-                child.name.clone()
+            prefix_segs.push(child.name.as_str());
+            let prev_len = rel_norm.len();
+            if prev_len > 0 {
+                rel_norm.push('/');
+            }
+            let name_start = rel_norm.len();
+            if child.name.is_ascii() {
+                rel_norm.push_str(&child.name);
+                rel_norm[name_start..].make_ascii_lowercase();
             } else {
-                format!("{prefix_display}{}{}", spec.sep, child.name)
-            };
-            let rel_norm = if prefix_norm.is_empty() {
-                child.name.to_lowercase()
-            } else {
-                format!("{prefix_norm}/{}", child.name.to_lowercase())
-            };
-            if child.name.to_lowercase().contains(spec.q) || rel_norm.contains(spec.q_slash) {
+                rel_norm.push_str(&child.name.to_lowercase());
+            }
+            let name_norm = &rel_norm[name_start..];
+            if name_norm.contains(spec.q) || rel_norm.contains(spec.q_slash) {
                 out.push(FolderMatch {
-                    rel_path: prefix_segs.clone(),
-                    rel_display: rel_display.clone(),
+                    rel_path: prefix_segs.iter().map(|&s| s.to_string()).collect(),
+                    rel_display: prefix_segs.join(spec.sep),
                     name: child.name.clone(),
                     bytes: child.bytes,
                     unreadable: child.unreadable,
                 });
             }
             if !child.children.is_empty() {
-                walk_matches(child, spec, prefix_segs, &rel_display, &rel_norm, out);
+                walk_matches(child, spec, prefix_segs, rel_norm, out);
             }
+            rel_norm.truncate(prev_len);
             prefix_segs.pop();
         }
     }
@@ -592,7 +649,8 @@ fn search_dir_tree(root: &DirNode, query: &str) -> Vec<FolderMatch> {
     };
     let mut out = Vec::new();
     let mut segs = Vec::new();
-    walk_matches(root, &spec, &mut segs, "", "", &mut out);
+    let mut rel_norm = String::new();
+    walk_matches(root, &spec, &mut segs, &mut rel_norm, &mut out);
     out.sort_by(|a, b| {
         b.bytes
             .cmp(&a.bytes)
@@ -4111,19 +4169,10 @@ impl MopperApp {
  if history_on { " and saves completed folder measurements to your history" } else { "" }
                                                 )
                                             };
-                                            let title_resp = ui.label(
-                                                RichText::new(title)
-                                                    .size(18.0)
-                                                    .family(semi())
-                                                    .color(FOAM),
-                                            );
+                                            let title_resp =
+                                                ui.label(role_text(title, TypeRole::Heading, FOAM));
                                             a11y::live_status(&title_resp, title);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(body).size(13.0).color(MIST),
-                                                )
-                                                .wrap(),
-                                            );
+                                            tabular_label_wrapped(ui, &body, TypeRole::Body, MIST);
                                             ui.add_space(2.0);
                                             ui.label(
                                                 RichText::new(esc_hint).size(12.0).color(MIST),
@@ -4221,19 +4270,10 @@ impl MopperApp {
  if history_on { " and saving completed measurements to your history" } else { "" }
                                                 )
                                             };
-                                            let title_resp = ui.label(
-                                                RichText::new(title)
-                                                    .size(18.0)
-                                                    .family(semi())
-                                                    .color(FOAM),
-                                            );
+                                            let title_resp =
+                                                ui.label(role_text(title, TypeRole::Heading, FOAM));
                                             a11y::live_status(&title_resp, title);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(body).size(13.0).color(MIST),
-                                                )
-                                                .wrap(),
-                                            );
+                                            tabular_label_wrapped(ui, &body, TypeRole::Body, MIST);
                                             if started.elapsed() >= CLOSE_DRAIN_GRACE {
                                                 ui.add_space(6.0);
                                                 ui.add(
@@ -5042,9 +5082,10 @@ impl MopperApp {
         };
         let enabled = clean_block.is_none() && now + rec > 0;
         let p = ui.painter().clone();
-        let g = p.layout_no_wrap(
-            label.clone(),
-            FontId::new(15.0, semi()),
+        let g = layout_tabular(
+            &p,
+            &label,
+            role_font(TypeRole::Heading),
             if enabled { FOAM } else { MIST },
         );
         let b = Rect::from_min_size(
@@ -5204,10 +5245,10 @@ impl MopperApp {
         } else {
             format!("{primary_full}. {}", secondary.join(". "))
         };
-        let primary_font = FontId::new(15.0, semi());
+        let primary_font = role_font(TypeRole::Heading);
         let mut primary = fit_candidate(&p, &primary_opts, primary_font.clone(), FOAM, room);
         if primary.size().x > room && room > 0.0 {
-            primary = p.layout(primary.text().to_string(), primary_font, FOAM, room);
+            primary = layout_tabular_wrapped(&p, primary.text(), primary_font, FOAM, room);
         }
         #[derive(Clone, Copy)]
         enum DockLink {
@@ -5272,7 +5313,7 @@ impl MopperApp {
         }
         if !candidates.is_empty() {
             let base_w = secondary.first().map_or(0.0, |s| {
-                p.layout_no_wrap(s.clone(), FontId::proportional(13.0), sec_color)
+                layout_tabular(&p, s, role_font(TypeRole::Body), sec_color)
                     .size()
                     .x
             });
@@ -5521,12 +5562,7 @@ impl MopperApp {
                 _ => "Not scanned".into(),
             }
         };
-        let headline_resp = ui.label(
-            RichText::new(&headline)
-                .size(28.0)
-                .family(display())
-                .color(FOAM),
-        );
+        let headline_resp = tabular_label(ui, &headline, TypeRole::Display, FOAM);
         a11y::heading(&headline_resp, &headline, 2);
         let after = if now > 0 {
             format!("about {} after cleaning", amount(d.info.free + now))
@@ -5535,10 +5571,11 @@ impl MopperApp {
         } else {
             " ".into()
         };
-        ui.label(
-            RichText::new(after)
-                .size(13.0)
-                .color(if now > 0 { SHALLOWS } else { MIST }),
+        tabular_label(
+            ui,
+            &after,
+            TypeRole::Body,
+            if now > 0 { SHALLOWS } else { MIST },
         );
         ui.add_space(14.0);
 
@@ -5566,7 +5603,7 @@ impl MopperApp {
             format!("{} · {} capacity", d.letter(), amount(d.info.total))
         };
         ui.add_space(2.0);
-        ui.label(RichText::new(cap).size(12.0).color(MIST));
+        tabular_label(ui, &cap, TypeRole::Caption, MIST);
         ui.add_space(16.0);
         self.other_drives(ui, c);
         self.unlisted_note(ui);
@@ -5791,11 +5828,11 @@ impl MopperApp {
         }
         if let Some(matches) = search_matches {
             ui.add(
-                egui::Label::new(
-                    RichText::new("Covers folders 1 MB or larger")
-                        .size(11.0)
-                        .color(MIST),
-                )
+                egui::Label::new(role_text(
+                    "Covers folders 1 MB or larger",
+                    TypeRole::Caption,
+                    MIST,
+                ))
                 .wrap(),
             );
             ui.add_space(2.0);
@@ -5804,16 +5841,58 @@ impl MopperApp {
             } else {
                 matches.len().min(DRIVE_SEARCH_LIMIT)
             };
-            for (idx, m) in matches[..visible].iter().enumerate() {
-                ui.push_id(("drive_search_row", idx), |ui| {
-                    if drive_search_row(ui, m) {
-                        let mut full = d.info.root.clone();
-                        for seg in &m.rel_path {
-                            full.push(seg);
+            if visible > 0 {
+                let spacing_y = ui.spacing().item_spacing.y;
+                let row_stride = |m: &FolderMatch| drive_search_row_height(m) + spacing_y;
+                let list_top = ui.cursor().min.y;
+                let clip = ui.clip_rect();
+                let (first, last, above_h, below_h) = if !clip.is_positive() {
+                    let total_h: f32 = matches[..visible].iter().map(&row_stride).sum();
+                    (0, 0, 0.0, total_h)
+                } else {
+                    let mut y = list_top;
+                    let mut first = visible;
+                    let mut last = 0;
+                    for (idx, m) in matches[..visible].iter().enumerate() {
+                        let h = row_stride(m);
+                        let row_top = y;
+                        let row_bot = y + h;
+                        if row_bot >= clip.min.y && row_top <= clip.max.y {
+                            if first == visible {
+                                first = idx;
+                            }
+                            last = idx + 1;
                         }
-                        c.inspect = Some(full);
+                        y = row_bot;
                     }
-                });
+                    let (first, last) = if first < last {
+                        (first.saturating_sub(1), (last + 1).min(visible))
+                    } else {
+                        (0, 0)
+                    };
+                    let above_h: f32 = matches[..first].iter().map(&row_stride).sum();
+                    let below_h: f32 = matches[last..visible].iter().map(&row_stride).sum();
+                    (first, last, above_h, below_h)
+                };
+                if above_h > 0.0 {
+                    ui.add_space(above_h);
+                }
+                for (idx, m) in matches[first..last].iter().enumerate() {
+                    let row_idx = first + idx;
+                    ui.push_id(("drive_search_row", row_idx), |ui| {
+                        if drive_search_row(ui, m) {
+                            let mut full = d.info.root.clone();
+                            for seg in &m.rel_path {
+                                full.push(seg);
+                            }
+                            c.inspect = Some(full);
+                        }
+                    });
+                }
+                ui.skip_ahead_auto_ids(visible - (last - first));
+                if below_h > 0.0 {
+                    ui.add_space(below_h);
+                }
             }
             if matches.len() > DRIVE_SEARCH_LIMIT {
                 let text = if self.drive_search_all {
@@ -6425,12 +6504,8 @@ impl MopperApp {
                                         _ => "Not scanned".into(),
                                     }
                                 };
-                                let headline_resp = ui.label(
-                                    RichText::new(&headline)
-                                        .size(28.0)
-                                        .family(display())
-                                        .color(FOAM),
-                                );
+                                let headline_resp =
+                                    tabular_label(ui, &headline, TypeRole::Display, FOAM);
                                 a11y::heading(&headline_resp, &headline, 2);
                                 let after = if now > 0 {
                                     format!(
@@ -6441,7 +6516,7 @@ impl MopperApp {
                                 } else {
                                     d.letter()
                                 };
-                                ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
+                                tabular_label(ui, &after, TypeRole::Body, SHALLOWS);
                                 if matches!(
                                     d.status,
                                     DriveStatus::NotScanned
@@ -6697,7 +6772,7 @@ impl MopperApp {
                         egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                            let title_resp = ui.add(egui::Label::new(RichText::new(&title).size(18.0).family(semi()).color(FOAM)).wrap());
+                            let title_resp = ui.add(egui::Label::new(role_text(&title, TypeRole::Heading, FOAM)).wrap());
                             a11y::heading(&title_resp, &title, 2);
                             if matches!(insp.stage, InspectStage::Ready { .. } | InspectStage::Measuring { .. } | InspectStage::File { .. }) {
                                 Frame::new()
@@ -6706,7 +6781,7 @@ impl MopperApp {
                                     .corner_radius(4.0)
                                     .inner_margin(Margin::symmetric(8, 2))
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new(&ex.badge).size(11.0).color(MIST));
+                                        ui.label(role_text(&ex.badge, TypeRole::Caption, MIST));
                                     });
                             }
                         },
@@ -6716,7 +6791,7 @@ impl MopperApp {
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
                             if !size_str.is_empty() {
-                                ui.label(RichText::new(&size_str).size(16.0).family(semi()).color(size_color));
+                                tabular_label(ui, &size_str, TypeRole::Heading, size_color);
                             }
                         },
                     );
@@ -6774,7 +6849,7 @@ impl MopperApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).family(semi()).color(FOAM));
+                                    let ev_resp = ui.label(role_text("Why Mopper thinks this", TypeRole::Subheading, FOAM));
                                     a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                                     for line in &ex.evidence {
                                         ui.add(egui::Label::new(RichText::new(line).size(12.0).color(MIST)).wrap());
@@ -6803,7 +6878,7 @@ impl MopperApp {
                             } else {
                                 format!("Measuring folder… {} scanned", files_text(files))
                             };
-                            ui.label(RichText::new(status).size(12.0).color(MIST));
+                            tabular_label_wrapped(ui, &status, TypeRole::Caption, MIST);
                         }
 
                         // Child folders, top direct files, and Files and small folders summary
@@ -6868,8 +6943,29 @@ impl MopperApp {
                                         } else {
                                             matches.len().min(INSPECT_CHILDREN_SHOWN)
                                         };
-                                        for (idx, m) in matches[..shown].iter().enumerate() {
-                                            ui.push_id(("inspect_match", idx), |ui| {
+                                        let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
+                                        let list_top = ui.cursor().min.y;
+                                        let clip = ui.clip_rect();
+                                        let (first, last) = if shown == 0 || !clip.is_positive() {
+                                            (0, 0)
+                                        } else {
+                                            let first = (((clip.min.y - list_top) / stride).floor()
+                                                - 1.0)
+                                                .max(0.0)
+                                                as usize;
+                                            let last = ((((clip.max.y - list_top) / stride).ceil()
+                                                + 1.0)
+                                                .max(0.0)
+                                                as usize)
+                                                .min(shown);
+                                            (first.min(last), last)
+                                        };
+                                        if first > 0 {
+                                            ui.add_space(first as f32 * stride);
+                                        }
+                                        for (idx, m) in matches[first..last].iter().enumerate() {
+                                            let match_idx = first + idx;
+                                            ui.push_id(("inspect_match", match_idx), |ui| {
                                                 hline(ui);
                                                 let sz = if m.unreadable > 0 {
                                                     format!("≥\u{a0}{}", amount(m.bytes))
@@ -6880,6 +6976,10 @@ impl MopperApp {
                                                     c.inspect_descendant = Some(m.rel_path.clone());
                                                 }
                                             });
+                                        }
+                                        ui.skip_ahead_auto_ids(shown - (last - first));
+                                        if last < shown {
+                                            ui.add_space((shown - last) as f32 * stride);
                                         }
                                         if matches.len() > INSPECT_CHILDREN_SHOWN {
                                             hline(ui);
@@ -9013,7 +9113,7 @@ impl MopperApp {
                     }
                     ui.add(egui::Label::new(RichText::new(opened_sentence(f, kept, kept_label)).size(15.0).color(FOAM)).wrap());
                     ui.add_space(8.0);
-                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
+                    let ev_resp = ui.label(role_text("Why Mopper thinks this", TypeRole::Subheading, FOAM));
                     a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                     for e in &f.evidence {
                         bullet(ui, e);
@@ -9519,6 +9619,7 @@ fn result_lines(l: &Cleaned, letter: &str, free: u64) -> (String, Vec<String>) {
 
 /// Joins `parts` with " · " while they fit in `max_w`. Even the first part
 /// must fit within `max_w`; parts are dropped whole, never cut.
+#[cfg(test)]
 fn fit_parts(
     p: &egui::Painter,
     parts: &[String],
@@ -9552,9 +9653,9 @@ fn dock_detail(
     room: f32,
     confirm: bool,
 ) -> Option<Arc<egui::Galley>> {
-    fit_parts(p, parts, 13.0, color, room).or_else(|| {
+    fit_parts_tabular(p, parts, TypeRole::Body.size(), color, room).or_else(|| {
         let warning = parts.first().filter(|_| confirm)?;
-        Some(p.layout_no_wrap(warning.clone(), FontId::proportional(13.0), color))
+        Some(layout_tabular(p, warning, role_font(TypeRole::Body), color))
     })
 }
 
@@ -9595,7 +9696,7 @@ fn fit_candidate(
 ) -> Arc<egui::Galley> {
     let mut last = None;
     for opt in options {
-        let g = p.layout_no_wrap(opt.clone(), font.clone(), color);
+        let g = layout_tabular(p, opt, font.clone(), color);
         if g.size().x <= max_w {
             return g;
         }
@@ -9688,29 +9789,32 @@ fn tabular_digit_widths(p: &egui::Painter, font: &FontId) -> ([f32; 10], f32) {
     entry
 }
 
-/// Lays out `text` with each ASCII digit (`0`–`9`) centered in a fixed advance
-/// cell equal to the widest digit in `font`, keeping punctuation, spaces, and
-/// units at their native widths.
-fn layout_tabular(
+/// Builds a `LayoutJob` with each ASCII digit (`0`–`9`) centered in a fixed
+/// advance cell equal to the widest digit in `font`, wrapping at `wrap_width`.
+fn tabular_layout_job(
     p: &egui::Painter,
     text: &str,
     font: FontId,
     color: Color32,
-) -> Arc<egui::Galley> {
-    if !text.bytes().any(|b| b.is_ascii_digit()) {
-        return p.layout_no_wrap(text.to_string(), font, color);
-    }
+    wrap_width: f32,
+) -> LayoutJob {
     let fmt = TextFormat {
         font_id: font,
         color,
         ..Default::default()
     };
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        let mut job = LayoutJob::single_section(text.to_string(), fmt);
+        job.wrap.max_width = wrap_width;
+        return job;
+    }
     let (widths, cell_w) = tabular_digit_widths(p, &fmt.font_id);
 
     let mut job = LayoutJob {
         round_output_to_gui: false,
         ..Default::default()
     };
+    job.wrap.max_width = wrap_width;
     let mut pending_pad = 0.0f32;
     let mut run_start: Option<usize> = None;
 
@@ -9746,7 +9850,51 @@ fn layout_tabular(
         push_section(&mut job, "", pending_pad);
     }
 
-    p.layout_job(job)
+    job
+}
+
+/// Lays out `text` on a single line with each ASCII digit (`0`–`9`) centered in
+/// a fixed advance cell equal to the widest digit in `font`, keeping
+/// punctuation, spaces, and units at their native widths.
+fn layout_tabular(
+    p: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Arc<egui::Galley> {
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        return p.layout_no_wrap(text.to_string(), font, color);
+    }
+    p.layout_job(tabular_layout_job(p, text, font, color, f32::INFINITY))
+}
+
+/// Lays out `text` wrapped to `wrap_width` with tabular ASCII digits.
+fn layout_tabular_wrapped(
+    p: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    wrap_width: f32,
+) -> Arc<egui::Galley> {
+    p.layout_job(tabular_layout_job(p, text, font, color, wrap_width))
+}
+
+/// Renders a single-line tabular `egui::Label` styled with `role` and `color`.
+fn tabular_label(ui: &mut Ui, text: &str, role: TypeRole, color: Color32) -> egui::Response {
+    let galley = layout_tabular(ui.painter(), text, role_font(role), color);
+    ui.label(galley)
+}
+
+/// Renders a wrapped tabular `egui::Label` styled with `role` and `color`.
+fn tabular_label_wrapped(
+    ui: &mut Ui,
+    text: &str,
+    role: TypeRole,
+    color: Color32,
+) -> egui::Response {
+    let max_w = ui.available_width().max(1.0);
+    let galley = layout_tabular_wrapped(ui.painter(), text, role_font(role), color, max_w);
+    ui.label(galley)
 }
 
 fn paint_tabular(
@@ -10399,11 +10547,12 @@ fn drive_row(
     } else {
         format!("{} free of {}", amount(d.info.free), amount(d.info.total))
     };
-    p.text(
+    paint_tabular(
+        p,
         Pos2::new(x, rect.min.y + 32.0),
         Align2::LEFT_CENTER,
         &sub,
-        FontId::proportional(13.0),
+        role_font(TypeRole::Body),
         MIST,
     );
     let acc_label = format!("{letter} {label}, {sub}");
@@ -10505,11 +10654,12 @@ fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
         ng,
         color,
     );
-    p.text(
+    paint_tabular(
+        p,
         Pos2::new(size_right, rect.center().y),
         Align2::RIGHT_CENTER,
         size,
-        FontId::proportional(13.0),
+        role_font(TypeRole::Body),
         color,
     );
     if !is_dir && cut {
@@ -10524,9 +10674,19 @@ fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
 /// One search-result row inside *Largest on C:*. Reserves the right-aligned
 /// size column first so sizes never clip, and shows the relative path underneath
 /// when the match is nested. Returns true when clicked.
+/// Height `drive_search_row` allocates for `m`. *Largest on C:* culls search
+/// rows with the same value, so the two can never drift apart.
+fn drive_search_row_height(m: &FolderMatch) -> f32 {
+    if m.rel_path.len() > 1 {
+        40.0
+    } else {
+        28.0
+    }
+}
+
 fn drive_search_row(ui: &mut Ui, m: &FolderMatch) -> bool {
     let nested = m.rel_path.len() > 1;
-    let h = if nested { 38.0 } else { 28.0 };
+    let h = drive_search_row_height(m);
     let width = ui.available_width();
     let size = format!(
         "{}{}",
@@ -10543,7 +10703,7 @@ fn drive_search_row(ui: &mut Ui, m: &FolderMatch) -> bool {
             Some(trunc(
                 p,
                 &m.rel_display,
-                11.0,
+                TypeRole::Caption.size(),
                 MIST,
                 (width - 12.0).max(20.0),
                 false,
@@ -10629,14 +10789,14 @@ fn drop_overlay(ctx: &egui::Context) {
         Pos2::new(card.center().x, card.center().y - 12.0),
         Align2::CENTER_CENTER,
         "Drop a folder to inspect it",
-        FontId::new(18.0, semi()),
+        role_font(TypeRole::Heading),
         FOAM,
     );
     p.text(
         Pos2::new(card.center().x, card.center().y + 16.0),
         Align2::CENTER_CENTER,
         "Mopper measures only that folder and changes nothing.",
-        FontId::proportional(13.0),
+        role_font(TypeRole::Body),
         MIST,
     );
 }
@@ -11145,7 +11305,7 @@ fn search_field(ui: &mut Ui, query: &mut String, cfg: &SearchFieldConfig<'_>) ->
 
     let draw_status = |ui: &mut Ui, status: &SearchLiveStatus<'_>| {
         ui.push_id((cfg.id_salt, "status"), |ui| {
-            let status_resp = ui.label(RichText::new(status.text).size(12.0).color(MIST));
+            let status_resp = tabular_label(ui, status.text, TypeRole::Caption, MIST);
             a11y::live_status_throttled(
                 &status_resp,
                 status.phase,
@@ -11864,10 +12024,10 @@ fn build_fonts(fonts_dir: Option<&Path>) -> FontDefinitions {
         };
         fonts
             .font_data
-            .insert("segoe-var-reg".into(), with_axes(400.0, 10.5));
+            .insert("segoe-var-reg".into(), with_axes(400.0, 12.0));
         fonts
             .font_data
-            .insert("segoe-var-semi".into(), with_axes(600.0, 10.5));
+            .insert("segoe-var-semi".into(), with_axes(600.0, 12.0));
         fonts
             .font_data
             .insert("segoe-var-display".into(), with_axes(600.0, 36.0));
@@ -20550,11 +20710,11 @@ mod tests {
         assert!(Arc::ptr_eq(&reg.font, &disp.font));
         assert_eq!(
             reg.tweak.coords,
-            VariationCoords::new([(b"wght", 400.0), (b"opsz", 10.5)])
+            VariationCoords::new([(b"wght", 400.0), (b"opsz", 12.0)])
         );
         assert_eq!(
             sem.tweak.coords,
-            VariationCoords::new([(b"wght", 600.0), (b"opsz", 10.5)])
+            VariationCoords::new([(b"wght", 600.0), (b"opsz", 12.0)])
         );
         assert_eq!(
             disp.tweak.coords,
@@ -33413,6 +33573,761 @@ mod tests {
     }
 
     #[test]
+    fn drive_search_row_allocates_the_height_largest_culls_with() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        for rel_path in [
+            vec!["Caches".to_string()],
+            vec!["Users".into(), "Caches".into()],
+        ] {
+            let m = FolderMatch {
+                name: "Caches".into(),
+                rel_display: rel_path.join(std::path::MAIN_SEPARATOR_STR),
+                rel_path,
+                bytes: 12_300_000_000,
+                unreadable: 0,
+            };
+            let mut h = 0.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let top = ui.cursor().min.y;
+                    let _ = drive_search_row(ui, &m);
+                    h = ui.min_rect().max.y - top;
+                },
+            );
+            out.textures_delta.clear();
+            assert!(
+                (h - drive_search_row_height(&m)).abs() < 1e-3,
+                "row drew {h} px but culling assumes {}",
+                drive_search_row_height(&m)
+            );
+        }
+    }
+
+    #[test]
+    fn search_dir_tree_unicode_case_folding_separators_and_unwind() {
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        let root = DirNode {
+            name: r"C:\".into(),
+            bytes: 20 * GB,
+            children: vec![
+                DirNode {
+                    name: "ΟΔΥΣΣΕΥΣ".into(),
+                    bytes: 4 * GB,
+                    children: vec![DirNode {
+                        name: "Café".into(),
+                        bytes: 2 * GB,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "Sibling".into(),
+                    bytes: 5 * GB,
+                    children: vec![
+                        DirNode {
+                            name: "Über".into(),
+                            bytes: 2 * GB,
+                            ..Default::default()
+                        },
+                        DirNode {
+                            name: "Alpha".into(),
+                            bytes: 2 * GB,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Greek final sigma: "ΟΔΥΣΣΕΥΣ".to_lowercase() == "οδυσσευς" (ending in ς, not σ).
+        // Per-char folding would fail to match "σευς".
+        let greek = search_dir_tree(&root, "σευς");
+        assert_eq!(greek.len(), 2);
+        assert_eq!(greek[0].name, "ΟΔΥΣΣΕΥΣ");
+        assert_eq!(greek[0].rel_path, vec!["ΟΔΥΣΣΕΥΣ"]);
+        assert_eq!(greek[0].rel_display, "ΟΔΥΣΣΕΥΣ");
+        assert_eq!(greek[1].name, "Café");
+        assert_eq!(greek[1].rel_path, vec!["ΟΔΥΣΣΕΥΣ", "Café"]);
+        assert_eq!(greek[1].rel_display, format!("ΟΔΥΣΣΕΥΣ{sep}Café"));
+
+        // Slash and backslash path matching across non-ASCII segments.
+        let slash = search_dir_tree(&root, "οδυσσευς/CAFÉ");
+        let backslash = search_dir_tree(&root, r"ΟΔΥΣΣΕΥΣ\café");
+        assert_eq!(slash.len(), 1);
+        assert_eq!(slash[0].rel_path, vec!["ΟΔΥΣΣΕΥΣ", "Café"]);
+        assert_eq!(backslash, slash);
+
+        // Unwind check: sibling branch must not inherit prefix from previous branch.
+        let sibling_slash = search_dir_tree(&root, "sibling/über");
+        assert_eq!(sibling_slash.len(), 1);
+        assert_eq!(sibling_slash[0].rel_path, vec!["Sibling", "Über"]);
+        assert_eq!(sibling_slash[0].rel_display, format!("Sibling{sep}Über"));
+        assert!(search_dir_tree(&root, "οδυσσευς/sibling").is_empty());
+
+        // Tie-break ordering: equal byte sizes sort ascending by rel_display.
+        let tied = search_dir_tree(&root, "sibling/");
+        assert_eq!(tied.len(), 2);
+        assert_eq!(tied[0].name, "Alpha");
+        assert_eq!(tied[1].name, "Über");
+    }
+
+    #[test]
+    fn largest_search_culls_mixed_height_rows_preserves_height_ids_clicks_and_tooltips() {
+        const COUNT: usize = 200;
+        const MB: u64 = 1024 * 1024;
+
+        fn collect_texts_with_pos(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    out.push((t.galley.text().to_string(), rect));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts_with_pos(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Build alternating top-level (28 px) and nested (38 px) matches so heights are mixed.
+        // Give nested rows long names so at least visible rows elide and expose AccessKit tooltips.
+        let mut children = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            let bytes = (COUNT * 2 - i) as u64 * MB;
+            if i % 2 == 0 {
+                children.push(node(&format!("match_top_{i:03}"), bytes));
+            } else {
+                let mut parent = node(&format!("wrap_{i:03}"), bytes + MB);
+                parent.children.push(node(
+                    &format!("match_nested_{i:03}_very_long_folder_name_to_trigger_elision"),
+                    bytes,
+                ));
+                children.push(parent);
+            }
+        }
+        let root = DirNode {
+            name: r"C:\".into(),
+            bytes: 100 * GB,
+            children,
+            ..Default::default()
+        };
+        let mut app = app_with_tree(root);
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.apply(Clicks {
+            drive_query: Some("match_".into()),
+            ..Default::default()
+        });
+        assert_eq!(app.drive_search_cached(&app.drives[0]).len(), COUNT);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 400.0));
+        let base_input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        let render_scroll = |app: &MopperApp,
+                             input: egui::RawInput,
+                             scroll_y: Option<f32>|
+         -> (egui::FullOutput, f32, f32, Clicks) {
+            let mut content_h = 0.0f32;
+            let mut spacing_y = 0.0f32;
+            let mut clicks = Clicks::default();
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt("largest_search_cull")
+                        .auto_shrink([false, false])
+                        .max_height(320.0);
+                    if let Some(y) = scroll_y {
+                        sa = sa.vertical_scroll_offset(y);
+                    }
+                    let sr = sa.show(ui, |ui| {
+                        ui.set_width(240.0);
+                        spacing_y = ui.spacing().item_spacing.y;
+                        app.largest(ui, &app.drives[0], &mut clicks);
+                    });
+                    content_h = sr.content_size.y;
+                });
+            });
+            out.textures_delta.clear();
+            (out, content_h, spacing_y, clicks)
+        };
+
+        // 1. Collapsed (DRIVE_SEARCH_LIMIT rows) baseline height.
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (_, collapsed_h, spacing_y, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+
+        // 2. Expand to all matches and verify exact mixed-height content_size.y.
+        app.apply(Clicks {
+            drive_search_all: true,
+            ..Default::default()
+        });
+        assert!(app.drive_search_all);
+
+        let matches = app.drive_search_cached(&app.drives[0]);
+        let extra_h: f32 = matches[DRIVE_SEARCH_LIMIT..]
+            .iter()
+            .map(|m| drive_search_row_height(m) + spacing_y)
+            .sum();
+        let expected_h = collapsed_h + extra_h;
+
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (out_top, expanded_h, _, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+        assert!(
+            (expanded_h - expected_h).abs() <= 0.5,
+            "expected mixed-height expanded {expected_h}, got {expanded_h}"
+        );
+
+        let mut top_texts = Vec::new();
+        for c in &out_top.shapes {
+            collect_texts_with_pos(&c.shape, &mut top_texts);
+        }
+        let top_match_rows: Vec<&str> = top_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("match_").then_some(t.as_str()))
+            .collect();
+        assert!(
+            top_match_rows.len() <= 20,
+            "expected culled rows (<= 20) in 320 px viewport, got {}",
+            top_match_rows.len()
+        );
+        assert!(top_match_rows
+            .iter()
+            .any(|t| t.starts_with("match_top_000")));
+        assert!(!top_match_rows
+            .iter()
+            .any(|t| t.starts_with("match_top_100")));
+
+        // Verify visible elided nested row exposes AccessKit tooltip (description) and stable Show fewer ID.
+        let a11y_top = out_top
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let show_fewer_id_top = a11y_top
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some("Show fewer")).then_some(*id))
+            .expect("Show fewer button expected in AccessKit tree");
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        let expected_desc =
+            format!("wrap_001{sep}match_nested_001_very_long_folder_name_to_trigger_elision");
+        assert!(
+            a11y_top
+                .nodes
+                .iter()
+                .any(|(_, n)| n.description() == Some(expected_desc.as_str())),
+            "expected visible elided row AccessKit tooltip {expected_desc:?}"
+        );
+
+        // 3. Scroll to middle (~row 100), verify height, culling, stable Show fewer ID, and click hit-testing.
+        let scroll_mid: f32 = matches[..100]
+            .iter()
+            .map(|m| drive_search_row_height(m) + spacing_y)
+            .sum();
+        let _ = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        let (out_mid, mid_h, _, _) = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        assert!((mid_h - expected_h).abs() <= 0.5);
+
+        let a11y_mid = out_mid
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let show_fewer_id_mid = a11y_mid
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some("Show fewer")).then_some(*id))
+            .expect("Show fewer button expected when scrolled to middle");
+        assert_eq!(
+            show_fewer_id_top, show_fewer_id_mid,
+            "Show fewer widget ID must stay stable across scroll offsets"
+        );
+
+        let mut mid_texts = Vec::new();
+        for c in &out_mid.shapes {
+            collect_texts_with_pos(&c.shape, &mut mid_texts);
+        }
+        let (_, target_rect) = mid_texts
+            .iter()
+            .find(|(t, _)| t == "match_top_100")
+            .expect("match_top_100 should be visible at scroll_mid");
+        let click_pos = target_rect.center();
+
+        let mut press = base_input.clone();
+        press.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = render_scroll(&app, press, Some(scroll_mid));
+
+        let mut release = base_input.clone();
+        release.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let (_, _, _, clicks) = render_scroll(&app, release, Some(scroll_mid));
+        assert_eq!(
+            clicks.inspect,
+            Some(PathBuf::from(r"C:\").join("match_top_100"))
+        );
+
+        // 4. Non-positive clip_rect renders 0 rows without panicking and preserves total height.
+        let mut inverted_h = 0.0f32;
+        let mut out_inv = ctx.run_ui(base_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_width(240.0);
+                ui.set_clip_rect(Rect::from_min_max(
+                    Pos2::new(0.0, 200.0),
+                    Pos2::new(240.0, 100.0),
+                ));
+                let y0 = ui.cursor().min.y;
+                app.largest(ui, &app.drives[0], &mut Clicks::default());
+                inverted_h = ui.cursor().min.y - y0;
+            });
+        });
+        out_inv.textures_delta.clear();
+        let mut inv_texts = Vec::new();
+        for c in &out_inv.shapes {
+            collect_texts_with_pos(&c.shape, &mut inv_texts);
+        }
+        assert!(
+            !inv_texts.iter().any(|(t, _)| t.starts_with("match_")),
+            "inverted clip_rect must cull all drive search rows"
+        );
+        assert!(
+            (inverted_h - expected_h).abs() <= spacing_y + 1.0,
+            "inverted clip_rect must preserve total list height ({expected_h} vs {inverted_h})"
+        );
+    }
+
+    #[test]
+    fn inspected_block_search_culls_offscreen_rows_preserves_height_ids_clicks_and_tooltips() {
+        const TOTAL: usize = 300;
+        const STRIDE: f32 = 47.0;
+        const MB: u64 = 1024 * 1024;
+
+        fn collect_texts_with_pos(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    out.push((t.galley.text().to_string(), rect));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts_with_pos(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut root_node = node("SearchRoot", 50 * GB);
+        root_node.children = (0..TOTAL)
+            .map(|i| {
+                if i == 0 {
+                    node(
+                        "hit_0000_extremely_long_subfolder_name_that_elides_in_inspector_card_for_tooltip_check",
+                        (TOTAL - i) as u64 * MB,
+                    )
+                } else {
+                    node(&format!("hit_{i:04}"), (TOTAL - i) as u64 * MB)
+                }
+            })
+            .collect();
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/SearchRoot"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        app.apply(Clicks {
+            inspect_query: Some("hit_".into()),
+            ..Default::default()
+        });
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 420.0));
+        let base_input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        let render_scroll = |app: &MopperApp,
+                             input: egui::RawInput,
+                             scroll_y: Option<f32>|
+         -> (egui::FullOutput, f32, Clicks) {
+            let mut content_h = 0.0f32;
+            let mut clicks = Clicks::default();
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt("inspect_search_cull")
+                        .auto_shrink([false, false])
+                        .max_height(380.0);
+                    if let Some(y) = scroll_y {
+                        sa = sa.vertical_scroll_offset(y);
+                    }
+                    let sr = sa.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.set_width(ui.available_width() - 6.0);
+                        app.inspected_block(ui, &mut clicks);
+                    });
+                    content_h = sr.content_size.y;
+                });
+            });
+            out.textures_delta.clear();
+            (out, content_h, clicks)
+        };
+
+        // 1. Collapsed (INSPECT_CHILDREN_SHOWN rows) baseline height.
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (_, collapsed_h, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+
+        // 2. Expand all search matches and verify exact height and culling.
+        app.apply(Clicks {
+            inspect_search_all: true,
+            ..Default::default()
+        });
+        assert!(app.inspect_search_all);
+
+        let expected_h = collapsed_h + (TOTAL - INSPECT_CHILDREN_SHOWN) as f32 * STRIDE;
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (out_top, expanded_h, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+        assert!(
+            (expanded_h - expected_h).abs() <= 0.5,
+            "expected expanded search height {expected_h}, got {expanded_h}"
+        );
+
+        let mut top_texts = Vec::new();
+        for c in &out_top.shapes {
+            collect_texts_with_pos(&c.shape, &mut top_texts);
+        }
+        let top_rows: Vec<&str> = top_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("hit_").then_some(t.as_str()))
+            .collect();
+        assert!(
+            top_rows.len() <= 20,
+            "expected culled search rows (<= 20) in 380 px viewport, got {}",
+            top_rows.len()
+        );
+        assert!(!top_rows.contains(&"hit_0150"));
+
+        // Verify AccessKit tooltip on elided hit_0000 and record Show fewer widget ID.
+        let a11y_top = out_top
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let show_fewer_id_top = a11y_top
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some("Show fewer")).then_some(*id))
+            .expect("Show fewer button expected in AccessKit tree");
+        let long_name =
+            "hit_0000_extremely_long_subfolder_name_that_elides_in_inspector_card_for_tooltip_check";
+        assert!(
+            a11y_top
+                .nodes
+                .iter()
+                .any(|(_, n)| n.description() == Some(long_name)),
+            "expected elided inspect_match row to expose AccessKit tooltip {long_name:?}"
+        );
+
+        // 3. Scroll to middle (row 150), verify height, culling, stable Show fewer ID, and click hit-testing.
+        let scroll_mid = 150.0 * STRIDE;
+        let _ = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        let (out_mid, mid_h, _) = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        assert!((mid_h - expected_h).abs() <= 0.5);
+
+        let a11y_mid = out_mid
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let show_fewer_id_mid = a11y_mid
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some("Show fewer")).then_some(*id))
+            .expect("Show fewer button expected when scrolled to middle");
+        assert_eq!(
+            show_fewer_id_top, show_fewer_id_mid,
+            "Show fewer widget ID must stay stable across scroll offsets"
+        );
+
+        let mut mid_texts = Vec::new();
+        for c in &out_mid.shapes {
+            collect_texts_with_pos(&c.shape, &mut mid_texts);
+        }
+        let mid_rows: Vec<&str> = mid_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("hit_").then_some(t.as_str()))
+            .collect();
+        assert!(mid_rows.len() <= 20);
+        assert!(!mid_rows.contains(&"hit_0001"));
+
+        let (_, target_rect) = mid_texts
+            .iter()
+            .find(|(t, _)| t == "hit_0150")
+            .expect("hit_0150 should be visible at scroll_mid");
+        let click_pos = target_rect.center();
+
+        let mut press = base_input.clone();
+        press.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = render_scroll(&app, press, Some(scroll_mid));
+
+        let mut release = base_input.clone();
+        release.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let (_, _, clicks) = render_scroll(&app, release, Some(scroll_mid));
+        assert_eq!(
+            clicks.inspect_descendant,
+            Some(vec!["hit_0150".to_string()])
+        );
+
+        // 4. Non-positive clip_rect renders 0 search rows without panicking.
+        let mut out_inv = ctx.run_ui(base_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_clip_rect(Rect::from_min_max(
+                    Pos2::new(0.0, 200.0),
+                    Pos2::new(400.0, 100.0),
+                ));
+                app.inspected_block(ui, &mut Clicks::default());
+            });
+        });
+        out_inv.textures_delta.clear();
+        let mut inv_texts = Vec::new();
+        for c in &out_inv.shapes {
+            collect_texts_with_pos(&c.shape, &mut inv_texts);
+        }
+        assert!(
+            !inv_texts.iter().any(|(t, _)| t.starts_with("hit_")),
+            "inverted clip_rect must cull all inspect_match rows"
+        );
+    }
+
+    #[test]
+    fn folder_search_and_culling_viewport_bounded_benchmark() {
+        const MB: u64 = 1024 * 1024;
+        fn count_text_shapes(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Text(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_text_shapes).sum(),
+                _ => 0,
+            }
+        }
+
+        // Build a 49,110-node tree: 10 top-level × 100 mid-level × 48 leaves (10 + 1000 + 48000 = 49,010)
+        // plus 100 extra leaves under top-level 0 -> 49,110 visited DirNodes, with 10 matching leaves.
+        let mut top_children = Vec::with_capacity(10);
+        for t in 0..10 {
+            let mut mid_children = Vec::with_capacity(100);
+            for m in 0..100 {
+                let leaf_count = if t == 0 && m == 0 { 148 } else { 48 };
+                let mut leaves = Vec::with_capacity(leaf_count);
+                for l in 0..leaf_count {
+                    let name = if m == 50 && l == 0 {
+                        format!("SteamLibrary_{t}")
+                    } else {
+                        format!("Folder_{t:02}_{m:02}_{l:02}")
+                    };
+                    leaves.push(node(&name, 10 * MB));
+                }
+                mid_children.push(DirNode {
+                    name: format!("Group_{t:02}_{m:02}"),
+                    bytes: 500 * MB,
+                    children: leaves,
+                    ..Default::default()
+                });
+            }
+            top_children.push(DirNode {
+                name: format!("RootChild_{t:02}"),
+                bytes: 50 * GB,
+                children: mid_children,
+                ..Default::default()
+            });
+        }
+        let bench_root = DirNode {
+            name: r"C:\".into(),
+            bytes: 500 * GB,
+            children: top_children,
+            ..Default::default()
+        };
+
+        let mut search_times = Vec::with_capacity(5);
+        let mut match_count = 0usize;
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let res = search_dir_tree(&bench_root, "steamlibrary");
+            search_times.push(t0.elapsed());
+            match_count = res.len();
+        }
+        search_times.sort();
+        assert_eq!(match_count, 10);
+
+        // 5,000 expanded matches in MopperApp::largest and MopperApp::inspected_block.
+        let mut match_children = Vec::with_capacity(5_000);
+        for i in 0..5_000 {
+            match_children.push(node(&format!("cache_{i:04}"), (5_000 - i) as u64 * MB));
+        }
+        let drive_root = DirNode {
+            name: r"C:\".into(),
+            bytes: 50 * GB,
+            children: match_children.clone(),
+            ..Default::default()
+        };
+        let mut app = app_with_tree(drive_root);
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.apply(Clicks {
+            drive_query: Some("cache_".into()),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            drive_search_all: true,
+            ..Default::default()
+        });
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/BenchInspect"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "BenchInspect".into(),
+                    bytes: 50 * GB,
+                    children: match_children,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        app.apply(Clicks {
+            inspect_query: Some("cache_".into()),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            inspect_search_all: true,
+            ..Default::default()
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0))),
+            ..Default::default()
+        };
+
+        let mut largest_times = Vec::with_capacity(5);
+        let mut largest_shapes = 0usize;
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("bench_largest")
+                        .auto_shrink([false, false])
+                        .max_height(380.0)
+                        .vertical_scroll_offset(2000.0)
+                        .show(ui, |ui| {
+                            ui.set_width(240.0);
+                            app.largest(ui, &app.drives[0], &mut Clicks::default());
+                        });
+                });
+            });
+            largest_times.push(t0.elapsed());
+            out.textures_delta.clear();
+            largest_shapes = out.shapes.iter().map(|c| count_text_shapes(&c.shape)).sum();
+        }
+        largest_times.sort();
+
+        let mut inspect_times = Vec::with_capacity(5);
+        let mut inspect_shapes = 0usize;
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("bench_inspect")
+                        .auto_shrink([false, false])
+                        .max_height(380.0)
+                        .vertical_scroll_offset(2000.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            app.inspected_block(ui, &mut Clicks::default());
+                        });
+                });
+            });
+            inspect_times.push(t0.elapsed());
+            out.textures_delta.clear();
+            inspect_shapes = out.shapes.iter().map(|c| count_text_shapes(&c.shape)).sum();
+        }
+        inspect_times.sort();
+
+        assert!(
+            largest_shapes < 100,
+            "expected viewport-bounded text shapes in largest(5000), got {largest_shapes}"
+        );
+        assert!(
+            inspect_shapes < 100,
+            "expected viewport-bounded text shapes in inspected_block(5000), got {inspect_shapes}"
+        );
+        eprintln!(
+            "folder search benchmark: search_dir_tree(49,110 nodes) median={:?}; largest(5,000) texts={largest_shapes} median={:?}; inspected_block(5,000) texts={inspect_shapes} median={:?}",
+            search_times[2], largest_times[2], inspect_times[2]
+        );
+    }
+
+    #[test]
     fn uninstall_blocker_reports_all_blocking_operations_in_priority_order() {
         let mut app = showcase();
         assert_eq!(app.uninstall_blocker(), None);
@@ -33678,6 +34593,246 @@ mod tests {
     }
 
     #[test]
+    fn why_mopper_thinks_this_uses_identical_typography_in_inspected_and_opened() {
+        fn find_text_style(
+            shapes: &[egui::epaint::ClippedShape],
+            target: &str,
+        ) -> Option<(f32, FontFamily, Color32)> {
+            fn walk(shape: &egui::Shape, target: &str) -> Option<(f32, FontFamily, Color32)> {
+                match shape {
+                    egui::Shape::Text(ts) if ts.galley.text() == target => {
+                        let sec = ts.galley.job.sections.first()?;
+                        let color = ts.override_text_color.unwrap_or(sec.format.color);
+                        Some((
+                            sec.format.font_id.size,
+                            sec.format.font_id.family.clone(),
+                            color,
+                        ))
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, target)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, target))
+        }
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // 1. Render opened() finding row with evidence.
+        let app_open = showcase();
+        assert!(!app_open.findings.is_empty(), "showcase has findings");
+        let finding_idx = 0;
+        let mut out_open = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let mut clicks = Clicks::default();
+                app_open.opened(ui, finding_idx, &mut clicks);
+            },
+        );
+        let opened_style = find_text_style(&out_open.shapes, "Why Mopper thinks this")
+            .expect("opened() must paint 'Why Mopper thinks this'");
+        out_open.textures_delta.clear();
+
+        // 2. Render inspected_block() with a ready folder that has evidence.
+        let mut app_insp = showcase();
+        app_insp.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Windows"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Windows".into(),
+                    bytes: 4_000_000_000,
+                    unreadable: 2,
+                    ..Default::default()
+                },
+                big_files: Vec::new(),
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let mut out_insp = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let mut clicks = Clicks::default();
+                app_insp.inspected_block(ui, &mut clicks);
+            },
+        );
+        let inspected_style = find_text_style(&out_insp.shapes, "Why Mopper thinks this")
+            .expect("inspected_block() must paint 'Why Mopper thinks this'");
+        out_insp.textures_delta.clear();
+
+        assert_eq!(opened_style, (12.0, semi(), FOAM));
+        assert_eq!(inspected_style, opened_style);
+    }
+
+    #[test]
+    fn numeric_surfaces_render_tabular_digits_and_drive_search_row_fits_12px() {
+        fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Rect> {
+            fn walk(shape: &egui::Shape, needle: &str) -> Option<Rect> {
+                match shape {
+                    egui::Shape::Text(ts) if ts.galley.text().contains(needle) => {
+                        Some(Rect::from_min_size(ts.pos, ts.galley.size()))
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // 1. dock_detail, fit_candidate, drive_row, inspect_item_row, search_field
+        let run_widgets = |size_str: &str, count_str: &str, free_bytes: u64| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let p = ui.painter();
+                    let detail = dock_detail(
+                        p,
+                        &[format!("Deleted {size_str} so far")],
+                        MIST,
+                        400.0,
+                        false,
+                    )
+                    .expect("dock_detail fits");
+                    p.galley(Pos2::new(10.0, 10.0), detail, MIST);
+
+                    let cand = fit_candidate(
+                        p,
+                        &[format!("Cleaning {size_str} on C:")],
+                        role_font(TypeRole::Heading),
+                        FOAM,
+                        400.0,
+                    );
+                    p.galley(Pos2::new(10.0, 40.0), cand, FOAM);
+
+                    let mut base_app = showcase();
+                    let d = &mut base_app.drives[0];
+                    d.info.total = 900 * 1_000_000_000;
+                    d.info.free = free_bytes;
+                    d.status = DriveStatus::Done(1.0);
+                    let _ = drive_row(ui, 0, d, None);
+                    let _ = inspect_item_row(ui, "Subfolder", size_str, true);
+
+                    let mut q = "abc".to_string();
+                    let _ = search_field(
+                        ui,
+                        &mut q,
+                        &SearchFieldConfig {
+                            id_salt: "tab_test",
+                            label: "Search",
+                            hint: "Search…",
+                            desired_width: 180.0,
+                            live_status: Some(SearchLiveStatus {
+                                phase: 1,
+                                text: count_str,
+                            }),
+                            inline_status: true,
+                        },
+                    );
+                },
+            );
+            let detail_w = find_text_rect(&out.shapes, "Deleted ")
+                .expect("detail text")
+                .width();
+            let cand_w = find_text_rect(&out.shapes, "Cleaning ")
+                .expect("candidate text")
+                .width();
+            let drive_w = find_text_rect(&out.shapes, "free of")
+                .expect("drive capacity text")
+                .width();
+            let inspect_w = find_text_rect(&out.shapes, size_str)
+                .expect("inspect_item_row size")
+                .width();
+            let status_w = find_text_rect(&out.shapes, count_str)
+                .expect("search_field live status")
+                .width();
+            out.textures_delta.clear();
+            (detail_w, cand_w, drive_w, inspect_w, status_w)
+        };
+
+        let a = run_widgets("11.1 GB", "111 folders", 111 * 1_000_000_000);
+        let b = run_widgets("88.8 GB", "888 folders", 888 * 1_000_000_000);
+        assert!(
+            (a.0 - b.0).abs() < 1e-3,
+            "dock_detail shifted: {} vs {}",
+            a.0,
+            b.0
+        );
+        assert!(
+            (a.1 - b.1).abs() < 1e-3,
+            "fit_candidate shifted: {} vs {}",
+            a.1,
+            b.1
+        );
+        assert!(
+            (a.2 - b.2).abs() < 1e-3,
+            "drive_row shifted: {} vs {}",
+            a.2,
+            b.2
+        );
+        assert!(
+            (a.3 - b.3).abs() < 1e-3,
+            "inspect_item_row shifted: {} vs {}",
+            a.3,
+            b.3
+        );
+        assert!(
+            (a.4 - b.4).abs() < 1e-3,
+            "search_field status shifted: {} vs {}",
+            a.4,
+            b.4
+        );
+
+        // 2. drive_search_row nested row at 12.0 px caption fits within 40 px height without clipping.
+        let m = FolderMatch {
+            name: "Caches".into(),
+            rel_path: vec!["Users".into(), "Alex".into(), "Caches".into()],
+            rel_display: r"Users\Alex\Caches".into(),
+            bytes: 12_300_000_000,
+            unreadable: 0,
+        };
+        let mut row_rect = Rect::NOTHING;
+        let mut out_row = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(220.0, 120.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(198.0);
+                let top = ui.cursor().min;
+                let _ = drive_search_row(ui, &m);
+                row_rect = Rect::from_min_size(top, Vec2::new(198.0, 40.0));
+            },
+        );
+        let name_r = find_text_rect(&out_row.shapes, "Caches").expect("row name");
+        let sub_r = find_text_rect(&out_row.shapes, r"Users\Alex\Caches").expect("row subtitle");
+        out_row.textures_delta.clear();
+        assert!(
+            sub_r.min.y >= name_r.max.y - 1.0,
+            "nested subtitle overlaps title: name={name_r:?}, sub={sub_r:?}"
+        );
+        assert!(
+            sub_r.max.y <= row_rect.max.y - 3.0,
+            "nested subtitle descenders too close to bottom edge: sub={sub_r:?}, row={row_rect:?}"
+        );
+    }
+
+    #[test]
     fn can_retry_and_start_retry_block_during_uninstall_busy() {
         let mut app = showcase();
         app.can_elevate = true;
@@ -33873,5 +35028,125 @@ mod tests {
             matches!(app.clean_state, CleanState::Idle),
             "CleanClick::Cancel must still dismiss pending confirmation while blocked"
         );
+    }
+
+    #[test]
+    fn type_role_conforms_to_documented_ramp_and_no_off_ramp_ui_sites() {
+        const ALLOWED: [f32; 4] = [28.0, 15.0, 13.0, 12.0];
+        for role in TypeRole::ALL {
+            assert!(
+                ALLOWED.contains(&role.size()),
+                "TypeRole::{role:?} emitted off-ramp size {}",
+                role.size()
+            );
+            assert_eq!(role_font(role).size, role.size());
+        }
+
+        // Source-level guardrail: non-test UI code in src/app.rs must not pass
+        // off-ramp font sizes (18.0, 16.0, 11.0) to RichText/FontId/trunc.
+        let src = include_str!("app.rs").replace("\r\n", "\n");
+        let (non_test, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .expect("tests module marker in src/app.rs");
+        let forbidden = [
+            ".size(18.0)",
+            ".size(16.0)",
+            ".size(11.0)",
+            "FontId::proportional(18.0)",
+            "FontId::proportional(16.0)",
+            "FontId::proportional(11.0)",
+            "FontId::new(18.0,",
+            "FontId::new(16.0,",
+            "FontId::new(11.0,",
+        ];
+        for (idx, line) in non_test.lines().enumerate() {
+            for pat in forbidden {
+                assert!(
+                    !line.contains(pat),
+                    "off-ramp font size `{pat}` found in non-test src/app.rs line {}: {}",
+                    idx + 1,
+                    line.trim()
+                );
+            }
+        }
+        // Also guard against `trunc(..., 11.0 | 16.0 | 18.0, ...)` across multi-line calls.
+        let compact: String = non_test.chars().filter(|c| !c.is_whitespace()).collect();
+        for bad in [",11.0,", ",16.0,", ",18.0,"] {
+            let mut rest = compact.as_str();
+            while let Some(pos) = rest.find("trunc(") {
+                let after = &rest[pos + 6..];
+                let end = after.find(')').unwrap_or(after.len());
+                let args = &after[..end];
+                assert!(
+                    !args.contains(bad),
+                    "off-ramp font size `{bad}` passed to trunc() in non-test src/app.rs: trunc({args})"
+                );
+                rest = &after[end..];
+            }
+        }
+    }
+
+    #[test]
+    fn tabular_label_and_wrapped_match_widths_for_equal_length_digits() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+
+        let mut single_pairs = Vec::new();
+        let mut wrapped_pairs = Vec::new();
+        let mut wrapped_long_pairs = Vec::new();
+
+        let mut out = ctx.run_ui(input, |ui| {
+            for role in TypeRole::ALL {
+                let r1 = tabular_label(ui, "11.1 GB", role, FOAM);
+                let r2 = tabular_label(ui, "88.8 GB", role, FOAM);
+                single_pairs.push((role, r1.rect.width(), r2.rect.width()));
+
+                ui.allocate_ui(Vec2::new(260.0, 200.0), |ui| {
+                    let w1 = tabular_label_wrapped(ui, "11.1 GB", role, FOAM);
+                    let w2 = tabular_label_wrapped(ui, "88.8 GB", role, FOAM);
+                    wrapped_pairs.push((role, w1.rect.width(), w2.rect.width()));
+                });
+            }
+
+            ui.allocate_ui(Vec2::new(220.0, 200.0), |ui| {
+                let l1 = tabular_label_wrapped(
+                    ui,
+                    "Deleted 11.1 GB so far. Finishing the current file before Mopper closes.",
+                    TypeRole::Body,
+                    MIST,
+                );
+                let l2 = tabular_label_wrapped(
+                    ui,
+                    "Deleted 88.8 GB so far. Finishing the current file before Mopper closes.",
+                    TypeRole::Body,
+                    MIST,
+                );
+                wrapped_long_pairs.push((l1.rect.width(), l2.rect.width()));
+            });
+        });
+        out.textures_delta.clear();
+
+        for (role, w1, w2) in single_pairs {
+            assert!(
+                (w1 - w2).abs() < 1e-3,
+                "tabular_label({role:?}) width mismatch: 11.1 GB ({w1}) != 88.8 GB ({w2})"
+            );
+        }
+        for (role, w1, w2) in wrapped_pairs {
+            assert!(
+                (w1 - w2).abs() < 1e-3,
+                "tabular_label_wrapped({role:?}) width mismatch: 11.1 GB ({w1}) != 88.8 GB ({w2})"
+            );
+        }
+        for (w1, w2) in wrapped_long_pairs {
+            assert!(
+                (w1 - w2).abs() < 1e-3,
+                "wrapped multi-line tabular counter width mismatch: {w1} != {w2}"
+            );
+        }
     }
 }
