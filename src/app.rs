@@ -549,38 +549,40 @@ fn search_dir_tree(root: &DirNode, query: &str) -> Vec<FolderMatch> {
         sep: &'a str,
     }
 
-    fn walk_matches(
-        node: &DirNode,
+    fn walk_matches<'a>(
+        node: &'a DirNode,
         spec: &SearchSpec<'_>,
-        prefix_segs: &mut Vec<String>,
-        prefix_display: &str,
-        prefix_norm: &str,
+        prefix_segs: &mut Vec<&'a str>,
+        rel_norm: &mut String,
         out: &mut Vec<FolderMatch>,
     ) {
         for child in &node.children {
-            prefix_segs.push(child.name.clone());
-            let rel_display = if prefix_display.is_empty() {
-                child.name.clone()
+            prefix_segs.push(child.name.as_str());
+            let prev_len = rel_norm.len();
+            if prev_len > 0 {
+                rel_norm.push('/');
+            }
+            let name_start = rel_norm.len();
+            if child.name.is_ascii() {
+                rel_norm.push_str(&child.name);
+                rel_norm[name_start..].make_ascii_lowercase();
             } else {
-                format!("{prefix_display}{}{}", spec.sep, child.name)
-            };
-            let rel_norm = if prefix_norm.is_empty() {
-                child.name.to_lowercase()
-            } else {
-                format!("{prefix_norm}/{}", child.name.to_lowercase())
-            };
-            if child.name.to_lowercase().contains(spec.q) || rel_norm.contains(spec.q_slash) {
+                rel_norm.push_str(&child.name.to_lowercase());
+            }
+            let name_norm = &rel_norm[name_start..];
+            if name_norm.contains(spec.q) || rel_norm.contains(spec.q_slash) {
                 out.push(FolderMatch {
-                    rel_path: prefix_segs.clone(),
-                    rel_display: rel_display.clone(),
+                    rel_path: prefix_segs.iter().map(|&s| s.to_string()).collect(),
+                    rel_display: prefix_segs.join(spec.sep),
                     name: child.name.clone(),
                     bytes: child.bytes,
                     unreadable: child.unreadable,
                 });
             }
             if !child.children.is_empty() {
-                walk_matches(child, spec, prefix_segs, &rel_display, &rel_norm, out);
+                walk_matches(child, spec, prefix_segs, rel_norm, out);
             }
+            rel_norm.truncate(prev_len);
             prefix_segs.pop();
         }
     }
@@ -592,7 +594,8 @@ fn search_dir_tree(root: &DirNode, query: &str) -> Vec<FolderMatch> {
     };
     let mut out = Vec::new();
     let mut segs = Vec::new();
-    walk_matches(root, &spec, &mut segs, "", "", &mut out);
+    let mut rel_norm = String::new();
+    walk_matches(root, &spec, &mut segs, &mut rel_norm, &mut out);
     out.sort_by(|a, b| {
         b.bytes
             .cmp(&a.bytes)
@@ -5779,16 +5782,64 @@ impl MopperApp {
             } else {
                 matches.len().min(DRIVE_SEARCH_LIMIT)
             };
-            for (idx, m) in matches[..visible].iter().enumerate() {
-                ui.push_id(("drive_search_row", idx), |ui| {
-                    if drive_search_row(ui, m) {
-                        let mut full = d.info.root.clone();
-                        for seg in &m.rel_path {
-                            full.push(seg);
-                        }
-                        c.inspect = Some(full);
+            if visible > 0 {
+                let spacing_y = ui.spacing().item_spacing.y;
+                let row_stride = |m: &FolderMatch| {
+                    if m.rel_path.len() > 1 {
+                        38.0 + spacing_y
+                    } else {
+                        28.0 + spacing_y
                     }
-                });
+                };
+                let list_top = ui.cursor().min.y;
+                let clip = ui.clip_rect();
+                let (first, last, above_h, below_h) = if !clip.is_positive() {
+                    let total_h: f32 = matches[..visible].iter().map(&row_stride).sum();
+                    (0, 0, 0.0, total_h)
+                } else {
+                    let mut y = list_top;
+                    let mut first = visible;
+                    let mut last = 0;
+                    for (idx, m) in matches[..visible].iter().enumerate() {
+                        let h = row_stride(m);
+                        let row_top = y;
+                        let row_bot = y + h;
+                        if row_bot >= clip.min.y && row_top <= clip.max.y {
+                            if first == visible {
+                                first = idx;
+                            }
+                            last = idx + 1;
+                        }
+                        y = row_bot;
+                    }
+                    let (first, last) = if first < last {
+                        (first.saturating_sub(1), (last + 1).min(visible))
+                    } else {
+                        (0, 0)
+                    };
+                    let above_h: f32 = matches[..first].iter().map(&row_stride).sum();
+                    let below_h: f32 = matches[last..visible].iter().map(&row_stride).sum();
+                    (first, last, above_h, below_h)
+                };
+                if above_h > 0.0 {
+                    ui.add_space(above_h);
+                }
+                for (idx, m) in matches[first..last].iter().enumerate() {
+                    let row_idx = first + idx;
+                    ui.push_id(("drive_search_row", row_idx), |ui| {
+                        if drive_search_row(ui, m) {
+                            let mut full = d.info.root.clone();
+                            for seg in &m.rel_path {
+                                full.push(seg);
+                            }
+                            c.inspect = Some(full);
+                        }
+                    });
+                }
+                ui.skip_ahead_auto_ids(visible - (last - first));
+                if below_h > 0.0 {
+                    ui.add_space(below_h);
+                }
             }
             if matches.len() > DRIVE_SEARCH_LIMIT {
                 let text = if self.drive_search_all {
@@ -6843,8 +6894,29 @@ impl MopperApp {
                                         } else {
                                             matches.len().min(INSPECT_CHILDREN_SHOWN)
                                         };
-                                        for (idx, m) in matches[..shown].iter().enumerate() {
-                                            ui.push_id(("inspect_match", idx), |ui| {
+                                        let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
+                                        let list_top = ui.cursor().min.y;
+                                        let clip = ui.clip_rect();
+                                        let (first, last) = if shown == 0 || !clip.is_positive() {
+                                            (0, 0)
+                                        } else {
+                                            let first = (((clip.min.y - list_top) / stride).floor()
+                                                - 1.0)
+                                                .max(0.0)
+                                                as usize;
+                                            let last = ((((clip.max.y - list_top) / stride).ceil()
+                                                + 1.0)
+                                                .max(0.0)
+                                                as usize)
+                                                .min(shown);
+                                            (first.min(last), last)
+                                        };
+                                        if first > 0 {
+                                            ui.add_space(first as f32 * stride);
+                                        }
+                                        for (idx, m) in matches[first..last].iter().enumerate() {
+                                            let match_idx = first + idx;
+                                            ui.push_id(("inspect_match", match_idx), |ui| {
                                                 hline(ui);
                                                 let sz = if m.unreadable > 0 {
                                                     format!("≥\u{a0}{}", amount(m.bytes))
@@ -6855,6 +6927,10 @@ impl MopperApp {
                                                     c.inspect_descendant = Some(m.rel_path.clone());
                                                 }
                                             });
+                                        }
+                                        ui.skip_ahead_auto_ids(shown - (last - first));
+                                        if last < shown {
+                                            ui.add_space((shown - last) as f32 * stride);
                                         }
                                         if matches.len() > INSPECT_CHILDREN_SHOWN {
                                             hline(ui);
@@ -33112,5 +33188,724 @@ mod tests {
         assert_eq!(status_zero.live(), Some(a11y::Live::Polite));
         assert!(status_zero.is_live_atomic());
         assert_eq!(status_zero.label(), Some("No matching folders"));
+    }
+
+    #[test]
+    fn search_dir_tree_unicode_case_folding_separators_and_unwind() {
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        let root = DirNode {
+            name: r"C:\".into(),
+            bytes: 20 * GB,
+            children: vec![
+                DirNode {
+                    name: "ΟΔΥΣΣΕΥΣ".into(),
+                    bytes: 4 * GB,
+                    children: vec![DirNode {
+                        name: "Café".into(),
+                        bytes: 2 * GB,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "Sibling".into(),
+                    bytes: 5 * GB,
+                    children: vec![
+                        DirNode {
+                            name: "Über".into(),
+                            bytes: 2 * GB,
+                            ..Default::default()
+                        },
+                        DirNode {
+                            name: "Alpha".into(),
+                            bytes: 2 * GB,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Greek final sigma: "ΟΔΥΣΣΕΥΣ".to_lowercase() == "οδυσσευς" (ending in ς, not σ).
+        // Per-char folding would fail to match "σευς".
+        let greek = search_dir_tree(&root, "σευς");
+        assert_eq!(greek.len(), 2);
+        assert_eq!(greek[0].name, "ΟΔΥΣΣΕΥΣ");
+        assert_eq!(greek[0].rel_path, vec!["ΟΔΥΣΣΕΥΣ"]);
+        assert_eq!(greek[0].rel_display, "ΟΔΥΣΣΕΥΣ");
+        assert_eq!(greek[1].name, "Café");
+        assert_eq!(greek[1].rel_path, vec!["ΟΔΥΣΣΕΥΣ", "Café"]);
+        assert_eq!(greek[1].rel_display, format!("ΟΔΥΣΣΕΥΣ{sep}Café"));
+
+        // Slash and backslash path matching across non-ASCII segments.
+        let slash = search_dir_tree(&root, "οδυσσευς/CAFÉ");
+        let backslash = search_dir_tree(&root, r"ΟΔΥΣΣΕΥΣ\café");
+        assert_eq!(slash.len(), 1);
+        assert_eq!(slash[0].rel_path, vec!["ΟΔΥΣΣΕΥΣ", "Café"]);
+        assert_eq!(backslash, slash);
+
+        // Unwind check: sibling branch must not inherit prefix from previous branch.
+        let sibling_slash = search_dir_tree(&root, "sibling/über");
+        assert_eq!(sibling_slash.len(), 1);
+        assert_eq!(sibling_slash[0].rel_path, vec!["Sibling", "Über"]);
+        assert_eq!(sibling_slash[0].rel_display, format!("Sibling{sep}Über"));
+        assert!(search_dir_tree(&root, "οδυσσευς/sibling").is_empty());
+
+        // Tie-break ordering: equal byte sizes sort ascending by rel_display.
+        let tied = search_dir_tree(&root, "sibling/");
+        assert_eq!(tied.len(), 2);
+        assert_eq!(tied[0].name, "Alpha");
+        assert_eq!(tied[1].name, "Über");
+    }
+
+    #[test]
+    fn largest_search_culls_mixed_height_rows_preserves_height_ids_clicks_and_tooltips() {
+        const COUNT: usize = 200;
+        const MB: u64 = 1024 * 1024;
+
+        fn collect_texts_with_pos(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    out.push((t.galley.text().to_string(), rect));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts_with_pos(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Build alternating top-level (28 px) and nested (38 px) matches so heights are mixed.
+        // Give nested rows long names so at least visible rows elide and expose AccessKit tooltips.
+        let mut children = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            let bytes = (COUNT * 2 - i) as u64 * MB;
+            if i % 2 == 0 {
+                children.push(node(&format!("match_top_{i:03}"), bytes));
+            } else {
+                let mut parent = node(&format!("wrap_{i:03}"), bytes + MB);
+                parent.children.push(node(
+                    &format!("match_nested_{i:03}_very_long_folder_name_to_trigger_elision"),
+                    bytes,
+                ));
+                children.push(parent);
+            }
+        }
+        let root = DirNode {
+            name: r"C:\".into(),
+            bytes: 100 * GB,
+            children,
+            ..Default::default()
+        };
+        let mut app = app_with_tree(root);
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.apply(Clicks {
+            drive_query: Some("match_".into()),
+            ..Default::default()
+        });
+        assert_eq!(app.drive_search_cached(&app.drives[0]).len(), COUNT);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 400.0));
+        let base_input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        let render_scroll = |app: &MopperApp,
+                             input: egui::RawInput,
+                             scroll_y: Option<f32>|
+         -> (egui::FullOutput, f32, f32, Clicks) {
+            let mut content_h = 0.0f32;
+            let mut spacing_y = 0.0f32;
+            let mut clicks = Clicks::default();
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt("largest_search_cull")
+                        .auto_shrink([false, false])
+                        .max_height(320.0);
+                    if let Some(y) = scroll_y {
+                        sa = sa.vertical_scroll_offset(y);
+                    }
+                    let sr = sa.show(ui, |ui| {
+                        ui.set_width(240.0);
+                        spacing_y = ui.spacing().item_spacing.y;
+                        app.largest(ui, &app.drives[0], &mut clicks);
+                    });
+                    content_h = sr.content_size.y;
+                });
+            });
+            out.textures_delta.clear();
+            (out, content_h, spacing_y, clicks)
+        };
+
+        // 1. Collapsed (DRIVE_SEARCH_LIMIT rows) baseline height.
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (_, collapsed_h, spacing_y, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+
+        // 2. Expand to all matches and verify exact mixed-height content_size.y.
+        app.apply(Clicks {
+            drive_search_all: true,
+            ..Default::default()
+        });
+        assert!(app.drive_search_all);
+
+        let matches = app.drive_search_cached(&app.drives[0]);
+        let extra_h: f32 = matches[DRIVE_SEARCH_LIMIT..]
+            .iter()
+            .map(|m| if m.rel_path.len() > 1 { 38.0 } else { 28.0 } + spacing_y)
+            .sum();
+        let expected_h = collapsed_h + extra_h;
+
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (out_top, expanded_h, _, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+        assert!(
+            (expanded_h - expected_h).abs() <= 0.5,
+            "expected mixed-height expanded {expected_h}, got {expanded_h}"
+        );
+
+        let mut top_texts = Vec::new();
+        for c in &out_top.shapes {
+            collect_texts_with_pos(&c.shape, &mut top_texts);
+        }
+        let top_match_rows: Vec<&str> = top_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("match_").then_some(t.as_str()))
+            .collect();
+        assert!(
+            top_match_rows.len() <= 20,
+            "expected culled rows (<= 20) in 320 px viewport, got {}",
+            top_match_rows.len()
+        );
+        assert!(top_match_rows
+            .iter()
+            .any(|t| t.starts_with("match_top_000")));
+        assert!(!top_match_rows
+            .iter()
+            .any(|t| t.starts_with("match_top_100")));
+
+        // Verify visible elided nested row exposes AccessKit tooltip (description) and stable Show fewer ID.
+        let a11y_top = out_top
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let show_fewer_id_top = a11y_top
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some("Show fewer")).then_some(*id))
+            .expect("Show fewer button expected in AccessKit tree");
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        let expected_desc =
+            format!("wrap_001{sep}match_nested_001_very_long_folder_name_to_trigger_elision");
+        assert!(
+            a11y_top
+                .nodes
+                .iter()
+                .any(|(_, n)| n.description() == Some(expected_desc.as_str())),
+            "expected visible elided row AccessKit tooltip {expected_desc:?}"
+        );
+
+        // 3. Scroll to middle (~row 100), verify height, culling, stable Show fewer ID, and click hit-testing.
+        let scroll_mid: f32 = matches[..100]
+            .iter()
+            .map(|m| if m.rel_path.len() > 1 { 38.0 } else { 28.0 } + spacing_y)
+            .sum();
+        let _ = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        let (out_mid, mid_h, _, _) = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        assert!((mid_h - expected_h).abs() <= 0.5);
+
+        let a11y_mid = out_mid
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let show_fewer_id_mid = a11y_mid
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some("Show fewer")).then_some(*id))
+            .expect("Show fewer button expected when scrolled to middle");
+        assert_eq!(
+            show_fewer_id_top, show_fewer_id_mid,
+            "Show fewer widget ID must stay stable across scroll offsets"
+        );
+
+        let mut mid_texts = Vec::new();
+        for c in &out_mid.shapes {
+            collect_texts_with_pos(&c.shape, &mut mid_texts);
+        }
+        let (_, target_rect) = mid_texts
+            .iter()
+            .find(|(t, _)| t == "match_top_100")
+            .expect("match_top_100 should be visible at scroll_mid");
+        let click_pos = target_rect.center();
+
+        let mut press = base_input.clone();
+        press.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = render_scroll(&app, press, Some(scroll_mid));
+
+        let mut release = base_input.clone();
+        release.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let (_, _, _, clicks) = render_scroll(&app, release, Some(scroll_mid));
+        assert_eq!(
+            clicks.inspect,
+            Some(PathBuf::from(r"C:\").join("match_top_100"))
+        );
+
+        // 4. Non-positive clip_rect renders 0 rows without panicking and preserves total height.
+        let mut inverted_h = 0.0f32;
+        let mut out_inv = ctx.run_ui(base_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_width(240.0);
+                ui.set_clip_rect(Rect::from_min_max(
+                    Pos2::new(0.0, 200.0),
+                    Pos2::new(240.0, 100.0),
+                ));
+                let y0 = ui.cursor().min.y;
+                app.largest(ui, &app.drives[0], &mut Clicks::default());
+                inverted_h = ui.cursor().min.y - y0;
+            });
+        });
+        out_inv.textures_delta.clear();
+        let mut inv_texts = Vec::new();
+        for c in &out_inv.shapes {
+            collect_texts_with_pos(&c.shape, &mut inv_texts);
+        }
+        assert!(
+            !inv_texts.iter().any(|(t, _)| t.starts_with("match_")),
+            "inverted clip_rect must cull all drive search rows"
+        );
+        assert!(
+            (inverted_h - expected_h).abs() <= spacing_y + 1.0,
+            "inverted clip_rect must preserve total list height ({expected_h} vs {inverted_h})"
+        );
+    }
+
+    #[test]
+    fn inspected_block_search_culls_offscreen_rows_preserves_height_ids_clicks_and_tooltips() {
+        const TOTAL: usize = 300;
+        const STRIDE: f32 = 47.0;
+        const MB: u64 = 1024 * 1024;
+
+        fn collect_texts_with_pos(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    out.push((t.galley.text().to_string(), rect));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts_with_pos(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut root_node = node("SearchRoot", 50 * GB);
+        root_node.children = (0..TOTAL)
+            .map(|i| {
+                if i == 0 {
+                    node(
+                        "hit_0000_extremely_long_subfolder_name_that_elides_in_inspector_card_for_tooltip_check",
+                        (TOTAL - i) as u64 * MB,
+                    )
+                } else {
+                    node(&format!("hit_{i:04}"), (TOTAL - i) as u64 * MB)
+                }
+            })
+            .collect();
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/SearchRoot"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        app.apply(Clicks {
+            inspect_query: Some("hit_".into()),
+            ..Default::default()
+        });
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 420.0));
+        let base_input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+
+        let render_scroll = |app: &MopperApp,
+                             input: egui::RawInput,
+                             scroll_y: Option<f32>|
+         -> (egui::FullOutput, f32, Clicks) {
+            let mut content_h = 0.0f32;
+            let mut clicks = Clicks::default();
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt("inspect_search_cull")
+                        .auto_shrink([false, false])
+                        .max_height(380.0);
+                    if let Some(y) = scroll_y {
+                        sa = sa.vertical_scroll_offset(y);
+                    }
+                    let sr = sa.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.set_width(ui.available_width() - 6.0);
+                        app.inspected_block(ui, &mut clicks);
+                    });
+                    content_h = sr.content_size.y;
+                });
+            });
+            out.textures_delta.clear();
+            (out, content_h, clicks)
+        };
+
+        // 1. Collapsed (INSPECT_CHILDREN_SHOWN rows) baseline height.
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (_, collapsed_h, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+
+        // 2. Expand all search matches and verify exact height and culling.
+        app.apply(Clicks {
+            inspect_search_all: true,
+            ..Default::default()
+        });
+        assert!(app.inspect_search_all);
+
+        let expected_h = collapsed_h + (TOTAL - INSPECT_CHILDREN_SHOWN) as f32 * STRIDE;
+        let _ = render_scroll(&app, base_input.clone(), Some(0.0));
+        let (out_top, expanded_h, _) = render_scroll(&app, base_input.clone(), Some(0.0));
+        assert!(
+            (expanded_h - expected_h).abs() <= 0.5,
+            "expected expanded search height {expected_h}, got {expanded_h}"
+        );
+
+        let mut top_texts = Vec::new();
+        for c in &out_top.shapes {
+            collect_texts_with_pos(&c.shape, &mut top_texts);
+        }
+        let top_rows: Vec<&str> = top_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("hit_").then_some(t.as_str()))
+            .collect();
+        assert!(
+            top_rows.len() <= 20,
+            "expected culled search rows (<= 20) in 380 px viewport, got {}",
+            top_rows.len()
+        );
+        assert!(!top_rows.contains(&"hit_0150"));
+
+        // Verify AccessKit tooltip on elided hit_0000 and record Show fewer widget ID.
+        let a11y_top = out_top
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let show_fewer_id_top = a11y_top
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some("Show fewer")).then_some(*id))
+            .expect("Show fewer button expected in AccessKit tree");
+        let long_name =
+            "hit_0000_extremely_long_subfolder_name_that_elides_in_inspector_card_for_tooltip_check";
+        assert!(
+            a11y_top
+                .nodes
+                .iter()
+                .any(|(_, n)| n.description() == Some(long_name)),
+            "expected elided inspect_match row to expose AccessKit tooltip {long_name:?}"
+        );
+
+        // 3. Scroll to middle (row 150), verify height, culling, stable Show fewer ID, and click hit-testing.
+        let scroll_mid = 150.0 * STRIDE;
+        let _ = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        let (out_mid, mid_h, _) = render_scroll(&app, base_input.clone(), Some(scroll_mid));
+        assert!((mid_h - expected_h).abs() <= 0.5);
+
+        let a11y_mid = out_mid
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let show_fewer_id_mid = a11y_mid
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some("Show fewer")).then_some(*id))
+            .expect("Show fewer button expected when scrolled to middle");
+        assert_eq!(
+            show_fewer_id_top, show_fewer_id_mid,
+            "Show fewer widget ID must stay stable across scroll offsets"
+        );
+
+        let mut mid_texts = Vec::new();
+        for c in &out_mid.shapes {
+            collect_texts_with_pos(&c.shape, &mut mid_texts);
+        }
+        let mid_rows: Vec<&str> = mid_texts
+            .iter()
+            .filter_map(|(t, _)| t.starts_with("hit_").then_some(t.as_str()))
+            .collect();
+        assert!(mid_rows.len() <= 20);
+        assert!(!mid_rows.contains(&"hit_0001"));
+
+        let (_, target_rect) = mid_texts
+            .iter()
+            .find(|(t, _)| t == "hit_0150")
+            .expect("hit_0150 should be visible at scroll_mid");
+        let click_pos = target_rect.center();
+
+        let mut press = base_input.clone();
+        press.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = render_scroll(&app, press, Some(scroll_mid));
+
+        let mut release = base_input.clone();
+        release.events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let (_, _, clicks) = render_scroll(&app, release, Some(scroll_mid));
+        assert_eq!(
+            clicks.inspect_descendant,
+            Some(vec!["hit_0150".to_string()])
+        );
+
+        // 4. Non-positive clip_rect renders 0 search rows without panicking.
+        let mut out_inv = ctx.run_ui(base_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_clip_rect(Rect::from_min_max(
+                    Pos2::new(0.0, 200.0),
+                    Pos2::new(400.0, 100.0),
+                ));
+                app.inspected_block(ui, &mut Clicks::default());
+            });
+        });
+        out_inv.textures_delta.clear();
+        let mut inv_texts = Vec::new();
+        for c in &out_inv.shapes {
+            collect_texts_with_pos(&c.shape, &mut inv_texts);
+        }
+        assert!(
+            !inv_texts.iter().any(|(t, _)| t.starts_with("hit_")),
+            "inverted clip_rect must cull all inspect_match rows"
+        );
+    }
+
+    #[test]
+    fn folder_search_and_culling_viewport_bounded_benchmark() {
+        const MB: u64 = 1024 * 1024;
+        fn count_text_shapes(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Text(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_text_shapes).sum(),
+                _ => 0,
+            }
+        }
+
+        // Build a 49,110-node tree: 10 top-level × 100 mid-level × 48 leaves (10 + 1000 + 48000 = 49,010)
+        // plus 100 extra leaves under top-level 0 -> 49,110 visited DirNodes, with 10 matching leaves.
+        let mut top_children = Vec::with_capacity(10);
+        for t in 0..10 {
+            let mut mid_children = Vec::with_capacity(100);
+            for m in 0..100 {
+                let leaf_count = if t == 0 && m == 0 { 148 } else { 48 };
+                let mut leaves = Vec::with_capacity(leaf_count);
+                for l in 0..leaf_count {
+                    let name = if m == 50 && l == 0 {
+                        format!("SteamLibrary_{t}")
+                    } else {
+                        format!("Folder_{t:02}_{m:02}_{l:02}")
+                    };
+                    leaves.push(node(&name, 10 * MB));
+                }
+                mid_children.push(DirNode {
+                    name: format!("Group_{t:02}_{m:02}"),
+                    bytes: 500 * MB,
+                    children: leaves,
+                    ..Default::default()
+                });
+            }
+            top_children.push(DirNode {
+                name: format!("RootChild_{t:02}"),
+                bytes: 50 * GB,
+                children: mid_children,
+                ..Default::default()
+            });
+        }
+        let bench_root = DirNode {
+            name: r"C:\".into(),
+            bytes: 500 * GB,
+            children: top_children,
+            ..Default::default()
+        };
+
+        let mut search_times = Vec::with_capacity(5);
+        let mut match_count = 0usize;
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let res = search_dir_tree(&bench_root, "steamlibrary");
+            search_times.push(t0.elapsed());
+            match_count = res.len();
+        }
+        search_times.sort();
+        assert_eq!(match_count, 10);
+
+        // 5,000 expanded matches in MopperApp::largest and MopperApp::inspected_block.
+        let mut match_children = Vec::with_capacity(5_000);
+        for i in 0..5_000 {
+            match_children.push(node(&format!("cache_{i:04}"), (5_000 - i) as u64 * MB));
+        }
+        let drive_root = DirNode {
+            name: r"C:\".into(),
+            bytes: 50 * GB,
+            children: match_children.clone(),
+            ..Default::default()
+        };
+        let mut app = app_with_tree(drive_root);
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.apply(Clicks {
+            drive_query: Some("cache_".into()),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            drive_search_all: true,
+            ..Default::default()
+        });
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/BenchInspect"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "BenchInspect".into(),
+                    bytes: 50 * GB,
+                    children: match_children,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        app.apply(Clicks {
+            inspect_query: Some("cache_".into()),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            inspect_search_all: true,
+            ..Default::default()
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0))),
+            ..Default::default()
+        };
+
+        let mut largest_times = Vec::with_capacity(5);
+        let mut largest_shapes = 0usize;
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("bench_largest")
+                        .auto_shrink([false, false])
+                        .max_height(380.0)
+                        .vertical_scroll_offset(2000.0)
+                        .show(ui, |ui| {
+                            ui.set_width(240.0);
+                            app.largest(ui, &app.drives[0], &mut Clicks::default());
+                        });
+                });
+            });
+            largest_times.push(t0.elapsed());
+            out.textures_delta.clear();
+            largest_shapes = out.shapes.iter().map(|c| count_text_shapes(&c.shape)).sum();
+        }
+        largest_times.sort();
+
+        let mut inspect_times = Vec::with_capacity(5);
+        let mut inspect_shapes = 0usize;
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("bench_inspect")
+                        .auto_shrink([false, false])
+                        .max_height(380.0)
+                        .vertical_scroll_offset(2000.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            app.inspected_block(ui, &mut Clicks::default());
+                        });
+                });
+            });
+            inspect_times.push(t0.elapsed());
+            out.textures_delta.clear();
+            inspect_shapes = out.shapes.iter().map(|c| count_text_shapes(&c.shape)).sum();
+        }
+        inspect_times.sort();
+
+        assert!(
+            largest_shapes < 100,
+            "expected viewport-bounded text shapes in largest(5000), got {largest_shapes}"
+        );
+        assert!(
+            inspect_shapes < 100,
+            "expected viewport-bounded text shapes in inspected_block(5000), got {inspect_shapes}"
+        );
+        eprintln!(
+            "folder search benchmark: search_dir_tree(49,110 nodes) median={:?}; largest(5,000) texts={largest_shapes} median={:?}; inspected_block(5,000) texts={inspect_shapes} median={:?}",
+            search_times[2], largest_times[2], inspect_times[2]
+        );
     }
 }
