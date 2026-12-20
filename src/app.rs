@@ -1561,6 +1561,28 @@ impl MopperApp {
         }
     }
 
+    /// Why uninstalling an app is currently unavailable, if anything blocks it.
+    fn uninstall_blocker(&self) -> Option<&'static str> {
+        if self.cleaning_leftovers() {
+            Some("Available once leftover recycling finishes.")
+        } else if matches!(self.clean_state, CleanState::Running { .. }) {
+            Some("Available once the cleaning that's running finishes.")
+        } else if matches!(self.clean_state, CleanState::Confirm) {
+            Some("Cancel or confirm the pending cleanup first.")
+        } else if self.retry.is_some() {
+            Some("Available once measuring as administrator finishes.")
+        } else if self.uninstall_busy() {
+            Some("Available once the app being uninstalled is done.")
+        } else if !(self.auto_done || self.scan_stopped)
+            || self.scans_running > 0
+            || self.restarting
+        {
+            Some("Available once the scan finishes.")
+        } else {
+            None
+        }
+    }
+
     /// Nothing is being scanned, cleaned, retried or uninstalled, so a new scan can start.
     fn can_scan_again(&self) -> bool {
         self.scan_again_blocker().is_none()
@@ -1639,6 +1661,7 @@ impl MopperApp {
             && self.scans_running == 0
             && !self.restarting
             && matches!(self.clean_state, CleanState::Idle)
+            && !self.uninstall_busy()
             && (self.drives.iter().any(|d| !d.denied.is_empty())
                 || self
                     .findings
@@ -3198,7 +3221,7 @@ impl MopperApp {
     }
 
     fn ask_uninstall(&mut self, row: usize) {
-        if self.uninstall_busy() || matches!(self.clean_state, CleanState::Running { .. }) {
+        if self.uninstall_blocker().is_some() {
             return;
         }
         let Some(r) = self.apps_view.get(row).filter(|r| !r.gone) else {
@@ -3218,7 +3241,7 @@ impl MopperApp {
 
     /// *Uninstall {app}* confirmed: starts its own uninstaller.
     fn go_uninstall(&mut self) {
-        if matches!(self.clean_state, CleanState::Running { .. }) {
+        if self.uninstall_blocker().is_some() {
             return;
         }
         let Some(job) = self
@@ -4320,7 +4343,9 @@ impl MopperApp {
                 self.clean_state = CleanState::Idle
             }
             Some(CleanClick::Confirm)
-                if matches!(self.clean_state, CleanState::Confirm) && !selection_changed =>
+                if matches!(self.clean_state, CleanState::Confirm)
+                    && !selection_changed
+                    && self.clean_blocker().is_none() =>
             {
                 self.start_cleaning()
             }
@@ -4337,7 +4362,7 @@ impl MopperApp {
         }
         if let Some(i) = c.retry_clean {
             if matches!(self.clean_state, CleanState::Idle)
-                && self.retry.is_none()
+                && self.clean_blocker().is_none()
                 && self.findings.get(i).is_some_and(Finding::cleanable)
                 && !selection_changed
                 && self.finding_drive_of(i) == self.drive_sel
@@ -7841,9 +7866,6 @@ impl MopperApp {
     fn app_row(&self, ui: &mut Ui, k: usize, r: &AppRow, ready: bool, c: &mut Clicks) {
         let width = ui.available_width();
         let p = ui.painter();
-        let cleaning_leftovers = self.cleaning_leftovers();
-        let cleaning = matches!(self.clean_state, CleanState::Running { .. });
-        let busy = self.uninstall_busy();
         let this = self.uninstall.as_ref().is_some_and(|j| j.app == r.app);
         let action = if r.gone
             || (this
@@ -7928,7 +7950,10 @@ impl MopperApp {
             accessible_tooltip(&resp, &tip);
         }
         if let (Some(action_label), Some(g)) = (action, lg) {
-            let enabled = ready && !busy && !cleaning;
+            let desc = self
+                .uninstall_blocker()
+                .or_else(|| (!ready).then_some("Available once the scan finishes."));
+            let enabled = desc.is_none();
             let color = if enabled { SHALLOWS } else { MIST };
             let lr = Rect::from_min_size(
                 Pos2::new(
@@ -7938,17 +7963,6 @@ impl MopperApp {
                 g.size(),
             );
             let hit = min_target_rect(lr, 4.0, rect);
-            let desc = if enabled {
-                None
-            } else if cleaning_leftovers {
-                Some("Available once leftover recycling finishes.")
-            } else if cleaning {
-                Some("Available once the cleaning that's running finishes.")
-            } else if busy {
-                Some("Available once the app being uninstalled is done.")
-            } else {
-                Some("Available once the scan finishes.")
-            };
             let resp = link_in_rect_galley(
                 ui,
                 hit,
@@ -7987,8 +8001,12 @@ impl MopperApp {
                     small(ui, &format!("Once Windows no longer lists {name}, Mopper looks for what it left in AppData, ProgramData and Program Files, and asks before cleaning any of it."));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        let can_go = !matches!(self.clean_state, CleanState::Running { .. });
-                        if button(ui, &format!("Uninstall {name}"), true, can_go) {
+                        if button_with_blocker(
+                            ui,
+                            &format!("Uninstall {name}"),
+                            true,
+                            self.uninstall_blocker(),
+                        ) {
                             c.uninstall_go = true;
                         }
                         ui.add_space(12.0);
@@ -9143,7 +9161,8 @@ impl MopperApp {
                     ui.set_width(200.0);
                     match &self.outcome[i] {
                         Some(o) => {
-                            let can_retry = matches!(self.clean_state, CleanState::Idle) && self.retry.is_none();
+                            let can_retry = matches!(self.clean_state, CleanState::Idle)
+                                && self.clean_blocker().is_none();
                             what_happened(ui, i, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default(), can_retry, self.can_scan_again(), c);
                         }
                         None => receipt(ui, f, reclaimable, kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
@@ -24981,6 +25000,7 @@ mod tests {
         app.drain_events();
         app.drives[1].status = DriveStatus::NotScanned;
         app.auto_done = true;
+        app.scans_running = 0;
 
         // Drive rows + Scan button in other_drives.
         let drives_tree = a11y_tree(|ui| app.other_drives(ui, &mut Clicks::default()));
@@ -33946,6 +33966,469 @@ mod tests {
         eprintln!(
             "folder search benchmark: search_dir_tree(49,110 nodes) median={:?}; largest(5,000) texts={largest_shapes} median={:?}; inspected_block(5,000) texts={inspect_shapes} median={:?}",
             search_times[2], largest_times[2], inspect_times[2]
+        );
+    }
+
+    #[test]
+    fn uninstall_blocker_reports_all_blocking_operations_in_priority_order() {
+        let mut app = showcase();
+        assert_eq!(app.uninstall_blocker(), None);
+
+        // Incomplete scan blocks until auto_done or scan_stopped.
+        app.auto_done = false;
+        app.scan_stopped = false;
+        assert_eq!(
+            app.uninstall_blocker(),
+            Some("Available once the scan finishes.")
+        );
+        app.scan_stopped = true;
+        assert_eq!(app.uninstall_blocker(), None);
+        app.auto_done = true;
+        app.scan_stopped = false;
+
+        // Active scan or restart blocks uninstall.
+        app.scans_running = 1;
+        assert_eq!(
+            app.uninstall_blocker(),
+            Some("Available once the scan finishes.")
+        );
+        app.scans_running = 0;
+        app.restarting = true;
+        assert_eq!(
+            app.uninstall_blocker(),
+            Some("Available once the scan finishes.")
+        );
+        app.restarting = false;
+
+        // Another active uninstall takes precedence over scan state.
+        let other = InstalledApp {
+            name: "Other App".into(),
+            removable: true,
+            ..Default::default()
+        };
+        app.scans_running = 1;
+        app.uninstall = Some(UninstallJob {
+            app: other.clone(),
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        assert_eq!(
+            app.uninstall_blocker(),
+            Some("Available once the app being uninstalled is done.")
+        );
+
+        // Elevated retry takes precedence over uninstall_busy.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.retry = Some(RetryState {
+            handle: Some(std::thread::spawn(|| Ok(0))),
+            rx,
+            jobs: Vec::new(),
+            results: vec![None],
+            done: 0,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        assert_eq!(
+            app.uninstall_blocker(),
+            Some("Available once measuring as administrator finishes.")
+        );
+
+        // Pending clean confirmation takes precedence over retry.
+        app.clean_state = CleanState::Confirm;
+        assert_eq!(
+            app.uninstall_blocker(),
+            Some("Cancel or confirm the pending cleanup first.")
+        );
+
+        // Active dock clean takes precedence over confirm.
+        app.clean_state = CleanState::Running {
+            handle: None,
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        assert_eq!(
+            app.uninstall_blocker(),
+            Some("Available once the cleaning that's running finishes.")
+        );
+
+        // Active leftover recycling takes precedence over generic CleanState::Running.
+        app.uninstall = Some(UninstallJob {
+            app: other,
+            stage: Stage::Found {
+                rows: vec![5],
+                shared: vec![],
+                elsewhere: None,
+                stopped: false,
+            },
+        });
+        app.clean_state = CleanState::Running {
+            handle: None,
+            logs: vec![(5, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        assert_eq!(
+            app.uninstall_blocker(),
+            Some("Available once leftover recycling finishes.")
+        );
+    }
+
+    #[test]
+    fn uninstall_controls_and_handlers_block_on_retry_confirm_and_active_scan() {
+        let make_app = || {
+            let mut app = showcase();
+            app.apps_open = true;
+            app.apps_view = app.app_rows();
+            app
+        };
+
+        type SetupFn = fn(&mut MopperApp);
+        let cases: [(&str, &str, SetupFn); 4] = [
+            (
+                "retry active",
+                "Available once measuring as administrator finishes.",
+                |app: &mut MopperApp| {
+                    let (_tx, rx) = std::sync::mpsc::channel();
+                    app.retry = Some(RetryState {
+                        handle: Some(std::thread::spawn(|| Ok(0))),
+                        rx,
+                        jobs: Vec::new(),
+                        results: vec![None],
+                        done: 0,
+                        cancel: elevated::RetryCancel::new(),
+                        cancelling: false,
+                    });
+                },
+            ),
+            (
+                "clean confirm pending",
+                "Cancel or confirm the pending cleanup first.",
+                |app: &mut MopperApp| {
+                    app.clean_state = CleanState::Confirm;
+                },
+            ),
+            (
+                "drive scan running",
+                "Available once the scan finishes.",
+                |app: &mut MopperApp| {
+                    app.scans_running = 1;
+                },
+            ),
+            (
+                "scan restarting",
+                "Available once the scan finishes.",
+                |app: &mut MopperApp| {
+                    app.restarting = true;
+                },
+            ),
+        ];
+
+        for (label, expected_reason, set_blocker) in cases {
+            let mut app = make_app();
+            let app_name = app.apps_view[0].app.name.clone();
+            set_blocker(&mut app);
+            assert_eq!(app.uninstall_blocker(), Some(expected_reason), "{label}");
+
+            // ask_uninstall must be a no-op.
+            app.ask_uninstall(0);
+            assert!(
+                app.uninstall.is_none(),
+                "ask_uninstall must be blocked when {label}"
+            );
+
+            // app_row Uninstall link must be disabled with matching a11y description and tooltip.
+            let tree = a11y_tree(|ui| app.apps_block(ui, &mut Clicks::default()));
+            let row_btn = find_a11y(&tree, |n| {
+                n.role() == a11y::Role::Button
+                    && n.label() == Some(format!("Uninstall {app_name}").as_str())
+            });
+            assert!(
+                row_btn.is_disabled(),
+                "app_row Uninstall link must be disabled when {label}"
+            );
+            assert_eq!(
+                row_btn.description(),
+                Some(expected_reason),
+                "app_row a11y description mismatch when {label}"
+            );
+
+            // Even if Stage::Ask was already open, go_uninstall must not spawn a thread.
+            app.uninstall = Some(UninstallJob {
+                app: app.apps_view[0].app.clone(),
+                stage: Stage::Ask,
+            });
+            app.go_uninstall();
+            assert!(
+                matches!(app.uninstall.as_ref().map(|j| &j.stage), Some(Stage::Ask)),
+                "go_uninstall must stay in Stage::Ask when {label}"
+            );
+
+            // Stage::Ask Uninstall button is disabled with tooltip + a11y description; Cancel stays enabled.
+            let ask_tree = a11y_tree(|ui| app.uninstall_panel(ui, &mut Clicks::default()));
+            let confirm_btn = find_a11y(&ask_tree, |n| {
+                n.role() == a11y::Role::Button
+                    && n.label() == Some(format!("Uninstall {app_name}").as_str())
+            });
+            assert!(
+                confirm_btn.is_disabled(),
+                "Stage::Ask Uninstall button must be disabled when {label}"
+            );
+            assert_eq!(
+                confirm_btn.description(),
+                Some(expected_reason),
+                "Stage::Ask a11y description mismatch when {label}"
+            );
+            let cancel_btn = find_a11y(&ask_tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some("Cancel")
+            });
+            assert!(
+                !cancel_btn.is_disabled(),
+                "Stage::Ask Cancel button must remain enabled when {label}"
+            );
+
+            // Keyboard focus on the disabled Stage::Ask Uninstall button shows the blocker tooltip.
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let run_panel = |events: Vec<egui::Event>| {
+                let mut clicks = Clicks::default();
+                let shapes = run_ui_settled(&ctx, events, |ui| {
+                    ui.allocate_ui(Vec2::new(720.0, 220.0), |ui| {
+                        app.uninstall_panel(ui, &mut clicks);
+                    });
+                });
+                (shapes, clicks)
+            };
+            run_panel(vec![]);
+            let (shapes, _) = run_panel(vec![tooltip_key_event(
+                egui::Key::Tab,
+                egui::Modifiers::NONE,
+            )]);
+            assert!(
+                shapes_contain_text(&shapes, expected_reason),
+                "Stage::Ask disabled Uninstall button should show tooltip when {label}"
+            );
+            let (_, clicks) = run_panel(vec![tooltip_key_event(
+                egui::Key::Enter,
+                egui::Modifiers::NONE,
+            )]);
+            assert!(
+                !clicks.uninstall_go,
+                "Stage::Ask disabled Uninstall button must not activate when {label}"
+            );
+
+            // Clicking Cancel still closes Stage::Ask while blocked.
+            app.apply(Clicks {
+                uninstall_close: true,
+                ..Default::default()
+            });
+            assert!(
+                app.uninstall.is_none(),
+                "Cancel must still dismiss Stage::Ask when {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn can_retry_and_start_retry_block_during_uninstall_busy() {
+        let mut app = showcase();
+        app.can_elevate = true;
+        app.drives[0].denied.push(PathBuf::from(r"C:\Locked"));
+        assert!(app.can_retry(), "baseline app with denied folder can retry");
+
+        type SetupFn = fn(&mut MopperApp);
+        let busy_stages: [(&str, SetupFn); 4] = [
+            ("Stage::Starting", |app: &mut MopperApp| {
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let h = std::thread::spawn(move || {
+                    let _ = rx.recv();
+                    Ok(None)
+                });
+                drop(tx);
+                app.uninstall = Some(UninstallJob {
+                    app: InstalledApp {
+                        name: "BusyApp".into(),
+                        removable: true,
+                        ..Default::default()
+                    },
+                    stage: Stage::Starting(h),
+                });
+            }),
+            ("Stage::Waiting", |app: &mut MopperApp| {
+                app.uninstall = Some(UninstallJob {
+                    app: InstalledApp {
+                        name: "BusyApp".into(),
+                        removable: true,
+                        ..Default::default()
+                    },
+                    stage: Stage::Waiting {
+                        checked: Instant::now(),
+                        gone: None,
+                        process: None,
+                        started: Instant::now(),
+                        exited: None,
+                    },
+                });
+            }),
+            ("Stage::Looking", |app: &mut MopperApp| {
+                let h = std::thread::spawn(|| uninstall::Left {
+                    apps: vec![],
+                    findings: vec![],
+                    shared: vec![],
+                    elsewhere: None,
+                });
+                app.uninstall = Some(UninstallJob {
+                    app: InstalledApp {
+                        name: "BusyApp".into(),
+                        removable: true,
+                        ..Default::default()
+                    },
+                    stage: Stage::Looking {
+                        handle: h,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        stopping: false,
+                    },
+                });
+            }),
+            ("cleaning_leftovers", |app: &mut MopperApp| {
+                app.uninstall = Some(UninstallJob {
+                    app: InstalledApp {
+                        name: "BusyApp".into(),
+                        removable: true,
+                        ..Default::default()
+                    },
+                    stage: Stage::Found {
+                        rows: vec![5],
+                        shared: vec![],
+                        elsewhere: None,
+                        stopped: false,
+                    },
+                });
+                app.clean_state = CleanState::Running {
+                    handle: None,
+                    logs: vec![(5, CleanLog::default())],
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    stopping: false,
+                };
+            }),
+        ];
+
+        for (label, setup) in busy_stages {
+            let mut app = showcase();
+            app.can_elevate = true;
+            app.drives[0].denied.push(PathBuf::from(r"C:\Locked"));
+            setup(&mut app);
+            assert!(app.uninstall_busy(), "expected uninstall_busy for {label}");
+            assert!(!app.can_retry(), "can_retry must be false during {label}");
+            app.start_retry();
+            assert!(
+                app.retry.is_none(),
+                "start_retry must be a no-op during {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_clean_retry_and_confirm_block_when_clean_blocker_active() {
+        let mut app = showcase();
+        let cleanable_idx = app
+            .findings
+            .iter()
+            .position(Finding::cleanable)
+            .expect("showcase has a cleanable finding");
+        app.drive_sel = app.finding_drive_of(cleanable_idx);
+        app.checked[cleanable_idx] = true;
+        app.outcome[cleanable_idx] = Some(Err(CleanError::Refused(
+            crate::clean::Refused::RunningInside("demo.exe".into()),
+        )));
+
+        // Start an active uninstall so clean_blocker() is Some.
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "BusyApp".into(),
+                removable: true,
+                ..Default::default()
+            },
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        assert!(app.uninstall_busy());
+        assert!(app.clean_blocker().is_some());
+
+        // 1. opened() renders "Try again" as disabled while uninstall_busy() is true.
+        let card_tree = a11y_tree(|ui| {
+            app.opened(ui, cleanable_idx, &mut Clicks::default());
+        });
+        let try_again_btn = find_a11y(&card_tree, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Try again")
+        });
+        assert!(
+            try_again_btn.is_disabled(),
+            "inline Try again button must be disabled while uninstall_busy() is true"
+        );
+
+        // 2. apply() ignores c.retry_clean while clean_blocker() is Some.
+        app.apply(Clicks {
+            retry_clean: Some(cleanable_idx),
+            ..Default::default()
+        });
+        assert!(
+            matches!(app.clean_state, CleanState::Idle),
+            "retry_clean must not enter CleanState::Confirm during uninstall_busy()"
+        );
+        assert!(app.retry_only.is_none());
+
+        // 3. Even if CleanState::Confirm was already open, CleanClick::Confirm does not start cleaning.
+        app.clean_state = CleanState::Confirm;
+        app.apply(Clicks {
+            clean: Some(CleanClick::Confirm),
+            ..Default::default()
+        });
+        assert!(
+            matches!(app.clean_state, CleanState::Confirm),
+            "CleanClick::Confirm must not start cleaning while uninstall_busy() is true"
+        );
+
+        // Also verify retry.is_some() blocks CleanClick::Confirm.
+        app.uninstall = None;
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.retry = Some(RetryState {
+            handle: Some(std::thread::spawn(|| Ok(0))),
+            rx,
+            jobs: Vec::new(),
+            results: vec![None],
+            done: 0,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        assert!(app.clean_blocker().is_some());
+        app.apply(Clicks {
+            clean: Some(CleanClick::Confirm),
+            ..Default::default()
+        });
+        assert!(
+            matches!(app.clean_state, CleanState::Confirm),
+            "CleanClick::Confirm must not start cleaning while retry is active"
+        );
+
+        // 4. CleanClick::Cancel still dismisses CleanState::Confirm while blocked.
+        app.apply(Clicks {
+            clean: Some(CleanClick::Cancel),
+            ..Default::default()
+        });
+        assert!(
+            matches!(app.clean_state, CleanState::Idle),
+            "CleanClick::Cancel must still dismiss pending confirmation while blocked"
         );
     }
 }
