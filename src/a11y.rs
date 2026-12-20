@@ -79,6 +79,17 @@ pub fn disclosure(resp: &Response, label: &str, expanded: bool) {
     });
 }
 
+/// Annotate a text input (`egui::TextEdit`) with an explicit accessible name
+/// without overwriting its `Role::TextInput` or current text value.
+pub fn text_input(resp: &Response, label: &str) {
+    if label.is_empty() {
+        return;
+    }
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_label(label);
+    });
+}
+
 /// Expose custom-painted static text (`Role::Label`) on a non-interactive slot.
 pub fn static_text(resp: &Response, text: &str) {
     resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
@@ -164,6 +175,8 @@ pub fn live_alert(resp: &Response, text: &str) {
 fn live_region(resp: &Response, role: Role, live: Live, text: &str) {
     resp.widget_info(|| WidgetInfo::labeled(role, true, text));
     resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_role(role);
+        node.set_label(text);
         node.clear_value();
         node.set_live(live);
         node.set_live_atomic();
@@ -688,5 +701,66 @@ mod tests {
             label.description(),
             Some("DirectX shader cache\n\nRebuilt automatically.")
         );
+    }
+
+    #[test]
+    fn text_input_sets_label_while_preserving_role_and_value() {
+        let ctx = egui::Context::default();
+        let mut empty_text = String::new();
+        let mut filled_text = String::from("cache");
+        let mut empty_id = egui::Id::NULL;
+        let mut filled_id = egui::Id::NULL;
+        let mut status_id = egui::Id::NULL;
+
+        let update = run_a11y(&ctx, 0.0, |ui| {
+            let r_empty = ui.add(
+                egui::TextEdit::singleline(&mut empty_text)
+                    .id_salt("empty_search")
+                    .hint_text("Search folders…"),
+            );
+            text_input(&r_empty, "Search folders");
+            empty_id = r_empty.id;
+
+            let r_filled = ui.add(
+                egui::TextEdit::singleline(&mut filled_text)
+                    .id_salt("filled_search")
+                    .hint_text("Filter subfolders…"),
+            );
+            text_input(&r_filled, "Filter subfolders");
+            filled_id = r_filled.id;
+
+            let r_status = ui.label("2 folders");
+            live_status_throttled(&r_status, 1, "2 folders", 0.75);
+            status_id = r_status.id;
+        });
+
+        let (_, empty_node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == empty_id.accesskit_id())
+            .expect("empty TextEdit node must appear in AccessKit tree");
+        assert_eq!(empty_node.role(), Role::TextInput);
+        assert_eq!(empty_node.label(), Some("Search folders"));
+        assert_eq!(empty_node.value().unwrap_or(""), "");
+
+        let (_, filled_node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == filled_id.accesskit_id())
+            .expect("filled TextEdit node must appear in AccessKit tree");
+        assert_eq!(filled_node.role(), Role::TextInput);
+        assert_eq!(filled_node.label(), Some("Filter subfolders"));
+        assert_eq!(filled_node.value(), Some("cache"));
+
+        let (_, status_node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == status_id.accesskit_id())
+            .expect("live status label node must appear in AccessKit tree");
+        assert_eq!(status_node.role(), Role::Status);
+        assert_eq!(status_node.label(), Some("2 folders"));
+        assert_eq!(status_node.value(), None);
+        assert_eq!(status_node.live(), Some(Live::Polite));
+        assert!(status_node.is_live_atomic());
     }
 }
