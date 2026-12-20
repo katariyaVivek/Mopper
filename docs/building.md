@@ -194,8 +194,12 @@ git config core.hooksPath .githooks
 CI (`.github/workflows/windows.yml`) installs the exact toolchain pinned in
 `rust-toolchain.toml` in every job and runs every Cargo build, test and Clippy
 command with `--locked`. It runs `lint` and `build` in parallel on
-`windows-latest` for every push, and a third job, `size`, only when the
-workflow is triggered manually (`workflow_dispatch`):
+`windows-latest` for every push and pull request — cancelling superseded runs
+for pull requests and non-default branches (a push run and a pull request run
+for the same branch are kept in separate groups, so neither cancels the other)
+while letting default-branch pushes and manual `workflow_dispatch` runs finish
+— and runs a third job, `size`, only
+when the workflow is triggered manually (`workflow_dispatch`):
 
 - `lint` checks formatting (`cargo fmt --all -- --check`) and runs Clippy in
   strict mode (`cargo clippy --locked --all-targets -- -D warnings`).
@@ -229,7 +233,10 @@ what the build deletes and that cleanup hasn't yet been run on a real PC (kept
 14 days). Each job also prints the SHA-256 digest of `mopper.exe` in the GitHub
 Actions run summary and publishes a GitHub build provenance attestation
 verifiable with `gh attestation verify mopper.exe -R katariyaVivek/Mopper` (or
-`Get-FileHash .\mopper.exe -Algorithm SHA256` against `SHA256SUMS.txt`). The
+`Get-FileHash .\mopper.exe -Algorithm SHA256` against `SHA256SUMS.txt`). On
+fork pull requests, where GitHub grants a read-only token, `build` still runs
+tests, the smoke test, `SHA256SUMS.txt` generation, and *Mopper-windows*
+artifact upload, and skips build provenance attestation cleanly. The
 runner's scan report stays on the runner and only its timing lines are printed,
 because this repository's logs are public.
 
