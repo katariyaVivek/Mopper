@@ -5784,13 +5784,7 @@ impl MopperApp {
             };
             if visible > 0 {
                 let spacing_y = ui.spacing().item_spacing.y;
-                let row_stride = |m: &FolderMatch| {
-                    if m.rel_path.len() > 1 {
-                        38.0 + spacing_y
-                    } else {
-                        28.0 + spacing_y
-                    }
-                };
+                let row_stride = |m: &FolderMatch| drive_search_row_height(m) + spacing_y;
                 let list_top = ui.cursor().min.y;
                 let clip = ui.clip_rect();
                 let (first, last, above_h, below_h) = if !clip.is_positive() {
@@ -10558,9 +10552,19 @@ fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
 /// One search-result row inside *Largest on C:*. Reserves the right-aligned
 /// size column first so sizes never clip, and shows the relative path underneath
 /// when the match is nested. Returns true when clicked.
+/// Height `drive_search_row` allocates for `m`. *Largest on C:* culls search
+/// rows with the same value, so the two can never drift apart.
+fn drive_search_row_height(m: &FolderMatch) -> f32 {
+    if m.rel_path.len() > 1 {
+        38.0
+    } else {
+        28.0
+    }
+}
+
 fn drive_search_row(ui: &mut Ui, m: &FolderMatch) -> bool {
     let nested = m.rel_path.len() > 1;
-    let h = if nested { 38.0 } else { 28.0 };
+    let h = drive_search_row_height(m);
     let width = ui.available_width();
     let size = format!(
         "{}{}",
@@ -33188,6 +33192,42 @@ mod tests {
         assert_eq!(status_zero.live(), Some(a11y::Live::Polite));
         assert!(status_zero.is_live_atomic());
         assert_eq!(status_zero.label(), Some("No matching folders"));
+    }
+
+    #[test]
+    fn drive_search_row_allocates_the_height_largest_culls_with() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        for rel_path in [
+            vec!["Caches".to_string()],
+            vec!["Users".into(), "Caches".into()],
+        ] {
+            let m = FolderMatch {
+                name: "Caches".into(),
+                rel_display: rel_path.join(std::path::MAIN_SEPARATOR_STR),
+                rel_path,
+                bytes: 12_300_000_000,
+                unreadable: 0,
+            };
+            let mut h = 0.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let top = ui.cursor().min.y;
+                    let _ = drive_search_row(ui, &m);
+                    h = ui.min_rect().max.y - top;
+                },
+            );
+            out.textures_delta.clear();
+            assert!(
+                (h - drive_search_row_height(&m)).abs() < 1e-3,
+                "row drew {h} px but culling assumes {}",
+                drive_search_row_height(&m)
+            );
+        }
     }
 
     #[test]
