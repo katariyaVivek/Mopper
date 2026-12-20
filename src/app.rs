@@ -10564,7 +10564,7 @@ fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
 /// when the match is nested. Returns true when clicked.
 fn drive_search_row(ui: &mut Ui, m: &FolderMatch) -> bool {
     let nested = m.rel_path.len() > 1;
-    let h = if nested { 38.0 } else { 28.0 };
+    let h = if nested { 40.0 } else { 28.0 };
     let width = ui.available_width();
     let size = format!(
         "{}{}",
@@ -33208,10 +33208,9 @@ mod tests {
 
         // Source-level guardrail: non-test UI code in src/app.rs must not pass
         // off-ramp font sizes (18.0, 16.0, 11.0) to RichText/FontId/trunc.
-        let src = include_str!("app.rs");
-        let non_test = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
+        let src = include_str!("app.rs").replace("\r\n", "\n");
+        let (non_test, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests")
             .expect("tests module marker in src/app.rs");
         let forbidden = [
             ".size(18.0)",
@@ -33521,7 +33520,7 @@ mod tests {
             b.4
         );
 
-        // 2. drive_search_row nested row at 12.0 px caption fits within 38 px height without clipping.
+        // 2. drive_search_row nested row at 12.0 px caption fits within 40 px height without clipping.
         let m = FolderMatch {
             name: "Caches".into(),
             rel_path: vec!["Users".into(), "Alex".into(), "Caches".into()],
@@ -33539,7 +33538,7 @@ mod tests {
                 ui.set_width(198.0);
                 let top = ui.cursor().min;
                 let _ = drive_search_row(ui, &m);
-                row_rect = Rect::from_min_size(top, Vec2::new(198.0, 38.0));
+                row_rect = Rect::from_min_size(top, Vec2::new(198.0, 40.0));
             },
         );
         let name_r = find_text_rect(&out_row.shapes, "Caches").expect("row name");
