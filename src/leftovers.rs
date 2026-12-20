@@ -1069,7 +1069,7 @@ mod tests {
         let common_menu = base.join("ProgramData").join(&rel);
 
         std::fs::create_dir_all(user_menu.join("VendorA")).unwrap();
-        std::fs::create_dir_all(common_menu.join("VendorB")).unwrap();
+        std::fs::create_dir_all(common_menu.join("VendorB").join("Sub")).unwrap();
 
         // Same stem at top-level and inside a subfolder: top-level (empty publisher) wins.
         std::fs::write(user_menu.join("TopWins.lnk"), b"").unwrap();
@@ -1077,8 +1077,16 @@ mod tests {
         // Same stem in user Start Menu and common Start Menu: user Start Menu (VendorA) wins.
         std::fs::write(user_menu.join("VendorA").join("SharedTool.lnk"), b"").unwrap();
         std::fs::write(common_menu.join("VendorB").join("SharedTool.LNK"), b"").unwrap();
-        // Different casing: case-sensitive deduplication keeps both stems.
-        std::fs::write(common_menu.join("VendorB").join("sharedtool.lnk"), b"").unwrap();
+        // Different casing in a separate subdirectory so case-insensitive filesystems
+        // (Windows NTFS) do not overwrite `SharedTool.LNK`; case-sensitive deduplication keeps both.
+        std::fs::write(
+            common_menu
+                .join("VendorB")
+                .join("Sub")
+                .join("sharedtool.lnk"),
+            b"",
+        )
+        .unwrap();
 
         let dirs = KnownDirs {
             appdata: Some(base.join("Roaming")),
