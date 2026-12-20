@@ -255,14 +255,22 @@ What `.github/workflows/release.yml` does:
 
 - **Build job (`windows-latest`, read-only `contents: read`)**:
   - Verifies the pushed tag matches `package.version` in `Cargo.toml` before
-    compiling (fails fast on a mismatch).
+    compiling (fails fast on a mismatch). On stable tags (tags without a
+    hyphen), also verifies `CHANGELOG.md` contains a dated
+    `## [<version>] - YYYY-MM-DD` heading; prerelease tags and
+    `workflow_dispatch` dry runs skip the dated changelog check.
   - Runs the Windows release test suite
     (`cargo test --locked --release -- --nocapture --test-threads=1`) with the
     same runner user-folder redaction check as `.github/workflows/windows.yml`.
-  - Builds the default OpenGL-only `mopper.exe` (`panic = "unwind"`) and
-    enforces the 10 MB maximum file size check (decision 26).
-  - Runs the headless `--report` smoke test, printing only the first 7 timing
-    lines so runner paths and folder listings stay out of public logs.
+  - Builds the default OpenGL-only `mopper.exe` (`panic = "unwind"`), enforces
+    the 10 MB maximum file size check (decision 26), and verifies the embedded
+    Windows PE `VersionInfo` metadata (`ProductName`, `OriginalFilename`,
+    non-empty `FileDescription`, and `FileVersion`/`ProductVersion` matching
+    `Cargo.toml`).
+  - Runs the `--version` smoke check (asserting exit code `0` and output equal
+    to `mopper <version>`) followed by the headless `--report` smoke test,
+    printing only the first 7 timing lines so runner paths and folder listings
+    stay out of public logs.
   - Generates an ASCII `SHA256SUMS.txt` (`<hash>  mopper.exe`) and writes the
     digest to the run summary.
 - **Publish job (`ubuntu-latest`, runs only on `v*.*.*` tag pushes)**:
@@ -276,8 +284,9 @@ What `.github/workflows/release.yml` does:
 
 To test the release pipeline without publishing a GitHub Release, trigger
 **Release** manually via `workflow_dispatch`: the `build` job runs all tests,
-redaction checks, the 10 MB size check, the `--report` smoke test, and checksum
-generation, and the `publish` job is skipped.
+redaction checks, the 10 MB size check, the PE `VersionInfo` check, the
+`--version` and `--report` smoke tests, and checksum generation, while skipping
+the tag/changelog validation and the `publish` job.
 
 ## Dependency security audit
 

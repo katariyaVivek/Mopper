@@ -468,21 +468,102 @@ fn resolve_store_display_name(
     trimmed.to_string()
 }
 
-/// Inserts a Store package into `out`, keeping one entry per app name and
-/// letting a `removable: true` package replace an earlier `removable: false`
-/// entry (e.g. a resource package enumerated before the main app package).
+/// Inserts a Store package into `out`, keeping one entry per app name in O(1)
+/// time via `index` (keyed by lowercase ASCII app name) and letting a
+/// `removable: true` package replace an earlier `removable: false` entry
+/// (e.g. a resource package enumerated before the main app package).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn push_store_app(out: &mut Vec<InstalledApp>, app: InstalledApp) {
-    if let Some(existing) = out
-        .iter_mut()
-        .find(|a| a.name.eq_ignore_ascii_case(&app.name))
-    {
-        if app.removable && !existing.removable {
-            *existing = app;
+fn push_store_app(
+    out: &mut Vec<InstalledApp>,
+    index: &mut std::collections::HashMap<String, usize>,
+    app: InstalledApp,
+) {
+    let key = app.name.to_ascii_lowercase();
+    if let Some(&idx) = index.get(&key) {
+        if app.removable && !out[idx].removable {
+            out[idx] = app;
         }
         return;
     }
+    index.insert(key, out.len());
     out.push(app);
+}
+
+/// Raw registry metadata for a single Store / MSIX package, separated from
+/// `winreg` reads so filtering, indirect display-name resolution, and
+/// deduplication can be tested cross-platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct StorePackageRecord {
+    full_name: String,
+    display_name: String,
+    location: Option<PathBuf>,
+    is_framework: bool,
+    is_resource_package: bool,
+    non_removable: bool,
+}
+
+/// Filters, resolves display names for, and deduplicates Store / MSIX packages.
+///
+/// Removability is evaluated first so `resolve_indirect` (`SHLoadIndirectString`)
+/// is skipped for non-removable packages (which still trim plain non-`@` names
+/// or fall back to `id_name` for `leftovers::OwnerIndex`) and for duplicate
+/// removable packages within the same lowercase package family.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn collect_store_apps(
+    packages: impl IntoIterator<Item = StorePackageRecord>,
+    windir: Option<&Path>,
+    mut resolve_indirect: impl FnMut(&str) -> Option<String>,
+) -> Vec<InstalledApp> {
+    let mut out: Vec<InstalledApp> = Vec::new();
+    let mut seen_names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut seen_removable_families: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    for pkg in packages {
+        let Some((publisher, id_name)) = crate::leftovers::package_names(&pkg.full_name) else {
+            continue;
+        };
+        let removable = is_removable_store_package(
+            &StorePackageMeta {
+                full_name: &pkg.full_name,
+                location: pkg.location.as_deref(),
+                is_framework: pkg.is_framework,
+                is_resource_package: pkg.is_resource_package,
+                non_removable: pkg.non_removable,
+            },
+            windir,
+        );
+        if removable {
+            let family = pkg
+                .full_name
+                .split('_')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !seen_removable_families.insert(family) {
+                continue;
+            }
+        }
+        let name = if removable {
+            resolve_store_display_name(&pkg.display_name, &id_name, &mut resolve_indirect)
+        } else {
+            resolve_store_display_name(&pkg.display_name, &id_name, |_| None)
+        };
+        push_store_app(
+            &mut out,
+            &mut seen_names,
+            InstalledApp {
+                name,
+                publisher,
+                location: pkg.location,
+                source: AppSource::Store,
+                entry: None,
+                removable,
+            },
+        );
+    }
+    out
 }
 
 /// Well-known folders, read from the environment Windows sets for every process.
@@ -1409,51 +1490,36 @@ mod win {
             .ok()
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("WINDIR").map(PathBuf::from));
-        let mut out: Vec<InstalledApp> = Vec::new();
-        for full in key.enum_keys().flatten() {
-            let Some((publisher, id_name)) = crate::leftovers::package_names(&full) else {
-                continue;
-            };
-            let k = key.open_subkey_with_flags(&full, KEY_READ).ok();
-            let display: String = k
-                .as_ref()
-                .and_then(|k| k.get_value("DisplayName").ok())
-                .unwrap_or_default();
-            let name = resolve_store_display_name(&display, &id_name, load_indirect_string);
-            let root: String = k
-                .as_ref()
-                .and_then(|k| k.get_value("PackageRootFolder").ok())
-                .unwrap_or_default();
-            let location = clean_path(&root);
-            let flag = |v: &str| {
-                k.as_ref()
-                    .and_then(|k| k.get_value::<u32, _>(v).ok())
-                    .unwrap_or(0)
-                    != 0
-            };
-            let removable = is_removable_store_package(
-                &StorePackageMeta {
-                    full_name: &full,
-                    location: location.as_deref(),
+        let records = key
+            .enum_keys()
+            .flatten()
+            .filter(|full| !full.split('_').next().unwrap_or("").trim().is_empty())
+            .map(|full| {
+                let k = key.open_subkey_with_flags(&full, KEY_READ).ok();
+                let root: String = k
+                    .as_ref()
+                    .and_then(|k| k.get_value("PackageRootFolder").ok())
+                    .unwrap_or_default();
+                let flag = |v: &str| {
+                    k.as_ref()
+                        .and_then(|k| k.get_value::<u32, _>(v).ok())
+                        .unwrap_or(0)
+                        != 0
+                };
+                let display_name: String = k
+                    .as_ref()
+                    .and_then(|k| k.get_value("DisplayName").ok())
+                    .unwrap_or_default();
+                StorePackageRecord {
+                    full_name: full,
+                    display_name,
+                    location: clean_path(&root),
                     is_framework: flag("IsFramework"),
                     is_resource_package: flag("IsResourcePackage"),
                     non_removable: flag("NonRemovable"),
-                },
-                windir.as_deref(),
-            );
-            push_store_app(
-                &mut out,
-                InstalledApp {
-                    name,
-                    publisher,
-                    location,
-                    source: AppSource::Store,
-                    entry: None,
-                    removable,
-                },
-            );
-        }
-        out
+                }
+            });
+        collect_store_apps(records, windir.as_deref(), load_indirect_string)
     }
 
     fn clean_path(s: &str) -> Option<PathBuf> {
@@ -3961,8 +4027,10 @@ mod tests {
 
         // A later removable package replaces an earlier non-removable entry with the same name.
         let mut apps = Vec::new();
+        let mut index = std::collections::HashMap::new();
         push_store_app(
             &mut apps,
+            &mut index,
             make(
                 "Calculator",
                 r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_neutral_split.scale-125",
@@ -3971,6 +4039,7 @@ mod tests {
         );
         push_store_app(
             &mut apps,
+            &mut index,
             make(
                 "Calculator",
                 r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_x64",
@@ -3989,6 +4058,7 @@ mod tests {
         // A later non-removable package never overwrites an existing removable entry.
         push_store_app(
             &mut apps,
+            &mut index,
             make(
                 "calculator",
                 r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_neutral_split.language-fr",
@@ -4007,6 +4077,7 @@ mod tests {
         // A second removable package with the same name keeps the first entry.
         push_store_app(
             &mut apps,
+            &mut index,
             make(
                 "Calculator",
                 r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_x86",
@@ -4066,6 +4137,258 @@ mod tests {
             );
             assert_eq!(err.error.technical(), Some("raw spawn failure 0x80070002"));
         }
+    }
+
+    #[test]
+    fn collect_store_apps_skips_indirect_lookups_for_hidden_and_duplicate_families() {
+        let win = Some(Path::new(r"C:\Windows"));
+        let records =
+            vec![
+            // Non-removable framework with indirect DisplayName: must NOT call resolver.
+            StorePackageRecord {
+                full_name: "Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe".into(),
+                display_name: "@{Microsoft.VCLibs?ms-resource://VCLibs/Name}".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.VCLibs.140.00_x64",
+                )),
+                is_framework: true,
+                is_resource_package: false,
+                non_removable: false,
+            },
+            // Inbox package under WINDIR with indirect DisplayName: must NOT call resolver.
+            StorePackageRecord {
+                full_name: "Microsoft.Windows.Search_1.14.0.0_neutral_neutral_cw5n1h2txyewy".into(),
+                display_name: "@{Microsoft.Windows.Search?ms-resource://Search/Name}".into(),
+                location: Some(PathBuf::from(r"C:\Windows\SystemApps\Microsoft.Windows.Search")),
+                is_framework: false,
+                is_resource_package: false,
+                non_removable: false,
+            },
+            // Non-removable resource package enumerated BEFORE its main removable package,
+            // with a plain DisplayName that collides with the main package's resolved name.
+            StorePackageRecord {
+                full_name:
+                    "Microsoft.WindowsCalculator_11.2405.2.0_neutral_split.scale-125_8wekyb3d8bbwe"
+                        .into(),
+                display_name: "  Calculator  ".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_scale125",
+                )),
+                is_framework: false,
+                is_resource_package: true,
+                non_removable: false,
+            },
+            // Main removable package: MUST resolve indirect name and replace the colliding hidden entry.
+            StorePackageRecord {
+                full_name: "Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe".into(),
+                display_name: "@{Microsoft.WindowsCalculator?ms-resource://Calc/AppName}".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_x64",
+                )),
+                is_framework: false,
+                is_resource_package: false,
+                non_removable: false,
+            },
+            // Duplicate removable package in the same family (different case & arch):
+            // must NOT call resolver and must NOT replace the first removable entry.
+            StorePackageRecord {
+                full_name: "microsoft.windowscalculator_11.2405.2.0_x86__8wekyb3d8bbwe".into(),
+                display_name: "@{Microsoft.WindowsCalculator?ms-resource://Calc/AppNameX86}".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_x86",
+                )),
+                is_framework: false,
+                is_resource_package: false,
+                non_removable: false,
+            },
+            // Non-removable package with plain DisplayName is trimmed without indirect lookup.
+            StorePackageRecord {
+                full_name: "Microsoft.WindowsStore_22405.1401.0.0_x64__8wekyb3d8bbwe".into(),
+                display_name: "  Microsoft Store  ".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsStore_x64",
+                )),
+                is_framework: false,
+                is_resource_package: false,
+                non_removable: true,
+            },
+            // Removable package whose indirect lookup fails falls back to id_name.
+            StorePackageRecord {
+                full_name: "Contoso.NotePadPro_1.0.0.0_x64__abcde12345678".into(),
+                display_name: "@{Contoso.NotePadPro?ms-resource://Missing}".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Contoso.NotePadPro_x64",
+                )),
+                is_framework: false,
+                is_resource_package: false,
+                non_removable: false,
+            },
+        ];
+
+        let mut indirect_calls: Vec<String> = Vec::new();
+        let apps = collect_store_apps(records, win, |src| {
+            indirect_calls.push(src.to_string());
+            if src.contains("WindowsCalculator") {
+                Some("Calculator".into())
+            } else {
+                None
+            }
+        });
+
+        // Only the two unique removable packages with `@`-prefixed names triggered resolution.
+        assert_eq!(
+            indirect_calls,
+            vec![
+                "@{Microsoft.WindowsCalculator?ms-resource://Calc/AppName}",
+                "@{Contoso.NotePadPro?ms-resource://Missing}",
+            ]
+        );
+
+        // Calculator was replaced by the removable main package with exact localized name.
+        let calc = apps.iter().find(|a| a.name == "Calculator").unwrap();
+        assert!(calc.removable);
+        assert_eq!(
+            calc.location.as_deref(),
+            Some(Path::new(
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_x64"
+            ))
+        );
+
+        // Failed indirect lookup fell back to id_name.
+        let notepad = apps.iter().find(|a| a.name == "NotePadPro").unwrap();
+        assert!(notepad.removable);
+
+        // Plain non-`@` DisplayName on a non-removable package was trimmed.
+        let store = apps.iter().find(|a| a.name == "Microsoft Store").unwrap();
+        assert!(!store.removable);
+
+        // Hidden framework package fell back to id_name and retains publisher + location
+        // so leftovers::OwnerIndex still protects its folder.
+        let vclibs = apps.iter().find(|a| a.name == "VCLibs.140.00").unwrap();
+        assert!(!vclibs.removable);
+        assert_eq!(vclibs.publisher, "Microsoft");
+        let owner_index = crate::leftovers::OwnerIndex::new(&apps);
+        assert!(owner_index
+            .owner(
+                Path::new(r"C:\Program Files\WindowsApps\Microsoft.VCLibs.140.00_x64"),
+                "Microsoft.VCLibs.140.00_x64",
+            )
+            .is_some());
+    }
+
+    #[test]
+    fn collect_store_apps_benchmarks_indirect_lookups_and_dedup_reduction() {
+        let win = Some(Path::new(r"C:\Windows"));
+        let mut records: Vec<StorePackageRecord> = Vec::with_capacity(250);
+
+        // 45 unique removable apps (each with 1 duplicate architecture = 90 removable entries).
+        for i in 0..45 {
+            for arch in ["x64", "x86"] {
+                records.push(StorePackageRecord {
+                    full_name: format!("Contoso.App{i}_1.0.0.0_{arch}__8wekyb3d8bbwe"),
+                    display_name: format!("@{{Contoso.App{i}?ms-resource://App{i}/DisplayName}}"),
+                    location: Some(PathBuf::from(format!(
+                        r"C:\Program Files\WindowsApps\Contoso.App{i}_{arch}"
+                    ))),
+                    is_framework: false,
+                    is_resource_package: false,
+                    non_removable: false,
+                });
+            }
+        }
+        // 90 resource packages for those apps (2 per app, non-removable).
+        for i in 0..45 {
+            for res in ["split.scale-100", "split.language-en"] {
+                records.push(StorePackageRecord {
+                    full_name: format!("Contoso.App{i}_1.0.0.0_neutral_{res}_8wekyb3d8bbwe"),
+                    display_name: format!("@{{Contoso.App{i}?ms-resource://App{i}/DisplayName}}"),
+                    location: Some(PathBuf::from(format!(
+                        r"C:\Program Files\WindowsApps\Contoso.App{i}_{res}"
+                    ))),
+                    is_framework: false,
+                    is_resource_package: true,
+                    non_removable: false,
+                });
+            }
+        }
+        // 70 framework / inbox system packages (non-removable).
+        for i in 0..70 {
+            records.push(StorePackageRecord {
+                full_name: format!("Microsoft.VCLibs.{i}_14.0.0.0_x64__8wekyb3d8bbwe"),
+                display_name: format!("@{{Microsoft.VCLibs.{i}?ms-resource://VCLibs/Name}}"),
+                location: Some(PathBuf::from(format!(
+                    r"C:\Windows\SystemApps\Microsoft.VCLibs.{i}"
+                ))),
+                is_framework: true,
+                is_resource_package: false,
+                non_removable: false,
+            });
+        }
+        assert_eq!(records.len(), 250);
+
+        // Baseline simulation: resolve indirect strings before filtering, linear-scan dedup.
+        let mut baseline_indirect_calls = 0usize;
+        let mut baseline_dedup_comparisons = 0usize;
+        let mut baseline_out: Vec<InstalledApp> = Vec::new();
+        for pkg in &records {
+            let Some((publisher, id_name)) = crate::leftovers::package_names(&pkg.full_name) else {
+                continue;
+            };
+            let name = resolve_store_display_name(&pkg.display_name, &id_name, |src| {
+                baseline_indirect_calls += 1;
+                Some(format!("Localized {}", src.split('?').next().unwrap_or("")))
+            });
+            let removable = is_removable_store_package(
+                &StorePackageMeta {
+                    full_name: &pkg.full_name,
+                    location: pkg.location.as_deref(),
+                    is_framework: pkg.is_framework,
+                    is_resource_package: pkg.is_resource_package,
+                    non_removable: pkg.non_removable,
+                },
+                win,
+            );
+            let app = InstalledApp {
+                name,
+                publisher,
+                location: pkg.location.clone(),
+                source: AppSource::Store,
+                entry: None,
+                removable,
+            };
+            let mut found = false;
+            for existing in &mut baseline_out {
+                baseline_dedup_comparisons += 1;
+                if existing.name.eq_ignore_ascii_case(&app.name) {
+                    if app.removable && !existing.removable {
+                        *existing = app.clone();
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                baseline_out.push(app);
+            }
+        }
+
+        // Optimized path via collect_store_apps.
+        let mut optimized_indirect_calls = 0usize;
+        let optimized_out = collect_store_apps(records, win, |src| {
+            optimized_indirect_calls += 1;
+            Some(format!("Localized {}", src.split('?').next().unwrap_or("")))
+        });
+
+        // Baseline hits all 250 packages; optimized only resolves the 45 unique removable families.
+        assert_eq!(baseline_indirect_calls, 250);
+        assert_eq!(optimized_indirect_calls, 45);
+        assert!(baseline_dedup_comparisons > 5_000);
+
+        // Exact same removable apps (names, publishers, and locations).
+        let baseline_removable: Vec<_> = baseline_out.iter().filter(|a| a.removable).collect();
+        let optimized_removable: Vec<_> = optimized_out.iter().filter(|a| a.removable).collect();
+        assert_eq!(optimized_removable, baseline_removable);
+        assert_eq!(optimized_removable.len(), 45);
     }
 
     /// On CI this is the runner's virtual disks; it shows the Windows calls

@@ -24,6 +24,7 @@ use eframe::egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Frame,
     Id, Margin, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, TextFormat, Ui, UiBuilder, Vec2,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -427,19 +428,13 @@ impl InspectedFolder {
     }
 }
 
-/// Largest direct files in a single directory (at most 5), ignoring cloud-only
-/// placeholders. Used only for the on-demand *Inspected folder* card so
-/// `DirNode` stays lean for full-drive scans.
+/// Largest direct files in a single directory (at most 5), ignoring links and
+/// cloud-only placeholders. Used only for the on-demand *Inspected folder*
+/// card so `DirNode` stays lean for full-drive scans.
 fn top_direct_files(path: &Path) -> Vec<(String, u64)> {
-    let mut big: Vec<(String, u64)> = Vec::new();
-    let _ = walk::list_dir(path, &mut |e| {
-        if !e.is_dir && !e.cloud {
-            big.push((e.name_to_string(), e.size));
-        }
-    });
-    big.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-    big.truncate(5);
-    big
+    let mut top = walk::TopFiles::new(5);
+    let _ = walk::list_dir(path, &mut |e| top.consider(&e));
+    top.into_vec()
 }
 
 /// Sort order for *Installed apps* (explicit user choice; defaults to Largest).
@@ -1307,11 +1302,11 @@ impl MopperApp {
                                     older_than: 0,
                                     denied: None,
                                 };
-                                let node = w.walk(&walk_path, name);
+                                let (node, big_files) = w.walk_with_top_files(&walk_path, name, 5);
                                 let big_files = if c_flag.load(Relaxed) {
                                     Vec::new()
                                 } else {
-                                    top_direct_files(&walk_path)
+                                    big_files
                                 };
                                 InspectOutcome::Ready {
                                     root_node: node,
@@ -2299,9 +2294,10 @@ impl MopperApp {
                 Action::DeleteNow => (&mut s.now, &mut s.can_now),
                 Action::Recycle => (&mut s.rec, &mut s.can_rec),
             };
-            *all += self.reclaimable(i);
+            let reclaimable = self.reclaimable(i);
+            *all += reclaimable;
             if f.cleanable() {
-                *can += self.reclaimable(i);
+                *can += reclaimable;
             }
         }
         s
@@ -8760,26 +8756,61 @@ impl MopperApp {
     }
 
     fn group(&self, ui: &mut Ui, g: Group, c: &mut Clicks, narrow: bool) {
+        let more = self.show_more[g as usize];
         let mut has_items = false;
         let mut total = 0u64;
         let mut rec_total = 0usize;
         let mut rec_on = 0usize;
         let mut checked_count = 0usize;
+        let mut hidden = (0usize, 0u64, 0u64);
+        let mut visible_rows: Vec<(usize, u64, u64)> =
+            Vec::with_capacity(self.order[g as usize].len());
         for i in self.on_drive_iter(g) {
             has_items = true;
-            total += self.reclaimable(i);
-            if self.checked[i] && self.is_row_selectable(i) {
+            let f = &self.findings[i];
+            let (all_personal, kept, personal_hash) = if f.personal.is_empty() {
+                (0u64, 0u64, 0u64)
+            } else {
+                let mut all_p = 0u64;
+                let mut kept_p = 0u64;
+                let mut ph = fnv_mix(0xcbf29ce484222325, f.personal.len() as u64);
+                for (k, p) in f.personal.iter().enumerate() {
+                    all_p += p.bytes;
+                    if self.include_personal.contains(&(i, k)) {
+                        ph = fnv_mix(ph, (k as u64).wrapping_add(1));
+                    } else {
+                        kept_p += p.bytes;
+                    }
+                }
+                (all_p, kept_p, ph)
+            };
+            let reclaimable = f.bytes.saturating_sub(kept);
+            let selectable = self.is_row_selectable(i);
+            total += reclaimable;
+            if self.checked[i] && selectable {
                 checked_count += 1;
             }
-            if g == Group::CachesTemp
-                && self.findings[i].default_selected()
-                && self.is_row_selectable(i)
-            {
+            if g == Group::CachesTemp && f.default_selected() && selectable {
                 rec_total += 1;
                 if self.checked[i] {
                     rec_on += 1;
                 }
             }
+            // Sized as first measured, so cleaning never moves a row (decision 12).
+            let first_size = match &self.outcome[i] {
+                Some(Ok(r)) => r.measured,
+                _ => f.bytes.saturating_sub(all_personal),
+            };
+            if !more && first_size < SMALL_ROW {
+                hidden.0 += 1;
+                hidden.1 += reclaimable;
+                if self.checked[i] && selectable {
+                    hidden.2 += reclaimable;
+                }
+                continue;
+            }
+            let fp = row_height_fingerprint(f, self.outcome[i].as_ref(), personal_hash);
+            visible_rows.push((i, reclaimable, fp));
         }
         let (name, sub, stripe) = match g {
             Group::CachesTemp => (
@@ -8924,25 +8955,95 @@ impl MopperApp {
             note_row(ui, &msg);
             return;
         }
-        let more = self.show_more[g as usize];
-        let mut hidden = (0usize, 0u64, 0u64);
-        for i in self.on_drive_iter(g) {
-            let f = &self.findings[i];
-            // Sized as first measured, so cleaning never moves a row (decision 12).
-            let first_size = match &self.outcome[i] {
-                Some(Ok(r)) => r.measured,
-                _ => f.reclaimable(),
-            };
-            if !more && first_size < SMALL_ROW {
-                hidden.0 += 1;
-                hidden.1 += self.reclaimable(i);
-                if self.checked[i] && self.is_row_selectable(i) {
-                    hidden.2 += self.reclaimable(i);
+        if !visible_rows.is_empty() {
+            let cache_id = ui.scope_id().with(("group_row_heights", g as usize));
+            let width_bucket = ui.available_width().round() as i32;
+            let mut cache = ui.ctx().data_mut(|d| {
+                std::mem::take(d.get_temp_mut_or_default::<GroupRowHeightCache>(cache_id))
+            });
+            cache.sync_layout(width_bucket, narrow, self.findings.len());
+
+            let gap = ui.spacing().item_spacing.y;
+            let list_top = ui.cursor().min.y;
+            let clip = ui.clip_rect();
+            let clip_positive = clip.is_positive();
+            let (win_start, win_end) = if !clip_positive {
+                (0, 0)
+            } else {
+                let mut y = list_top;
+                let mut first_vis: Option<usize> = None;
+                let mut last_vis = 0usize;
+                for (pos, &(i, _, fp)) in visible_rows.iter().enumerate() {
+                    let est_h = cache.height_for(i, fp);
+                    let mut stride = 1.0 + est_h + 2.0 * gap;
+                    if self.open_row == Some(i) || cache.animating_rows.contains(&i) {
+                        let disc_id = Id::unique(("row_disc", i));
+                        let reveal_h = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<f32>(disc_id.with("height")))
+                            .unwrap_or(0.0);
+                        stride += reveal_h;
+                    }
+                    let next_y = y + stride;
+                    if next_y > clip.min.y && y < clip.max.y {
+                        if first_vis.is_none() {
+                            first_vis = Some(pos);
+                        }
+                        last_vis = pos;
+                    }
+                    y = next_y;
                 }
-                continue;
+                match first_vis {
+                    Some(first) => (
+                        first.saturating_sub(1),
+                        (last_vis + 2).min(visible_rows.len()),
+                    ),
+                    None => (0, 0),
+                }
+            };
+
+            let mut skipped_space = 0.0f32;
+            let mut skipped_ids = 0usize;
+            let flush_skipped = |ui: &mut Ui, space: &mut f32, ids: &mut usize| {
+                if *space > 0.0 {
+                    ui.add_space(*space);
+                    *space = 0.0;
+                }
+                if *ids > 0 {
+                    ui.skip_ahead_auto_ids(*ids);
+                    *ids = 0;
+                }
+            };
+
+            for (pos, &(i, reclaimable, fp)) in visible_rows.iter().enumerate() {
+                let in_window = pos >= win_start && pos < win_end;
+                let must_render = if clip_positive {
+                    in_window
+                        || self.open_row == Some(i)
+                        || self.scroll_to_row == Some(i)
+                        || cache.animating_rows.contains(&i)
+                } else {
+                    self.scroll_to_row == Some(i)
+                };
+                if !must_render {
+                    let est_h = cache.height_for(i, fp);
+                    skipped_space += 1.0 + est_h + 2.0 * gap;
+                    skipped_ids += 1;
+                    continue;
+                }
+                flush_skipped(ui, &mut skipped_space, &mut skipped_ids);
+                let (measured_h, reveal_active) = ui
+                    .push_id(i, |ui| {
+                        hline(ui);
+                        self.row_with_reclaimable(ui, i, reclaimable, c, narrow)
+                    })
+                    .inner;
+                cache.record_height(i, fp, measured_h);
+                cache.set_animating(i, self.open_row == Some(i) || reveal_active);
             }
-            hline(ui);
-            self.row(ui, i, c, narrow);
+            flush_skipped(ui, &mut skipped_space, &mut skipped_ids);
+
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
         }
         if hidden.0 > 0 || more {
             hline(ui);
@@ -8972,20 +9073,41 @@ impl MopperApp {
         }
     }
 
+    #[cfg(test)]
     fn row(&self, ui: &mut Ui, i: usize, c: &mut Clicks, narrow: bool) {
+        let _ = self.row_with_reclaimable(ui, i, self.reclaimable(i), c, narrow);
+    }
+
+    fn row_with_reclaimable(
+        &self,
+        ui: &mut Ui,
+        i: usize,
+        reclaimable: u64,
+        c: &mut Clicks,
+        narrow: bool,
+    ) -> (f32, bool) {
         let f = &self.findings[i];
         let open = self.open_row == Some(i);
-        let line = row_line(f, self.outcome[i].as_ref(), self.kept_label(i).as_deref());
+        let kept_label = if self.outcome[i].is_none()
+            && f.group == Group::Leftovers
+            && !f.personal.is_empty()
+            && f.hold().is_none()
+        {
+            self.kept_label(i)
+        } else {
+            None
+        };
+        let line = row_line(f, self.outcome[i].as_ref(), kept_label.as_deref());
         // A lower bound when part of it couldn't be read (decision 20).
         let size = if f.unreadable > 0 {
-            format!("≥\u{a0}{}", amount(self.reclaimable(i)))
+            format!("≥\u{a0}{}", amount(reclaimable))
         } else {
-            amount(self.reclaimable(i))
+            amount(reclaimable)
         };
         let m = self.motion();
         let disc_id = Id::unique(("row_disc", i));
         let chev_t = motion::animate_bool(ui.ctx(), disc_id.with("chev"), open, m.chevron());
-        match finding_row(
+        let (action, measured_h) = finding_row(
             ui,
             i,
             &f.title,
@@ -8997,22 +9119,46 @@ impl MopperApp {
             narrow,
             self.scroll_to_row == Some(i),
             chev_t,
-        ) {
+        );
+        match action {
             FindingRowAction::ToggleCheck => c.toggle_check = Some(i),
             FindingRowAction::ToggleOpen => c.toggle_open = Some(i),
             FindingRowAction::None => {}
         }
-        reveal(ui, disc_id, open, m.disclosure(), |ui| {
+        let reveal_active = reveal(ui, disc_id, open, m.disclosure(), |ui| {
             self.opened(ui, i, c);
         });
+        (measured_h, reveal_active)
     }
 
     /// The opened row: consequence, evidence, kept data and a receipt whose
     /// amounts end on the size column's edge.
     fn opened(&self, ui: &mut Ui, i: usize, c: &mut Clicks) {
         let f = &self.findings[i];
-        let kept = self.kept(i);
-        let included: u64 = f.personal.iter().map(|p| p.bytes).sum::<u64>() - kept;
+        let mut kept = 0u64;
+        let mut included = 0u64;
+        let mut first_kept_label: Option<&str> = None;
+        let mut multiple_kept_labels = false;
+        for (k, p) in f.personal.iter().enumerate() {
+            if self.include_personal.contains(&(i, k)) {
+                included += p.bytes;
+            } else {
+                kept += p.bytes;
+                match first_kept_label {
+                    None => first_kept_label = Some(p.label.as_str()),
+                    Some(first) if first != p.label.as_str() => multiple_kept_labels = true,
+                    Some(_) => {}
+                }
+            }
+        }
+        let kept_label = first_kept_label.map(|first| {
+            if multiple_kept_labels {
+                "Personal data"
+            } else {
+                first
+            }
+        });
+        let reclaimable = f.bytes.saturating_sub(kept);
         Frame::new().fill(CURRENT).inner_margin(Margin { left: 50, right: 40, top: 4, bottom: 16 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
@@ -9028,7 +9174,7 @@ impl MopperApp {
                         });
                         ui.add_space(4.0);
                     }
-                    ui.add(egui::Label::new(RichText::new(opened_sentence(f, kept, self.kept_label(i).as_deref())).size(15.0).color(FOAM)).wrap());
+                    ui.add(egui::Label::new(RichText::new(opened_sentence(f, kept, kept_label)).size(15.0).color(FOAM)).wrap());
                     ui.add_space(8.0);
                     let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
                     a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
@@ -9066,7 +9212,7 @@ impl MopperApp {
                         if !f.personal.is_empty() {
                             let verb = if self.open_kept { "hide" } else { "show" };
                             let summary = match (kept, included) {
-                                (k, 0) => format!("{} kept · {}", self.kept_label(i).unwrap_or_else(|| "Personal data".into()), amount(k)),
+                                (k, 0) => format!("{} kept · {}", kept_label.unwrap_or("Personal data"), amount(k)),
                                 (0, n) => format!("Personal data included · {}", amount(n)),
                                 (k, n) => format!("Personal data · {} kept, {} included", amount(k), amount(n)),
                             };
@@ -9087,19 +9233,42 @@ impl MopperApp {
                             "This may be your only copy. Mopper leaves it in place."
                         };
                         ui.add(egui::Label::new(RichText::new(why).size(12.0).color(MIST)).wrap());
-                        for (k, pd) in f.personal.iter().enumerate() {
+                        let count = f.personal.len();
+                        let stride = MIN_TARGET + ui.spacing().item_spacing.y;
+                        let list_top = ui.cursor().min.y;
+                        let clip = ui.clip_rect();
+                        let (first, last) = if !clip.is_positive() {
+                            (0, 0)
+                        } else {
+                            let first =
+                                (((clip.min.y - list_top) / stride).floor() - 1.0).max(0.0) as usize;
+                            let last = ((((clip.max.y - list_top) / stride).ceil() + 1.0).max(0.0)
+                                as usize)
+                                .min(count);
+                            (first.min(last), last)
+                        };
+                        if first > 0 {
+                            ui.add_space(first as f32 * stride);
+                        }
+                        for (k, pd) in f.personal.iter().enumerate().skip(first).take(last - first) {
                             let inc = self.include_personal.contains(&(i, k));
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(MIN_TARGET);
-                                let state = if inc { "to the Recycle Bin" } else { "kept" };
-                                ui.label(RichText::new(format!("{} · {} · {state}", pd.label, amount(pd.bytes))).size(12.0).color(if inc { CAUTION } else { FOAM }));
-                                if f.cleanable() && self.outcome[i].is_none() && link(ui, if inc { "Keep it" } else { "Include it" }, 12.0) {
-                                    c.personal = Some((i, k));
-                                }
-                                if link(ui, "Show", 12.0) {
-                                    c.explorer = Some(pd.path.clone());
-                                }
+                            ui.push_id(k, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(MIN_TARGET);
+                                    let state = if inc { "to the Recycle Bin" } else { "kept" };
+                                    ui.label(RichText::new(format!("{} · {} · {state}", pd.label, amount(pd.bytes))).size(12.0).color(if inc { CAUTION } else { FOAM }));
+                                    if f.cleanable() && self.outcome[i].is_none() && link(ui, if inc { "Keep it" } else { "Include it" }, 12.0) {
+                                        c.personal = Some((i, k));
+                                    }
+                                    if link(ui, "Show", 12.0) {
+                                        c.explorer = Some(pd.path.clone());
+                                    }
+                                });
                             });
+                        }
+                        ui.skip_ahead_auto_ids(count - (last - first));
+                        if last < count {
+                            ui.add_space((count - last) as f32 * stride);
                         }
                     }
                 });
@@ -9123,7 +9292,7 @@ impl MopperApp {
                                 c,
                             );
                         }
-                        None => receipt(ui, f, self.reclaimable(i), kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
+                        None => receipt(ui, f, reclaimable, kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
                     }
                 });
             });
@@ -10000,17 +10169,18 @@ fn paint_progress_edge(
 }
 
 /// Clipped vertical reveal helper using cubic ease-out openness (`0.0..=1.0`).
-fn reveal(ui: &mut Ui, id: Id, open: bool, duration: f32, add_body: impl FnOnce(&mut Ui)) {
+/// Returns `true` while the body is visible or animating (`openness > 0.0`).
+fn reveal(ui: &mut Ui, id: Id, open: bool, duration: f32, add_body: impl FnOnce(&mut Ui)) -> bool {
     let openness = motion::animate_bool(ui.ctx(), id.with("open"), open, duration);
     if openness <= 0.0 {
-        return;
+        return false;
     }
     let h_id = id.with("height");
     if openness >= 1.0 {
         let resp = ui.scope_builder(UiBuilder::new(), add_body);
         ui.ctx()
             .data_mut(|d| d.insert_temp(h_id, resp.response.rect.height()));
-        return;
+        return true;
     }
     let prev_h: Option<f32> = ui.ctx().data(|d| d.get_temp(h_id));
     let avail_w = ui.available_width();
@@ -10034,6 +10204,7 @@ fn reveal(ui: &mut Ui, id: Id, open: bool, duration: f32, add_body: impl FnOnce(
     add_body(&mut child_ui);
     let measured_h = child_ui.min_rect().height();
     child_ui.ctx().data_mut(|d| d.insert_temp(h_id, measured_h));
+    true
 }
 
 fn disclosure_rotated(p: &egui::Painter, c: Pos2, openness: f32, scale: f32) {
@@ -10216,6 +10387,106 @@ fn disclosure_header(ui: &mut Ui, m: Motion, open: bool, h: &CardHeader<'_>) -> 
     resp
 }
 
+#[derive(Clone, Copy)]
+struct CachedRowHeight {
+    height: f32,
+    fingerprint: u64,
+}
+
+#[derive(Clone, Default)]
+struct GroupRowHeightCache {
+    width_bucket: i32,
+    narrow: bool,
+    findings_len: usize,
+    heights: HashMap<usize, CachedRowHeight>,
+    animating_rows: Vec<usize>,
+}
+
+impl GroupRowHeightCache {
+    fn sync_layout(&mut self, width_bucket: i32, narrow: bool, findings_len: usize) {
+        if (self.width_bucket - width_bucket).abs() > 4
+            || self.narrow != narrow
+            || findings_len < self.findings_len
+        {
+            self.heights.clear();
+            self.width_bucket = width_bucket;
+            self.narrow = narrow;
+            self.findings_len = findings_len;
+        } else {
+            self.findings_len = findings_len;
+        }
+    }
+
+    fn height_for(&self, i: usize, fingerprint: u64) -> f32 {
+        self.heights
+            .get(&i)
+            .filter(|entry| entry.fingerprint == fingerprint)
+            .map_or(ROW_H, |entry| entry.height)
+    }
+
+    fn record_height(&mut self, i: usize, fingerprint: u64, height: f32) {
+        self.heights.insert(
+            i,
+            CachedRowHeight {
+                height,
+                fingerprint,
+            },
+        );
+    }
+
+    fn set_animating(&mut self, i: usize, active: bool) {
+        if active {
+            if !self.animating_rows.contains(&i) {
+                self.animating_rows.push(i);
+            }
+        } else if let Some(idx) = self.animating_rows.iter().position(|&r| r == i) {
+            self.animating_rows.swap_remove(idx);
+        }
+    }
+}
+
+#[inline]
+fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x100000001b3)
+}
+
+fn row_height_fingerprint(
+    f: &Finding,
+    outcome: Option<&Result<Receipt, CleanError>>,
+    personal_hash: u64,
+) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv_mix(h, f.group as u64);
+    h = fnv_mix(h, f.bytes);
+    h = fnv_mix(h, f.consequence.len() as u64);
+    h = fnv_mix(h, personal_hash);
+    match outcome {
+        None => h = fnv_mix(h, 0),
+        Some(Ok(r)) => {
+            let (left, left_bytes) = r.left();
+            h = fnv_mix(h, 1);
+            h = fnv_mix(h, r.deleted.bytes);
+            h = fnv_mix(h, r.recycled.bytes);
+            h = fnv_mix(h, u64::from(r.deleted.is_empty()));
+            h = fnv_mix(h, u64::from(r.recycled.is_empty()));
+            h = fnv_mix(h, u64::from(r.stopped));
+            h = fnv_mix(h, left);
+            h = fnv_mix(h, left_bytes);
+            h = fnv_mix(h, r.problems.len() as u64);
+        }
+        Some(Err(CleanError::Refused(clean::Refused::AppRunning { app, .. }))) => {
+            h = fnv_mix(h, 2);
+            h = fnv_mix(h, app.len() as u64);
+        }
+        Some(Err(CleanError::Refused(clean::Refused::RunningInside(exe)))) => {
+            h = fnv_mix(h, 3);
+            h = fnv_mix(h, exe.len() as u64);
+        }
+        Some(Err(_)) => h = fnv_mix(h, 4),
+    }
+    h
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FindingRowAction {
     None,
@@ -10237,7 +10508,7 @@ fn finding_row(
     narrow: bool,
     scroll_here: bool,
     openness: f32,
-) -> FindingRowAction {
+) -> (FindingRowAction, f32) {
     // Lay out the consequence first: the row grows to fit it (decision 8),
     // it is never cut off.
     let width = ui.available_width();
@@ -10323,7 +10594,7 @@ fn finding_row(
         accessible_tooltip(&row_resp, title);
     }
 
-    if cb_resp.as_ref().is_some_and(egui::Response::clicked)
+    let action = if cb_resp.as_ref().is_some_and(egui::Response::clicked)
         || (selectable
             && row_resp.has_focus()
             && ui
@@ -10335,7 +10606,8 @@ fn finding_row(
         FindingRowAction::ToggleOpen
     } else {
         FindingRowAction::None
-    }
+    };
+    (action, h)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18547,6 +18819,63 @@ mod tests {
         assert!(open_us < max_us, "open_inspect took {open_us} us");
         assert!(child_us < max_us, "inspect_child took {child_us} us");
         assert!(crumb_us < max_us, "inspect_breadcrumb took {crumb_us} us");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_inspect_lists_root_once_and_returns_top_five_direct_files() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-inspect-one-pass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("FlatRoot");
+        let sub = root.join("Nested");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        for i in 0..30 {
+            std::fs::write(root.join(format!("small_{i:02}.txt")), vec![0u8; i + 1]).unwrap();
+        }
+        let expected: Vec<(String, u64)> = vec![
+            ("alpha.bin".into(), 50_000),
+            ("beta.bin".into(), 40_000),
+            ("gamma.bin".into(), 30_000),
+            ("delta.bin".into(), 20_000),
+            ("epsilon.bin".into(), 10_000),
+        ];
+        for (name, sz) in &expected {
+            std::fs::write(root.join(name), vec![0u8; *sz as usize]).unwrap();
+        }
+        // Larger file inside a subfolder must not appear in root's direct big_files.
+        std::fs::write(sub.join("deep_huge.bin"), vec![0u8; 100_000]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(sub.join("deep_huge.bin"), root.join("link_huge.bin")).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        app.drain_events();
+
+        let listed_start = crate::walk::LISTED.lock().unwrap().len();
+        app.open_inspect(root.clone(), false);
+        wait_inspect(&mut app);
+        let root_listings = crate::walk::LISTED.lock().unwrap()[listed_start..]
+            .iter()
+            .filter(|p| p.as_path() == root.as_path())
+            .count();
+
+        assert_eq!(
+            root_listings, 1,
+            "open_inspect must list the root directory only once"
+        );
+        match app.inspected.as_ref().map(|i| &i.stage) {
+            Some(InspectStage::Ready {
+                root_node,
+                big_files,
+            }) => {
+                assert_eq!(big_files, &expected);
+                assert_eq!(root_node.files, 36);
+            }
+            _ => panic!("expected Ready inspect stage"),
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -31660,6 +31989,517 @@ mod tests {
         app.close_inspect();
         assert!(app.inspect_query.is_empty());
         assert!(app.inspect_search_cache.is_none());
+    }
+
+    fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_shape_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn checklist_group_culling_preserves_order_wrapped_heights_and_totals() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let drive = test_drive(Path::new("/c"));
+        events.send(ScanEvent::Drives(vec![drive])).unwrap();
+
+        // 40 large findings (including a long wrapping consequence at index 1 and personal data at index 2)
+        // plus 3 small rows (< SMALL_ROW) that stay hidden behind "Show 3 more".
+        let mut findings = Vec::new();
+        for idx in 0..40usize {
+            let mut f = test_finding(
+                &format!("Finding {idx:02}"),
+                if idx == 1 {
+                    "This is a deliberately long consequence sentence that wraps onto multiple lines inside the checklist row so the measured row height exceeds the default forty pixel height."
+                } else {
+                    "Short consequence."
+                },
+                Some("thumbnails"),
+                200 * 1024 * 1024,
+                &format!("/c/cache/item_{idx:02}"),
+            );
+            if idx == 2 {
+                f.group = Group::Leftovers;
+                f.action = Action::Recycle;
+                f.preselect = false;
+                f.personal = vec![
+                    PersonalData {
+                        label: "Saved games".into(),
+                        path: PathBuf::from("/c/cache/item_02/saves"),
+                        bytes: 50 * 1024 * 1024,
+                    },
+                    PersonalData {
+                        label: "Documents".into(),
+                        path: PathBuf::from("/c/cache/item_02/docs"),
+                        bytes: 30 * 1024 * 1024,
+                    },
+                ];
+            }
+            findings.push(f);
+        }
+        // Add 3 small caches (< SMALL_ROW) to verify hidden aggregation in the single pass.
+        for idx in 0..3usize {
+            findings.push(test_finding(
+                &format!("SmallCache {idx:02}"),
+                "Tiny cache.",
+                Some("thumbnails"),
+                10 * 1024 * 1024,
+                &format!("/c/cache/small_{idx:02}"),
+            ));
+        }
+        for f in findings {
+            events.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        }
+        events.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Verify selection totals deduplication matches exact sum.
+        let sel_before = app.selection();
+        let expected_now: u64 = 39 * (200 * 1024 * 1024) + 3 * (10 * 1024 * 1024);
+        assert_eq!(sel_before.now, expected_now);
+        assert_eq!(sel_before.can_now, expected_now);
+
+        // Include one personal entry on the leftover finding and check selection & reclaimable.
+        app.checked[2] = true;
+        assert_eq!(app.reclaimable(2), 120 * 1024 * 1024);
+        assert_eq!(app.selection().rec, 120 * 1024 * 1024);
+        app.include_personal.insert((2, 0));
+        assert_eq!(app.reclaimable(2), 170 * 1024 * 1024);
+        assert_eq!(app.selection().rec, 170 * 1024 * 1024);
+
+        // Render CachesTemp group in a 320 px viewport: only top visible rows + overscan should render,
+        // in arrival order, and row 1's wrapped height should exceed ROW_H.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let run_group = |app: &MopperApp,
+                         width: f32,
+                         narrow: bool,
+                         scroll_y: f32|
+         -> (Vec<String>, f32, usize) {
+            let mut content_h = 0.0f32;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 360.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("cull_test_list")
+                        .auto_shrink([false, false])
+                        .max_height(320.0)
+                        .vertical_scroll_offset(scroll_y)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            let y0 = ui.cursor().min.y;
+                            app.group(ui, Group::CachesTemp, &mut Clicks::default(), narrow);
+                            content_h = ui.cursor().min.y - y0;
+                        });
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                collect_shape_texts(&s.shape, &mut texts);
+            }
+            let a11y_nodes = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .map_or(0, |u| u.nodes.len());
+            (texts, content_h, a11y_nodes)
+        };
+
+        // Settle ScrollArea scrollbar layout over initial frames at scroll_y = 0.
+        let _ = run_group(&app, 760.0, false, 0.0);
+        let (_, h_wide_1, a11y_top) = run_group(&app, 760.0, false, 0.0);
+        let (texts_top_2, h_wide_2, _) = run_group(&app, 760.0, false, 0.0);
+        assert!(
+            (h_wide_1 - h_wide_2).abs() < 0.5,
+            "content height should stabilize after measuring wrapped row: {h_wide_1} vs {h_wide_2}"
+        );
+        // Row 0 and Row 1 appear in exact arrival order; far off-screen row 35 is culled.
+        let pos_0 = texts_top_2
+            .iter()
+            .position(|t| t == "Finding 00")
+            .expect("Finding 00 visible");
+        let pos_1 = texts_top_2
+            .iter()
+            .position(|t| t == "Finding 01")
+            .expect("Finding 01 visible");
+        assert!(pos_0 < pos_1, "rows must stay in arrival order");
+        assert!(
+            !texts_top_2.iter().any(|t| t == "Finding 35"),
+            "off-screen row 35 must be culled"
+        );
+        assert!(
+            a11y_top < 80,
+            "AccessKit node count should be viewport-bounded, got {a11y_top}"
+        );
+        // Wrapped row 1 must push total height above 39 * (1 + ROW_H) + header + show-more.
+        let uniform_rows_h = 39.0 * (1.0 + ROW_H);
+        assert!(
+            h_wide_2 > uniform_rows_h + 56.0 + 36.0,
+            "wrapped consequence row must expand total height above uniform ROW_H: {h_wide_2}"
+        );
+
+        // Scrolling down past row 1 preserves its cached wrapped height so total height stays identical,
+        // and reveals "Show 3 more" with exact hidden totals.
+        let (texts_bottom, h_bottom, _) = run_group(&app, 760.0, false, 1500.0);
+        assert!(
+            (h_bottom - h_wide_2).abs() < 0.5,
+            "cached wrapped height must keep total height stable while scrolled: {h_bottom} vs {h_wide_2}"
+        );
+        assert!(
+            texts_bottom.iter().any(|t| t == "Finding 39"),
+            "bottom row should render when scrolled down"
+        );
+        assert!(
+            texts_bottom.iter().any(|t| t.contains("Show 3 more")),
+            "Show more link must show exact hidden count: {texts_bottom:?}"
+        );
+
+        // Changing width / narrow invalidates cached heights and re-measures wrapped row 1 cleanly.
+        let (_, h_narrow, _) = run_group(&app, 540.0, true, 0.0);
+        assert!(
+            h_narrow > h_wide_2,
+            "narrower width should wrap row 1 taller after cache invalidation: {h_narrow} vs {h_wide_2}"
+        );
+
+        // Changing outcome[1] invalidates row 1's cached height so cleaned single-line row shrinks back.
+        app.outcome[1] = Some(Ok(Receipt {
+            measured: 200 * 1024 * 1024,
+            deleted: clean::Tally {
+                files: 10,
+                bytes: 200 * 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let (_, h_after_clean, _) = run_group(&app, 760.0, false, 0.0);
+        assert!(
+            h_after_clean < h_wide_2,
+            "outcome change must invalidate cached wrapped height: {h_after_clean} vs {h_wide_2}"
+        );
+    }
+
+    #[test]
+    fn checklist_group_culling_force_renders_scroll_to_row_open_row_and_closing_reveal() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        app.reduced_motion = false;
+        let drive = test_drive(Path::new("/c"));
+        events.send(ScanEvent::Drives(vec![drive])).unwrap();
+        for idx in 0..60usize {
+            events
+                .send(ScanEvent::Finding(Box::new(test_finding(
+                    &format!("Item {idx:02}"),
+                    "Short consequence.",
+                    Some("explorer_thumbs"),
+                    200 * 1024 * 1024,
+                    &format!("/c/cache/item_{idx:02}"),
+                ))))
+                .unwrap();
+        }
+        events.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let run_at =
+            |app: &MopperApp, time: f64, non_positive_clip: bool| -> (Vec<String>, Vec<String>) {
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 360.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("force_render_list")
+                            .auto_shrink([false, false])
+                            .max_height(320.0)
+                            .vertical_scroll_offset(0.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.set_width(ui.available_width() - 6.0);
+                                if non_positive_clip {
+                                    ui.set_clip_rect(Rect::NOTHING);
+                                }
+                                app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+                            });
+                    });
+                });
+                out.textures_delta.clear();
+                let mut texts = Vec::new();
+                for s in &out.shapes {
+                    collect_shape_texts(&s.shape, &mut texts);
+                }
+                let a11y_labels: Vec<String> = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .map(|u| {
+                        u.nodes
+                            .iter()
+                            .filter_map(|(_, n)| n.label().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (texts, a11y_labels)
+            };
+
+        // 1. scroll_to_row renders even when off-screen and even when clip_rect is non-positive.
+        app.scroll_to_row = Some(45);
+        let (texts_scroll, _) = run_at(&app, 0.0, false);
+        assert!(
+            texts_scroll.iter().any(|t| t == "Item 45"),
+            "scroll_to_row target must render even when off-screen"
+        );
+        let (texts_empty_clip, _) = run_at(&app, 0.1, true);
+        assert!(
+            texts_empty_clip.iter().any(|t| t == "Item 45"),
+            "scroll_to_row target must render even with non-positive clip_rect"
+        );
+        assert!(
+            !texts_empty_clip.iter().any(|t| t == "Item 00"),
+            "non-target rows must be skipped when clip_rect is non-positive"
+        );
+        app.scroll_to_row = None;
+
+        // 2. open_row renders even when off-screen, and stays rendered while closing reveal animates.
+        app.open_row = Some(50);
+        let (texts_open, a11y_open) = run_at(&app, 1.0, false);
+        assert!(
+            texts_open.iter().any(|t| t == "Item 50"),
+            "open_row must render even when scrolled off-screen"
+        );
+        assert!(
+            a11y_open.iter().any(|t| t == "Why Mopper thinks this"),
+            "open_row body must render: {a11y_open:?}"
+        );
+
+        // Close open_row and advance slightly (< DISCLOSURE_S = 0.18s): closing animation must stay rendered.
+        app.open_row = None;
+        let (texts_closing, _) = run_at(&app, 1.05, false);
+        assert!(
+            texts_closing.iter().any(|t| t == "Item 50"),
+            "closing reveal animation must remain rendered while animating"
+        );
+
+        // Advance well past DISCLOSURE_S so closing reveal settles to 0.0, then verify culling resumes.
+        let _ = run_at(&app, 2.0, false);
+        let (texts_settled, _) = run_at(&app, 2.1, false);
+        assert!(
+            !texts_settled.iter().any(|t| t == "Item 50"),
+            "closed off-screen row must be culled once reveal settles"
+        );
+    }
+
+    #[test]
+    fn opened_personal_list_viewport_culling_bounds_widgets_and_preserves_totals() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let drive = test_drive(Path::new("/c"));
+        events.send(ScanEvent::Drives(vec![drive])).unwrap();
+
+        let mut f = test_finding(
+            "Old Game Leftover",
+            "Leftover folder.",
+            Some("thumbnails"),
+            100 * 1024 * 1024,
+            "/c/leftovers/old_game",
+        );
+        f.group = Group::Leftovers;
+        f.action = Action::Recycle;
+        f.personal = (0..80usize)
+            .map(|k| PersonalData {
+                label: format!("Save Slot {k:02}"),
+                path: PathBuf::from(format!("/c/leftovers/old_game/save_{k:02}")),
+                bytes: 1024 * 1024,
+            })
+            .collect();
+        events.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        events.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        app.open_row = Some(0);
+        app.open_kept = true;
+        app.include_personal.insert((0, 0));
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let run_opened = |scroll_y: f32| -> (Vec<String>, usize) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 360.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("opened_personal_cull")
+                        .auto_shrink([false, false])
+                        .max_height(320.0)
+                        .vertical_scroll_offset(scroll_y)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            app.opened(ui, 0, &mut Clicks::default());
+                        });
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                collect_shape_texts(&s.shape, &mut texts);
+            }
+            let a11y_nodes = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .map_or(0, |u| u.nodes.len());
+            (texts, a11y_nodes)
+        };
+
+        let (texts_top, a11y_top) = run_opened(0.0);
+        assert!(
+            texts_top
+                .iter()
+                .any(|t| t.contains("79.0\u{a0}MB kept, 1.00\u{a0}MB included")),
+            "personal summary must reflect exact kept and included totals: {texts_top:?}"
+        );
+        assert!(
+            texts_top.iter().any(|t| t.contains("Save Slot 00")),
+            "first personal entry should be visible at top"
+        );
+        assert!(
+            !texts_top.iter().any(|t| t.contains("Save Slot 75")),
+            "off-screen personal entry 75 must be culled"
+        );
+        assert!(
+            a11y_top < 80,
+            "AccessKit node count for 80 personal rows must be viewport-bounded, got {a11y_top}"
+        );
+
+        let (texts_scrolled, _) = run_opened(2000.0);
+        assert!(
+            texts_scrolled.iter().any(|t| t.contains("Save Slot 70")),
+            "scrolled personal entries should render when brought into view: {texts_scrolled:?}"
+        );
+        assert!(
+            !texts_scrolled.iter().any(|t| t.contains("Save Slot 00")),
+            "top personal entries should be culled when scrolled down"
+        );
+    }
+
+    #[test]
+    fn checklist_group_culling_500_findings_viewport_bounded_benchmark() {
+        fn count_text_shapes(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Text(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_text_shapes).sum(),
+                _ => 0,
+            }
+        }
+
+        let measure = |total: usize| -> (usize, usize, std::time::Duration) {
+            let (mut app, events) = bare_app(KnownDirs::default());
+            app.auto_done = true;
+            app.scans_running = 0;
+            let drive = test_drive(Path::new("/c"));
+            events.send(ScanEvent::Drives(vec![drive])).unwrap();
+            for i in 0..total {
+                let mut f = test_finding(
+                    &format!("Bench Finding {i:04}"),
+                    "Rebuilt automatically when the app starts next.",
+                    Some("explorer_thumbs"),
+                    200 * 1024 * 1024,
+                    &format!("/c/cache/bench_{i:04}"),
+                );
+                f.personal = vec![PersonalData {
+                    label: "Profile".into(),
+                    path: PathBuf::from(format!("/c/cache/bench_{i:04}/profile")),
+                    bytes: 1024 * 1024,
+                }];
+                events.send(ScanEvent::Finding(Box::new(f))).unwrap();
+            }
+            events.send(ScanEvent::Done).unwrap();
+            app.drain_events();
+            app.show_more[Group::CachesTemp as usize] = true;
+
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 420.0))),
+                ..Default::default()
+            };
+
+            let run_frame = || -> (usize, usize) {
+                let mut out = ctx.run_ui(input.clone(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("bench_checklist_group")
+                            .auto_shrink([false, false])
+                            .max_height(380.0)
+                            .vertical_scroll_offset(0.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.set_width(ui.available_width() - 6.0);
+                                app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+                            });
+                    });
+                });
+                out.textures_delta.clear();
+                let texts: usize = out.shapes.iter().map(|s| count_text_shapes(&s.shape)).sum();
+                let a11y_nodes = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .map_or(0, |u| u.nodes.len());
+                (texts, a11y_nodes)
+            };
+
+            // Warmup
+            let _ = run_frame();
+            let (texts, a11y_nodes) = run_frame();
+
+            let mut samples = Vec::with_capacity(21);
+            for _ in 0..21 {
+                let t0 = Instant::now();
+                let _ = run_frame();
+                samples.push(t0.elapsed());
+            }
+            samples.sort();
+            (texts, a11y_nodes, samples[samples.len() / 2])
+        };
+
+        let (texts_100, a11y_100, med_100) = measure(100);
+        let (texts_500, a11y_500, med_500) = measure(500);
+        eprintln!(
+            "checklist group viewport-culled benchmark (AccessKit on): 100 findings -> texts={texts_100} a11y={a11y_100} median={med_100:?}; 500 findings -> texts={texts_500} a11y={a11y_500} median={med_500:?}"
+        );
+        assert_eq!(
+            texts_100, texts_500,
+            "emitted text shapes must be independent of total finding count"
+        );
+        assert_eq!(
+            a11y_100, a11y_500,
+            "AccessKit node count must be independent of total finding count"
+        );
     }
 
     #[test]
