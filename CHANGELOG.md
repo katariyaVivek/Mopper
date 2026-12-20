@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- GitHub automatically generated release notes configuration in `.github/release.yml` mapping `feature`, `bug`, `security`, `documentation`, and `maintenance` pull request labels while excluding `dependencies` and `dependabot[bot]`.
+- GitHub automatically generated release notes configuration in `.github/release.yml` mapping existing repository labels (`enhancement`, `accessibility`, `bug`, `documentation`, `github_actions`, and `rust`, with optional `feature`, `security`, and `maintenance` aliases) while excluding `dependencies` and `dependabot[bot]`.
 - Root `README.md`, Keep a Changelog `CHANGELOG.md`, and maintainer labeling and pre-tag release guide in `docs/release-notes-template.md`.
 
 ### Changed
