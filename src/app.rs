@@ -3343,6 +3343,21 @@ impl MopperApp {
                     text: format!("You said no to Windows' prompt, so {name} wasn't uninstalled. Nothing changed."),
                     action: None,
                 },
+                Ok(Err(platform::NotStarted::AlreadyRemoved)) => {
+                    let mut marked_gone = false;
+                    for r in self.apps_view.iter_mut().filter(|r| r.app == job.app) {
+                        if !r.gone {
+                            r.gone = true;
+                            marked_gone = true;
+                        }
+                    }
+                    if marked_gone {
+                        self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
+                        self.visible_apps_cache = None;
+                    }
+                    again = Some(Duration::from_millis(250));
+                    self.start_looking(&job.app)
+                }
                 Ok(Err(platform::NotStarted::Failed(why))) => Stage::Note {
                     text: format!("Windows didn't start the uninstaller for {name}: {why}. Nothing changed."),
                     action: Some(RecoveryAction::Tool(WinTool::InstalledApps)),
@@ -24932,6 +24947,79 @@ mod tests {
             unreachable!()
         };
         assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+    }
+
+    #[test]
+    fn uninstall_already_removed_marks_row_gone_and_looks_for_leftovers() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        app.apps_open = true;
+        let app_info = InstalledApp {
+            name: "ZzqAlreadyGone".into(),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps = vec![app_info.clone()];
+        app.apps_view = app.app_rows();
+        assert_eq!(app.apps_view.len(), 1);
+        assert!(!app.apps_view[0].gone);
+        app.sync_visible_apps();
+        assert!(app.visible_apps_cache.is_some());
+        let rev_before = app.apps_view_rev;
+
+        app.os = uninstall::Os {
+            start: |_| Err(platform::NotStarted::AlreadyRemoved),
+            listed: |_| false,
+            apps: |_| vec![],
+        };
+        app.uninstall = Some(UninstallJob {
+            app: app_info,
+            stage: Stage::Ask,
+        });
+        app.apply(Clicks {
+            uninstall_go: true,
+            ..Default::default()
+        });
+
+        let mut again = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(
+            app.uninstall.as_ref().map(|j| &j.stage),
+            Some(Stage::Starting(_))
+        ) {
+            assert!(Instant::now() < deadline, "timed out waiting for Starting");
+            again = app.poll_uninstall();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(again, Some(Duration::from_millis(250)));
+        assert!(
+            matches!(
+                app.uninstall.as_ref().map(|j| &j.stage),
+                Some(Stage::Looking { .. })
+            ),
+            "AlreadyRemoved should transition directly to Stage::Looking"
+        );
+        assert!(
+            app.apps_view[0].gone,
+            "AlreadyRemoved must mark matching app row gone immediately"
+        );
+        assert_ne!(
+            app.apps_view_rev, rev_before,
+            "marking app row gone must increment apps_view_rev"
+        );
+        assert!(
+            app.visible_apps_cache.is_none(),
+            "marking app row gone must invalidate visible_apps_cache"
+        );
+
+        poll_until(&mut app, |s| matches!(s, Stage::Found { .. }));
+        assert!(app.apps_view[0].gone);
+        let panel = painted(|ui| app.uninstall_panel(ui, &mut Clicks::default()));
+        assert!(
+            !panel.iter().any(|t| t == "Open Installed apps"),
+            "AlreadyRemoved must not offer Windows Settings › Installed apps: {panel:?}"
+        );
     }
 
     #[test]
