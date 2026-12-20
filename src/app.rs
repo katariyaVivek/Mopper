@@ -5827,7 +5827,12 @@ impl MopperApp {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
-                    if link(ui, &text, 12.0) {
+                    if link_labeled(
+                        ui,
+                        &text,
+                        &format!("{text}: Search results on {letter}"),
+                        12.0,
+                    ) {
                         c.drive_search_all = true;
                     }
                 });
@@ -5931,7 +5936,7 @@ impl MopperApp {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
-                        if link(ui, &text, 12.0) {
+                        if link_labeled(ui, &text, &format!("{text}: Largest on {letter}"), 12.0) {
                             c.largest_all = true;
                         }
                     });
@@ -6319,6 +6324,11 @@ impl MopperApp {
                 });
             }
         }
+        let folder_name = path
+            .last()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| full.display().to_string());
         if node.children.len() > SUBFOLDER_LIMIT {
             let text = if show_all {
                 "Show fewer".to_string()
@@ -6329,7 +6339,7 @@ impl MopperApp {
             };
             ui.horizontal(|ui| {
                 ui.add_space(indent);
-                if link(ui, &text, 12.0) {
+                if link_labeled(ui, &text, &format!("{text}: {folder_name}"), 12.0) {
                     c.folder_children_all = Some(path.to_vec());
                 }
             });
@@ -6351,11 +6361,16 @@ impl MopperApp {
         }
         ui.horizontal(|ui| {
             ui.add_space(indent);
-            if link(ui, "Inspect", 12.0) {
+            if link_labeled(ui, "Inspect", &format!("Inspect: {folder_name}"), 12.0) {
                 c.inspect = Some(full.clone());
             }
             ui.label(RichText::new("·").size(12.0).color(MIST));
-            if link(ui, "Show in Explorer", 12.0) {
+            if link_labeled(
+                ui,
+                "Show in Explorer",
+                &format!("Show in Explorer: {folder_name}"),
+                12.0,
+            ) {
                 c.explorer = Some(full.clone());
             }
         });
@@ -6654,7 +6669,12 @@ impl MopperApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Inspected folder").size(12.0).color(MIST));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if link(ui, "Close", 13.0) {
+                        if link_labeled(
+                            ui,
+                            "Close",
+                            &format!("Close: Inspected folder {title}"),
+                            13.0,
+                        ) {
                             c.inspect_close = true;
                         }
                     });
@@ -6892,7 +6912,12 @@ impl MopperApp {
                                                     fmt_count(matches.len() as u64)
                                                 )
                                             };
-                                            if link(ui, &label, 12.0) {
+                                            if link_labeled(
+                                                ui,
+                                                &label,
+                                                &format!("{label}: Matching subfolders in {title}"),
+                                                12.0,
+                                            ) {
                                                 c.inspect_search_all = true;
                                             }
                                             ui.add_space(4.0);
@@ -6971,7 +6996,12 @@ impl MopperApp {
                                                 fmt_count(node.children.len() as u64)
                                             )
                                         };
-                                        if link(ui, &label, 12.0) {
+                                        if link_labeled(
+                                            ui,
+                                            &label,
+                                            &format!("{label}: {title}"),
+                                            12.0,
+                                        ) {
                                             c.inspect_show_all = true;
                                         }
                                         ui.add_space(4.0);
@@ -7011,7 +7041,12 @@ impl MopperApp {
                 if !matches!(insp.stage, InspectStage::Error(_)) {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        if link(ui, "Show in Explorer", 13.0) {
+                        if link_labeled(
+                            ui,
+                            "Show in Explorer",
+                            &format!("Show in Explorer: {title}"),
+                            13.0,
+                        ) {
                             c.explorer = Some(current_path.clone());
                         }
                         if is_file {
@@ -7772,7 +7807,7 @@ impl MopperApp {
                     } else {
                         format!("Show all {}", fmt_count(self.apps_view.len() as u64))
                     };
-                    if link(ui, &t, 13.0) {
+                    if link_labeled(ui, &t, &format!("{t}: Installed apps"), 13.0) {
                         c.apps_all = true;
                     }
                 });
@@ -7975,7 +8010,7 @@ impl MopperApp {
                         if link(ui, "Check again", 13.0) {
                             c.uninstall_check = true;
                         }
-                        if link(ui, "Close", 13.0) {
+                        if link_labeled(ui, "Close", &format!("Close: Uninstall {name}"), 13.0) {
                             c.uninstall_close = true;
                         }
                     });
@@ -8019,7 +8054,7 @@ impl MopperApp {
                                 recovery_link(ui, act, 13.0, c);
                             }
                         }
-                        if link(ui, "Close", 13.0) {
+                        if link_labeled(ui, "Close", &format!("Close: Uninstall {name}"), 13.0) {
                             c.uninstall_close = true;
                         }
                     });
@@ -8157,9 +8192,19 @@ impl MopperApp {
                 ui.label(RichText::new("·").size(13.0).color(MIST));
                 ui.add(egui::Label::new(RichText::new(format!("Its install folder is still there, outside the folders Mopper cleans: {}.", dir.display())).size(13.0).color(MIST)).wrap());
             });
+            let dir_label = dir
+                .file_name()
+                .map(|s| s.to_string_lossy())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| dir.display().to_string().into());
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                if link(ui, "Show in Explorer", 13.0) {
+                if link_labeled(
+                    ui,
+                    "Show in Explorer",
+                    &format!("Show in Explorer: {dir_label}"),
+                    13.0,
+                ) {
                     c.explorer = Some(dir.to_path_buf());
                 }
             });
@@ -8195,7 +8240,7 @@ impl MopperApp {
                     if recycled_any {
                         recovery_link(ui, RecoveryAction::Tool(WinTool::RecycleBin), 13.0, c);
                     }
-                    if link(ui, "Close", 13.0) {
+                    if link_labeled(ui, "Close", &format!("Close: {name} leftovers"), 13.0) {
                         c.uninstall_close = true;
                     }
                 });
@@ -8224,7 +8269,7 @@ impl MopperApp {
             }
         } else if !waiting.is_empty() && to_clean.is_empty() {
             small(ui, &format!("{LATER_SHORT}: they're listed under App leftovers, and Mopper leaves them where they are."));
-            if link(ui, "Close", 13.0) {
+            if link_labeled(ui, "Close", &format!("Close: {name} leftovers"), 13.0) {
                 c.uninstall_close = true;
             }
         } else if !mine_running {
@@ -8233,7 +8278,7 @@ impl MopperApp {
                 if recycled_any {
                     recovery_link(ui, RecoveryAction::Tool(WinTool::RecycleBin), 13.0, c);
                 }
-                if link(ui, "Close", 13.0) {
+                if link_labeled(ui, "Close", &format!("Close: {name} leftovers"), 13.0) {
                     c.uninstall_close = true;
                 }
             });
@@ -8876,7 +8921,7 @@ impl MopperApp {
             ui.horizontal(|ui| {
                 ui.set_height(36.0);
                 ui.add_space(50.0);
-                if link(ui, &text, 13.0) {
+                if link_labeled(ui, &text, &format!("{text}: {name}"), 13.0) {
                     c.show_more = Some(g);
                 }
             });
@@ -9035,7 +9080,12 @@ impl MopperApp {
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if link(ui, "Show in Explorer", 13.0) {
+                            if link_labeled(
+                                ui,
+                                "Show in Explorer",
+                                &format!("Show in Explorer: {}", f.title),
+                                13.0,
+                            ) {
                                 c.explorer = Some(f.paths[0].clone());
                             }
                         });
@@ -9071,10 +9121,24 @@ impl MopperApp {
                                     ui.set_min_height(MIN_TARGET);
                                     let state = if inc { "to the Recycle Bin" } else { "kept" };
                                     ui.label(RichText::new(format!("{} · {} · {state}", pd.label, amount(pd.bytes))).size(12.0).color(if inc { CAUTION } else { FOAM }));
-                                    if f.cleanable() && self.outcome[i].is_none() && link(ui, if inc { "Keep it" } else { "Include it" }, 12.0) {
+                                    let toggle_text = if inc { "Keep it" } else { "Include it" };
+                                    if f.cleanable()
+                                        && self.outcome[i].is_none()
+                                        && link_labeled(
+                                            ui,
+                                            toggle_text,
+                                            &format!("{toggle_text}: {}", pd.label),
+                                            12.0,
+                                        )
+                                    {
                                         c.personal = Some((i, k));
                                     }
-                                    if link(ui, "Show", 12.0) {
+                                    if link_labeled(
+                                        ui,
+                                        "Show",
+                                        &format!("Show: {} in Explorer", pd.label),
+                                        12.0,
+                                    ) {
                                         c.explorer = Some(pd.path.clone());
                                     }
                                 });
@@ -11465,7 +11529,7 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
                     },
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if link_color(ui, label, 12.0, color) {
+                    if link_color_labeled(ui, label, &format!("{label}: {text}"), 12.0, color) {
                         clicked = true;
                     }
                 });
@@ -11520,6 +11584,10 @@ fn min_target_rect(rect: Rect, pad: f32, bounds: Rect) -> Rect {
 
 fn link(ui: &mut Ui, text: &str, size: f32) -> bool {
     link_color(ui, text, size, SHALLOWS)
+}
+
+fn link_labeled(ui: &mut Ui, text: &str, accessible_label: &str, size: f32) -> bool {
+    link_color_labeled(ui, text, accessible_label, size, SHALLOWS)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11650,7 +11718,27 @@ fn link_color(ui: &mut Ui, text: &str, size: f32, color: Color32) -> bool {
     link_color_response(ui, text, size, color).clicked()
 }
 
+fn link_color_labeled(
+    ui: &mut Ui,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+    color: Color32,
+) -> bool {
+    link_color_labeled_response(ui, text, accessible_label, size, color).clicked()
+}
+
 fn link_color_response(ui: &mut Ui, text: &str, size: f32, color: Color32) -> egui::Response {
+    link_color_labeled_response(ui, text, text, size, color)
+}
+
+fn link_color_labeled_response(
+    ui: &mut Ui,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+    color: Color32,
+) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(
         text.into(),
         FontId::proportional(size),
@@ -11658,7 +11746,7 @@ fn link_color_response(ui: &mut Ui, text: &str, size: f32, color: Color32) -> eg
     );
     let text_size = galley.size();
     let (rect, resp) = ui.allocate_exact_size(link_hit_size(text_size), Sense::click());
-    a11y::link(&resp, text);
+    a11y::link(&resp, accessible_label);
     let text_x = if text_size.x < rect.width() {
         rect.center().x - text_size.x / 2.0
     } else {
@@ -24903,8 +24991,8 @@ mod tests {
         assert_eq!(row2.is_expanded(), Some(false));
         assert!(row2.label().unwrap().contains("Recompiled on next launch."));
 
-        // Opened row's "Show in Explorer" link emits Role::Link, not Role::Label.
-        let show = find_a11y(&tree, |n| n.label() == Some("Show in Explorer"));
+        // Opened row's "Show in Explorer" link emits Role::Link with finding context, not Role::Label.
+        let show = find_a11y(&tree, |n| n.label() == Some("Show in Explorer: Thumbnails"));
         assert_eq!(show.role(), a11y::Role::Link);
         assert_eq!(show.value(), None);
     }
@@ -28582,15 +28670,16 @@ mod tests {
         setup_style(&ctx);
         let sample_path = r"C:\Users\Demo\AppData\Local\Temp\Cache";
 
-        // Initial uncopied state: Role::Link("Copy") + Role::Status with empty label.
+        // Initial uncopied state: Role::Link("Copy: <path>") + Role::Status with empty label.
+        let expected_copy = format!("Copy: {sample_path}");
         let u0 = run_a11y_panel(&ctx, Vec2::new(600.0, 120.0), 0.0, |ui| {
             path_copy_row(ui, sample_path, false);
         });
         assert!(
             u0.nodes
                 .iter()
-                .any(|(_, n)| n.role() == Role::Link && n.label() == Some("Copy")),
-            "uncopied path_copy_row should expose Role::Link labeled Copy"
+                .any(|(_, n)| n.role() == Role::Link && n.label() == Some(expected_copy.as_str())),
+            "uncopied path_copy_row should expose Role::Link labeled {expected_copy:?}"
         );
         let statuses0: Vec<_> = u0
             .nodes
@@ -28608,14 +28697,15 @@ mod tests {
         );
 
         // Copied state: control remains Role::Link, companion Role::Status publishes "Copied".
+        let expected_copied = format!("Copied: {sample_path}");
         let u1 = run_a11y_panel(&ctx, Vec2::new(600.0, 120.0), 0.5, |ui| {
             path_copy_row(ui, sample_path, true);
         });
         assert!(
             u1.nodes
                 .iter()
-                .any(|(_, n)| n.role() == Role::Link && n.label() == Some("Copied")),
-            "copied path_copy_row must keep Role::Link on the Copy control"
+                .any(|(_, n)| n.role() == Role::Link && n.label() == Some(expected_copied.as_str())),
+            "copied path_copy_row must keep Role::Link labeled {expected_copied:?}"
         );
         let statuses1: Vec<_> = u1
             .nodes
@@ -33594,6 +33684,365 @@ mod tests {
         assert!(
             matches!(app.clean_state, CleanState::Idle),
             "CleanClick::Cancel must still dismiss pending confirmation while blocked"
+        );
+    }
+
+    #[test]
+    fn link_labeled_helpers_emit_contextual_role_link_with_empty_value_and_unchanged_hit_box() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+            ..Default::default()
+        };
+
+        let mut bare_rect = Rect::NOTHING;
+        let mut labeled_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.horizontal(|ui| {
+                bare_rect = link_color_response(ui, "Show", 12.0, SHALLOWS).rect;
+                labeled_rect = link_color_labeled_response(
+                    ui,
+                    "Show",
+                    "Show: Documents in Explorer",
+                    12.0,
+                    SHALLOWS,
+                )
+                .rect;
+                let _ = link_labeled(ui, "Include it", "Include it: Documents", 12.0);
+                let _ =
+                    link_color_labeled(ui, "Copied", r"Copied: C:\Users\Demo\Cache", 12.0, SAFE);
+            });
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(
+            bare_rect.size(),
+            labeled_rect.size(),
+            "labeled link hit box must match compact visual text size"
+        );
+        assert!(
+            labeled_rect.width() >= MIN_TARGET && labeled_rect.height() >= MIN_TARGET,
+            "labeled link must preserve 24x24 MIN_TARGET hit box: {labeled_rect:?}"
+        );
+
+        let tree = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update must be emitted");
+        for expected in [
+            "Show",
+            "Show: Documents in Explorer",
+            "Include it: Documents",
+            r"Copied: C:\Users\Demo\Cache",
+        ] {
+            let n = find_a11y(&tree, |n| n.label() == Some(expected));
+            assert_eq!(
+                n.role(),
+                a11y::Role::Link,
+                "expected Role::Link for {expected:?}"
+            );
+            assert_eq!(
+                n.value(),
+                None,
+                "expected empty node.value() for {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_links_in_opened_and_path_copy_rows_emit_distinct_contextual_names() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let mut f = test_finding(
+            "OldApp leftover",
+            "App is uninstalled.",
+            Some("leftover"),
+            80 << 20,
+            r"C:\Users\Demo\AppData\Roaming\OldApp",
+        );
+        f.group = Group::Leftovers;
+        f.action = crate::model::Action::Recycle;
+        f.paths
+            .push(PathBuf::from(r"C:\Users\Demo\AppData\Local\OldApp"));
+        f.personal = vec![
+            crate::model::PersonalData {
+                label: "Documents".into(),
+                path: PathBuf::from(r"C:\Users\Demo\AppData\Roaming\OldApp\Documents"),
+                bytes: 20 << 20,
+            },
+            crate::model::PersonalData {
+                label: "Saves".into(),
+                path: PathBuf::from(r"C:\Users\Demo\AppData\Roaming\OldApp\Saves"),
+                bytes: 10 << 20,
+            },
+        ];
+
+        app.findings.push(f);
+        app.checked.push(false);
+        app.order[Group::Leftovers as usize].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+        app.open_kept = true;
+        app.include_personal.insert((0, 1));
+        app.copied = Some(("path:0:1".into(), std::time::Instant::now()));
+
+        let tree = a11y_tree(|ui| app.opened(ui, 0, &mut Clicks::default()));
+        let link_labels: Vec<&str> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == a11y::Role::Link)
+            .filter_map(|(_, n)| {
+                assert_eq!(n.value(), None);
+                n.label()
+            })
+            .collect();
+
+        for expected in [
+            r"Copy: C:\Users\Demo\AppData\Roaming\OldApp",
+            r"Copied: C:\Users\Demo\AppData\Local\OldApp",
+            "Show in Explorer: OldApp leftover",
+            "Include it: Documents",
+            "Show: Documents in Explorer",
+            "Keep it: Saves",
+            "Show: Saves in Explorer",
+        ] {
+            assert!(
+                link_labels.contains(&expected),
+                "missing expected Role::Link {expected:?}; got {link_labels:?}"
+            );
+        }
+        let unique: std::collections::HashSet<&str> = link_labels.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            link_labels.len(),
+            "all Role::Link names in opened() must be distinct: {link_labels:?}"
+        );
+    }
+
+    #[test]
+    fn repeated_links_in_nested_folders_sections_and_panels_emit_distinct_contextual_names() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+
+        // Build nested folders with >6 children at two depths so "Show N more",
+        // "Inspect", and "Show in Explorer" repeat simultaneously.
+        let mut child_node = node("AppData", 40 << 30);
+        for k in 0..7 {
+            child_node
+                .children
+                .push(node(&format!("Sub{k}"), (10 - k as u64) << 20));
+        }
+        let mut users_node = node("Users", 80 << 30);
+        users_node.children.push(child_node);
+        for k in 0..6 {
+            users_node
+                .children
+                .push(node(&format!("User{k}"), (20 - k as u64) << 20));
+        }
+        let mut root_tree = node("", 120 << 30);
+        root_tree.children.push(users_node);
+        for k in 0..6 {
+            root_tree
+                .children
+                .push(node(&format!("Top{k}"), (5 - k as u64).max(1) << 30));
+        }
+
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+        app.drives[0].tree = root_tree;
+        app.drives[0].status = DriveStatus::Done(0.1);
+        app.auto_done = true;
+        app.scans_running = 0;
+        app.open_folder = vec!["Users".into(), "AppData".into()];
+
+        // Largest + nested folder_detail (2 open levels).
+        let largest_tree = a11y_tree(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default()));
+        let largest_links: Vec<&str> = largest_tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == a11y::Role::Link)
+            .filter_map(|(_, n)| {
+                assert_eq!(n.value(), None);
+                n.label()
+            })
+            .collect();
+        for expected in [
+            "Inspect: Users",
+            "Show in Explorer: Users",
+            "Inspect: AppData",
+            "Show in Explorer: AppData",
+        ] {
+            assert!(
+                largest_links.contains(&expected),
+                "missing expected Role::Link {expected:?}; got {largest_links:?}"
+            );
+        }
+        assert!(largest_links
+            .iter()
+            .any(|l| l.starts_with("Show ") && l.ends_with(": Users")));
+        assert!(largest_links
+            .iter()
+            .any(|l| l.starts_with("Show ") && l.ends_with(": AppData")));
+        assert!(largest_links
+            .iter()
+            .any(|l| l.starts_with("Show ") && l.ends_with(": Largest on C:")));
+        let unique_largest: std::collections::HashSet<&str> =
+            largest_links.iter().copied().collect();
+        assert_eq!(
+            unique_largest.len(),
+            largest_links.len(),
+            "all Role::Link names in largest() + nested folder_detail() must be distinct: {largest_links:?}"
+        );
+
+        // Inspected block: Close + Show all + Show in Explorer.
+        let mut insp_root = node("DemoFolder", 50 << 20);
+        for k in 0..(INSPECT_CHILDREN_SHOWN + 2) {
+            insp_root
+                .children
+                .push(node(&format!("Child{k}"), (100 - k as u64) << 10));
+        }
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\DemoFolder"),
+            rel_path: Vec::new(),
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: insp_root,
+                big_files: Vec::new(),
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let insp_tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        assert_eq!(
+            find_a11y(&insp_tree, |n| n.label()
+                == Some("Close: Inspected folder DemoFolder"))
+            .role(),
+            a11y::Role::Link
+        );
+        assert_eq!(
+            find_a11y(&insp_tree, |n| n.label()
+                == Some("Show in Explorer: DemoFolder"))
+            .role(),
+            a11y::Role::Link
+        );
+        assert_eq!(
+            find_a11y(&insp_tree, |n| {
+                n.role() == a11y::Role::Link
+                    && n.label()
+                        .is_some_and(|l| l.starts_with("Show all ") && l.ends_with(": DemoFolder"))
+            })
+            .value(),
+            None
+        );
+
+        // Apps block: Show all / Show fewer.
+        app.apps_loaded = true;
+        app.apps_open = true;
+        app.apps_view = (0..(APPS_SHOWN + 2))
+            .map(|k| {
+                let installed = InstalledApp {
+                    name: format!("App{k}"),
+                    publisher: "Pub".into(),
+                    location: None,
+                    source: AppSource::Programs,
+                    removable: true,
+                    entry: None,
+                };
+                AppRow::new(installed, Some((10 << 20, false)), &app.dirs, &app.drives)
+            })
+            .collect();
+        let apps_tree = a11y_tree(|ui| app.apps_block(ui, &mut Clicks::default()));
+        let apps_more = find_a11y(&apps_tree, |n| {
+            n.role() == a11y::Role::Link
+                && n.label()
+                    .is_some_and(|l| l.starts_with("Show all ") && l.ends_with(": Installed apps"))
+        });
+        assert_eq!(apps_more.value(), None);
+
+        // Uninstall panel (Stage::StillListed) + Found panel (elsewhere + Close).
+        let demo_app = app.apps_view[0].app.clone();
+        app.uninstall = Some(UninstallJob {
+            app: demo_app,
+            stage: Stage::StillListed {
+                checked_again: false,
+            },
+        });
+        let uninst_tree = a11y_tree(|ui| app.uninstall_panel(ui, &mut Clicks::default()));
+        assert_eq!(
+            find_a11y(&uninst_tree, |n| n.label() == Some("Close: Uninstall App0")).role(),
+            a11y::Role::Link
+        );
+
+        let elsewhere_dir = PathBuf::from("Games").join("App0Dir");
+        let found_tree = a11y_tree(|ui| {
+            app.found_panel(
+                ui,
+                FoundView {
+                    name: "App0",
+                    rows: &[],
+                    shared: &[],
+                    elsewhere: Some(elsewhere_dir.as_path()),
+                    stopped: false,
+                },
+                &mut Clicks::default(),
+            );
+        });
+        assert_eq!(
+            find_a11y(&found_tree, |n| n.label()
+                == Some("Show in Explorer: App0Dir"))
+            .role(),
+            a11y::Role::Link
+        );
+        assert_eq!(
+            find_a11y(&found_tree, |n| n.label() == Some("Close: App0 leftovers")).role(),
+            a11y::Role::Link
+        );
+
+        // Group "Show fewer" links carry distinct group names.
+        let cache_f = test_finding(
+            "Tiny cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            1 << 20,
+            r"C:\c",
+        );
+        let mut left_f = test_finding(
+            "Tiny leftover",
+            "Old app.",
+            Some("leftover"),
+            1 << 20,
+            r"C:\l",
+        );
+        left_f.group = Group::Leftovers;
+        app.findings.extend([cache_f, left_f]);
+        app.checked.extend([false, false]);
+        app.outcome.extend([None, None]);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.order[Group::Leftovers as usize].push(1);
+        app.show_more = [true, true];
+        let caches_tree =
+            a11y_tree(|ui| app.group(ui, Group::CachesTemp, &mut Clicks::default(), false));
+        let leftovers_tree =
+            a11y_tree(|ui| app.group(ui, Group::Leftovers, &mut Clicks::default(), false));
+        assert_eq!(
+            find_a11y(&caches_tree, |n| {
+                n.label() == Some("Show fewer: Caches & temporary files")
+            })
+            .role(),
+            a11y::Role::Link
+        );
+        assert_eq!(
+            find_a11y(&leftovers_tree, |n| {
+                n.label() == Some("Show fewer: App leftovers")
+            })
+            .role(),
+            a11y::Role::Link
         );
     }
 }
