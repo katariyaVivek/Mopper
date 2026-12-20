@@ -84,6 +84,65 @@ fn display() -> FontFamily {
     FontFamily::Name("display".into())
 }
 
+/// Semantic typography tokens locked to Mopper's 4-step type ramp
+/// (`28 / 15 / 13 / 12` px; `docs/wireframes.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypeRole {
+    /// 28 px semibold display (hero free-space readout).
+    Display,
+    /// 15 px semibold heading (panel/card/modal titles, dock primary, right-aligned sizes).
+    Heading,
+    /// 13 px regular proportional body text.
+    Body,
+    /// 12 px regular proportional caption, badge, or metadata note.
+    Caption,
+    /// 12 px semibold subheading (e.g. "Why Mopper thinks this").
+    Subheading,
+}
+
+impl TypeRole {
+    #[cfg(test)]
+    const ALL: [Self; 5] = [
+        Self::Display,
+        Self::Heading,
+        Self::Body,
+        Self::Caption,
+        Self::Subheading,
+    ];
+
+    const fn size(self) -> f32 {
+        match self {
+            Self::Display => 28.0,
+            Self::Heading => 15.0,
+            Self::Body => 13.0,
+            Self::Caption | Self::Subheading => 12.0,
+        }
+    }
+
+    fn family(self) -> FontFamily {
+        match self {
+            Self::Display => display(),
+            Self::Heading | Self::Subheading => semi(),
+            Self::Body | Self::Caption => FontFamily::Proportional,
+        }
+    }
+
+    fn font_id(self) -> FontId {
+        FontId::new(self.size(), self.family())
+    }
+}
+
+fn role_font(role: TypeRole) -> FontId {
+    role.font_id()
+}
+
+fn role_text(role: TypeRole, text: impl Into<String>, color: Color32) -> RichText {
+    RichText::new(text)
+        .size(role.size())
+        .family(role.family())
+        .color(color)
+}
+
 // --------------------------------------------------------------- state --
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4088,19 +4147,13 @@ impl MopperApp {
  if history_on { " and saves completed folder measurements to your history" } else { "" }
                                                 )
                                             };
-                                            let title_resp = ui.label(
-                                                RichText::new(title)
-                                                    .size(18.0)
-                                                    .family(semi())
-                                                    .color(FOAM),
-                                            );
+                                            let title_resp = ui.label(role_text(
+                                                TypeRole::Heading,
+                                                title,
+                                                FOAM,
+                                            ));
                                             a11y::live_status(&title_resp, title);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(body).size(13.0).color(MIST),
-                                                )
-                                                .wrap(),
-                                            );
+                                            tabular_label_wrapped(ui, TypeRole::Body, &body, MIST);
                                             ui.add_space(2.0);
                                             ui.label(
                                                 RichText::new(esc_hint).size(12.0).color(MIST),
@@ -4198,19 +4251,13 @@ impl MopperApp {
  if history_on { " and saving completed measurements to your history" } else { "" }
                                                 )
                                             };
-                                            let title_resp = ui.label(
-                                                RichText::new(title)
-                                                    .size(18.0)
-                                                    .family(semi())
-                                                    .color(FOAM),
-                                            );
+                                            let title_resp = ui.label(role_text(
+                                                TypeRole::Heading,
+                                                title,
+                                                FOAM,
+                                            ));
                                             a11y::live_status(&title_resp, title);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(body).size(13.0).color(MIST),
-                                                )
-                                                .wrap(),
-                                            );
+                                            tabular_label_wrapped(ui, TypeRole::Body, &body, MIST);
                                             if started.elapsed() >= CLOSE_DRAIN_GRACE {
                                                 ui.add_space(6.0);
                                                 ui.add(
@@ -5017,9 +5064,10 @@ impl MopperApp {
         };
         let enabled = clean_block.is_none() && now + rec > 0;
         let p = ui.painter().clone();
-        let g = p.layout_no_wrap(
-            label.clone(),
-            FontId::new(15.0, semi()),
+        let g = layout_tabular(
+            &p,
+            &label,
+            role_font(TypeRole::Heading),
             if enabled { FOAM } else { MIST },
         );
         let b = Rect::from_min_size(
@@ -5179,10 +5227,10 @@ impl MopperApp {
         } else {
             format!("{primary_full}. {}", secondary.join(". "))
         };
-        let primary_font = FontId::new(15.0, semi());
+        let primary_font = role_font(TypeRole::Heading);
         let mut primary = fit_candidate(&p, &primary_opts, primary_font.clone(), FOAM, room);
         if primary.size().x > room && room > 0.0 {
-            primary = p.layout(primary.text().to_string(), primary_font, FOAM, room);
+            primary = layout_tabular_wrapped(&p, primary.text(), primary_font, FOAM, room);
         }
         #[derive(Clone, Copy)]
         enum DockLink {
@@ -5247,7 +5295,7 @@ impl MopperApp {
         }
         if !candidates.is_empty() {
             let base_w = secondary.first().map_or(0.0, |s| {
-                p.layout_no_wrap(s.clone(), FontId::proportional(13.0), sec_color)
+                layout_tabular(&p, s, role_font(TypeRole::Body), sec_color)
                     .size()
                     .x
             });
@@ -5496,12 +5544,7 @@ impl MopperApp {
                 _ => "Not scanned".into(),
             }
         };
-        let headline_resp = ui.label(
-            RichText::new(&headline)
-                .size(28.0)
-                .family(display())
-                .color(FOAM),
-        );
+        let headline_resp = tabular_label(ui, TypeRole::Display, &headline, FOAM);
         a11y::heading(&headline_resp, &headline, 2);
         let after = if now > 0 {
             format!("about {} after cleaning", amount(d.info.free + now))
@@ -5510,10 +5553,11 @@ impl MopperApp {
         } else {
             " ".into()
         };
-        ui.label(
-            RichText::new(after)
-                .size(13.0)
-                .color(if now > 0 { SHALLOWS } else { MIST }),
+        tabular_label(
+            ui,
+            TypeRole::Body,
+            &after,
+            if now > 0 { SHALLOWS } else { MIST },
         );
         ui.add_space(14.0);
 
@@ -5541,7 +5585,7 @@ impl MopperApp {
             format!("{} · {} capacity", d.letter(), amount(d.info.total))
         };
         ui.add_space(2.0);
-        ui.label(RichText::new(cap).size(12.0).color(MIST));
+        tabular_label(ui, TypeRole::Caption, &cap, MIST);
         ui.add_space(16.0);
         self.other_drives(ui, c);
         self.unlisted_note(ui);
@@ -5766,11 +5810,11 @@ impl MopperApp {
         }
         if let Some(matches) = search_matches {
             ui.add(
-                egui::Label::new(
-                    RichText::new("Covers folders 1 MB or larger")
-                        .size(11.0)
-                        .color(MIST),
-                )
+                egui::Label::new(role_text(
+                    TypeRole::Caption,
+                    "Covers folders 1 MB or larger",
+                    MIST,
+                ))
                 .wrap(),
             );
             ui.add_space(2.0);
@@ -6400,12 +6444,8 @@ impl MopperApp {
                                         _ => "Not scanned".into(),
                                     }
                                 };
-                                let headline_resp = ui.label(
-                                    RichText::new(&headline)
-                                        .size(28.0)
-                                        .family(display())
-                                        .color(FOAM),
-                                );
+                                let headline_resp =
+                                    tabular_label(ui, TypeRole::Display, &headline, FOAM);
                                 a11y::heading(&headline_resp, &headline, 2);
                                 let after = if now > 0 {
                                     format!(
@@ -6416,7 +6456,7 @@ impl MopperApp {
                                 } else {
                                     d.letter()
                                 };
-                                ui.label(RichText::new(after).size(13.0).color(SHALLOWS));
+                                tabular_label(ui, TypeRole::Body, &after, SHALLOWS);
                                 if matches!(
                                     d.status,
                                     DriveStatus::NotScanned
@@ -6672,7 +6712,9 @@ impl MopperApp {
                         egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                            let title_resp = ui.add(egui::Label::new(RichText::new(&title).size(18.0).family(semi()).color(FOAM)).wrap());
+                            let title_resp = ui.add(
+                                egui::Label::new(role_text(TypeRole::Heading, &title, FOAM)).wrap(),
+                            );
                             a11y::heading(&title_resp, &title, 2);
                             if matches!(insp.stage, InspectStage::Ready { .. } | InspectStage::Measuring { .. } | InspectStage::File { .. }) {
                                 Frame::new()
@@ -6681,7 +6723,7 @@ impl MopperApp {
                                     .corner_radius(4.0)
                                     .inner_margin(Margin::symmetric(8, 2))
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new(&ex.badge).size(11.0).color(MIST));
+                                        ui.label(role_text(TypeRole::Caption, &ex.badge, MIST));
                                     });
                             }
                         },
@@ -6691,7 +6733,7 @@ impl MopperApp {
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
                             if !size_str.is_empty() {
-                                ui.label(RichText::new(&size_str).size(16.0).family(semi()).color(size_color));
+                                tabular_label(ui, TypeRole::Heading, &size_str, size_color);
                             }
                         },
                     );
@@ -6749,7 +6791,11 @@ impl MopperApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).family(semi()).color(FOAM));
+                                    let ev_resp = ui.label(role_text(
+                                        TypeRole::Subheading,
+                                        "Why Mopper thinks this",
+                                        FOAM,
+                                    ));
                                     a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                                     for line in &ex.evidence {
                                         ui.add(egui::Label::new(RichText::new(line).size(12.0).color(MIST)).wrap());
@@ -6778,7 +6824,7 @@ impl MopperApp {
                             } else {
                                 format!("Measuring folder… {} scanned", files_text(files))
                             };
-                            ui.label(RichText::new(status).size(12.0).color(MIST));
+                            tabular_label_wrapped(ui, TypeRole::Caption, &status, MIST);
                         }
 
                         // Child folders, top direct files, and Files and small folders summary
@@ -8972,7 +9018,11 @@ impl MopperApp {
                     }
                     ui.add(egui::Label::new(RichText::new(opened_sentence(f, kept, kept_label)).size(15.0).color(FOAM)).wrap());
                     ui.add_space(8.0);
-                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
+                    let ev_resp = ui.label(role_text(
+                        TypeRole::Subheading,
+                        "Why Mopper thinks this",
+                        FOAM,
+                    ));
                     a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                     for e in &f.evidence {
                         bullet(ui, e);
@@ -9477,6 +9527,7 @@ fn result_lines(l: &Cleaned, letter: &str, free: u64) -> (String, Vec<String>) {
 
 /// Joins `parts` with " · " while they fit in `max_w`. Even the first part
 /// must fit within `max_w`; parts are dropped whole, never cut.
+#[cfg(test)]
 fn fit_parts(
     p: &egui::Painter,
     parts: &[String],
@@ -9510,9 +9561,9 @@ fn dock_detail(
     room: f32,
     confirm: bool,
 ) -> Option<Arc<egui::Galley>> {
-    fit_parts(p, parts, 13.0, color, room).or_else(|| {
+    fit_parts_tabular(p, parts, TypeRole::Body.size(), color, room).or_else(|| {
         let warning = parts.first().filter(|_| confirm)?;
-        Some(p.layout_no_wrap(warning.clone(), FontId::proportional(13.0), color))
+        Some(layout_tabular(p, warning, role_font(TypeRole::Body), color))
     })
 }
 
@@ -9553,7 +9604,7 @@ fn fit_candidate(
 ) -> Arc<egui::Galley> {
     let mut last = None;
     for opt in options {
-        let g = p.layout_no_wrap(opt.clone(), font.clone(), color);
+        let g = layout_tabular(p, opt, font.clone(), color);
         if g.size().x <= max_w {
             return g;
         }
@@ -9646,29 +9697,33 @@ fn tabular_digit_widths(p: &egui::Painter, font: &FontId) -> ([f32; 10], f32) {
     entry
 }
 
-/// Lays out `text` with each ASCII digit (`0`–`9`) centered in a fixed advance
-/// cell equal to the widest digit in `font`, keeping punctuation, spaces, and
-/// units at their native widths.
-fn layout_tabular(
+/// Builds a `LayoutJob` for `text` with each ASCII digit (`0`–`9`) centered in
+/// a fixed advance cell equal to the widest digit in `font`, keeping
+/// punctuation, spaces, and units at their native widths.
+fn tabular_layout_job(
     p: &egui::Painter,
     text: &str,
     font: FontId,
     color: Color32,
-) -> Arc<egui::Galley> {
-    if !text.bytes().any(|b| b.is_ascii_digit()) {
-        return p.layout_no_wrap(text.to_string(), font, color);
-    }
+    max_width: f32,
+) -> LayoutJob {
     let fmt = TextFormat {
         font_id: font,
         color,
         ..Default::default()
     };
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        let mut job = LayoutJob::single_section(text.to_string(), fmt);
+        job.wrap.max_width = max_width;
+        return job;
+    }
     let (widths, cell_w) = tabular_digit_widths(p, &fmt.font_id);
 
     let mut job = LayoutJob {
         round_output_to_gui: false,
         ..Default::default()
     };
+    job.wrap.max_width = max_width;
     let mut pending_pad = 0.0f32;
     let mut run_start: Option<usize> = None;
 
@@ -9704,7 +9759,52 @@ fn layout_tabular(
         push_section(&mut job, "", pending_pad);
     }
 
-    p.layout_job(job)
+    job
+}
+
+/// Lays out `text` on a single line with each ASCII digit (`0`–`9`) centered in
+/// a fixed advance cell equal to the widest digit in `font`.
+fn layout_tabular(
+    p: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Arc<egui::Galley> {
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        return p.layout_no_wrap(text.to_string(), font, color);
+    }
+    p.layout_job(tabular_layout_job(p, text, font, color, f32::INFINITY))
+}
+
+/// Lays out `text` wrapped to `max_width` with fixed-width ASCII digits.
+fn layout_tabular_wrapped(
+    p: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Arc<egui::Galley> {
+    p.layout_job(tabular_layout_job(p, text, font, color, max_width))
+}
+
+/// Renders a single-line label at `role` with tabular digits, returning its
+/// `Response` so callers can attach `a11y::heading` or `a11y::live_status*`.
+fn tabular_label(ui: &mut Ui, role: TypeRole, text: &str, color: Color32) -> egui::Response {
+    let galley = layout_tabular(ui.painter(), text, role_font(role), color);
+    ui.label(galley)
+}
+
+/// Renders a wrapped label at `role` with tabular digits, returning its
+/// `Response` so callers can attach accessibility metadata.
+fn tabular_label_wrapped(
+    ui: &mut Ui,
+    role: TypeRole,
+    text: &str,
+    color: Color32,
+) -> egui::Response {
+    let max_w = ui.available_width().max(1.0);
+    let galley = layout_tabular_wrapped(ui.painter(), text, role_font(role), color, max_w);
+    ui.label(galley)
 }
 
 fn paint_tabular(
@@ -10357,11 +10457,12 @@ fn drive_row(
     } else {
         format!("{} free of {}", amount(d.info.free), amount(d.info.total))
     };
-    p.text(
+    paint_tabular(
+        p,
         Pos2::new(x, rect.min.y + 32.0),
         Align2::LEFT_CENTER,
         &sub,
-        FontId::proportional(13.0),
+        role_font(TypeRole::Body),
         MIST,
     );
     let acc_label = format!("{letter} {label}, {sub}");
@@ -10463,11 +10564,12 @@ fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
         ng,
         color,
     );
-    p.text(
+    paint_tabular(
+        p,
         Pos2::new(size_right, rect.center().y),
         Align2::RIGHT_CENTER,
         size,
-        FontId::proportional(13.0),
+        role_font(TypeRole::Body),
         color,
     );
     if !is_dir && cut {
@@ -10501,7 +10603,7 @@ fn drive_search_row(ui: &mut Ui, m: &FolderMatch) -> bool {
             Some(trunc(
                 p,
                 &m.rel_display,
-                11.0,
+                TypeRole::Caption.size(),
                 MIST,
                 (width - 12.0).max(20.0),
                 false,
@@ -10587,7 +10689,7 @@ fn drop_overlay(ctx: &egui::Context) {
         Pos2::new(card.center().x, card.center().y - 12.0),
         Align2::CENTER_CENTER,
         "Drop a folder to inspect it",
-        FontId::new(18.0, semi()),
+        role_font(TypeRole::Heading),
         FOAM,
     );
     p.text(
@@ -11103,7 +11205,7 @@ fn search_field(ui: &mut Ui, query: &mut String, cfg: &SearchFieldConfig<'_>) ->
 
     let draw_status = |ui: &mut Ui, status: &SearchLiveStatus<'_>| {
         ui.push_id((cfg.id_salt, "status"), |ui| {
-            let status_resp = ui.label(RichText::new(status.text).size(12.0).color(MIST));
+            let status_resp = tabular_label(ui, TypeRole::Caption, status.text, MIST);
             a11y::live_status_throttled(
                 &status_resp,
                 status.phase,
@@ -11822,10 +11924,10 @@ fn build_fonts(fonts_dir: Option<&Path>) -> FontDefinitions {
         };
         fonts
             .font_data
-            .insert("segoe-var-reg".into(), with_axes(400.0, 10.5));
+            .insert("segoe-var-reg".into(), with_axes(400.0, 12.0));
         fonts
             .font_data
-            .insert("segoe-var-semi".into(), with_axes(600.0, 10.5));
+            .insert("segoe-var-semi".into(), with_axes(600.0, 12.0));
         fonts
             .font_data
             .insert("segoe-var-display".into(), with_axes(600.0, 36.0));
@@ -20508,11 +20610,11 @@ mod tests {
         assert!(Arc::ptr_eq(&reg.font, &disp.font));
         assert_eq!(
             reg.tweak.coords,
-            VariationCoords::new([(b"wght", 400.0), (b"opsz", 10.5)])
+            VariationCoords::new([(b"wght", 400.0), (b"opsz", 12.0)])
         );
         assert_eq!(
             sem.tweak.coords,
-            VariationCoords::new([(b"wght", 600.0), (b"opsz", 10.5)])
+            VariationCoords::new([(b"wght", 600.0), (b"opsz", 12.0)])
         );
         assert_eq!(
             disp.tweak.coords,
@@ -33112,5 +33214,370 @@ mod tests {
         assert_eq!(status_zero.live(), Some(a11y::Live::Polite));
         assert!(status_zero.is_live_atomic());
         assert_eq!(status_zero.label(), Some("No matching folders"));
+    }
+
+    #[test]
+    fn type_role_and_source_conform_to_four_step_ramp() {
+        const RAMP: [f32; 4] = [28.0, 15.0, 13.0, 12.0];
+        for role in TypeRole::ALL {
+            assert!(
+                RAMP.contains(&role.size()),
+                "TypeRole::{role:?} emitted off-ramp size {}",
+                role.size()
+            );
+            assert_eq!(role_font(role).size, role.size());
+            assert_eq!(role_font(role).family, role.family());
+        }
+        assert_eq!(role_font(TypeRole::Display), FontId::new(28.0, display()));
+        assert_eq!(role_font(TypeRole::Heading), FontId::new(15.0, semi()));
+        assert_eq!(role_font(TypeRole::Body), FontId::proportional(13.0));
+        assert_eq!(role_font(TypeRole::Caption), FontId::proportional(12.0));
+        assert_eq!(role_font(TypeRole::Subheading), FontId::new(12.0, semi()));
+
+        // Source-level guardrail: zero non-test UI call sites in src/app.rs pass
+        // off-ramp font sizes (18.0, 16.0, or 11.0 px).
+        let src = include_str!("app.rs");
+        let prod = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("src/app.rs must contain mod tests");
+        let off_ramp = ["18.0", "16.0", "11.0"];
+        for (idx, line) in prod.lines().enumerate() {
+            let line_no = idx + 1;
+            for bad in off_ramp {
+                for prefix in [".size(", "FontId::proportional(", "FontId::new("] {
+                    let needle = format!("{prefix}{bad}");
+                    assert!(
+                        !line.contains(&needle),
+                        "off-ramp font size `{needle}` found in non-test src/app.rs:{line_no}: {line}"
+                    );
+                }
+            }
+            if line.contains("trunc(") {
+                for bad in off_ramp {
+                    assert!(
+                        !line.contains(&format!(", {bad},")),
+                        "off-ramp trunc font size `{bad}` found in non-test src/app.rs:{line_no}: {line}"
+                    );
+                }
+            }
+        }
+        // Also check multiline `trunc(` calls for bare off-ramp size arguments.
+        let lines: Vec<&str> = prod.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if line.contains("trunc(") && !line.contains(')') {
+                let block = lines[i..(i + 8).min(lines.len())].join(" ");
+                for bad in off_ramp {
+                    assert!(
+                        !block.contains(&format!(" {bad},")),
+                        "off-ramp multiline trunc size `{bad}` near src/app.rs:{}",
+                        i + 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tabular_label_and_wrapped_keep_identical_widths_across_digits() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let mut checked = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                for role in TypeRole::ALL {
+                    let r_a = tabular_label(ui, role, "11.1 GB", FOAM);
+                    let r_b = tabular_label(ui, role, "88.8 GB", FOAM);
+                    assert!(
+                        (r_a.rect.width() - r_b.rect.width()).abs() < 0.05,
+                        "tabular_label width mismatch for {role:?}: {} vs {}",
+                        r_a.rect.width(),
+                        r_b.rect.width()
+                    );
+                }
+
+                for wrap_w in [400.0f32, 160.0f32] {
+                    let mut w_a = 0.0;
+                    let mut w_b = 0.0;
+                    ui.allocate_ui(Vec2::new(wrap_w, 200.0), |ui| {
+                        ui.set_width(wrap_w);
+                        w_a = tabular_label_wrapped(ui, TypeRole::Body, "11.1 GB", MIST)
+                            .rect
+                            .width();
+                        w_b = tabular_label_wrapped(ui, TypeRole::Body, "88.8 GB", MIST)
+                            .rect
+                            .width();
+                    });
+                    assert!(
+                        (w_a - w_b).abs() < 0.05,
+                        "tabular_label_wrapped width mismatch at wrap_w={wrap_w}: {w_a} vs {w_b}"
+                    );
+
+                    let g_a = layout_tabular_wrapped(
+                        ui.painter(),
+                        "Deleted 11.1 GB so far. Stopping ends cleanup before Mopper closes.",
+                        role_font(TypeRole::Body),
+                        MIST,
+                        wrap_w,
+                    );
+                    let g_b = layout_tabular_wrapped(
+                        ui.painter(),
+                        "Deleted 88.8 GB so far. Stopping ends cleanup before Mopper closes.",
+                        role_font(TypeRole::Body),
+                        MIST,
+                        wrap_w,
+                    );
+                    assert_eq!(g_a.rows.len(), g_b.rows.len());
+                    assert!(
+                        (g_a.size().x - g_b.size().x).abs() < 0.05,
+                        "wrapped tabular sentence width mismatch at wrap_w={wrap_w}: {} vs {}",
+                        g_a.size().x,
+                        g_b.size().x
+                    );
+                }
+                checked = true;
+            },
+        );
+        out.textures_delta.clear();
+        assert!(checked);
+    }
+
+    #[test]
+    fn dock_and_numeric_surfaces_use_tabular_widths() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // 1. dock_detail and fit_candidate keep identical widths for narrow vs wide digits.
+        let mut checked_helpers = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let p = ui.painter();
+                let d_a = dock_detail(p, &["Deleted 11.1 GB so far".into()], MIST, 400.0, false)
+                    .expect("detail fits");
+                let d_b = dock_detail(p, &["Deleted 88.8 GB so far".into()], MIST, 400.0, false)
+                    .expect("detail fits");
+                assert!(
+                    (d_a.size().x - d_b.size().x).abs() < 0.05,
+                    "dock_detail must use tabular digits: {} vs {}",
+                    d_a.size().x,
+                    d_b.size().x
+                );
+
+                let c_a = fit_candidate(
+                    p,
+                    &["11.1 GB selected on C:".into()],
+                    role_font(TypeRole::Heading),
+                    FOAM,
+                    400.0,
+                );
+                let c_b = fit_candidate(
+                    p,
+                    &["88.8 GB selected on C:".into()],
+                    role_font(TypeRole::Heading),
+                    FOAM,
+                    400.0,
+                );
+                assert!(
+                    (c_a.size().x - c_b.size().x).abs() < 0.05,
+                    "fit_candidate must use tabular digits: {} vs {}",
+                    c_a.size().x,
+                    c_b.size().x
+                );
+                checked_helpers = true;
+            },
+        );
+        out.textures_delta.clear();
+        assert!(checked_helpers);
+
+        // Helper to extract the galley width of a painted text matching `needle`.
+        fn text_galley_width(shapes: &[egui::epaint::ClippedShape], needle: &str) -> f32 {
+            fn walk(s: &Shape, needle: &str) -> Option<f32> {
+                match s {
+                    Shape::Text(t) if t.galley.text() == needle => Some(t.galley.size().x),
+                    Shape::Vec(v) => v.iter().find_map(|x| walk(x, needle)),
+                    _ => None,
+                }
+            }
+            shapes
+                .iter()
+                .find_map(|cs| walk(&cs.shape, needle))
+                .unwrap_or_else(|| panic!("text `{needle}` not found in painted shapes"))
+        }
+
+        let run_shapes = |draw: &mut dyn FnMut(&mut Ui)| -> Vec<egui::epaint::ClippedShape> {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+                    ..Default::default()
+                },
+                draw,
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        // 2. inspect_item_row size column
+        let s_a = run_shapes(&mut |ui| {
+            inspect_item_row(ui, "Temp", "11.1 GB", true);
+        });
+        let s_b = run_shapes(&mut |ui| {
+            inspect_item_row(ui, "Temp", "88.8 GB", true);
+        });
+        assert!(
+            (text_galley_width(&s_a, "11.1 GB") - text_galley_width(&s_b, "88.8 GB")).abs() < 0.05,
+            "inspect_item_row size must be tabular"
+        );
+
+        // 3. drive_row capacity text
+        let make_drive = |free_gb: u64, total_gb: u64| {
+            let mut info = test_drive(Path::new("D:\\"));
+            info.label = "Data".into();
+            info.total = total_gb * 1_000_000_000;
+            info.free = free_gb * 1_000_000_000;
+            DriveState {
+                info,
+                tree: DirNode::default(),
+                root_files: Vec::new(),
+                status: DriveStatus::Done(1.0),
+                denied: Vec::new(),
+            }
+        };
+        let d1 = make_drive(111, 222);
+        let d8 = make_drive(888, 999);
+        let sub1 = format!("{} free of {}", amount(d1.info.free), amount(d1.info.total));
+        let sub8 = format!("{} free of {}", amount(d8.info.free), amount(d8.info.total));
+        let dr_a = run_shapes(&mut |ui| {
+            drive_row(ui, 0, &d1, None);
+        });
+        let dr_b = run_shapes(&mut |ui| {
+            drive_row(ui, 0, &d8, None);
+        });
+        assert!(
+            (text_galley_width(&dr_a, &sub1) - text_galley_width(&dr_b, &sub8)).abs() < 0.05,
+            "drive_row capacity readout must be tabular"
+        );
+
+        // 4. search_field live match counter
+        let sf_a = run_shapes(&mut |ui| {
+            let mut q = "a".to_string();
+            search_field(
+                ui,
+                &mut q,
+                &SearchFieldConfig {
+                    id_salt: "tab_test",
+                    label: "Search",
+                    hint: "Search…",
+                    desired_width: 200.0,
+                    live_status: Some(SearchLiveStatus {
+                        phase: 1,
+                        text: "111 folders",
+                    }),
+                    inline_status: true,
+                },
+            );
+        });
+        let sf_b = run_shapes(&mut |ui| {
+            let mut q = "a".to_string();
+            search_field(
+                ui,
+                &mut q,
+                &SearchFieldConfig {
+                    id_salt: "tab_test",
+                    label: "Search",
+                    hint: "Search…",
+                    desired_width: 200.0,
+                    live_status: Some(SearchLiveStatus {
+                        phase: 1,
+                        text: "888 folders",
+                    }),
+                    inline_status: true,
+                },
+            );
+        });
+        assert!(
+            (text_galley_width(&sf_a, "111 folders") - text_galley_width(&sf_b, "888 folders"))
+                .abs()
+                < 0.05,
+            "search_field live status must be tabular"
+        );
+    }
+
+    #[test]
+    fn why_mopper_thinks_this_matches_in_inspected_block_and_opened() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        fn find_style(
+            shapes: &[egui::epaint::ClippedShape],
+            needle: &str,
+        ) -> Option<(f32, FontFamily, Color32)> {
+            fn walk(s: &Shape, needle: &str) -> Option<(f32, FontFamily, Color32)> {
+                match s {
+                    Shape::Text(t) if t.galley.text() == needle => {
+                        let sec = t.galley.job.sections.first()?;
+                        Some((
+                            sec.format.font_id.size,
+                            sec.format.font_id.family.clone(),
+                            sec.format.color,
+                        ))
+                    }
+                    Shape::Vec(v) => v.iter().find_map(|x| walk(x, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        // 1. inspected_block
+        let mut app = showcase();
+        let mut root_node = node("Temp", 1_500_000_000);
+        root_node.unreadable = 1;
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Windows\Temp"),
+            rel_path: Vec::new(),
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: Vec::new(),
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let mut out_insp = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                ..Default::default()
+            },
+            |ui| app.inspected_block(ui, &mut Clicks::default()),
+        );
+        out_insp.textures_delta.clear();
+        let insp_style = find_style(&out_insp.shapes, "Why Mopper thinks this")
+            .expect("inspected_block must render 'Why Mopper thinks this'");
+
+        // 2. opened finding row
+        let app_open = showcase();
+        let mut out_open = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                ..Default::default()
+            },
+            |ui| app_open.opened(ui, 0, &mut Clicks::default()),
+        );
+        out_open.textures_delta.clear();
+        let open_style = find_style(&out_open.shapes, "Why Mopper thinks this")
+            .expect("opened must render 'Why Mopper thinks this'");
+
+        assert_eq!(insp_style, (12.0, semi(), FOAM));
+        assert_eq!(insp_style, open_style);
     }
 }
