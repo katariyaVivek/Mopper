@@ -5733,51 +5733,42 @@ impl MopperApp {
             d.status,
             DriveStatus::Scanning(_) | DriveStatus::Stopped | DriveStatus::Done(_)
         );
+        let search_matches = if show_search && !self.drive_query.trim().is_empty() {
+            Some(self.drive_search_cached(d))
+        } else {
+            None
+        };
         if show_search {
             let mut query = self.drive_query.clone();
-            let has_text = !query.is_empty();
+            let summary = search_matches.as_ref().map(|m| {
+                if m.is_empty() {
+                    (0u8, "No matching folders".to_string())
+                } else {
+                    (1u8, plural(m.len() as u64, "folder", "folders"))
+                }
+            });
             let avail = ui.available_width();
-            let frame_resp = Frame::new()
-                .fill(ABYSS)
-                .stroke(Stroke::new(1.0, SHORE))
-                .corner_radius(6.0)
-                .inner_margin(Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(MIN_TARGET);
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let clear_w = if has_text { 42.0 } else { 0.0 };
-                        let edit_w = (avail - 18.0 - clear_w).max(60.0);
-                        let edit_resp = ui.add(
-                            egui::TextEdit::singleline(&mut query)
-                                .id_salt("drive_search")
-                                .hint_text(RichText::new("Search folders…").size(13.0).color(MIST))
-                                .font(FontId::proportional(13.0))
-                                .text_color(FOAM)
-                                .frame(Frame::NONE)
-                                .desired_width(edit_w),
-                        );
-                        if has_text && link(ui, "Clear", 12.0) {
-                            query.clear();
-                        }
-                        edit_resp
-                    })
-                    .inner
-                });
-            paint_focus_ring(ui, frame_resp.response.rect, 6.0, &frame_resp.inner);
+            search_field(
+                ui,
+                &mut query,
+                &SearchFieldConfig {
+                    id_salt: "drive_search",
+                    label: "Search folders",
+                    hint: "Search folders…",
+                    desired_width: (avail - 18.0).max(60.0),
+                    live_status: summary.as_ref().map(|(phase, text)| SearchLiveStatus {
+                        phase: *phase,
+                        text,
+                    }),
+                    inline_status: false,
+                },
+            );
             if query != self.drive_query {
                 c.drive_query = Some(query);
             }
             ui.add_space(4.0);
         }
-        if show_search && !self.drive_query.trim().is_empty() {
-            let matches = self.drive_search_cached(d);
-            let summary = if matches.is_empty() {
-                "No matching folders".to_string()
-            } else {
-                plural(matches.len() as u64, "folder", "folders")
-            };
-            ui.label(RichText::new(summary).size(12.0).color(MIST));
+        if let Some(matches) = search_matches {
             ui.add(
                 egui::Label::new(
                     RichText::new("Covers folders 1 MB or larger")
@@ -6807,7 +6798,6 @@ impl MopperApp {
                             if can_filter {
                                 ui.add_space(2.0);
                                 let mut query = self.inspect_query.clone();
-                                let has_text = !query.is_empty();
                                 let avail = ui.available_width();
                                 let input_w = 240.0f32.min((avail - 120.0).max(140.0));
                                 let filtering = !self.inspect_query.trim().is_empty();
@@ -6816,54 +6806,30 @@ impl MopperApp {
                                 } else {
                                     None
                                 };
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    let frame_resp = Frame::new()
-                                        .fill(ABYSS)
-                                        .stroke(Stroke::new(1.0, SHORE))
-                                        .corner_radius(6.0)
-                                        .inner_margin(Margin::symmetric(8, 4))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.set_min_height(MIN_TARGET);
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                let clear_w = if has_text { 36.0 } else { 0.0 };
-                                                let edit_w = (input_w - clear_w).max(96.0);
-                                                let edit_resp = ui.add(
-                                                    egui::TextEdit::singleline(&mut query)
-                                                        .id_salt("inspect_search")
-                                                        .hint_text(
-                                                            RichText::new("Filter subfolders…")
-                                                                .size(13.0)
-                                                                .color(MIST),
-                                                        )
-                                                        .font(FontId::proportional(13.0))
-                                                        .text_color(FOAM)
-                                                        .frame(Frame::NONE)
-                                                        .desired_width(edit_w),
-                                                );
-                                                if has_text && link(ui, "Clear", 12.0) {
-                                                    query.clear();
-                                                }
-                                                edit_resp
-                                            })
-                                            .inner
-                                        });
-                                    paint_focus_ring(
-                                        ui,
-                                        frame_resp.response.rect,
-                                        6.0,
-                                        &frame_resp.inner,
-                                    );
-                                    if let Some(ref m) = matches {
-                                        let summary = if m.is_empty() {
-                                            "No matching folders".to_string()
-                                        } else {
-                                            plural(m.len() as u64, "folder", "folders")
-                                        };
-                                        ui.label(RichText::new(summary).size(12.0).color(MIST));
+                                let summary = matches.as_ref().map(|m| {
+                                    if m.is_empty() {
+                                        (0u8, "No matching folders".to_string())
+                                    } else {
+                                        (1u8, plural(m.len() as u64, "folder", "folders"))
                                     }
                                 });
+                                search_field(
+                                    ui,
+                                    &mut query,
+                                    &SearchFieldConfig {
+                                        id_salt: "inspect_search",
+                                        label: "Filter subfolders",
+                                        hint: "Filter subfolders…",
+                                        desired_width: input_w,
+                                        live_status: summary.as_ref().map(|(phase, text)| {
+                                            SearchLiveStatus {
+                                                phase: *phase,
+                                                text,
+                                            }
+                                        }),
+                                        inline_status: true,
+                                    },
+                                );
                                 if query != self.inspect_query {
                                     c.inspect_query = Some(query);
                                 }
@@ -10754,6 +10720,102 @@ fn paint_focus_ring(ui: &Ui, rect: Rect, rounding: impl Into<CornerRadius>, resp
             Stroke::new(2.0, SHALLOWS),
             egui::StrokeKind::Outside,
         );
+    }
+}
+
+/// Minimum interval (seconds) between same-phase polite live-status updates
+/// while typing in a search field. Distinct phases (empty vs. non-empty
+/// results) announce immediately.
+const SEARCH_LIVE_THROTTLE_SECS: f64 = 0.75;
+
+/// Dynamic match count status announced via `a11y::live_status_throttled`.
+struct SearchLiveStatus<'a> {
+    phase: u8,
+    text: &'a str,
+}
+
+/// Configuration for [`search_field`], shared across folder search surfaces
+/// and generic enough for future adoption by `apps_toolbar`.
+struct SearchFieldConfig<'a> {
+    id_salt: &'a str,
+    label: &'a str,
+    hint: &'a str,
+    desired_width: f32,
+    live_status: Option<SearchLiveStatus<'a>>,
+    inline_status: bool,
+}
+
+/// Renders an accessible single-line search field with a persistent visible
+/// label, a 1 px `OUTLINE` border over an `ABYSS` fill (WCAG 2.2 SC 1.4.11),
+/// explicit AccessKit naming (`a11y::text_input`), an inline `Clear` action
+/// when non-empty, keyboard-only `paint_focus_ring`, and an optional polite
+/// throttled live match-count status (`a11y::live_status_throttled`).
+fn search_field(ui: &mut Ui, query: &mut String, cfg: &SearchFieldConfig<'_>) -> egui::Response {
+    ui.label(RichText::new(cfg.label).size(12.0).color(MIST));
+
+    let draw_box = |ui: &mut Ui, query: &mut String| {
+        let has_text = !query.is_empty();
+        let frame_resp = Frame::new()
+            .fill(ABYSS)
+            .stroke(Stroke::new(1.0, OUTLINE))
+            .corner_radius(6.0)
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(MIN_TARGET);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let clear_w = if has_text { 42.0 } else { 0.0 };
+                    let edit_w = (cfg.desired_width - clear_w).max(60.0);
+                    let edit_resp = ui.add(
+                        egui::TextEdit::singleline(query)
+                            .id_salt(cfg.id_salt)
+                            .hint_text(RichText::new(cfg.hint).size(13.0).color(MIST))
+                            .font(FontId::proportional(13.0))
+                            .text_color(FOAM)
+                            .frame(Frame::NONE)
+                            .desired_width(edit_w),
+                    );
+                    a11y::text_input(&edit_resp, cfg.label);
+                    if has_text && link(ui, "Clear", 12.0) {
+                        query.clear();
+                    }
+                    edit_resp
+                })
+                .inner
+            });
+        paint_focus_ring(ui, frame_resp.response.rect, 6.0, &frame_resp.inner);
+        frame_resp.inner
+    };
+
+    let draw_status = |ui: &mut Ui, status: &SearchLiveStatus<'_>| {
+        ui.push_id((cfg.id_salt, "status"), |ui| {
+            let status_resp = ui.label(RichText::new(status.text).size(12.0).color(MIST));
+            a11y::live_status_throttled(
+                &status_resp,
+                status.phase,
+                status.text,
+                SEARCH_LIVE_THROTTLE_SECS,
+            );
+        });
+    };
+
+    if cfg.inline_status {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let edit_resp = draw_box(ui, query);
+            if let Some(status) = &cfg.live_status {
+                draw_status(ui, status);
+            }
+            edit_resp
+        })
+        .inner
+    } else {
+        let edit_resp = draw_box(ui, query);
+        if let Some(status) = &cfg.live_status {
+            ui.add_space(4.0);
+            draw_status(ui, status);
+        }
+        edit_resp
     }
 }
 
@@ -31252,5 +31314,389 @@ mod tests {
         app.close_inspect();
         assert!(app.inspect_query.is_empty());
         assert!(app.inspect_search_cache.is_none());
+    }
+
+    fn has_outline_search_frame(shapes: &[egui::epaint::ClippedShape]) -> bool {
+        fn check(s: &egui::Shape) -> bool {
+            match s {
+                egui::Shape::Rect(r) => {
+                    r.fill == ABYSS
+                        && r.stroke.color == OUTLINE
+                        && (r.stroke.width - 1.0).abs() < 0.01
+                }
+                egui::Shape::Vec(v) => v.iter().any(check),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|cs| check(&cs.shape))
+    }
+
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn drive_search_field_exposes_outline_border_persistent_label_accesskit_focus_ring_and_live_status(
+    ) {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode {
+                name: r"C:\".into(),
+                bytes: 10 * GB,
+                children: vec![
+                    DirNode {
+                        name: "Alpha".into(),
+                        bytes: 5 * GB,
+                        ..Default::default()
+                    },
+                    DirNode {
+                        name: "Alpine".into(),
+                        bytes: 3 * GB,
+                        ..Default::default()
+                    },
+                    DirNode {
+                        name: "Beta".into(),
+                        bytes: 2 * GB,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+
+        let run_frame = |app: &MopperApp, time: f64, press_tab: bool| -> egui::FullOutput {
+            let mut events = Vec::new();
+            if press_tab {
+                events.push(egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                update_keyboard_focus_mode(ui.ctx());
+                app.largest(ui, &app.drives[0], &mut Clicks::default());
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Empty state: OUTLINE border, persistent visible label, AccessKit TextInput name, no live status.
+        let out_empty = run_frame(&app, 0.0, false);
+        assert!(
+            has_outline_search_frame(&out_empty.shapes),
+            "drive_search must paint a 1 px OUTLINE border around an ABYSS fill"
+        );
+        let texts_empty = collect_texts(&out_empty.shapes);
+        assert!(
+            texts_empty.iter().any(|t| t == "Search folders"),
+            "persistent visible label must appear when empty: {texts_empty:?}"
+        );
+        let tree_empty = out_empty
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (input_ak_id, input_empty) = tree_empty
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == a11y::Role::TextInput && n.label() == Some("Search folders"))
+            .expect("drive_search TextInput node must exist");
+        let input_ak_id = *input_ak_id;
+        assert_eq!(input_empty.value().unwrap_or(""), "");
+        assert!(
+            !tree_empty
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == a11y::Role::Status),
+            "empty query should not emit a live match-count status"
+        );
+
+        // Keyboard Tab focus paints an unclipped 2 px SHALLOWS focus ring around the search frame.
+        let mut focused_out = None;
+        for step in 1..=12 {
+            let out = run_frame(&app, step as f64 * 0.02, true);
+            if out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|t| t.focus == input_ak_id)
+            {
+                // Settle one frame so the focused frame paints its ring.
+                focused_out = Some(run_frame(&app, step as f64 * 0.02 + 0.01, false));
+                break;
+            }
+        }
+        let out_focus = focused_out.expect("Tab navigation must reach drive_search");
+        let rings = focus_rings(&out_focus);
+        assert!(
+            !rings.is_empty(),
+            "keyboard-focused drive_search must paint a SHALLOWS focus ring"
+        );
+        let (clip, rect, _) = rings[0];
+        assert!(
+            clip.contains_rect(rect),
+            "focus ring {rect:?} must not be clipped by {clip:?}"
+        );
+
+        // Populated query (2 matches, phase 1) keeps visible label, AccessKit name & value, and polite live status.
+        app.apply(Clicks {
+            drive_query: Some("alp".into()),
+            ..Default::default()
+        });
+        let out_two = run_frame(&app, 1.0, false);
+        let texts_two = collect_texts(&out_two.shapes);
+        assert!(
+            texts_two.iter().any(|t| t == "Search folders"),
+            "persistent visible label must remain visible when populated: {texts_two:?}"
+        );
+        let tree_two = out_two.platform_output.accesskit_update.as_ref().unwrap();
+        let input_two = find_a11y(tree_two, |n| {
+            n.role() == a11y::Role::TextInput && n.label() == Some("Search folders")
+        });
+        assert_eq!(input_two.value(), Some("alp"));
+        let status_two = find_a11y(tree_two, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_two.live(), Some(a11y::Live::Polite));
+        assert!(status_two.is_live_atomic());
+        assert_eq!(status_two.label(), Some("2 folders"));
+
+        // Rapid same-phase update within throttle interval holds previous announcement.
+        app.apply(Clicks {
+            drive_query: Some("alpha".into()),
+            ..Default::default()
+        });
+        let out_throttled = run_frame(&app, 1.2, false);
+        let tree_throttled = out_throttled
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap();
+        let status_throttled = find_a11y(tree_throttled, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_throttled.label(), Some("2 folders"));
+
+        // After throttle interval elapses, same-phase count updates.
+        let out_one = run_frame(&app, 2.0, false);
+        let tree_one = out_one.platform_output.accesskit_update.as_ref().unwrap();
+        let status_one = find_a11y(tree_one, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_one.label(), Some("1 folder"));
+
+        // Transition to zero matches (phase 0) announces immediately even within throttle interval.
+        app.apply(Clicks {
+            drive_query: Some("zzz".into()),
+            ..Default::default()
+        });
+        let out_zero = run_frame(&app, 2.1, false);
+        let tree_zero = out_zero.platform_output.accesskit_update.as_ref().unwrap();
+        let status_zero = find_a11y(tree_zero, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_zero.live(), Some(a11y::Live::Polite));
+        assert!(status_zero.is_live_atomic());
+        assert_eq!(status_zero.label(), Some("No matching folders"));
+    }
+
+    #[test]
+    fn inspect_search_field_exposes_outline_border_persistent_label_accesskit_focus_ring_and_single_live_status(
+    ) {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let root_node = DirNode {
+            name: "Workspace".into(),
+            bytes: 10 * GB,
+            children: vec![
+                DirNode {
+                    name: "Alpha".into(),
+                    bytes: 5 * GB,
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "Alpine".into(),
+                    bytes: 3 * GB,
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "Beta".into(),
+                    bytes: 2 * GB,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Workspace"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+
+        let run_frame = |app: &MopperApp, time: f64, press_tab: bool| -> egui::FullOutput {
+            let mut events = Vec::new();
+            if press_tab {
+                events.push(egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                update_keyboard_focus_mode(ui.ctx());
+                app.inspected_block(ui, &mut Clicks::default());
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Empty state: OUTLINE border, persistent visible label, AccessKit TextInput name.
+        let out_empty = run_frame(&app, 0.0, false);
+        assert!(
+            has_outline_search_frame(&out_empty.shapes),
+            "inspect_search must paint a 1 px OUTLINE border around an ABYSS fill"
+        );
+        let texts_empty = collect_texts(&out_empty.shapes);
+        assert!(
+            texts_empty.iter().any(|t| t == "Filter subfolders"),
+            "persistent visible label must appear when empty: {texts_empty:?}"
+        );
+        let tree_empty = out_empty.platform_output.accesskit_update.as_ref().unwrap();
+        let (input_ak_id, input_empty) = tree_empty
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == a11y::Role::TextInput && n.label() == Some("Filter subfolders")
+            })
+            .expect("inspect_search TextInput node must exist");
+        let input_ak_id = *input_ak_id;
+        assert_eq!(input_empty.value().unwrap_or(""), "");
+
+        // Focus the inspect_search input via Tab navigation and verify unclipped focus ring.
+        let mut focused_out = None;
+        for step in 1..=20 {
+            let out = run_frame(&app, step as f64 * 0.02, true);
+            if out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|t| t.focus == input_ak_id)
+            {
+                focused_out = Some(run_frame(&app, step as f64 * 0.02 + 0.01, false));
+                break;
+            }
+        }
+        let out_focus = focused_out.expect("Tab navigation must reach inspect_search");
+        let rings = focus_rings(&out_focus);
+        assert!(
+            !rings.is_empty(),
+            "keyboard-focused inspect_search must paint a SHALLOWS focus ring"
+        );
+        let (clip, rect, _) = rings[0];
+        assert!(
+            clip.contains_rect(rect),
+            "focus ring {rect:?} must not be clipped by {clip:?}"
+        );
+
+        // Populated query (2 matches, phase 1) keeps visible label, AccessKit name & value, and polite live status.
+        app.apply(Clicks {
+            inspect_query: Some("alp".into()),
+            ..Default::default()
+        });
+        let out_two = run_frame(&app, 1.0, false);
+        let texts_two = collect_texts(&out_two.shapes);
+        assert!(
+            texts_two.iter().any(|t| t == "Filter subfolders"),
+            "persistent visible label must remain visible when populated: {texts_two:?}"
+        );
+        let tree_two = out_two.platform_output.accesskit_update.as_ref().unwrap();
+        let input_two = find_a11y(tree_two, |n| {
+            n.role() == a11y::Role::TextInput && n.label() == Some("Filter subfolders")
+        });
+        assert_eq!(input_two.value(), Some("alp"));
+        let status_two = find_a11y(tree_two, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_two.live(), Some(a11y::Live::Polite));
+        assert!(status_two.is_live_atomic());
+        assert_eq!(status_two.label(), Some("2 folders"));
+
+        // Rapid same-phase update within throttle interval holds previous announcement.
+        app.apply(Clicks {
+            inspect_query: Some("alpha".into()),
+            ..Default::default()
+        });
+        let out_throttled = run_frame(&app, 1.2, false);
+        let tree_throttled = out_throttled
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap();
+        let status_throttled = find_a11y(tree_throttled, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_throttled.label(), Some("2 folders"));
+
+        // Transition to zero matches (phase 0) announces immediately with exactly ONE Role::Status node
+        // (no duplicate live announcement for the empty-state body label "No matching subfolders.").
+        app.apply(Clicks {
+            inspect_query: Some("zzz".into()),
+            ..Default::default()
+        });
+        let out_zero = run_frame(&app, 1.3, false);
+        let texts_zero = collect_texts(&out_zero.shapes);
+        assert!(
+            texts_zero.iter().any(|t| t == "No matching subfolders."),
+            "empty-state text must remain visible: {texts_zero:?}"
+        );
+        let tree_zero = out_zero.platform_output.accesskit_update.as_ref().unwrap();
+        let status_nodes: Vec<_> = tree_zero
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == a11y::Role::Status)
+            .collect();
+        assert_eq!(
+            status_nodes.len(),
+            1,
+            "inspected_block must emit exactly one live status node on empty results, got {status_nodes:?}"
+        );
+        let (_, status_zero) = status_nodes[0];
+        assert_eq!(status_zero.live(), Some(a11y::Live::Polite));
+        assert!(status_zero.is_live_atomic());
+        assert_eq!(status_zero.label(), Some("No matching folders"));
     }
 }
