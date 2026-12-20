@@ -8998,10 +8998,20 @@ impl MopperApp {
                         first.saturating_sub(1),
                         (last_vis + 2).min(visible_rows.len()),
                     ),
-                    None => (0, 0),
+                    None => {
+                        if list_top >= clip.max.y {
+                            (0, 1)
+                        } else if y <= clip.min.y {
+                            (visible_rows.len() - 1, visible_rows.len())
+                        } else {
+                            (0, 0)
+                        }
+                    }
                 }
             };
 
+            let focused_id = ui.ctx().memory(|m| m.focused());
+            let list_scope = ui.scope_id();
             let mut skipped_space = 0.0f32;
             let mut skipped_ids = 0usize;
             let flush_skipped = |ui: &mut Ui, space: &mut f32, ids: &mut usize| {
@@ -9017,8 +9027,14 @@ impl MopperApp {
 
             for (pos, &(i, reclaimable, fp)) in visible_rows.iter().enumerate() {
                 let in_window = pos >= win_start && pos < win_end;
+                let is_focused = focused_id.is_some_and(|fid| {
+                    // Match `ui.push_id(i, ...)`, which wraps `i` in `IdSalt::new(i)` before `scope_id.with(...)`.
+                    let row_scope = list_scope.with(egui::IdSalt::new(i));
+                    fid == row_scope.with(("cb", i)) || fid == row_scope.with(("row", i))
+                });
                 let must_render = if clip_positive {
                     in_window
+                        || is_focused
                         || self.open_row == Some(i)
                         || self.scroll_to_row == Some(i)
                         || cache.animating_rows.contains(&i)
@@ -10858,6 +10874,22 @@ fn drive_search_row(ui: &mut Ui, m: &FolderMatch) -> bool {
             MIST,
         );
     }
+    let mut acc_label = String::new();
+    for part in [
+        m.name.as_str(),
+        if nested { m.rel_display.as_str() } else { "" },
+        size.as_str(),
+    ]
+    .into_iter()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    {
+        if !acc_label.is_empty() {
+            acc_label.push_str(", ");
+        }
+        acc_label.push_str(part);
+    }
+    a11y::button(&resp, &acc_label, true, None);
     if cut {
         accessible_tooltip(&resp, &m.rel_display);
     }
@@ -31448,6 +31480,161 @@ mod tests {
     }
 
     #[test]
+    fn drive_search_row_exposes_button_role_and_label_variants() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let top_level = FolderMatch {
+            rel_path: vec!["Games".into()],
+            rel_display: "Games".into(),
+            name: "Games".into(),
+            bytes: 2_500_000_000,
+            unreadable: 0,
+        };
+        let nested = FolderMatch {
+            rel_path: vec!["Users".into(), "alex".into(), "Videos".into()],
+            rel_display: r"Users\alex\Videos".into(),
+            name: "Videos".into(),
+            bytes: 1_200_000_000,
+            unreadable: 0,
+        };
+        let unreadable = FolderMatch {
+            rel_path: vec!["ProgramData".into(), "Cache".into()],
+            rel_display: r"ProgramData\Cache".into(),
+            name: "Cache".into(),
+            bytes: 500_000_000,
+            unreadable: 3,
+        };
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.push_id(("drive_search_row", 0usize), |ui| {
+                drive_search_row(ui, &top_level);
+            });
+            ui.push_id(("drive_search_row", 1usize), |ui| {
+                drive_search_row(ui, &nested);
+            });
+            ui.push_id(("drive_search_row", 2usize), |ui| {
+                drive_search_row(ui, &unreadable);
+            });
+        });
+        out.textures_delta.clear();
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let find = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then_some(n))
+                .unwrap_or_else(|| panic!("missing AccessKit node {label:?}"))
+        };
+
+        let top_label = format!("Games, {}", amount(top_level.bytes));
+        let top_node = find(&top_label);
+        assert_eq!(top_node.role(), egui::accesskit::Role::Button);
+        assert!(!top_node.is_disabled());
+        assert_eq!(top_node.description(), None);
+
+        let nested_label = format!("Videos, {}, {}", nested.rel_display, amount(nested.bytes));
+        let nested_node = find(&nested_label);
+        assert_eq!(nested_node.role(), egui::accesskit::Role::Button);
+        assert!(!nested_node.is_disabled());
+        assert_eq!(nested_node.description(), None);
+
+        let unreadable_label = format!(
+            "Cache, {}, ≥\u{a0}{}",
+            unreadable.rel_display,
+            amount(unreadable.bytes)
+        );
+        let unreadable_node = find(&unreadable_label);
+        assert_eq!(unreadable_node.role(), egui::accesskit::Role::Button);
+        assert!(!unreadable_node.is_disabled());
+        assert_eq!(unreadable_node.description(), None);
+    }
+
+    #[test]
+    fn drive_search_row_elided_preserves_button_metadata_and_sets_description() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let nested_elided = FolderMatch {
+            rel_path: vec![
+                "Users".into(),
+                "alex".into(),
+                "VeryLongWorkspaceFolderNameForElisionCheck".into(),
+            ],
+            rel_display: r"Users\alex\VeryLongWorkspaceFolderNameForElisionCheck".into(),
+            name: "VeryLongWorkspaceFolderNameForElisionCheck".into(),
+            bytes: 3_400_000_000,
+            unreadable: 0,
+        };
+        let top_elided = FolderMatch {
+            rel_path: vec!["ExtremelyLongTopLevelFolderNameThatWillElide".into()],
+            rel_display: "ExtremelyLongTopLevelFolderNameThatWillElide".into(),
+            name: "ExtremelyLongTopLevelFolderNameThatWillElide".into(),
+            bytes: 900_000_000,
+            unreadable: 1,
+        };
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(140.0, 240.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.push_id(("drive_search_row", 0usize), |ui| {
+                drive_search_row(ui, &nested_elided);
+            });
+            ui.push_id(("drive_search_row", 1usize), |ui| {
+                drive_search_row(ui, &top_elided);
+            });
+        });
+        out.textures_delta.clear();
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let find = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then_some(n))
+                .unwrap_or_else(|| panic!("missing AccessKit node {label:?}"))
+        };
+
+        let nested_label = format!(
+            "{}, {}, {}",
+            nested_elided.name,
+            nested_elided.rel_display,
+            amount(nested_elided.bytes)
+        );
+        let nested_node = find(&nested_label);
+        assert_eq!(nested_node.role(), egui::accesskit::Role::Button);
+        assert!(!nested_node.is_disabled());
+        assert_eq!(
+            nested_node.description(),
+            Some(nested_elided.rel_display.as_str())
+        );
+
+        let top_label = format!("{}, ≥\u{a0}{}", top_elided.name, amount(top_elided.bytes));
+        let top_node = find(&top_label);
+        assert_eq!(top_node.role(), egui::accesskit::Role::Button);
+        assert!(!top_node.is_disabled());
+        assert_eq!(
+            top_node.description(),
+            Some(top_elided.rel_display.as_str())
+        );
+    }
+
+    #[test]
     fn folder_detail_consequence_label_paints_focus_ring_and_exposes_description() {
         let root = PathBuf::from("/c");
         let dirs = KnownDirs {
@@ -32304,6 +32491,287 @@ mod tests {
         assert!(
             !texts_settled.iter().any(|t| t == "Item 50"),
             "closed off-screen row must be culled once reveal settles"
+        );
+    }
+
+    #[test]
+    fn checklist_group_culling_tab_and_shift_tab_enter_offscreen_groups() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.scans_running = 0;
+        let drive = test_drive(Path::new("/c"));
+        events.send(ScanEvent::Drives(vec![drive])).unwrap();
+        for idx in 0..20usize {
+            let mut f = test_finding(
+                &format!("Cache {idx:02}"),
+                "Short consequence.",
+                Some("explorer_thumbs"),
+                200 * 1024 * 1024,
+                &format!("/c/cache/item_{idx:02}"),
+            );
+            f.group = Group::CachesTemp;
+            events.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        }
+        for idx in 0..20usize {
+            let mut f = test_finding(
+                &format!("Leftover {idx:02}"),
+                "Short consequence.",
+                Some("explorer_thumbs"),
+                200 * 1024 * 1024,
+                &format!("/c/leftover/item_{idx:02}"),
+            );
+            f.group = Group::Leftovers;
+            events.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        }
+        events.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.checked.fill(false);
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let mut list_scope = None;
+        let run_frame = |ctx: &egui::Context,
+                         events: Vec<egui::Event>,
+                         forced_scroll: Option<f32>,
+                         captured_scope: &mut Option<Id>|
+         -> (Vec<String>, f32) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 360.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut offset_y = 0.0f32;
+            let mut out = ctx.run_ui(input, |ui| {
+                update_keyboard_focus_mode(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt("offscreen_group_nav")
+                        .auto_shrink([false, false])
+                        .max_height(320.0);
+                    if let Some(y) = forced_scroll {
+                        sa = sa.vertical_scroll_offset(y);
+                    }
+                    let scroll_out = sa.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.set_width(ui.available_width() - 6.0);
+                        *captured_scope = Some(ui.scope_id());
+                        app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+                        ui.add_space(10.0);
+                        app.group(ui, Group::Leftovers, &mut Clicks::default(), false);
+                    });
+                    offset_y = scroll_out.state.clamped_offset().y;
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                collect_shape_texts(&s.shape, &mut texts);
+            }
+            (texts, offset_y)
+        };
+
+        // 1. At top (scroll_y == 0), Leftovers sits below the fold but mounts its first boundary row.
+        let (texts_top, _) = run_frame(&ctx, vec![], Some(0.0), &mut list_scope);
+        let scope = list_scope.expect("captured list scope");
+        assert!(
+            texts_top.iter().any(|t| t == "Leftover 00"),
+            "off-screen group below the fold must keep its first boundary row mounted"
+        );
+        assert!(
+            !texts_top.iter().any(|t| t == "Leftover 10"),
+            "interior rows of off-screen group below the fold must remain culled"
+        );
+
+        // Focus the last mounted CachesTemp row while Leftovers is still completely below the fold,
+        // then press Tab once to enter Leftover 00's checkbox.
+        let last_mounted_cache = (0..20usize)
+            .rev()
+            .find(|&idx| texts_top.iter().any(|t| t == &format!("Cache {idx:02}")))
+            .expect("at least one CachesTemp row visible at top");
+        let last_cache_row = scope
+            .with(egui::IdSalt::new(last_mounted_cache))
+            .with(("row", last_mounted_cache));
+        ctx.memory_mut(|m| m.request_focus(last_cache_row));
+        let (_, y_before_tab) = run_frame(&ctx, vec![], Some(0.0), &mut list_scope);
+
+        let leftover_first_cb = scope.with(egui::IdSalt::new(20usize)).with(("cb", 20usize));
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], None, &mut list_scope);
+        // Frame where Leftover 00 gains focus and queues scroll_to_rect_animation,
+        // followed by a settle frame where ScrollArea applies the scroll target.
+        let _ = run_frame(&ctx, vec![], None, &mut list_scope);
+        let (texts_after_tab, y_after_tab) = run_frame(&ctx, vec![], None, &mut list_scope);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(leftover_first_cb),
+            "Tab from the last mounted CachesTemp row must enter Leftovers' first boundary row"
+        );
+        assert!(
+            y_after_tab > y_before_tab + 400.0,
+            "focusing the below-the-fold boundary row must scroll Leftovers into view: {y_after_tab} vs {y_before_tab}"
+        );
+        assert!(
+            texts_after_tab.iter().any(|t| t == "Leftover 00"),
+            "Leftover 00 must remain mounted after scrolling into view"
+        );
+
+        // 2. Scroll deep into Leftovers so all CachesTemp rows sit above the fold.
+        let (texts_bottom, _) = run_frame(&ctx, vec![], Some(1600.0), &mut list_scope);
+        assert!(
+            texts_bottom.iter().any(|t| t == "Cache 19"),
+            "off-screen group above the fold must keep its last boundary row mounted"
+        );
+        assert!(
+            !texts_bottom.iter().any(|t| t == "Cache 00"),
+            "non-boundary rows of off-screen group above the fold must remain culled"
+        );
+
+        // Focus the first mounted row in Leftovers and Shift+Tab backward into CachesTemp's last row.
+        let first_mounted_leftover = (20..40usize)
+            .find(|&idx| {
+                texts_bottom
+                    .iter()
+                    .any(|t| t == &format!("Leftover {:02}", idx - 20))
+            })
+            .expect("at least one Leftover row visible at bottom");
+        let start_cb = scope
+            .with(egui::IdSalt::new(first_mounted_leftover))
+            .with(("cb", first_mounted_leftover));
+        ctx.memory_mut(|m| m.request_focus(start_cb));
+        let (_, y_before_shift_tab) = run_frame(&ctx, vec![], None, &mut list_scope);
+
+        let shift_tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        let cache_last_row = scope
+            .with(egui::IdSalt::new(19usize))
+            .with(("row", 19usize));
+        let _ = run_frame(&ctx, vec![shift_tab], None, &mut list_scope);
+        // Frame where Cache 19 gains focus and queues scroll_to_rect_animation,
+        // followed by a settle frame where ScrollArea applies the scroll target.
+        let _ = run_frame(&ctx, vec![], None, &mut list_scope);
+        let (texts_after_shift_tab, y_after_shift_tab) =
+            run_frame(&ctx, vec![], None, &mut list_scope);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(cache_last_row),
+            "Shift+Tab from the first visible Leftovers row must enter CachesTemp's last boundary row"
+        );
+        assert!(
+            y_after_shift_tab + 400.0 < y_before_shift_tab,
+            "focusing the above-the-fold boundary row must scroll CachesTemp into view: {y_after_shift_tab} vs {y_before_shift_tab}"
+        );
+        assert!(
+            texts_after_shift_tab.iter().any(|t| t == "Cache 19"),
+            "Cache 19 must remain mounted after scrolling into view"
+        );
+    }
+
+    #[test]
+    fn checklist_group_culling_retains_focused_row_when_scrolled_out_of_view() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let drive = test_drive(Path::new("/c"));
+        events.send(ScanEvent::Drives(vec![drive])).unwrap();
+        for idx in 0..60usize {
+            events
+                .send(ScanEvent::Finding(Box::new(test_finding(
+                    &format!("Item {idx:02}"),
+                    "Short consequence.",
+                    Some("explorer_thumbs"),
+                    200 * 1024 * 1024,
+                    &format!("/c/cache/item_{idx:02}"),
+                ))))
+                .unwrap();
+        }
+        events.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.show_more[Group::CachesTemp as usize] = true;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let mut list_scope = None;
+        let run_at = |scroll_y: f32, captured_scope: &mut Option<Id>| -> Vec<String> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 360.0))),
+                focused: true,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("focused_row_retention")
+                        .auto_shrink([false, false])
+                        .max_height(320.0)
+                        .vertical_scroll_offset(scroll_y)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            *captured_scope = Some(ui.scope_id());
+                            app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+                        });
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                collect_shape_texts(&s.shape, &mut texts);
+            }
+            texts
+        };
+
+        // Initial render at top to obtain list_scope and register Item 00.
+        let _ = run_at(0.0, &mut list_scope);
+        let scope = list_scope.expect("captured list scope");
+        let item0_cb = scope.with(egui::IdSalt::new(0usize)).with(("cb", 0usize));
+        let item0_row = scope.with(egui::IdSalt::new(0usize)).with(("row", 0usize));
+
+        // 1. Focus Item 00's checkbox, then scroll far past it: Item 00 must stay mounted and focused.
+        ctx.memory_mut(|m| m.request_focus(item0_cb));
+        let _ = run_at(0.0, &mut list_scope);
+        let texts_cb_scrolled = run_at(1500.0, &mut list_scope);
+        assert!(
+            texts_cb_scrolled.iter().any(|t| t == "Item 00"),
+            "row with focused checkbox must remain mounted when scrolled out of view"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(item0_cb),
+            "scrolling a row with a focused checkbox out of view must not drop focus"
+        );
+        assert!(
+            !texts_cb_scrolled.iter().any(|t| t == "Item 05"),
+            "unfocused off-screen rows must remain culled"
+        );
+
+        // 2. Focus Item 00's disclosure row, then scroll far past it: Item 00 must stay mounted and focused.
+        ctx.memory_mut(|m| m.request_focus(item0_row));
+        let _ = run_at(0.0, &mut list_scope);
+        let texts_row_scrolled = run_at(1500.0, &mut list_scope);
+        assert!(
+            texts_row_scrolled.iter().any(|t| t == "Item 00"),
+            "row with focused disclosure control must remain mounted when scrolled out of view"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(item0_row),
+            "scrolling a row with a focused disclosure control out of view must not drop focus"
+        );
+
+        // 3. Once focus is surrendered, Item 00 is culled again while scrolled away.
+        ctx.memory_mut(|m| m.surrender_focus(item0_row));
+        let texts_unfocused = run_at(1500.0, &mut list_scope);
+        assert!(
+            !texts_unfocused.iter().any(|t| t == "Item 00"),
+            "off-screen row must be culled again once it no longer holds focus"
         );
     }
 

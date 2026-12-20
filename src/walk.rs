@@ -7,6 +7,7 @@
 
 use crate::model::DirNode;
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -188,7 +189,14 @@ impl TopFiles {
 
 impl Walker<'_> {
     pub fn walk(&self, path: &Path, name: String) -> DirNode {
-        self.walk_at(path, name, 0, None)
+        let empty = HashSet::new();
+        self.walk_at(path, name, 0, None, &empty)
+    }
+
+    /// Walks `path` while skipping any directory whose normalized path
+    /// ([`crate::platform::norm`]) appears in `skip`.
+    pub fn walk_excluding(&self, path: &Path, name: String, skip: &HashSet<String>) -> DirNode {
+        self.walk_at(path, name, 0, None, skip)
     }
 
     /// Walks `path` while capturing up to `limit` largest direct local files
@@ -200,7 +208,8 @@ impl Walker<'_> {
         limit: usize,
     ) -> (DirNode, Vec<(String, u64)>) {
         let mut top = TopFiles::new(limit);
-        let node = self.walk_at(path, name, 0, Some(&mut top));
+        let empty = HashSet::new();
+        let node = self.walk_at(path, name, 0, Some(&mut top), &empty);
         (node, top.into_vec())
     }
 
@@ -210,12 +219,16 @@ impl Walker<'_> {
         name: String,
         depth: usize,
         mut top_files: Option<&mut TopFiles>,
+        skip: &HashSet<String>,
     ) -> DirNode {
         let mut node = DirNode {
             name,
             ..Default::default()
         };
         if self.cancel.load(Relaxed) {
+            return node;
+        }
+        if !skip.is_empty() && skip.contains(&crate::platform::norm(path)) {
             return node;
         }
         let keep_child_names = depth < self.max_depth && self.keep_min < u64::MAX;
@@ -231,12 +244,16 @@ impl Walker<'_> {
                 return;
             }
             if e.is_dir {
+                let child_path = e.join_to(path);
+                if !skip.is_empty() && skip.contains(&crate::platform::norm(&child_path)) {
+                    return;
+                }
                 let child_name = if keep_child_names {
                     e.name_to_string()
                 } else {
                     String::new()
                 };
-                subdirs.push((e.join_to(path), child_name));
+                subdirs.push((child_path, child_name));
                 return;
             }
             if !crate::rules::covers(&[], self.older_than, "", e.mtime, e.ctime) {
@@ -279,12 +296,12 @@ impl Walker<'_> {
         let children: Vec<DirNode> = if subdirs.len() > 1 {
             subdirs
                 .into_par_iter()
-                .map(|(p, n)| self.walk_at(&p, n, next_depth, None))
+                .map(|(p, n)| self.walk_at(&p, n, next_depth, None, skip))
                 .collect()
         } else {
             subdirs
                 .into_iter()
-                .map(|(p, n)| self.walk_at(&p, n, next_depth, None))
+                .map(|(p, n)| self.walk_at(&p, n, next_depth, None, skip))
                 .collect()
         };
         for c in children {
@@ -1157,5 +1174,109 @@ mod tests {
         assert_eq!(node.files, 206);
         assert_eq!(node.children.len(), 1);
         assert_eq!(node.children[0].name, "sub");
+    }
+
+    #[test]
+    fn walk_excluding_skips_subtrees_handles_mixed_case_root_and_empty_skip() {
+        let dir =
+            std::env::temp_dir().join(format!("mopper-walk-excluding-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("KeepDir")).unwrap();
+        fs::create_dir_all(dir.join("SkipCache/nested")).unwrap();
+        fs::create_dir_all(dir.join("MixedCaseDir/inner")).unwrap();
+
+        fs::write(dir.join("keep.bin"), vec![0u8; 100]).unwrap();
+        fs::write(dir.join("KeepDir/file.bin"), vec![0u8; 250]).unwrap();
+        fs::write(dir.join("SkipCache/nested/deep.bin"), vec![0u8; 5_000]).unwrap();
+        fs::write(dir.join("MixedCaseDir/inner/blob.bin"), vec![0u8; 3_000]).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("KeepDir"), dir.join("link_to_keep")).unwrap();
+
+        let cancel = AtomicBool::new(false);
+
+        // 1. Empty skip set matches Walker::walk.
+        let empty = HashSet::new();
+        let counters_empty = Counters::default();
+        let w_empty = Walker {
+            cancel: &cancel,
+            counters: &counters_empty,
+            keep_min: 0,
+            max_depth: usize::MAX,
+            older_than: 0,
+            denied: None,
+        };
+        let full = w_empty.walk_excluding(&dir, "root".into(), &empty);
+        assert_eq!(full.bytes, 8_350);
+        assert_eq!(full.files, 4);
+        assert_eq!(full.children.len(), 3);
+
+        // 2. Skip SkipCache and MixedCaseDir (using mixed-case + trailing slash).
+        let mut skip = HashSet::new();
+        skip.insert(crate::platform::norm(&dir.join("SkipCache")));
+        skip.insert(crate::platform::norm(&dir.join("mIxEdCaSeDiR/")));
+
+        let listed_start = LISTED.lock().unwrap().len();
+        let counters_skip = Counters::default();
+        let w_skip = Walker {
+            cancel: &cancel,
+            counters: &counters_skip,
+            keep_min: 0,
+            max_depth: usize::MAX,
+            older_than: 0,
+            denied: None,
+        };
+        let pruned = w_skip.walk_excluding(&dir, "root".into(), &skip);
+        let listed_paths: Vec<PathBuf> = LISTED.lock().unwrap()[listed_start..]
+            .iter()
+            .filter(|p| crate::platform::is_within(p, &dir))
+            .cloned()
+            .collect();
+
+        assert_eq!(pruned.bytes, 350);
+        assert_eq!(pruned.files, 2);
+        assert_eq!(pruned.children.len(), 1);
+        assert_eq!(pruned.children[0].name, "KeepDir");
+        assert_eq!(counters_skip.dirs.load(Relaxed), 2);
+        assert!(
+            !listed_paths
+                .iter()
+                .any(|p| crate::platform::is_within(p, &dir.join("SkipCache"))
+                    || crate::platform::is_within(p, &dir.join("MixedCaseDir"))),
+            "skipped subtrees must never be listed: {:?}",
+            listed_paths
+        );
+
+        // 3. Skipping the root path itself skips list_dir and returns an empty node.
+        let mut skip_root = HashSet::new();
+        skip_root.insert(crate::platform::norm(&dir));
+        let listed_root_start = LISTED.lock().unwrap().len();
+        let counters_root = Counters::default();
+        let w_root = Walker {
+            cancel: &cancel,
+            counters: &counters_root,
+            keep_min: 0,
+            max_depth: usize::MAX,
+            older_than: 0,
+            denied: None,
+        };
+        let empty_root = w_root.walk_excluding(&dir, "root".into(), &skip_root);
+        let listed_root_paths: Vec<PathBuf> = LISTED.lock().unwrap()[listed_root_start..]
+            .iter()
+            .filter(|p| crate::platform::is_within(p, &dir))
+            .cloned()
+            .collect();
+
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(
+            listed_root_paths.is_empty(),
+            "root in skip set must not be listed: {:?}",
+            listed_root_paths
+        );
+        assert_eq!(empty_root.bytes, 0);
+        assert_eq!(empty_root.files, 0);
+        assert!(empty_root.children.is_empty());
+        assert_eq!(counters_root.dirs.load(Relaxed), 0);
     }
 }

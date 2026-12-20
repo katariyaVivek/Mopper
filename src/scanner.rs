@@ -11,6 +11,7 @@ use crate::platform::{self, is_within, is_within_norm, norm, KnownDirs};
 use crate::rules::{self, RULES};
 use crate::walk::{list_dir, Counters, Walker};
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -840,6 +841,10 @@ pub(crate) fn leftover_finding(
         .iter()
         .filter(|(p, _)| is_within(p, &c.path))
         .collect();
+    let skip: HashSet<String> = inside
+        .iter()
+        .filter_map(|(p, b)| b.map(|_| norm(p)))
+        .collect();
     let max_depth = inside
         .iter()
         .filter(|(_, b)| b.is_none())
@@ -856,20 +861,22 @@ pub(crate) fn leftover_finding(
         denied: Some(&denied),
     };
     let measured_at = now_unix();
-    let tree = w.walk(&c.path, c.name.clone());
-    let in_caches: u64 = inside
-        .iter()
-        .map(|(p, b)| {
-            b.unwrap_or_else(|| {
-                let mut node = Some(&tree);
-                for part in platform::rel_comps(p, &c.path) {
-                    node = node.and_then(|n| n.child(&part));
-                }
-                node.map_or(0, |n| n.bytes)
-            })
-        })
-        .sum();
-    let bytes = tree.bytes.saturating_sub(in_caches);
+    let tree = w.walk_excluding(&c.path, c.name.clone(), &skip);
+    let mut measured_caches = 0u64;
+    let mut unmeasured_caches = 0u64;
+    for (p, b) in &inside {
+        if let Some(bytes) = b {
+            measured_caches = measured_caches.saturating_add(*bytes);
+        } else {
+            let mut node = Some(&tree);
+            for part in platform::rel_comps(p, &c.path) {
+                node = node.and_then(|n| n.child(&part));
+            }
+            unmeasured_caches = unmeasured_caches.saturating_add(node.map_or(0, |n| n.bytes));
+        }
+    }
+    let in_caches = measured_caches.saturating_add(unmeasured_caches);
+    let bytes = tree.bytes.saturating_sub(unmeasured_caches);
     if bytes < min_bytes.max(1) {
         return None;
     }
@@ -2112,6 +2119,163 @@ pub(crate) mod tests {
                 .any(|(name, bytes)| name == "Files" && *bytes == 100),
             "{:?}",
             f.inside
+        );
+    }
+
+    #[test]
+    fn leftover_finding_skips_measured_caches_and_preserves_accounting() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-leftover-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let app = local.join("ZzqSkipCacheApp");
+
+        // Regular app data.
+        fs::create_dir_all(app.join("Data")).unwrap();
+        fs::write(app.join("app.bin"), vec![0u8; 200]).unwrap();
+        fs::write(app.join("Data/state.bin"), vec![0u8; 300]).unwrap();
+
+        // Pre-measured (Some) top-level caches: must never be listed.
+        let cache = app.join("Cache");
+        let cache_data = cache.join("Cache_Data");
+        fs::create_dir_all(&cache_data).unwrap();
+        fs::write(cache_data.join("chunk.bin"), vec![0u8; 5_000]).unwrap();
+
+        let gpu_cache = app.join("GPUCache");
+        fs::create_dir_all(&gpu_cache).unwrap();
+        fs::write(gpu_cache.join("shader.bin"), vec![0u8; 2_000]).unwrap();
+
+        // Pre-measured (Some) cache inside a personal folder: must be skipped so
+        // PersonalData.bytes is not inflated and reclaimable() does not double-subtract.
+        let user_data = app.join("User Data");
+        let code_cache = user_data.join("Default/Code Cache");
+        fs::create_dir_all(&code_cache).unwrap();
+        fs::write(user_data.join("profile.db"), vec![0u8; 1_000]).unwrap();
+        fs::write(code_cache.join("js.bin"), vec![0u8; 4_000]).unwrap();
+
+        // Unmeasured (None) cache (as passed by uninstall::left_behind): must still
+        // be walked and subtracted from bytes.
+        let fresh_cache = app.join("FreshCache");
+        fs::create_dir_all(&fresh_cache).unwrap();
+        fs::write(fresh_cache.join("live.bin"), vec![0u8; 1_500]).unwrap();
+
+        let dirs = KnownDirs {
+            local_appdata: Some(local),
+            ..Default::default()
+        };
+        let cand = leftovers::Candidate {
+            name: "ZzqSkipCacheApp".into(),
+            path: app.clone(),
+            place: "AppData\\Local",
+        };
+        let listed_caches = vec![
+            (cache.clone(), Some(5_000)),
+            (gpu_cache.clone(), Some(2_000)),
+            (code_cache.clone(), Some(4_000)),
+            (fresh_cache.clone(), None),
+        ];
+
+        let cancel = AtomicBool::new(false);
+        let listed_start = crate::walk::LISTED.lock().unwrap().len();
+        let f = leftover_finding(&cand, &[], &listed_caches, &dirs, &cancel, 0)
+            .expect("leftover finding");
+        let listed_under_app: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()[listed_start..]
+            .iter()
+            .filter(|p| is_within(p, &app))
+            .cloned()
+            .collect();
+
+        // No Some(b) cache directory (or descendant) was listed.
+        for skipped in [&cache, &cache_data, &gpu_cache, &code_cache] {
+            assert!(
+                !listed_under_app.iter().any(|p| is_within(p, skipped)),
+                "pre-measured cache {} must not be listed; listed: {:?}",
+                skipped.display(),
+                listed_under_app
+            );
+        }
+        // Unmeasured None cache was still listed so its current size could be subtracted.
+        assert!(
+            listed_under_app.iter().any(|p| is_within(p, &fresh_cache)),
+            "unmeasured cache {} must still be listed; listed: {:?}",
+            fresh_cache.display(),
+            listed_under_app
+        );
+
+        // Non-cache bytes: 200 (app.bin) + 300 (Data/state.bin) + 1_000 (User Data/profile.db) = 1_500.
+        assert_eq!(f.bytes, 1_500);
+        // Walked files: app.bin, Data/state.bin, User Data/profile.db, FreshCache/live.bin = 4.
+        assert_eq!(f.files, 4);
+        assert_eq!(
+            f.exclude,
+            vec![
+                cache.clone(),
+                gpu_cache.clone(),
+                code_cache.clone(),
+                fresh_cache.clone(),
+            ]
+        );
+        assert!(
+            !f.inside
+                .iter()
+                .any(|(name, _)| name == "Cache" || name == "GPUCache"),
+            "skipped caches should not appear in inside: {:?}",
+            f.inside
+        );
+        assert!(
+            f.inside
+                .iter()
+                .any(|(name, bytes)| name == "User Data" && *bytes == 1_000),
+            "User Data inside size should exclude skipped Code Cache: {:?}",
+            f.inside
+        );
+        assert!(
+            f.inside
+                .iter()
+                .any(|(name, bytes)| name == "Data" && *bytes == 300),
+            "{:?}",
+            f.inside
+        );
+        assert!(
+            f.inside
+                .iter()
+                .any(|(name, bytes)| name == "Files" && *bytes == 200),
+            "{:?}",
+            f.inside
+        );
+
+        assert_eq!(f.personal.len(), 1, "personal: {:?}", f.personal);
+        assert_eq!(f.personal[0].path, user_data);
+        assert_eq!(f.personal[0].bytes, 1_000);
+        assert_eq!(f.reclaimable(), 500);
+
+        let expected_cache_note = amount(5_000 + 2_000 + 4_000 + 1_500);
+        assert!(
+            f.evidence
+                .iter()
+                .any(|e| e.contains(&expected_cache_note) && e.contains("Caches & temporary files")),
+            "evidence should report total caches ({}): {:?}",
+            expected_cache_note,
+            f.evidence
+        );
+
+        // Root candidate equal to a pre-measured cache: must not list c.path and returns None.
+        let listed_root_start = crate::walk::LISTED.lock().unwrap().len();
+        let root_none =
+            leftover_finding(&cand, &[], &[(app.clone(), Some(9_000))], &dirs, &cancel, 0);
+        let listed_root: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()[listed_root_start..]
+            .iter()
+            .filter(|p| is_within(p, &app))
+            .cloned()
+            .collect();
+
+        fs::remove_dir_all(&base).unwrap();
+
+        assert!(root_none.is_none());
+        assert!(
+            listed_root.is_empty(),
+            "root matching a Some(b) cache must not be listed: {:?}",
+            listed_root
         );
     }
 
