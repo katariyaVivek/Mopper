@@ -5932,20 +5932,19 @@ impl MopperApp {
                 });
             }
         } else {
-            let mut items: Vec<(String, u64, bool, u32)> = d
-                .tree
-                .children
-                .iter()
-                .map(|n| (n.name.clone(), n.bytes, true, n.unreadable))
-                .collect();
-            items.extend(
-                d.root_files
-                    .iter()
-                    .filter(|f| f.1 >= 1 << 30)
-                    .map(|f| (f.0.clone(), f.1, false, 0)),
+            const MIN_ROOT_FILE_BYTES: u64 = 1 << 30;
+            debug_assert!(
+                d.tree.children.windows(2).all(|w| w[0].bytes >= w[1].bytes),
+                "d.tree.children must be sorted descending by bytes"
             );
-            items.sort_by_key(|a| std::cmp::Reverse(a.1));
-            if items.is_empty() {
+            debug_assert!(
+                d.root_files.windows(2).all(|w| w[0].1 >= w[1].1),
+                "d.root_files must be sorted descending by bytes"
+            );
+            let large_root_files =
+                &d.root_files[..d.root_files.partition_point(|f| f.1 >= MIN_ROOT_FILE_BYTES)];
+            let total_items = d.tree.children.len() + large_root_files.len();
+            if total_items == 0 {
                 match &d.status {
                     DriveStatus::Queued | DriveStatus::Scanning(_) => {
                         ui.label(RichText::new("Scanning…").size(13.0).color(MIST));
@@ -5975,15 +5974,17 @@ impl MopperApp {
                 let m = self.motion();
                 const ROOT_LIMIT: usize = 5;
                 let visible = if self.largest_all {
-                    items.len()
+                    total_items
                 } else {
-                    items.len().min(ROOT_LIMIT)
+                    total_items.min(ROOT_LIMIT)
                 };
-                for (name, bytes, is_dir, unreadable) in &items[..visible] {
-                    let path = vec![name.clone()];
-                    let open = *is_dir && self.open_folder.first() == Some(name);
-                    let disc_id = Id::unique(("folder_disc", self.drive_sel, &path));
-                    let chev_t = if *is_dir {
+                let mut merged = MergedRootEntries::new(&d.tree.children, large_root_files);
+                for entry in (&mut merged).take(visible) {
+                    let open = entry.is_dir
+                        && self.open_folder.first().map(String::as_str) == Some(entry.name);
+                    let disc_id =
+                        Id::unique(("folder_disc", self.drive_sel, &[] as &[String], entry.name));
+                    let chev_t = if entry.is_dir {
                         motion::animate_bool(ui.ctx(), disc_id.with("chev"), open, m.chevron())
                     } else {
                         0.0
@@ -5991,41 +5992,43 @@ impl MopperApp {
                     if folder_row(
                         ui,
                         FolderRow {
-                            name,
-                            bytes: *bytes,
-                            partial: *unreadable > 0,
-                            can_open: *is_dir,
+                            name: entry.name,
+                            bytes: entry.bytes,
+                            partial: entry.unreadable > 0,
+                            can_open: entry.is_dir,
                             open,
                             openness: chev_t,
                             depth: 0,
                         },
-                    ) && *is_dir
+                    ) && entry.is_dir
                     {
-                        c.folder = Some(path.clone());
+                        c.folder = Some(vec![entry.name.to_owned()]);
                     }
-                    if *unreadable > 0 {
+                    if entry.unreadable > 0 {
                         small_note(
                             ui,
                             &format!(
-                                "{unreadable} folder{} couldn't be read",
-                                if *unreadable == 1 { "" } else { "s" }
+                                "{} folder{} couldn't be read",
+                                entry.unreadable,
+                                if entry.unreadable == 1 { "" } else { "s" }
                             ),
                             22.0,
                         );
                     }
-                    if *is_dir {
+                    if entry.is_dir {
                         reveal(ui, disc_id, open, m.disclosure(), |ui| {
+                            let path = [entry.name.to_owned()];
                             self.folder_detail(ui, d, &path, c, 1);
                         });
                     }
                 }
-                if items.len() > ROOT_LIMIT {
+                if total_items > ROOT_LIMIT {
                     let text = if self.largest_all {
                         "Show fewer".to_string()
                     } else {
-                        let hidden = &items[ROOT_LIMIT..];
-                        let hidden_bytes: u64 = hidden.iter().map(|item| item.1).sum();
-                        format!("Show {} more · {}", hidden.len(), amount(hidden_bytes))
+                        let hidden_count = merged.remaining_len();
+                        let hidden_bytes = merged.remaining_bytes();
+                        format!("Show {} more · {}", hidden_count, amount(hidden_bytes))
                     };
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
@@ -6387,11 +6390,21 @@ impl MopperApp {
             node.children.len().min(SUBFOLDER_LIMIT)
         };
         let can_open = depth < 3;
-        for child in &node.children[..visible] {
-            let mut p = path.to_vec();
-            p.push(child.name.clone());
-            let open = can_open && self.open_folder.starts_with(&p);
-            let disc_id = Id::unique(("folder_disc", self.drive_sel, &p));
+        let open_child_name = if can_open
+            && self.open_folder.len() > path.len()
+            && self.open_folder[..path.len()] == *path
+        {
+            Some(self.open_folder[path.len()].as_str())
+        } else {
+            None
+        };
+        let visible_children = &node.children[..visible];
+        let open_idx =
+            open_child_name.and_then(|name| visible_children.iter().position(|ch| ch.name == name));
+        let spacing_y = ui.spacing().item_spacing.y;
+        let stride = 24.0 + spacing_y;
+        let render_child = |ui: &mut Ui, child: &DirNode, open: bool, c: &mut Clicks| {
+            let disc_id = Id::unique(("folder_disc", self.drive_sel, path, child.name.as_str()));
             let chev_t = if can_open {
                 motion::animate_bool(ui.ctx(), disc_id.with("chev"), open, m.chevron())
             } else {
@@ -6410,13 +6423,60 @@ impl MopperApp {
                 },
             ) && can_open
             {
-                c.folder = Some(p.clone());
+                let mut p = Vec::with_capacity(path.len() + 1);
+                p.extend_from_slice(path);
+                p.push(child.name.clone());
+                c.folder = Some(p);
             }
             if can_open {
                 reveal(ui, disc_id, open, m.disclosure(), |ui| {
+                    let mut p = Vec::with_capacity(path.len() + 1);
+                    p.extend_from_slice(path);
+                    p.push(child.name.clone());
                     self.folder_detail(ui, d, &p, c, depth + 1);
                 });
             }
+        };
+        let render_closed_run = |ui: &mut Ui, slice: &[DirNode], c: &mut Clicks| {
+            let count = slice.len();
+            if count == 0 {
+                return;
+            }
+            let avail_w = ui.available_width();
+            let list_top = ui.cursor().min.y;
+            let clip = ui.clip_rect();
+            let (first, last) = if !clip.is_positive() {
+                (0, 0)
+            } else {
+                let first = ((clip.min.y - list_top) / stride).floor().max(0.0) as usize;
+                let last = ((((clip.max.y - list_top) / stride).floor() + 1.0).max(0.0) as usize)
+                    .min(count);
+                (first.min(last), last)
+            };
+            if first >= last {
+                ui.allocate_space(Vec2::new(avail_w, count as f32 * stride - spacing_y));
+                ui.skip_ahead_auto_ids(count);
+                return;
+            }
+            if first > 0 {
+                ui.allocate_space(Vec2::new(avail_w, first as f32 * stride - spacing_y));
+                ui.skip_ahead_auto_ids(first);
+            }
+            for child in &slice[first..last] {
+                render_child(ui, child, false, c);
+            }
+            if last < count {
+                let skipped = count - last;
+                ui.allocate_space(Vec2::new(avail_w, skipped as f32 * stride - spacing_y));
+                ui.skip_ahead_auto_ids(skipped);
+            }
+        };
+        if let Some(oi) = open_idx {
+            render_closed_run(ui, &visible_children[..oi], c);
+            render_child(ui, &visible_children[oi], true, c);
+            render_closed_run(ui, &visible_children[oi + 1..], c);
+        } else {
+            render_closed_run(ui, visible_children, c);
         }
         let folder_name = path
             .last()
@@ -10880,6 +10940,92 @@ fn drop_overlay(ctx: &egui::Context) {
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RootEntry<'a> {
+    name: &'a str,
+    bytes: u64,
+    is_dir: bool,
+    unreadable: u32,
+}
+
+/// Zero-clone two-pointer merge over descending-sorted root directories and
+/// large (`>= 1 GiB`) root files. Directory entries win byte-count ties so the
+/// output order matches the prior stable `Vec` sort.
+struct MergedRootEntries<'a> {
+    dirs: &'a [DirNode],
+    files: &'a [(String, u64)],
+    di: usize,
+    fi: usize,
+}
+
+impl<'a> MergedRootEntries<'a> {
+    fn new(dirs: &'a [DirNode], files: &'a [(String, u64)]) -> Self {
+        Self {
+            dirs,
+            files,
+            di: 0,
+            fi: 0,
+        }
+    }
+
+    fn remaining_len(&self) -> usize {
+        (self.dirs.len() - self.di) + (self.files.len() - self.fi)
+    }
+
+    fn remaining_bytes(&self) -> u64 {
+        let dir_bytes: u64 = self.dirs[self.di..].iter().map(|n| n.bytes).sum();
+        let file_bytes: u64 = self.files[self.fi..].iter().map(|f| f.1).sum();
+        dir_bytes + file_bytes
+    }
+}
+
+impl<'a> Iterator for MergedRootEntries<'a> {
+    type Item = RootEntry<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match (self.dirs.get(self.di), self.files.get(self.fi)) {
+            (Some(d), Some(f)) => {
+                if d.bytes >= f.1 {
+                    self.di += 1;
+                    Some(RootEntry {
+                        name: &d.name,
+                        bytes: d.bytes,
+                        is_dir: true,
+                        unreadable: d.unreadable,
+                    })
+                } else {
+                    self.fi += 1;
+                    Some(RootEntry {
+                        name: &f.0,
+                        bytes: f.1,
+                        is_dir: false,
+                        unreadable: 0,
+                    })
+                }
+            }
+            (Some(d), None) => {
+                self.di += 1;
+                Some(RootEntry {
+                    name: &d.name,
+                    bytes: d.bytes,
+                    is_dir: true,
+                    unreadable: d.unreadable,
+                })
+            }
+            (None, Some(f)) => {
+                self.fi += 1;
+                Some(RootEntry {
+                    name: &f.0,
+                    bytes: f.1,
+                    is_dir: false,
+                    unreadable: 0,
+                })
+            }
+            (None, None) => None,
+        }
+    }
+}
+
 struct FolderRow<'a> {
     name: &'a str,
     bytes: u64,
@@ -10903,6 +11049,12 @@ fn folder_row(ui: &mut Ui, row: FolderRow<'_>) -> bool {
     } = row;
     let h = if depth == 0 { 30.0 } else { 24.0 };
     let width = ui.available_width();
+    let prospective = Rect::from_min_size(ui.cursor().min, Vec2::new(width, h));
+    if !ui.is_rect_visible(prospective) {
+        ui.allocate_space(Vec2::new(width, h));
+        ui.skip_ahead_auto_ids(1);
+        return false;
+    }
     let size = format!("{}{}", if partial { "≥\u{a0}" } else { "" }, amount(bytes));
     let fs = if depth == 0 { 13.0 } else { 12.0 };
     let font_color = if depth == 0 {
@@ -14972,8 +15124,8 @@ mod tests {
             node("Users", 999 * GB),
             node("Program Files (x86) and an unusually long folder name that must not push sizes away", 123 * GB),
             node("Windows", 45 * GB),
-            node("ProgramData", 12 * GB + 900 * MB_),
             node("Windows.old", 27 * GB),
+            node("ProgramData", 12 * GB + 900 * MB_),
             node("$Recycle.Bin", 4 * GB),
         ];
         tree.children[0].children = vec![node("zzq", 998 * GB)];
@@ -35692,6 +35844,389 @@ mod tests {
             })
             .role(),
             a11y::Role::Link
+        );
+    }
+
+    #[test]
+    fn merged_root_entries_matches_vec_sort_including_ties_and_hidden_summary() {
+        let dirs = vec![
+            DirNode {
+                name: "Users".into(),
+                bytes: 50 * GB,
+                unreadable: 1,
+                ..Default::default()
+            },
+            dir_node("TieAlpha", 16 * GB, vec![]),
+            dir_node("TieBeta", 16 * GB, vec![]),
+            dir_node("Windows", 8 * GB, vec![]),
+            dir_node("Games", 4 * GB, vec![]),
+            dir_node("TinyDir", 100 * MB_, vec![]),
+        ];
+        let root_files: Vec<(String, u64)> = vec![
+            ("pagefile.sys".into(), 64 * GB),
+            ("hiberfil.sys".into(), 16 * GB),
+            ("swapfile.sys".into(), 16 * GB),
+            ("exact_gib.bin".into(), 1u64 << 30),
+            ("just_under_gib.bin".into(), (1u64 << 30) - 1),
+            ("small.txt".into(), 4096),
+        ];
+
+        // Reference order from the prior Vec clone-and-sort implementation.
+        let mut expected: Vec<(String, u64, bool, u32)> = dirs
+            .iter()
+            .map(|n| (n.name.clone(), n.bytes, true, n.unreadable))
+            .collect();
+        expected.extend(
+            root_files
+                .iter()
+                .filter(|f| f.1 >= 1 << 30)
+                .map(|f| (f.0.clone(), f.1, false, 0)),
+        );
+        expected.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+        let large_files = &root_files[..root_files.partition_point(|f| f.1 >= (1u64 << 30))];
+        let got: Vec<(String, u64, bool, u32)> = MergedRootEntries::new(&dirs, large_files)
+            .map(|e| (e.name.to_owned(), e.bytes, e.is_dir, e.unreadable))
+            .collect();
+        assert_eq!(got, expected);
+
+        // Verify directory-before-file tie-breaking explicitly at 16 GiB.
+        let tie_names: Vec<&str> = got
+            .iter()
+            .filter(|item| item.1 == 16 * GB)
+            .map(|item| item.0.as_str())
+            .collect();
+        assert_eq!(
+            tie_names,
+            vec!["TieAlpha", "TieBeta", "hiberfil.sys", "swapfile.sys"]
+        );
+
+        // Verify ROOT_LIMIT = 5 truncation and remaining_len / remaining_bytes.
+        let mut partial = MergedRootEntries::new(&dirs, large_files);
+        let top5: Vec<(String, u64, bool, u32)> = (&mut partial)
+            .take(5)
+            .map(|e| (e.name.to_owned(), e.bytes, e.is_dir, e.unreadable))
+            .collect();
+        assert_eq!(top5, expected[..5]);
+        assert_eq!(partial.remaining_len(), expected.len() - 5);
+        assert_eq!(
+            partial.remaining_bytes(),
+            expected[5..].iter().map(|item| item.1).sum::<u64>()
+        );
+
+        // Verify MopperApp::largest renders the exact Show more summary and order.
+        let mut app = app_with_tree(dir_node(r"C:\", 200 * GB, dirs));
+        app.drives[0].root_files = root_files;
+        let expected_more = format!(
+            "Show {} more · {}",
+            expected.len() - 5,
+            amount(expected[5..].iter().map(|item| item.1).sum()).replace('\u{a0}', " ")
+        );
+        let texts = painted(|ui| {
+            ui.set_width(240.0);
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(
+            texts.iter().any(|t| t == &expected_more),
+            "expected {expected_more:?} in {texts:?}"
+        );
+        let pos_pagefile = texts.iter().position(|t| t == "pagefile.sys").unwrap();
+        let pos_users = texts.iter().position(|t| t == "Users").unwrap();
+        let pos_tie_dir = texts.iter().position(|t| t == "TieAlpha").unwrap();
+        let pos_tie_file = texts.iter().position(|t| t == "hiberfil.sys").unwrap();
+        assert!(pos_pagefile < pos_users);
+        assert!(pos_users < pos_tie_dir);
+        assert!(pos_tie_dir < pos_tie_file);
+        assert!(!texts.iter().any(|t| t == "just_under_gib.bin"));
+    }
+
+    #[test]
+    fn folder_detail_culling_preserves_height_visible_rows_a11y_and_nested_open_child() {
+        fn count_text_shapes(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Text(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_text_shapes).sum(),
+                _ => 0,
+            }
+        }
+
+        // 1. Exact total height parity between full-clip and small-clip rendering.
+        let children_40: Vec<DirNode> = (0..40)
+            .map(|i| dir_node(&format!("Child_{i:02}"), (40 - i) as u64 * MB_, vec![]))
+            .collect();
+        let mut app_small = app_with_tree(dir_node(
+            r"C:\",
+            10 * GB,
+            vec![dir_node("Users", 10 * GB, children_40)],
+        ));
+        app_small.open_folder = vec!["Users".into()];
+        app_small.folder_children_all.insert(vec!["Users".into()]);
+
+        let measure_height = |clip_h: f32, scroll_y: f32| -> f32 {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut content_h = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, clip_h))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let out = egui::ScrollArea::vertical()
+                        .vertical_scroll_offset(scroll_y)
+                        .show(ui, |ui| {
+                            ui.set_width(240.0);
+                            app_small.folder_detail(
+                                ui,
+                                &app_small.drives[0],
+                                &["Users".into()],
+                                &mut Clicks::default(),
+                                1,
+                            );
+                        });
+                    content_h = out.content_size.y;
+                });
+            });
+            out.textures_delta.clear();
+            content_h
+        };
+        let full_h = measure_height(4_000.0, 0.0);
+        let clipped_top_h = measure_height(240.0, 0.0);
+        let clipped_mid_h = measure_height(240.0, 420.0);
+        assert!(
+            (full_h - clipped_top_h).abs() < 0.01,
+            "top clip height mismatch: full={full_h}, clipped={clipped_top_h}"
+        );
+        assert!(
+            (full_h - clipped_mid_h).abs() < 0.01,
+            "mid clip height mismatch: full={full_h}, clipped={clipped_mid_h}"
+        );
+
+        // 2. 2,000 expanded children: bounded text shapes, bounded AccessKit nodes,
+        //    visible row text preserved, and open child renders nested content.
+        let mut children_2000: Vec<DirNode> = (0..2_000)
+            .map(|i| {
+                if i == 1 {
+                    dir_node(
+                        "Child_0001",
+                        (2_000 - i) as u64 * MB_,
+                        vec![dir_node("NestedVisibleLeaf", 500 * MB_, vec![])],
+                    )
+                } else {
+                    dir_node(&format!("Child_{i:04}"), (2_000 - i) as u64 * MB_, vec![])
+                }
+            })
+            .collect();
+        children_2000[0].name = "Child_0000_TopVisible".into();
+
+        let mut app = app_with_tree(dir_node(
+            r"C:\",
+            100 * GB,
+            vec![dir_node("Users", 100 * GB, children_2000)],
+        ));
+        app.open_folder = vec!["Users".into(), "Child_0001".into()];
+        app.folder_children_all.insert(vec!["Users".into()]);
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 520.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_width(240.0);
+                    app.largest(ui, &app.drives[0], &mut Clicks::default());
+                });
+            });
+        });
+        out.textures_delta.clear();
+        let text_shapes: usize = out
+            .shapes
+            .iter()
+            .map(|cs| count_text_shapes(&cs.shape))
+            .sum();
+        assert!(
+            text_shapes < 100,
+            "expected viewport-bounded text shapes, got {text_shapes}"
+        );
+        let texts: Vec<String> = placed(&out).into_iter().map(|p| p.text).collect();
+        assert!(
+            texts.iter().any(|t| t == "Child_0000_TopVisible"),
+            "missing visible top child: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "NestedVisibleLeaf"),
+            "missing nested child under open folder: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Child_1999"),
+            "off-screen child should be culled"
+        );
+        let a11y_update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update present");
+        let disclosure_labels: Vec<&str> = a11y_update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.is_expanded().is_some())
+            .filter_map(|(_, n)| n.label())
+            .collect();
+        assert!(
+            disclosure_labels
+                .iter()
+                .any(|l| l.starts_with("Child_0000_TopVisible,")),
+            "visible child should have AccessKit disclosure: {disclosure_labels:?}"
+        );
+        assert!(
+            disclosure_labels.len() < 40,
+            "off-screen rows must not emit AccessKit nodes; got {}",
+            disclosure_labels.len()
+        );
+    }
+
+    #[test]
+    fn folder_detail_culling_measures_exact_height_during_reveal_first_frame_rect_nothing() {
+        let children: Vec<DirNode> = (0..100)
+            .map(|i| dir_node(&format!("Sub_{i:03}"), (100 - i) as u64 * MB_, vec![]))
+            .collect();
+        let mut app = app_with_tree(dir_node(
+            r"C:\",
+            20 * GB,
+            vec![dir_node("Users", 20 * GB, children)],
+        ));
+        app.open_folder = vec!["Users".into()];
+        app.folder_children_all.insert(vec!["Users".into()]);
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let draw_with_clip = |clip: Rect| -> f32 {
+            let mut measured = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 10_000.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut child_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 10_000.0)))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                child_ui.set_clip_rect(clip);
+                app.folder_detail(
+                    &mut child_ui,
+                    &app.drives[0],
+                    &["Users".into()],
+                    &mut Clicks::default(),
+                    1,
+                );
+                measured = child_ui.min_rect().height();
+            });
+            out.textures_delta.clear();
+            measured
+        };
+
+        let full_h = draw_with_clip(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 10_000.0)));
+        let nothing_h = draw_with_clip(Rect::NOTHING);
+        assert!(
+            (full_h - nothing_h).abs() < 0.01,
+            "Rect::NOTHING first-frame reveal height must match full height: full={full_h}, nothing={nothing_h}"
+        );
+    }
+
+    #[test]
+    fn largest_folder_detail_5000_children_viewport_bounded_benchmark() {
+        fn count_text_shapes(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Text(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_text_shapes).sum(),
+                _ => 0,
+            }
+        }
+
+        let children: Vec<DirNode> = (0..5_000)
+            .map(|i| {
+                dir_node(
+                    &format!("Subfolder_{i:04}"),
+                    (5_000 - i) as u64 * MB_,
+                    vec![],
+                )
+            })
+            .collect();
+        let mut root_dirs = Vec::with_capacity(200);
+        root_dirs.push(dir_node("Users", 200 * GB, children));
+        for i in 1..200 {
+            root_dirs.push(dir_node(
+                &format!("RootDir_{i:03}"),
+                (200 - i) as u64 * MB_,
+                vec![],
+            ));
+        }
+        let mut app = app_with_tree(dir_node(r"C:\", 300 * GB, root_dirs));
+        app.drives[0].root_files = vec![
+            ("pagefile.sys".into(), 16 * GB),
+            ("hiberfil.sys".into(), 8 * GB),
+            ("small.log".into(), 512 * MB_),
+        ];
+        app.open_folder = vec!["Users".into()];
+        app.folder_children_all.insert(vec!["Users".into()]);
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 420.0))),
+            ..Default::default()
+        };
+
+        // Warmup frames so reveal animation settles at openness = 1.0.
+        for frame in 0..3 {
+            let mut inp = input.clone();
+            inp.time = Some(frame as f64);
+            let mut out = ctx.run_ui(inp, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.set_width(240.0);
+                        app.largest(ui, &app.drives[0], &mut Clicks::default());
+                    });
+                });
+            });
+            out.textures_delta.clear();
+        }
+
+        let mut times = Vec::with_capacity(11);
+        let mut last_text_shapes = 0usize;
+        for frame in 0..11 {
+            let mut inp = input.clone();
+            inp.time = Some(10.0 + frame as f64 * 0.016);
+            let t0 = std::time::Instant::now();
+            let mut out = ctx.run_ui(inp, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.set_width(240.0);
+                        app.largest(ui, &app.drives[0], &mut Clicks::default());
+                    });
+                });
+            });
+            times.push(t0.elapsed());
+            last_text_shapes = out
+                .shapes
+                .iter()
+                .map(|cs| count_text_shapes(&cs.shape))
+                .sum();
+            out.textures_delta.clear();
+        }
+        times.sort();
+        let median = times[times.len() / 2];
+        eprintln!(
+            "largest_folder_detail 5000 children: median={median:?}, text_shapes={last_text_shapes}"
+        );
+        assert!(
+            last_text_shapes < 80,
+            "expected viewport-bounded text shapes for 5,000 children, got {last_text_shapes}"
         );
     }
 }
