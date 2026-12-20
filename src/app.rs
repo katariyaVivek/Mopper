@@ -424,19 +424,13 @@ impl InspectedFolder {
     }
 }
 
-/// Largest direct files in a single directory (at most 5), ignoring cloud-only
-/// placeholders. Used only for the on-demand *Inspected folder* card so
-/// `DirNode` stays lean for full-drive scans.
+/// Largest direct files in a single directory (at most 5), ignoring links and
+/// cloud-only placeholders. Used only for the on-demand *Inspected folder*
+/// card so `DirNode` stays lean for full-drive scans.
 fn top_direct_files(path: &Path) -> Vec<(String, u64)> {
-    let mut big: Vec<(String, u64)> = Vec::new();
-    let _ = walk::list_dir(path, &mut |e| {
-        if !e.is_dir && !e.cloud {
-            big.push((e.name_to_string(), e.size));
-        }
-    });
-    big.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-    big.truncate(5);
-    big
+    let mut top = walk::TopFiles::new(5);
+    let _ = walk::list_dir(path, &mut |e| top.consider(&e));
+    top.into_vec()
 }
 
 /// Sort order for *Installed apps* (explicit user choice; defaults to Largest).
@@ -1284,11 +1278,11 @@ impl MopperApp {
                                     older_than: 0,
                                     denied: None,
                                 };
-                                let node = w.walk(&walk_path, name);
+                                let (node, big_files) = w.walk_with_top_files(&walk_path, name, 5);
                                 let big_files = if c_flag.load(Relaxed) {
                                     Vec::new()
                                 } else {
-                                    top_direct_files(&walk_path)
+                                    big_files
                                 };
                                 InspectOutcome::Ready {
                                     root_node: node,
@@ -18489,6 +18483,63 @@ mod tests {
         assert!(open_us < max_us, "open_inspect took {open_us} us");
         assert!(child_us < max_us, "inspect_child took {child_us} us");
         assert!(crumb_us < max_us, "inspect_breadcrumb took {crumb_us} us");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_inspect_lists_root_once_and_returns_top_five_direct_files() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-inspect-one-pass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("FlatRoot");
+        let sub = root.join("Nested");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        for i in 0..30 {
+            std::fs::write(root.join(format!("small_{i:02}.txt")), vec![0u8; i + 1]).unwrap();
+        }
+        let expected: Vec<(String, u64)> = vec![
+            ("alpha.bin".into(), 50_000),
+            ("beta.bin".into(), 40_000),
+            ("gamma.bin".into(), 30_000),
+            ("delta.bin".into(), 20_000),
+            ("epsilon.bin".into(), 10_000),
+        ];
+        for (name, sz) in &expected {
+            std::fs::write(root.join(name), vec![0u8; *sz as usize]).unwrap();
+        }
+        // Larger file inside a subfolder must not appear in root's direct big_files.
+        std::fs::write(sub.join("deep_huge.bin"), vec![0u8; 100_000]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(sub.join("deep_huge.bin"), root.join("link_huge.bin")).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        app.drain_events();
+
+        let listed_start = crate::walk::LISTED.lock().unwrap().len();
+        app.open_inspect(root.clone(), false);
+        wait_inspect(&mut app);
+        let root_listings = crate::walk::LISTED.lock().unwrap()[listed_start..]
+            .iter()
+            .filter(|p| p.as_path() == root.as_path())
+            .count();
+
+        assert_eq!(
+            root_listings, 1,
+            "open_inspect must list the root directory only once"
+        );
+        match app.inspected.as_ref().map(|i| &i.stage) {
+            Some(InspectStage::Ready {
+                root_node,
+                big_files,
+            }) => {
+                assert_eq!(big_files, &expected);
+                assert_eq!(root_node.files, 36);
+            }
+            _ => panic!("expected Ready inspect stage"),
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

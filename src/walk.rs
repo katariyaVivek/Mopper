@@ -134,12 +134,83 @@ pub struct Walker<'a> {
     pub denied: Option<&'a std::sync::Mutex<Vec<PathBuf>>>,
 }
 
-impl Walker<'_> {
-    pub fn walk(&self, path: &Path, name: String) -> DirNode {
-        self.walk_at(path, name, 0)
+/// Bounded tracker for the largest direct files in a directory, kept sorted
+/// descending by size. Allocates a `String` only when an entry enters the top
+/// `limit`, so large flat directories stay O(`limit`) in heap memory.
+pub struct TopFiles {
+    limit: usize,
+    items: Vec<(String, u64)>,
+}
+
+impl TopFiles {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            items: Vec::with_capacity(limit),
+        }
     }
 
-    fn walk_at(&self, path: &Path, name: String, depth: usize) -> DirNode {
+    /// Considers a directory entry, recording `(name, size)` if it is a
+    /// regular local file (not a directory, link, or cloud placeholder) and
+    /// ranks within the top `limit` largest files seen so far.
+    pub fn consider(&mut self, e: &Entry<'_>) {
+        if self.limit == 0 || e.is_dir || e.is_link || e.cloud {
+            return;
+        }
+        self.push_if_top(e.size, || e.name_to_string());
+    }
+
+    /// Records a pre-filtered file size if it enters the top `limit`, invoking
+    /// `name` lazily only when the entry is accepted.
+    #[inline]
+    fn push_if_top(&mut self, size: u64, name: impl FnOnce() -> String) {
+        if self.limit == 0 {
+            return;
+        }
+        if self.items.len() == self.limit {
+            if size <= self.items[self.limit - 1].1 {
+                return;
+            }
+            self.items.pop();
+        }
+        let pos = self
+            .items
+            .iter()
+            .position(|(_, s)| size > *s)
+            .unwrap_or(self.items.len());
+        self.items.insert(pos, (name(), size));
+    }
+
+    pub fn into_vec(self) -> Vec<(String, u64)> {
+        self.items
+    }
+}
+
+impl Walker<'_> {
+    pub fn walk(&self, path: &Path, name: String) -> DirNode {
+        self.walk_at(path, name, 0, None)
+    }
+
+    /// Walks `path` while capturing up to `limit` largest direct local files
+    /// in the same depth-0 listing pass.
+    pub fn walk_with_top_files(
+        &self,
+        path: &Path,
+        name: String,
+        limit: usize,
+    ) -> (DirNode, Vec<(String, u64)>) {
+        let mut top = TopFiles::new(limit);
+        let node = self.walk_at(path, name, 0, Some(&mut top));
+        (node, top.into_vec())
+    }
+
+    fn walk_at(
+        &self,
+        path: &Path,
+        name: String,
+        depth: usize,
+        mut top_files: Option<&mut TopFiles>,
+    ) -> DirNode {
         let mut node = DirNode {
             name,
             ..Default::default()
@@ -179,6 +250,9 @@ impl Walker<'_> {
             }
             node.bytes += e.size;
             node.other_bytes += e.size;
+            if let Some(top) = top_files.as_deref_mut() {
+                top.push_if_top(e.size, || e.name_to_string());
+            }
         });
         if let Err(e) = res {
             node.denied = true;
@@ -205,12 +279,12 @@ impl Walker<'_> {
         let children: Vec<DirNode> = if subdirs.len() > 1 {
             subdirs
                 .into_par_iter()
-                .map(|(p, n)| self.walk_at(&p, n, next_depth))
+                .map(|(p, n)| self.walk_at(&p, n, next_depth, None))
                 .collect()
         } else {
             subdirs
                 .into_iter()
-                .map(|(p, n)| self.walk_at(&p, n, next_depth))
+                .map(|(p, n)| self.walk_at(&p, n, next_depth, None))
                 .collect()
         };
         for c in children {
@@ -902,5 +976,186 @@ mod tests {
         assert_eq!(c_all.too_new.load(Relaxed), 0);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn top_files_handles_empty_fewer_than_limit_ties_filters_and_zero_limit() {
+        // Empty tracker and zero-limit tracker (zero capacity, never allocates).
+        let empty = TopFiles::new(5);
+        assert!(empty.into_vec().is_empty());
+
+        let mut zero = TopFiles::new(0);
+        assert_eq!(zero.items.capacity(), 0);
+        let mut called = false;
+        zero.push_if_top(999, || {
+            called = true;
+            "never".into()
+        });
+        assert!(!called);
+        assert!(zero.into_vec().is_empty());
+
+        // Fewer than five files remain sorted descending by size.
+        let mut few = TopFiles::new(5);
+        few.push_if_top(20, || "b.bin".into());
+        few.push_if_top(50, || "c.bin".into());
+        few.push_if_top(10, || "a.bin".into());
+        assert_eq!(
+            few.into_vec(),
+            vec![
+                ("c.bin".into(), 50),
+                ("b.bin".into(), 20),
+                ("a.bin".into(), 10),
+            ]
+        );
+
+        // Ties: once full, equal or smaller sizes do not invoke the name closure.
+        let mut ties = TopFiles::new(5);
+        for i in 0..5 {
+            ties.push_if_top(100, || format!("t{i}.bin"));
+        }
+        let mut skipped_tie_called = false;
+        ties.push_if_top(100, || {
+            skipped_tie_called = true;
+            "tie_ignored.bin".into()
+        });
+        assert!(!skipped_tie_called, "equal-size entry must not allocate");
+        ties.push_if_top(50, || {
+            skipped_tie_called = true;
+            "small_ignored.bin".into()
+        });
+        assert!(!skipped_tie_called, "smaller entry must not allocate");
+        ties.push_if_top(250, || "bigger.bin".into());
+        let got_ties = ties.into_vec();
+        assert_eq!(got_ties.len(), 5);
+        assert_eq!(got_ties[0], ("bigger.bin".into(), 250));
+        assert!(got_ties[1..].iter().all(|(_, s)| *s == 100));
+
+        // Filters out directories, links, and cloud placeholders via `consider`.
+        let mut filtered = TopFiles::new(5);
+        #[cfg(not(windows))]
+        {
+            use std::ffi::OsStr;
+            let base = Entry {
+                raw_name: OsStr::new("keep.bin"),
+                is_dir: false,
+                is_link: false,
+                size: 40,
+                mtime: 0,
+                ctime: 0,
+                cloud: false,
+            };
+            filtered.consider(&base);
+            filtered.consider(&Entry {
+                raw_name: OsStr::new("dir"),
+                is_dir: true,
+                size: 9_999,
+                ..base
+            });
+            filtered.consider(&Entry {
+                raw_name: OsStr::new("symlink.bin"),
+                is_link: true,
+                size: 9_999,
+                ..base
+            });
+            filtered.consider(&Entry {
+                raw_name: OsStr::new("onedrive.bin"),
+                cloud: true,
+                size: 9_999,
+                ..base
+            });
+        }
+        #[cfg(windows)]
+        {
+            let keep: Vec<u16> = "keep.bin".encode_utf16().collect();
+            let dir_n: Vec<u16> = "dir".encode_utf16().collect();
+            let link_n: Vec<u16> = "symlink.bin".encode_utf16().collect();
+            let cloud_n: Vec<u16> = "onedrive.bin".encode_utf16().collect();
+            let base = Entry {
+                raw_name: &keep,
+                is_dir: false,
+                is_link: false,
+                size: 40,
+                mtime: 0,
+                ctime: 0,
+                cloud: false,
+            };
+            filtered.consider(&base);
+            filtered.consider(&Entry {
+                raw_name: &dir_n,
+                is_dir: true,
+                size: 9_999,
+                ..base
+            });
+            filtered.consider(&Entry {
+                raw_name: &link_n,
+                is_link: true,
+                size: 9_999,
+                ..base
+            });
+            filtered.consider(&Entry {
+                raw_name: &cloud_n,
+                cloud: true,
+                size: 9_999,
+                ..base
+            });
+        }
+        assert_eq!(filtered.into_vec(), vec![("keep.bin".into(), 40)]);
+    }
+
+    #[test]
+    fn walk_with_top_files_captures_top_five_in_one_pass_for_large_flat_folder() {
+        let dir = std::env::temp_dir().join(format!("mopper-top-flat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+
+        // 200 small direct files + 5 known largest direct files + a huge nested file.
+        for i in 0..200 {
+            fs::write(
+                dir.join(format!("small_{i:03}.txt")),
+                vec![0u8; (i % 17) + 1],
+            )
+            .unwrap();
+        }
+        let expected_top: Vec<(String, u64)> = vec![
+            ("top_1.bin".into(), 50_000),
+            ("top_2.bin".into(), 40_000),
+            ("top_3.bin".into(), 30_000),
+            ("top_4.bin".into(), 20_000),
+            ("top_5.bin".into(), 10_000),
+        ];
+        for (name, sz) in &expected_top {
+            fs::write(dir.join(name), vec![0u8; *sz as usize]).unwrap();
+        }
+        // Nested file is larger than all direct files, but must not appear in root top files.
+        fs::write(dir.join("sub/nested_giant.bin"), vec![0u8; 90_000]).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("sub/nested_giant.bin"), dir.join("link_giant.bin"))
+            .unwrap();
+
+        let listed_start = LISTED.lock().unwrap().len();
+        let cancel = AtomicBool::new(false);
+        let counters = Counters::default();
+        let w = Walker {
+            cancel: &cancel,
+            counters: &counters,
+            keep_min: 0,
+            max_depth: usize::MAX,
+            older_than: 0,
+            denied: None,
+        };
+        let (node, top) = w.walk_with_top_files(&dir, "flat".into(), 5);
+        let root_listings = LISTED.lock().unwrap()[listed_start..]
+            .iter()
+            .filter(|p| p.as_path() == dir.as_path())
+            .count();
+
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(root_listings, 1, "root must be listed exactly once");
+        assert_eq!(top, expected_top);
+        assert_eq!(node.files, 206);
+        assert_eq!(node.children.len(), 1);
+        assert_eq!(node.children[0].name, "sub");
     }
 }
