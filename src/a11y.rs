@@ -79,6 +79,17 @@ pub fn disclosure(resp: &Response, label: &str, expanded: bool) {
     });
 }
 
+/// Annotate a text input (`egui::TextEdit`) with an explicit accessible name
+/// without overwriting its `Role::TextInput` or current text value.
+pub fn text_input(resp: &Response, label: &str) {
+    if label.is_empty() {
+        return;
+    }
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_label(label);
+    });
+}
+
 /// Expose custom-painted static text (`Role::Label`) on a non-interactive slot.
 pub fn static_text(resp: &Response, text: &str) {
     resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
@@ -88,11 +99,50 @@ pub fn static_text(resp: &Response, text: &str) {
     });
 }
 
-/// Expose a custom-painted section heading (`Role::Heading`).
-pub fn heading(resp: &Response, text: &str) {
-    resp.widget_info(|| WidgetInfo::labeled(Role::Heading, true, text));
+/// Attach an accessible description to `resp` (such as a tooltip explanation)
+/// when `description` is non-empty, preserving any existing non-empty
+/// description and skipping text identical to the node's own label.
+pub fn describe(resp: &Response, description: &str) {
+    if description.is_empty() {
+        return;
+    }
     resp.ctx.accesskit_node_builder(resp.id, |node| {
-        node.set_label(text);
+        if node.description().is_some_and(|d| !d.is_empty()) {
+            return;
+        }
+        if node.label() == Some(description) || node.value() == Some(description) {
+            return;
+        }
+        node.set_description(description);
+    });
+}
+
+/// Expose a heading (`Role::Heading`) with a one-based hierarchical `level`
+/// (`1` = top-level `<h1>`, `2` = major section, `3` = subsection).
+///
+/// AccessKit's [`egui::accesskit::Node::set_level`] is zero-based (unlike ARIA
+/// `aria-level`), so one-based caller levels are converted via
+/// `level.saturating_sub(1)`.
+pub fn heading(resp: &Response, label: &str, level: usize) {
+    debug_assert!(level >= 1, "heading level must be 1-based (got {level})");
+    resp.widget_info(|| WidgetInfo::labeled(Role::Heading, true, label));
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_role(Role::Heading);
+        node.set_label(label);
+        node.clear_value();
+        node.set_level(level.saturating_sub(1));
+    });
+}
+
+/// Annotate an enclosing container `Ui` node (`InnerResponse::response`) with
+/// a landmark role (`Role::Banner`, `Role::Main`, or `Role::Region`) and an
+/// accessible label so screen readers group child controls inside it.
+pub fn landmark(resp: &Response, role: Role, label: &str) {
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_role(role);
+        if !label.is_empty() {
+            node.set_label(label);
+        }
         node.clear_value();
     });
 }
@@ -125,6 +175,8 @@ pub fn live_alert(resp: &Response, text: &str) {
 fn live_region(resp: &Response, role: Role, live: Live, text: &str) {
     resp.widget_info(|| WidgetInfo::labeled(role, true, text));
     resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_role(role);
+        node.set_label(text);
         node.clear_value();
         node.set_live(live);
         node.set_live_atomic();
@@ -292,6 +344,7 @@ mod tests {
             heading(
                 &r_head,
                 "App leftovers, Review before recycling. These start unchecked.",
+                2,
             );
 
             let (_, r_row) = ui.allocate_exact_size(Vec2::new(200.0, 24.0), Sense::hover());
@@ -351,6 +404,7 @@ mod tests {
             "App leftovers, Review before recycling. These start unchecked.",
         );
         assert_eq!(head.role(), Role::Heading);
+        assert_eq!(head.level(), Some(1));
         assert_eq!(head.value(), None);
 
         let row = find_node(&update, "DemoApp, 120 MB");
@@ -445,5 +499,268 @@ mod tests {
             find_node(&u3, "C: · 2,400 files · 4 s").role(),
             Role::Status
         );
+    }
+
+    fn is_descendant(
+        update: &egui::accesskit::TreeUpdate,
+        ancestor: egui::accesskit::NodeId,
+        target: egui::accesskit::NodeId,
+    ) -> bool {
+        let mut stack = vec![ancestor];
+        while let Some(id) = stack.pop() {
+            if let Some((_, node)) = update.nodes.iter().find(|(nid, _)| *nid == id) {
+                for &child in node.children() {
+                    if child == target {
+                        return true;
+                    }
+                    stack.push(child);
+                }
+            }
+        }
+        false
+    }
+
+    fn find_node_with_id<'a>(
+        update: &'a egui::accesskit::TreeUpdate,
+        label: &str,
+    ) -> (egui::accesskit::NodeId, &'a egui::accesskit::Node) {
+        update
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some(label)).then_some((*id, n)))
+            .unwrap_or_else(|| {
+                let labels: Vec<_> = update
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().map(|l| (n.role(), l)))
+                    .collect();
+                panic!("missing AccessKit node with label {label:?}; saw {labels:?}");
+            })
+    }
+
+    #[test]
+    fn heading_emits_zero_based_levels_on_painted_and_label_nodes() {
+        let ctx = egui::Context::default();
+        let update = run_a11y(&ctx, 0.0, |ui| {
+            let (_, r_h1) = ui.allocate_exact_size(Vec2::new(120.0, 24.0), Sense::hover());
+            heading(&r_h1, "Mopper", 1);
+
+            let r_h2 = ui.label("120 GB free");
+            heading(&r_h2, "120 GB free", 2);
+
+            let r_h3 = ui.label("Largest on C: · file sizes");
+            heading(&r_h3, "Largest on C: · file sizes", 3);
+        });
+
+        let h1 = find_node(&update, "Mopper");
+        assert_eq!(h1.role(), Role::Heading);
+        assert_eq!(h1.level(), Some(0));
+        assert_eq!(h1.value(), None);
+
+        let h2 = find_node(&update, "120 GB free");
+        assert_eq!(h2.role(), Role::Heading);
+        assert_eq!(h2.level(), Some(1));
+        assert_eq!(h2.value(), None);
+
+        let h3 = find_node(&update, "Largest on C: · file sizes");
+        assert_eq!(h3.role(), Role::Heading);
+        assert_eq!(h3.level(), Some(2));
+        assert_eq!(h3.value(), None);
+    }
+
+    #[test]
+    fn landmarks_emit_roles_labels_and_parent_child_controls() {
+        let ctx = egui::Context::default();
+        let update = run_a11y(&ctx, 0.0, |ui| {
+            egui::Panel::top("test-header").show(ui, |ui| {
+                let banner_resp = ui.scope(|ui| {
+                    let (_, r_btn) = ui.allocate_exact_size(Vec2::new(80.0, 24.0), Sense::click());
+                    button(&r_btn, "Scan again", true, None);
+                });
+                landmark(&banner_resp.response, Role::Banner, "Header");
+            });
+
+            egui::CentralPanel::default().show(ui, |ui| {
+                let summary_resp = ui.scope(|ui| {
+                    let r_h2 = ui.label("120 GB free");
+                    heading(&r_h2, "120 GB free", 2);
+                });
+                landmark(&summary_resp.response, Role::Region, "Drive summary");
+
+                let main_resp = ui.scope(|ui| {
+                    let (_, r_cb) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                    checkbox(&r_cb, "Select Thumbnails", Toggled::True, true);
+                });
+                landmark(&main_resp.response, Role::Main, "Cleanup checklist");
+
+                let dock_resp = ui.scope(|ui| {
+                    let (_, r_clean) =
+                        ui.allocate_exact_size(Vec2::new(90.0, 32.0), Sense::click());
+                    button(&r_clean, "Clean now", true, None);
+                });
+                landmark(&dock_resp.response, Role::Region, "Clean actions");
+            });
+        });
+
+        let (banner_id, banner) = find_node_with_id(&update, "Header");
+        assert_eq!(banner.role(), Role::Banner);
+        let (scan_id, _) = find_node_with_id(&update, "Scan again");
+        assert!(
+            is_descendant(&update, banner_id, scan_id),
+            "Header banner must parent Scan again button"
+        );
+
+        let (summary_id, summary) = find_node_with_id(&update, "Drive summary");
+        assert_eq!(summary.role(), Role::Region);
+        let (free_id, _) = find_node_with_id(&update, "120 GB free");
+        assert!(
+            is_descendant(&update, summary_id, free_id),
+            "Drive summary region must parent free-space heading"
+        );
+
+        let (main_id, main) = find_node_with_id(&update, "Cleanup checklist");
+        assert_eq!(main.role(), Role::Main);
+        let (cb_id, _) = find_node_with_id(&update, "Select Thumbnails");
+        assert!(
+            is_descendant(&update, main_id, cb_id),
+            "Cleanup checklist main landmark must parent checkbox"
+        );
+
+        let (dock_id, dock) = find_node_with_id(&update, "Clean actions");
+        assert_eq!(dock.role(), Role::Region);
+        let (clean_id, _) = find_node_with_id(&update, "Clean now");
+        assert!(
+            is_descendant(&update, dock_id, clean_id),
+            "Clean actions region must parent Clean now button"
+        );
+    }
+
+    #[test]
+    fn describe_sets_description_preserves_existing_and_skips_duplicates() {
+        let ctx = egui::Context::default();
+        let mut label_id = egui::Id::NULL;
+        let update = run_a11y(&ctx, 0.0, |ui| {
+            let (_, r_pill) =
+                ui.allocate_exact_size(Vec2::new(180.0, 22.0), Sense::focusable_noninteractive());
+            static_text(&r_pill, "Cleans only when you confirm");
+            describe(&r_pill, "Nothing is cleaned until you confirm.");
+
+            let (_, r_empty) =
+                ui.allocate_exact_size(Vec2::new(120.0, 22.0), Sense::focusable_noninteractive());
+            static_text(&r_empty, "Empty description target");
+            describe(&r_empty, "");
+
+            let (_, r_existing) = ui.allocate_exact_size(Vec2::new(100.0, 32.0), Sense::hover());
+            button(
+                &r_existing,
+                "Clean now",
+                false,
+                Some("Original disabled reason."),
+            );
+            describe(&r_existing, "Replacement tooltip text.");
+
+            let (_, r_dup) =
+                ui.allocate_exact_size(Vec2::new(160.0, 22.0), Sense::focusable_noninteractive());
+            static_text(&r_dup, "Scanning C: · 400 files");
+            describe(&r_dup, "Scanning C: · 400 files");
+
+            let r_label = ui.add(
+                egui::Label::new("Consequence summary").sense(Sense::focusable_noninteractive()),
+            );
+            label_id = r_label.id;
+            describe(&r_label, "DirectX shader cache\n\nRebuilt automatically.");
+        });
+
+        let pill = find_node(&update, "Cleans only when you confirm");
+        assert_eq!(pill.role(), Role::Label);
+        assert_eq!(
+            pill.description(),
+            Some("Nothing is cleaned until you confirm.")
+        );
+
+        let empty = find_node(&update, "Empty description target");
+        assert_eq!(empty.description(), None);
+
+        let existing = find_node(&update, "Clean now");
+        assert_eq!(existing.description(), Some("Original disabled reason."));
+
+        let dup = find_node(&update, "Scanning C: · 400 files");
+        assert_eq!(dup.description(), None);
+
+        let (_, label) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == label_id.accesskit_id())
+            .expect("egui::Label node must appear in AccessKit tree");
+        assert_eq!(label.role(), Role::Label);
+        assert_eq!(
+            label.label().or_else(|| label.value()),
+            Some("Consequence summary")
+        );
+        assert_eq!(
+            label.description(),
+            Some("DirectX shader cache\n\nRebuilt automatically.")
+        );
+    }
+
+    #[test]
+    fn text_input_sets_label_while_preserving_role_and_value() {
+        let ctx = egui::Context::default();
+        let mut empty_text = String::new();
+        let mut filled_text = String::from("cache");
+        let mut empty_id = egui::Id::NULL;
+        let mut filled_id = egui::Id::NULL;
+        let mut status_id = egui::Id::NULL;
+
+        let update = run_a11y(&ctx, 0.0, |ui| {
+            let r_empty = ui.add(
+                egui::TextEdit::singleline(&mut empty_text)
+                    .id_salt("empty_search")
+                    .hint_text("Search folders…"),
+            );
+            text_input(&r_empty, "Search folders");
+            empty_id = r_empty.id;
+
+            let r_filled = ui.add(
+                egui::TextEdit::singleline(&mut filled_text)
+                    .id_salt("filled_search")
+                    .hint_text("Filter subfolders…"),
+            );
+            text_input(&r_filled, "Filter subfolders");
+            filled_id = r_filled.id;
+
+            let r_status = ui.label("2 folders");
+            live_status_throttled(&r_status, 1, "2 folders", 0.75);
+            status_id = r_status.id;
+        });
+
+        let (_, empty_node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == empty_id.accesskit_id())
+            .expect("empty TextEdit node must appear in AccessKit tree");
+        assert_eq!(empty_node.role(), Role::TextInput);
+        assert_eq!(empty_node.label(), Some("Search folders"));
+        assert_eq!(empty_node.value().unwrap_or(""), "");
+
+        let (_, filled_node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == filled_id.accesskit_id())
+            .expect("filled TextEdit node must appear in AccessKit tree");
+        assert_eq!(filled_node.role(), Role::TextInput);
+        assert_eq!(filled_node.label(), Some("Filter subfolders"));
+        assert_eq!(filled_node.value(), Some("cache"));
+
+        let (_, status_node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == status_id.accesskit_id())
+            .expect("live status label node must appear in AccessKit tree");
+        assert_eq!(status_node.role(), Role::Status);
+        assert_eq!(status_node.label(), Some("2 folders"));
+        assert_eq!(status_node.value(), None);
+        assert_eq!(status_node.live(), Some(Live::Polite));
+        assert!(status_node.is_live_atomic());
     }
 }

@@ -7,10 +7,11 @@
 use crate::leftovers::{self, personal_label, squash, OwnerIndex};
 use crate::model::*;
 use crate::pace;
-use crate::platform::{self, is_within, KnownDirs};
+use crate::platform::{self, is_within, is_within_norm, norm, KnownDirs};
 use crate::rules::{self, RULES};
 use crate::walk::{list_dir, Counters, Walker};
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -564,63 +565,87 @@ struct CacheTask {
 }
 
 fn reserve_task(
-    reserved: &mut Vec<PathBuf>,
+    reserved: &mut Vec<String>,
     tasks: &mut Vec<CacheTask>,
     paths: Vec<PathBuf>,
     kind: Kind,
 ) {
-    let paths: Vec<PathBuf> = paths
-        .into_iter()
-        .filter(|p| !reserved.iter().any(|c| is_within(p, c) || is_within(c, p)))
-        .collect();
-    if paths.is_empty() {
+    let mut kept = Vec::new();
+    let mut kept_norm = Vec::new();
+    for p in paths {
+        let n = norm(&p);
+        if !reserved
+            .iter()
+            .any(|c| is_within_norm(&n, c) || is_within_norm(c, &n))
+        {
+            kept.push(p);
+            kept_norm.push(n);
+        }
+    }
+    if kept.is_empty() {
         return;
     }
-    reserved.extend(paths.iter().cloned());
-    tasks.push(CacheTask { paths, kind });
+    reserved.extend(kept_norm);
+    tasks.push(CacheTask { paths: kept, kind });
+}
+
+fn reserve_rule(
+    r: &rules::Rule,
+    dirs: &KnownDirs,
+    reserved: &mut Vec<String>,
+    tasks: &mut Vec<CacheTask>,
+) {
+    let paths: Vec<PathBuf> = r
+        .patterns
+        .iter()
+        .flat_map(|p| rules::expand(p, dirs))
+        .collect();
+    let m = Measure {
+        preselect: r.preselect,
+        rebuilt: r.rebuilt,
+        scope: Scope {
+            min_age_days: r.min_age_days,
+            only_files: r.only_files,
+        },
+    };
+    let k = Kind {
+        title: r.title.into(),
+        app: r.app.into(),
+        consequence: r.consequence.into(),
+        evidence: vec![r.evidence.into()],
+        rule: Some(r.id),
+        confidence: Confidence::Verified,
+        // Decision 10: rebuilt data is deleted, everything else recycled.
+        action: r.action(),
+        m,
+    };
+    reserve_task(reserved, tasks, paths, k);
 }
 
 fn caches(cx: &Ctx) -> Claimed {
-    let mut reserved: Vec<PathBuf> = Vec::new();
+    let mut reserved: Vec<String> = Vec::new();
     let mut tasks: Vec<CacheTask> = Vec::new();
 
     // Rules without patterns only authorise cleanup of findings made below.
-    // Expand and reserve paths in canonical RULES order before measuring so
-    // earlier rules keep strict ownership over overlapping subdirectories.
-    for r in RULES.iter().filter(|r| !r.patterns.is_empty()) {
+    // Expand and reserve RULES in canonical order only up through the last
+    // fast (`only_files`) rule first so earlier rules keep strict ownership
+    // over overlapping subdirectories while wildcard rules later in RULES
+    // don't block the first finding.
+    let fast_end = RULES
+        .iter()
+        .rposition(|r| !r.patterns.is_empty() && !r.only_files.is_empty())
+        .map_or(0, |i| i + 1);
+    for r in RULES[..fast_end].iter().filter(|r| !r.patterns.is_empty()) {
         if cx.cancelled() {
             return Vec::new();
         }
-        let paths: Vec<PathBuf> = r
-            .patterns
-            .iter()
-            .flat_map(|p| rules::expand(p, &cx.dirs))
-            .collect();
-        let m = Measure {
-            preselect: r.preselect,
-            rebuilt: r.rebuilt,
-            scope: Scope {
-                min_age_days: r.min_age_days,
-                only_files: r.only_files,
-            },
-        };
-        let k = Kind {
-            title: r.title.into(),
-            app: r.app.into(),
-            consequence: r.consequence.into(),
-            evidence: vec![r.evidence.into()],
-            rule: Some(r.id),
-            confidence: Confidence::Verified,
-            // Decision 10: rebuilt data is deleted, everything else recycled.
-            action: r.action(),
-            m,
-        };
-        reserve_task(&mut reserved, &mut tasks, paths, k);
+        reserve_rule(r, &cx.dirs, &mut reserved, &mut tasks);
     }
 
     // A sorted parallel iterator can still finish out of order. Complete
-    // the cheap named-file checks before starting Chromium discovery or
-    // recursive walks so the first finding appears immediately.
+    // the cheap named-file checks before expanding trailing wildcard rules,
+    // starting Chromium discovery, or running recursive walks so the first
+    // finding appears immediately.
     let (fast, mut recursive): (Vec<_>, Vec<_>) = tasks
         .into_iter()
         .partition(|t| !t.kind.m.scope.only_files.is_empty());
@@ -689,6 +714,13 @@ fn caches(cx: &Ctx) -> Claimed {
     let mut claimed = run(fast);
     if cx.cancelled() {
         return claimed;
+    }
+
+    for r in RULES[fast_end..].iter().filter(|r| !r.patterns.is_empty()) {
+        if cx.cancelled() {
+            return claimed;
+        }
+        reserve_rule(r, &cx.dirs, &mut reserved, &mut recursive);
     }
 
     for c in rules::find_chromium_caches_cancellable(&cx.dirs, &cx.cancel) {
@@ -809,6 +841,10 @@ pub(crate) fn leftover_finding(
         .iter()
         .filter(|(p, _)| is_within(p, &c.path))
         .collect();
+    let skip: HashSet<String> = inside
+        .iter()
+        .filter_map(|(p, b)| b.map(|_| norm(p)))
+        .collect();
     let max_depth = inside
         .iter()
         .filter(|(_, b)| b.is_none())
@@ -825,20 +861,22 @@ pub(crate) fn leftover_finding(
         denied: Some(&denied),
     };
     let measured_at = now_unix();
-    let tree = w.walk(&c.path, c.name.clone());
-    let in_caches: u64 = inside
-        .iter()
-        .map(|(p, b)| {
-            b.unwrap_or_else(|| {
-                let mut node = Some(&tree);
-                for part in platform::rel_comps(p, &c.path) {
-                    node = node.and_then(|n| n.child(&part));
-                }
-                node.map_or(0, |n| n.bytes)
-            })
-        })
-        .sum();
-    let bytes = tree.bytes.saturating_sub(in_caches);
+    let tree = w.walk_excluding(&c.path, c.name.clone(), &skip);
+    let mut measured_caches = 0u64;
+    let mut unmeasured_caches = 0u64;
+    for (p, b) in &inside {
+        if let Some(bytes) = b {
+            measured_caches = measured_caches.saturating_add(*bytes);
+        } else {
+            let mut node = Some(&tree);
+            for part in platform::rel_comps(p, &c.path) {
+                node = node.and_then(|n| n.child(&part));
+            }
+            unmeasured_caches = unmeasured_caches.saturating_add(node.map_or(0, |n| n.bytes));
+        }
+    }
+    let in_caches = measured_caches.saturating_add(unmeasured_caches);
+    let bytes = tree.bytes.saturating_sub(unmeasured_caches);
     if bytes < min_bytes.max(1) {
         return None;
     }
@@ -1826,6 +1864,220 @@ pub(crate) mod tests {
         );
     }
 
+    /// Cheap named-file rules (`thumbnails`) emit before trailing wildcard
+    /// rules (`store-app-caches`, `firefox`) expand; cancelling when
+    /// `thumbnails` arrives prevents `Packages` from ever being listed.
+    #[test]
+    fn fast_rules_emit_before_wildcard_rule_expansion() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-fast-wildcard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let explorer = local.join("Microsoft").join("Windows").join("Explorer");
+        fs::create_dir_all(&explorer).unwrap();
+        fs::write(
+            explorer.join("thumbcache_32.db"),
+            vec![0u8; 2 * MB as usize],
+        )
+        .unwrap();
+
+        let packages = local.join("Packages");
+        for i in 0..5 {
+            let pkg = packages.join(format!("ZzqStorePkg{i}_abc"));
+            fs::create_dir_all(pkg.join("AC").join("INetCache")).unwrap();
+            fs::create_dir_all(pkg.join("TempState")).unwrap();
+        }
+        let pkg0_inet = packages
+            .join("ZzqStorePkg0_abc")
+            .join("AC")
+            .join("INetCache");
+        let pkg1_temp = packages.join("ZzqStorePkg1_abc").join("TempState");
+        fs::write(pkg0_inet.join("web.dat"), vec![0u8; 2 * MB as usize]).unwrap();
+        fs::write(pkg1_temp.join("tmp.dat"), vec![0u8; 2 * MB as usize]).unwrap();
+
+        // 1. Cancel as soon as the first finding triggers repaint: thumbnails
+        //    must have already emitted, and Packages must never have been listed.
+        crate::walk::LISTED.lock().unwrap().clear();
+        let (mut cx, rx) = ctx(KnownDirs {
+            local_appdata: Some(local.clone()),
+            ..Default::default()
+        });
+        let cancel_on_emit = cx.cancel.clone();
+        cx.repaint = Arc::new(move || {
+            cancel_on_emit.store(true, Relaxed);
+        });
+        let claimed = caches(&cx);
+        let listed_packages: Vec<PathBuf> = crate::walk::LISTED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| is_within(p, &packages))
+            .cloned()
+            .collect();
+        let cancelled_rules: Vec<Option<&'static str>> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                ScanEvent::Finding(f) => Some(f.rule),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cancelled_rules,
+            vec![Some("thumbnails")],
+            "thumbnails should emit before wildcard rule expansion runs"
+        );
+        assert!(
+            listed_packages.is_empty(),
+            "Packages was listed before thumbnails emitted (count: {})",
+            listed_packages.len()
+        );
+        assert!(
+            claimed
+                .iter()
+                .any(|(p, b, listed)| p == &explorer && *b == 2 * MB && *listed),
+            "thumbnails path must be recorded in Claimed"
+        );
+
+        // 2. Uncancelled run emits thumbnails first and then store-app-caches,
+        //    recording all measured paths in Claimed.
+        let (cx, rx) = ctx(KnownDirs {
+            local_appdata: Some(local.clone()),
+            ..Default::default()
+        });
+        let claimed = caches(&cx);
+        let rules_emitted: Vec<Option<&'static str>> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                ScanEvent::Finding(f) => Some(f.rule),
+                _ => None,
+            })
+            .collect();
+        fs::remove_dir_all(&base).unwrap();
+
+        assert_eq!(
+            rules_emitted,
+            vec![Some("thumbnails"), Some("store-app-caches")],
+            "thumbnails must emit before store-app-caches: {rules_emitted:?}"
+        );
+        assert!(
+            claimed
+                .iter()
+                .any(|(p, b, listed)| p == &explorer && *b == 2 * MB && *listed),
+            "thumbnails path must be recorded in Claimed"
+        );
+        assert!(
+            claimed
+                .iter()
+                .any(|(p, b, listed)| p == &pkg0_inet && *b == 2 * MB && *listed),
+            "Store INetCache path must be recorded in Claimed"
+        );
+        assert!(
+            claimed
+                .iter()
+                .any(|(p, b, listed)| p == &pkg1_temp && *b == 2 * MB && *listed),
+            "Store TempState path must be recorded in Claimed"
+        );
+    }
+
+    #[test]
+    fn reserve_task_deduplicates_overlaps_and_preserves_siblings() {
+        let make_kind = |rule: &'static str| Kind {
+            title: rule.into(),
+            app: rule.into(),
+            consequence: String::new(),
+            evidence: vec![],
+            rule: Some(rule),
+            confidence: Confidence::Verified,
+            action: Action::Recycle,
+            m: WHOLE_FOLDER,
+        };
+
+        let mut reserved: Vec<String> = Vec::new();
+        let mut tasks: Vec<CacheTask> = Vec::new();
+
+        // Initial reservation.
+        reserve_task(
+            &mut reserved,
+            &mut tasks,
+            vec![PathBuf::from(r"C:\Users\Me\Cache")],
+            make_kind("first"),
+        );
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(reserved, vec![r"c:\users\me\cache"]);
+
+        // Exact duplicate is rejected.
+        reserve_task(
+            &mut reserved,
+            &mut tasks,
+            vec![PathBuf::from(r"C:\Users\Me\Cache")],
+            make_kind("exact-dup"),
+        );
+        assert_eq!(tasks.len(), 1);
+
+        // Case difference and mixed slashes/trailing slash are rejected.
+        reserve_task(
+            &mut reserved,
+            &mut tasks,
+            vec![PathBuf::from("c:/USERS/me/CACHE/")],
+            make_kind("case-dup"),
+        );
+        assert_eq!(tasks.len(), 1);
+
+        // Nested child inside reserved path is rejected.
+        reserve_task(
+            &mut reserved,
+            &mut tasks,
+            vec![PathBuf::from(r"C:\Users\Me\Cache\Sub\Leaf")],
+            make_kind("child"),
+        );
+        assert_eq!(tasks.len(), 1);
+
+        // Enclosing parent of reserved path is rejected.
+        reserve_task(
+            &mut reserved,
+            &mut tasks,
+            vec![PathBuf::from(r"C:\Users\Me")],
+            make_kind("parent"),
+        );
+        assert_eq!(tasks.len(), 1);
+
+        // Disjoint sibling prefixes sharing the same prefix string are kept.
+        reserve_task(
+            &mut reserved,
+            &mut tasks,
+            vec![
+                PathBuf::from(r"C:\Users\Me\Cache2"),
+                PathBuf::from(r"C:\Users\Me\Cache-old"),
+            ],
+            make_kind("siblings"),
+        );
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[1].paths.len(), 2);
+        assert_eq!(
+            reserved,
+            vec![
+                r"c:\users\me\cache",
+                r"c:\users\me\cache2",
+                r"c:\users\me\cache-old",
+            ]
+        );
+
+        // Mixed batch keeps only non-overlapping paths and appends only those.
+        reserve_task(
+            &mut reserved,
+            &mut tasks,
+            vec![
+                PathBuf::from(r"C:\Users\Me\Cache\Deep"),
+                PathBuf::from("c:/users/me/Other"),
+            ],
+            make_kind("mixed"),
+        );
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[2].paths, vec![PathBuf::from("c:/users/me/Other")]);
+        assert_eq!(reserved.len(), 4);
+        assert_eq!(reserved[3], r"c:\users\me\other");
+    }
+
     #[test]
     fn leftover_finding_handles_deep_folders_empty_dirs_depth4_personal_and_deep_unmeasured_cache()
     {
@@ -1889,6 +2141,163 @@ pub(crate) mod tests {
                 .any(|(name, bytes)| name == "Files" && *bytes == 100),
             "{:?}",
             f.inside
+        );
+    }
+
+    #[test]
+    fn leftover_finding_skips_measured_caches_and_preserves_accounting() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-leftover-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        let app = local.join("ZzqSkipCacheApp");
+
+        // Regular app data.
+        fs::create_dir_all(app.join("Data")).unwrap();
+        fs::write(app.join("app.bin"), vec![0u8; 200]).unwrap();
+        fs::write(app.join("Data/state.bin"), vec![0u8; 300]).unwrap();
+
+        // Pre-measured (Some) top-level caches: must never be listed.
+        let cache = app.join("Cache");
+        let cache_data = cache.join("Cache_Data");
+        fs::create_dir_all(&cache_data).unwrap();
+        fs::write(cache_data.join("chunk.bin"), vec![0u8; 5_000]).unwrap();
+
+        let gpu_cache = app.join("GPUCache");
+        fs::create_dir_all(&gpu_cache).unwrap();
+        fs::write(gpu_cache.join("shader.bin"), vec![0u8; 2_000]).unwrap();
+
+        // Pre-measured (Some) cache inside a personal folder: must be skipped so
+        // PersonalData.bytes is not inflated and reclaimable() does not double-subtract.
+        let user_data = app.join("User Data");
+        let code_cache = user_data.join("Default/Code Cache");
+        fs::create_dir_all(&code_cache).unwrap();
+        fs::write(user_data.join("profile.db"), vec![0u8; 1_000]).unwrap();
+        fs::write(code_cache.join("js.bin"), vec![0u8; 4_000]).unwrap();
+
+        // Unmeasured (None) cache (as passed by uninstall::left_behind): must still
+        // be walked and subtracted from bytes.
+        let fresh_cache = app.join("FreshCache");
+        fs::create_dir_all(&fresh_cache).unwrap();
+        fs::write(fresh_cache.join("live.bin"), vec![0u8; 1_500]).unwrap();
+
+        let dirs = KnownDirs {
+            local_appdata: Some(local),
+            ..Default::default()
+        };
+        let cand = leftovers::Candidate {
+            name: "ZzqSkipCacheApp".into(),
+            path: app.clone(),
+            place: "AppData\\Local",
+        };
+        let listed_caches = vec![
+            (cache.clone(), Some(5_000)),
+            (gpu_cache.clone(), Some(2_000)),
+            (code_cache.clone(), Some(4_000)),
+            (fresh_cache.clone(), None),
+        ];
+
+        let cancel = AtomicBool::new(false);
+        let listed_start = crate::walk::LISTED.lock().unwrap().len();
+        let f = leftover_finding(&cand, &[], &listed_caches, &dirs, &cancel, 0)
+            .expect("leftover finding");
+        let listed_under_app: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()[listed_start..]
+            .iter()
+            .filter(|p| is_within(p, &app))
+            .cloned()
+            .collect();
+
+        // No Some(b) cache directory (or descendant) was listed.
+        for skipped in [&cache, &cache_data, &gpu_cache, &code_cache] {
+            assert!(
+                !listed_under_app.iter().any(|p| is_within(p, skipped)),
+                "pre-measured cache {} must not be listed; listed: {:?}",
+                skipped.display(),
+                listed_under_app
+            );
+        }
+        // Unmeasured None cache was still listed so its current size could be subtracted.
+        assert!(
+            listed_under_app.iter().any(|p| is_within(p, &fresh_cache)),
+            "unmeasured cache {} must still be listed; listed: {:?}",
+            fresh_cache.display(),
+            listed_under_app
+        );
+
+        // Non-cache bytes: 200 (app.bin) + 300 (Data/state.bin) + 1_000 (User Data/profile.db) = 1_500.
+        assert_eq!(f.bytes, 1_500);
+        // Walked files: app.bin, Data/state.bin, User Data/profile.db, FreshCache/live.bin = 4.
+        assert_eq!(f.files, 4);
+        assert_eq!(
+            f.exclude,
+            vec![
+                cache.clone(),
+                gpu_cache.clone(),
+                code_cache.clone(),
+                fresh_cache.clone(),
+            ]
+        );
+        assert!(
+            !f.inside
+                .iter()
+                .any(|(name, _)| name == "Cache" || name == "GPUCache"),
+            "skipped caches should not appear in inside: {:?}",
+            f.inside
+        );
+        assert!(
+            f.inside
+                .iter()
+                .any(|(name, bytes)| name == "User Data" && *bytes == 1_000),
+            "User Data inside size should exclude skipped Code Cache: {:?}",
+            f.inside
+        );
+        assert!(
+            f.inside
+                .iter()
+                .any(|(name, bytes)| name == "Data" && *bytes == 300),
+            "{:?}",
+            f.inside
+        );
+        assert!(
+            f.inside
+                .iter()
+                .any(|(name, bytes)| name == "Files" && *bytes == 200),
+            "{:?}",
+            f.inside
+        );
+
+        assert_eq!(f.personal.len(), 1, "personal: {:?}", f.personal);
+        assert_eq!(f.personal[0].path, user_data);
+        assert_eq!(f.personal[0].bytes, 1_000);
+        assert_eq!(f.reclaimable(), 500);
+
+        let expected_cache_note = amount(5_000 + 2_000 + 4_000 + 1_500);
+        assert!(
+            f.evidence
+                .iter()
+                .any(|e| e.contains(&expected_cache_note) && e.contains("Caches & temporary files")),
+            "evidence should report total caches ({}): {:?}",
+            expected_cache_note,
+            f.evidence
+        );
+
+        // Root candidate equal to a pre-measured cache: must not list c.path and returns None.
+        let listed_root_start = crate::walk::LISTED.lock().unwrap().len();
+        let root_none =
+            leftover_finding(&cand, &[], &[(app.clone(), Some(9_000))], &dirs, &cancel, 0);
+        let listed_root: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()[listed_root_start..]
+            .iter()
+            .filter(|p| is_within(p, &app))
+            .cloned()
+            .collect();
+
+        fs::remove_dir_all(&base).unwrap();
+
+        assert!(root_none.is_none());
+        assert!(
+            listed_root.is_empty(),
+            "root matching a Some(b) cache must not be listed: {:?}",
+            listed_root
         );
     }
 

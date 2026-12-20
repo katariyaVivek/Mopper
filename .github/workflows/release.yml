@@ -22,6 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate tag version against Cargo.toml
+        id: version
         shell: bash
         env:
           REF_TYPE: ${{ github.ref_type }}
@@ -42,6 +43,7 @@ jobs:
             exit 1
           fi
           echo "Cargo.toml package.version: $cargo_version"
+          echo "cargo_version=$cargo_version" >> "$GITHUB_OUTPUT"
           if [ "$REF_TYPE" = "tag" ]; then
             if [[ "$REF_NAME" != v* ]]; then
               echo "::error::Release tag '$REF_NAME' must start with 'v'" >&2
@@ -53,8 +55,24 @@ jobs:
               exit 1
             fi
             echo "Validated tag $REF_NAME matches Cargo.toml version $cargo_version"
+            if [[ "$REF_NAME" == *-* ]]; then
+              echo "Prerelease tag $REF_NAME; skipping dated CHANGELOG.md check."
+            else
+              if [ ! -f CHANGELOG.md ] || ! tr -d '\r' < CHANGELOG.md | awk -v ver="$cargo_version" '
+                BEGIN { prefix = "## [" ver "] - " }
+                index($0, prefix) == 1 && substr($0, length(prefix) + 1) ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ {
+                  found = 1
+                  exit
+                }
+                END { exit(found ? 0 : 1) }
+              '; then
+                echo "::error::CHANGELOG.md is missing a dated release heading: '## [$cargo_version] - YYYY-MM-DD'" >&2
+                exit 1
+              fi
+              echo "Validated dated CHANGELOG.md heading for $cargo_version"
+            fi
           else
-            echo "Dry run (not a tag push); skipping tag comparison and release publish."
+            echo "Dry run (not a tag push); skipping tag comparison, changelog check, and release publish."
           fi
       - name: Read Rust toolchain
         id: rust-toolchain
@@ -84,21 +102,38 @@ jobs:
           if [ "$n" != 0 ]; then exit 1; fi
       - name: Build and verify size limit
         # Default OpenGL-only build with panic = "unwind" (Cargo.toml, decision 26).
+        env:
+          CARGO_VERSION: ${{ steps.version.outputs.cargo_version }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build --locked --release
-          $sizeBytes = (Get-Item target\release\mopper.exe).Length
+          $exe = Get-Item target\release\mopper.exe
+          $sizeBytes = $exe.Length
           "mopper.exe bytes: $sizeBytes"
           $maxBytes = 10485760 # 10 MiB (10 * 1024 * 1024 bytes)
           if ($sizeBytes -gt $maxBytes) {
             Write-Error "mopper.exe ($sizeBytes bytes) exceeds the 10 MB limit ($maxBytes bytes)"
             exit 1
           }
+          $vi = $exe.VersionInfo
+          "VersionInfo: ProductName=$($vi.ProductName) FileVersion=$($vi.FileVersion) ProductVersion=$($vi.ProductVersion) OriginalFilename=$($vi.OriginalFilename)"
+          if ($vi.ProductName -ne 'Mopper') { throw "Unexpected ProductName: $($vi.ProductName)" }
+          if ($vi.OriginalFilename -ne 'mopper.exe') { throw "Unexpected OriginalFilename: $($vi.OriginalFilename)" }
+          if (-not $vi.FileDescription) { throw "Missing FileDescription" }
+          if ($vi.FileVersion -ne $env:CARGO_VERSION) { throw "Unexpected FileVersion: '$($vi.FileVersion)' (expected '$($env:CARGO_VERSION)')" }
+          if ($vi.ProductVersion -ne $env:CARGO_VERSION) { throw "Unexpected ProductVersion: '$($vi.ProductVersion)' (expected '$($env:CARGO_VERSION)')" }
       - name: Smoke test (headless scan of this runner)
         # mopper.exe is a windowed app, so PowerShell must be told to wait for it.
         # Only the timing lines are printed: the rest of the report lists this
         # runner's drives and folders, and this repository's logs are public.
+        env:
+          CARGO_VERSION: ${{ steps.version.outputs.cargo_version }}
         run: |
+          $ver = (& .\target\release\mopper.exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "mopper --version: $ver"
+          $expected = "mopper $($env:CARGO_VERSION)"
+          if ($ver -ne $expected) { throw "Unexpected --version output: '$ver' (expected '$expected')" }
           $p = Start-Process -FilePath .\target\release\mopper.exe -ArgumentList '--report','mopper-report.txt' -Wait -PassThru
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
           Get-Content mopper-report.txt -TotalCount 7
