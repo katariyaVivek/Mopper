@@ -209,3 +209,20 @@ bytes as shipped.
   Counts now travel with the "drive done" event. The window was not affected.
 - Normal priority again cost nothing measurable (probe p95 1.59 ms against a
   1.54 ms baseline, no stalls).
+
+### Inspected-folder top-five tracking (2026-12-19, Linux release benchmark)
+
+Measured on a 50,000-file flat directory in a Linux dev container (release build,
+median of 5 warm runs, counting allocator via `--features heap-stats`):
+
+| Operation (50,000 flat files) | Median latency | Heap allocations | Bytes allocated |
+|---|---|---|---|
+| `open_inspect` before (two-pass `walk` + unbounded `top_direct_files`) | 264.93 ms | 250,022 | 7,794,385 |
+| `open_inspect` after (single-pass `walk_with_top_files`, bounded `TopFiles`) | **123.80 ms** (2.14× faster) | **100,053** (-60.0%) | **1,450,939** (-81.4%) |
+| `top_direct_files` before (subfolder navigation, unbounded sort + truncate) | 138.55 ms | 150,018 | 6,344,278 |
+| `top_direct_files` after (subfolder navigation, bounded `TopFiles`) | **123.04 ms** (1.13× faster) | **100,052** (-33.3%) | **1,450,934** (-77.1%) |
+
+- The remaining ~100,000 allocations per single pass on Linux come from
+  `std::fs::read_dir` itself; on Windows `FindFirstFileExW` avoids per-file
+  allocations altogether.
+

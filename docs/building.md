@@ -194,8 +194,12 @@ git config core.hooksPath .githooks
 CI (`.github/workflows/windows.yml`) installs the exact toolchain pinned in
 `rust-toolchain.toml` in every job and runs every Cargo build, test and Clippy
 command with `--locked`. It runs `lint` and `build` in parallel on
-`windows-latest` for every push, and a third job, `size`, only when the
-workflow is triggered manually (`workflow_dispatch`):
+`windows-latest` for every push and pull request — cancelling superseded runs
+for pull requests and non-default branches (a push run and a pull request run
+for the same branch are kept in separate groups, so neither cancels the other)
+while letting default-branch pushes and manual `workflow_dispatch` runs finish
+— and runs a third job, `size`, only
+when the workflow is triggered manually (`workflow_dispatch`):
 
 - `lint` checks formatting (`cargo fmt --all -- --check`) and runs Clippy in
   strict mode (`cargo clippy --locked --all-targets -- -D warnings`).
@@ -229,7 +233,10 @@ what the build deletes and that cleanup hasn't yet been run on a real PC (kept
 14 days). Each job also prints the SHA-256 digest of `mopper.exe` in the GitHub
 Actions run summary and publishes a GitHub build provenance attestation
 verifiable with `gh attestation verify mopper.exe -R katariyaVivek/Mopper` (or
-`Get-FileHash .\mopper.exe -Algorithm SHA256` against `SHA256SUMS.txt`). The
+`Get-FileHash .\mopper.exe -Algorithm SHA256` against `SHA256SUMS.txt`). On
+fork pull requests, where GitHub grants a read-only token, `build` still runs
+tests, the smoke test, `SHA256SUMS.txt` generation, and *Mopper-windows*
+artifact upload, and skips build provenance attestation cleanly. The
 runner's scan report stays on the runner and only its timing lines are printed,
 because this repository's logs are public.
 
@@ -255,14 +262,22 @@ What `.github/workflows/release.yml` does:
 
 - **Build job (`windows-latest`, read-only `contents: read`)**:
   - Verifies the pushed tag matches `package.version` in `Cargo.toml` before
-    compiling (fails fast on a mismatch).
+    compiling (fails fast on a mismatch). On stable tags (tags without a
+    hyphen), also verifies `CHANGELOG.md` contains a dated
+    `## [<version>] - YYYY-MM-DD` heading; prerelease tags and
+    `workflow_dispatch` dry runs skip the dated changelog check.
   - Runs the Windows release test suite
     (`cargo test --locked --release -- --nocapture --test-threads=1`) with the
     same runner user-folder redaction check as `.github/workflows/windows.yml`.
-  - Builds the default OpenGL-only `mopper.exe` (`panic = "unwind"`) and
-    enforces the 10 MB maximum file size check (decision 26).
-  - Runs the headless `--report` smoke test, printing only the first 7 timing
-    lines so runner paths and folder listings stay out of public logs.
+  - Builds the default OpenGL-only `mopper.exe` (`panic = "unwind"`), enforces
+    the 10 MB maximum file size check (decision 26), and verifies the embedded
+    Windows PE `VersionInfo` metadata (`ProductName`, `OriginalFilename`,
+    non-empty `FileDescription`, and `FileVersion`/`ProductVersion` matching
+    `Cargo.toml`).
+  - Runs the `--version` smoke check (asserting exit code `0` and output equal
+    to `mopper <version>`) followed by the headless `--report` smoke test,
+    printing only the first 7 timing lines so runner paths and folder listings
+    stay out of public logs.
   - Generates an ASCII `SHA256SUMS.txt` (`<hash>  mopper.exe`) and writes the
     digest to the run summary.
 - **Publish job (`ubuntu-latest`, runs only on `v*.*.*` tag pushes)**:
@@ -276,8 +291,9 @@ What `.github/workflows/release.yml` does:
 
 To test the release pipeline without publishing a GitHub Release, trigger
 **Release** manually via `workflow_dispatch`: the `build` job runs all tests,
-redaction checks, the 10 MB size check, the `--report` smoke test, and checksum
-generation, and the `publish` job is skipped.
+redaction checks, the 10 MB size check, the PE `VersionInfo` check, the
+`--version` and `--report` smoke tests, and checksum generation, while skipping
+the tag/changelog validation and the `publish` job.
 
 ## Dependency security audit
 

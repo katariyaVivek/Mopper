@@ -8,6 +8,7 @@
 use crate::platform::{self, is_within_norm, norm, AppSource, InstalledApp, KnownDirs};
 use crate::walk::list_dir;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Why a folder name is never treated as an app leftover, shared between
@@ -24,178 +25,181 @@ pub enum ProtectedKind {
 
 /// Folders that belong to Windows itself, to shared runtimes, or to tools
 /// that never appear in the installed-programs list.
+///
+/// Kept strictly sorted in ascending ASCII-lowercase order for binary search
+/// in [`protected_kind`].
 const PROTECTED: &[(&str, ProtectedKind)] = &[
-    // Per-user Programs container
-    ("programs", ProtectedKind::PerUserPrograms),
-    // Windows and system components
-    ("microsoft", ProtectedKind::WindowsComponent),
-    ("windows", ProtectedKind::WindowsComponent),
-    ("packages", ProtectedKind::WindowsComponent),
-    ("temp", ProtectedKind::WindowsComponent),
+    ("addons", ProtectedKind::GenericName),
+    ("amd", ProtectedKind::HardwareVendor),
+    ("app", ProtectedKind::GenericName),
+    ("application data", ProtectedKind::WindowsComponent),
+    ("apps", ProtectedKind::GenericName),
+    ("assets", ProtectedKind::GenericName),
+    ("asus", ProtectedKind::HardwareVendor),
+    ("backup", ProtectedKind::GenericName),
+    ("backups", ProtectedKind::GenericName),
+    ("bin", ProtectedKind::GenericName),
+    ("cache", ProtectedKind::GenericName),
+    ("cache2", ProtectedKind::GenericName),
+    ("caches", ProtectedKind::GenericName),
+    ("cargo", ProtectedKind::DeveloperRuntime),
+    ("common", ProtectedKind::GenericName),
+    ("common files", ProtectedKind::WindowsComponent),
     ("comms", ProtectedKind::WindowsComponent),
+    ("conda", ProtectedKind::DeveloperRuntime),
+    ("config", ProtectedKind::GenericName),
+    ("configs", ProtectedKind::GenericName),
     ("connecteddevicesplatform", ProtectedKind::WindowsComponent),
+    ("crash reports", ProtectedKind::GenericName),
     ("crashdumps", ProtectedKind::WindowsComponent),
+    ("crashpad", ProtectedKind::GenericName),
+    ("crashreports", ProtectedKind::GenericName),
     ("d3dscache", ProtectedKind::WindowsComponent),
-    ("peerdistrepub", ProtectedKind::WindowsComponent),
-    ("publishers", ProtectedKind::WindowsComponent),
-    ("virtualstore", ProtectedKind::WindowsComponent),
-    ("placeholdertilelogofolder", ProtectedKind::WindowsComponent),
+    ("data", ProtectedKind::GenericName),
+    ("default", ProtectedKind::GenericName),
+    ("dell", ProtectedKind::HardwareVendor),
+    ("deno", ProtectedKind::DeveloperRuntime),
+    ("desktop", ProtectedKind::WindowsComponent),
+    ("deviceupdate", ProtectedKind::WindowsComponent),
     ("diagnostics", ProtectedKind::WindowsComponent),
+    ("documents", ProtectedKind::WindowsComponent),
+    ("dotnet", ProtectedKind::WindowsComponent),
+    ("download", ProtectedKind::GenericName),
+    ("downloads", ProtectedKind::GenericName),
+    ("electron", ProtectedKind::DeveloperRuntime),
+    ("electron-builder", ProtectedKind::DeveloperRuntime),
     ("elevateddiagnostics", ProtectedKind::WindowsComponent),
+    ("extensions", ProtectedKind::GenericName),
+    ("files", ProtectedKind::GenericName),
+    ("fontconfig", ProtectedKind::WindowsComponent),
+    ("go-build", ProtectedKind::DeveloperRuntime),
+    ("gradle", ProtectedKind::DeveloperRuntime),
+    ("gtk-3.0", ProtectedKind::DeveloperRuntime),
     ("history", ProtectedKind::WindowsComponent),
+    ("hp", ProtectedKind::HardwareVendor),
+    ("identities", ProtectedKind::WindowsComponent),
+    ("iis", ProtectedKind::WindowsComponent),
+    ("iis express", ProtectedKind::WindowsComponent),
+    ("install", ProtectedKind::GenericName),
+    ("installer", ProtectedKind::WindowsComponent),
+    ("intel", ProtectedKind::HardwareVendor),
+    ("internet explorer", ProtectedKind::WindowsComponent),
+    ("java", ProtectedKind::DeveloperRuntime),
+    ("jedi", ProtectedKind::DeveloperRuntime),
+    ("lenovo", ProtectedKind::HardwareVendor),
+    ("lib", ProtectedKind::GenericName),
+    ("local", ProtectedKind::GenericName),
+    ("locallow", ProtectedKind::GenericName),
+    ("log", ProtectedKind::GenericName),
+    ("logs", ProtectedKind::GenericName),
+    ("media", ProtectedKind::GenericName),
+    ("microsoft", ProtectedKind::WindowsComponent),
     ("microsoft help", ProtectedKind::WindowsComponent),
-    ("packagemanagement", ProtectedKind::WindowsComponent),
-    ("microsoft.net", ProtectedKind::WindowsComponent),
+    ("microsoft office", ProtectedKind::WindowsComponent),
     ("microsoft sdks", ProtectedKind::WindowsComponent),
     (
         "microsoft update health tools",
         ProtectedKind::WindowsComponent,
     ),
-    ("common files", ProtectedKind::WindowsComponent),
-    ("uninstall information", ProtectedKind::WindowsComponent),
-    ("internet explorer", ProtectedKind::WindowsComponent),
+    ("microsoft.net", ProtectedKind::WindowsComponent),
+    ("microsoftedge", ProtectedKind::WindowsComponent),
     ("modifiablewindowsapps", ProtectedKind::WindowsComponent),
-    ("windowsapps", ProtectedKind::WindowsComponent),
-    ("windows nt", ProtectedKind::WindowsComponent),
-    ("windows mail", ProtectedKind::WindowsComponent),
-    ("windows media player", ProtectedKind::WindowsComponent),
-    ("windows photo viewer", ProtectedKind::WindowsComponent),
-    ("windows portable devices", ProtectedKind::WindowsComponent),
-    ("windows security", ProtectedKind::WindowsComponent),
-    ("windowspowershell", ProtectedKind::WindowsComponent),
-    ("windows sidebar", ProtectedKind::WindowsComponent),
+    // Mopper itself: its own folder holds the opt-in history (decision 19),
+    // and Mopper is never listed among installed apps.
+    ("mopper", ProtectedKind::Mopper),
+    ("ms-playwright", ProtectedKind::DeveloperRuntime),
+    ("msbuild", ProtectedKind::WindowsComponent),
+    ("msecache", ProtectedKind::WindowsComponent),
+    ("node-gyp", ProtectedKind::DeveloperRuntime),
+    ("npm", ProtectedKind::DeveloperRuntime),
+    ("npm-cache", ProtectedKind::DeveloperRuntime),
+    ("nuget", ProtectedKind::DeveloperRuntime),
+    ("nvidia", ProtectedKind::HardwareVendor),
+    ("nvidia corporation", ProtectedKind::HardwareVendor),
+    ("oracle", ProtectedKind::DeveloperRuntime),
+    ("package cache", ProtectedKind::WindowsComponent),
+    ("packagemanagement", ProtectedKind::WindowsComponent),
+    ("packages", ProtectedKind::WindowsComponent),
+    ("peerdistrepub", ProtectedKind::WindowsComponent),
+    ("pip", ProtectedKind::DeveloperRuntime),
+    ("placeholdertilelogofolder", ProtectedKind::WindowsComponent),
+    ("plugins", ProtectedKind::GenericName),
+    ("pnpm", ProtectedKind::DeveloperRuntime),
+    ("pnpm-cache", ProtectedKind::DeveloperRuntime),
+    ("pnpm-state", ProtectedKind::DeveloperRuntime),
+    ("profiles", ProtectedKind::GenericName),
+    ("programs", ProtectedKind::PerUserPrograms),
+    ("publishers", ProtectedKind::WindowsComponent),
+    ("pypa", ProtectedKind::DeveloperRuntime),
+    ("realtek", ProtectedKind::HardwareVendor),
+    ("reference assemblies", ProtectedKind::WindowsComponent),
+    (
+        "regid.1991-06.com.microsoft",
+        ProtectedKind::WindowsComponent,
+    ),
+    ("resources", ProtectedKind::GenericName),
+    ("roaming", ProtectedKind::GenericName),
+    ("rustup", ProtectedKind::DeveloperRuntime),
+    ("settings", ProtectedKind::GenericName),
+    ("setup", ProtectedKind::GenericName),
+    ("shared", ProtectedKind::GenericName),
+    ("softwaredistribution", ProtectedKind::WindowsComponent),
+    ("speech", ProtectedKind::WindowsComponent),
+    ("squirreltemp", ProtectedKind::DeveloperRuntime),
+    ("ssh", ProtectedKind::WindowsComponent),
+    ("start menu", ProtectedKind::WindowsComponent),
+    ("storage", ProtectedKind::GenericName),
+    ("sun", ProtectedKind::DeveloperRuntime),
+    ("system32", ProtectedKind::WindowsComponent),
+    ("temp", ProtectedKind::WindowsComponent),
+    ("templates", ProtectedKind::WindowsComponent),
+    ("temporary files", ProtectedKind::GenericName),
+    ("tmp", ProtectedKind::GenericName),
+    ("tools", ProtectedKind::GenericName),
+    ("uninstall information", ProtectedKind::WindowsComponent),
+    ("update", ProtectedKind::GenericName),
+    ("updater", ProtectedKind::GenericName),
+    ("updates", ProtectedKind::GenericName),
+    ("user", ProtectedKind::GenericName),
+    ("users", ProtectedKind::GenericName),
+    ("usoprivate", ProtectedKind::WindowsComponent),
+    ("usoshared", ProtectedKind::WindowsComponent),
+    ("uv", ProtectedKind::DeveloperRuntime),
+    ("virtualstore", ProtectedKind::WindowsComponent),
+    ("windows", ProtectedKind::WindowsComponent),
     ("windows defender", ProtectedKind::WindowsComponent),
     (
         "windows defender advanced threat protection",
         ProtectedKind::WindowsComponent,
     ),
     ("windows kits", ProtectedKind::WindowsComponent),
-    ("reference assemblies", ProtectedKind::WindowsComponent),
-    ("msbuild", ProtectedKind::WindowsComponent),
-    ("dotnet", ProtectedKind::WindowsComponent),
-    ("iis", ProtectedKind::WindowsComponent),
-    ("iis express", ProtectedKind::WindowsComponent),
-    ("package cache", ProtectedKind::WindowsComponent),
-    ("ssh", ProtectedKind::WindowsComponent),
-    ("usoprivate", ProtectedKind::WindowsComponent),
-    ("usoshared", ProtectedKind::WindowsComponent),
-    ("softwaredistribution", ProtectedKind::WindowsComponent),
+    ("windows mail", ProtectedKind::WindowsComponent),
+    ("windows media player", ProtectedKind::WindowsComponent),
+    ("windows nt", ProtectedKind::WindowsComponent),
+    ("windows photo viewer", ProtectedKind::WindowsComponent),
+    ("windows portable devices", ProtectedKind::WindowsComponent),
+    ("windows security", ProtectedKind::WindowsComponent),
+    ("windows sidebar", ProtectedKind::WindowsComponent),
+    ("windowsapps", ProtectedKind::WindowsComponent),
     ("windowsholographicdevices", ProtectedKind::WindowsComponent),
-    ("microsoftedge", ProtectedKind::WindowsComponent),
-    ("microsoft office", ProtectedKind::WindowsComponent),
-    ("application data", ProtectedKind::WindowsComponent),
-    ("desktop", ProtectedKind::WindowsComponent),
-    ("documents", ProtectedKind::WindowsComponent),
-    ("start menu", ProtectedKind::WindowsComponent),
-    ("templates", ProtectedKind::WindowsComponent),
-    ("fontconfig", ProtectedKind::WindowsComponent),
-    ("identities", ProtectedKind::WindowsComponent),
-    ("deviceupdate", ProtectedKind::WindowsComponent),
-    (
-        "regid.1991-06.com.microsoft",
-        ProtectedKind::WindowsComponent,
-    ),
-    ("msecache", ProtectedKind::WindowsComponent),
-    ("installer", ProtectedKind::WindowsComponent),
-    ("system32", ProtectedKind::WindowsComponent),
-    ("speech", ProtectedKind::WindowsComponent),
-    // Package managers and runtimes used from the command line
-    ("npm", ProtectedKind::DeveloperRuntime),
-    ("npm-cache", ProtectedKind::DeveloperRuntime),
-    ("pip", ProtectedKind::DeveloperRuntime),
-    ("pypa", ProtectedKind::DeveloperRuntime),
-    ("nuget", ProtectedKind::DeveloperRuntime),
+    ("windowspowershell", ProtectedKind::WindowsComponent),
     ("yarn", ProtectedKind::DeveloperRuntime),
-    ("pnpm", ProtectedKind::DeveloperRuntime),
-    ("node-gyp", ProtectedKind::DeveloperRuntime),
-    ("go-build", ProtectedKind::DeveloperRuntime),
-    ("conda", ProtectedKind::DeveloperRuntime),
-    ("jedi", ProtectedKind::DeveloperRuntime),
-    ("pnpm-cache", ProtectedKind::DeveloperRuntime),
-    ("pnpm-state", ProtectedKind::DeveloperRuntime),
-    ("deno", ProtectedKind::DeveloperRuntime),
-    ("uv", ProtectedKind::DeveloperRuntime),
-    ("rustup", ProtectedKind::DeveloperRuntime),
-    ("cargo", ProtectedKind::DeveloperRuntime),
-    ("gradle", ProtectedKind::DeveloperRuntime),
-    ("gtk-3.0", ProtectedKind::DeveloperRuntime),
-    ("squirreltemp", ProtectedKind::DeveloperRuntime),
-    ("sun", ProtectedKind::DeveloperRuntime),
-    ("oracle", ProtectedKind::DeveloperRuntime),
-    ("java", ProtectedKind::DeveloperRuntime),
-    // Developer download caches (Electron, Playwright), not apps
-    ("electron", ProtectedKind::DeveloperRuntime),
-    ("electron-builder", ProtectedKind::DeveloperRuntime),
-    ("ms-playwright", ProtectedKind::DeveloperRuntime),
-    // Hardware vendors whose drivers are often listed under other names
-    ("intel", ProtectedKind::HardwareVendor),
-    ("amd", ProtectedKind::HardwareVendor),
-    ("nvidia", ProtectedKind::HardwareVendor),
-    ("nvidia corporation", ProtectedKind::HardwareVendor),
-    ("realtek", ProtectedKind::HardwareVendor),
-    ("dell", ProtectedKind::HardwareVendor),
-    ("hp", ProtectedKind::HardwareVendor),
-    ("lenovo", ProtectedKind::HardwareVendor),
-    ("asus", ProtectedKind::HardwareVendor),
-    // Generic names that say nothing about which app made them
-    ("cache", ProtectedKind::GenericName),
-    ("caches", ProtectedKind::GenericName),
-    ("logs", ProtectedKind::GenericName),
-    ("data", ProtectedKind::GenericName),
-    ("config", ProtectedKind::GenericName),
-    ("configs", ProtectedKind::GenericName),
-    ("settings", ProtectedKind::GenericName),
-    ("tmp", ProtectedKind::GenericName),
-    ("log", ProtectedKind::GenericName),
-    ("downloads", ProtectedKind::GenericName),
-    ("download", ProtectedKind::GenericName),
-    ("backup", ProtectedKind::GenericName),
-    ("backups", ProtectedKind::GenericName),
-    ("plugins", ProtectedKind::GenericName),
-    ("common", ProtectedKind::GenericName),
-    ("shared", ProtectedKind::GenericName),
-    ("update", ProtectedKind::GenericName),
-    ("updates", ProtectedKind::GenericName),
-    ("updater", ProtectedKind::GenericName),
-    ("crashpad", ProtectedKind::GenericName),
-    ("crash reports", ProtectedKind::GenericName),
-    ("crashreports", ProtectedKind::GenericName),
-    ("user", ProtectedKind::GenericName),
-    ("users", ProtectedKind::GenericName),
-    ("default", ProtectedKind::GenericName),
-    ("app", ProtectedKind::GenericName),
-    ("apps", ProtectedKind::GenericName),
-    ("bin", ProtectedKind::GenericName),
-    ("lib", ProtectedKind::GenericName),
-    ("tools", ProtectedKind::GenericName),
-    ("local", ProtectedKind::GenericName),
-    ("roaming", ProtectedKind::GenericName),
-    ("locallow", ProtectedKind::GenericName),
-    ("storage", ProtectedKind::GenericName),
-    ("files", ProtectedKind::GenericName),
-    ("media", ProtectedKind::GenericName),
-    ("assets", ProtectedKind::GenericName),
-    ("resources", ProtectedKind::GenericName),
-    ("profiles", ProtectedKind::GenericName),
-    ("extensions", ProtectedKind::GenericName),
-    ("addons", ProtectedKind::GenericName),
-    ("cache2", ProtectedKind::GenericName),
-    ("temporary files", ProtectedKind::GenericName),
-    ("setup", ProtectedKind::GenericName),
-    ("install", ProtectedKind::GenericName),
-    // Mopper itself: its own folder holds the opt-in history (decision 19),
-    // and Mopper is never listed among installed apps.
-    ("mopper", ProtectedKind::Mopper),
 ];
 
 /// Returns the protected category for a top-level folder name, if it is never
 /// treated as an app leftover.
 pub fn protected_kind(name: &str) -> Option<ProtectedKind> {
-    let lower = name.to_lowercase();
-    PROTECTED
-        .iter()
-        .find(|&&(n, _)| n == lower)
-        .map(|&(_, kind)| kind)
+    let idx = if name.is_ascii() {
+        PROTECTED.binary_search_by(|&(entry, _)| {
+            entry
+                .bytes()
+                .cmp(name.bytes().map(|b| b.to_ascii_lowercase()))
+        })
+    } else {
+        let lower = name.to_lowercase();
+        PROTECTED.binary_search_by(|&(entry, _)| entry.cmp(lower.as_str()))
+    };
+    idx.ok().map(|i| PROTECTED[i].1)
 }
 
 #[cfg(test)]
@@ -412,9 +416,11 @@ pub fn shortcuts(dirs: &KnownDirs) -> Vec<InstalledApp> {
         })
     };
     let mut out: Vec<InstalledApp> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let visit = |dir: &Path,
                  folder: &str,
                  out: &mut Vec<InstalledApp>,
+                 seen: &mut HashSet<String>,
                  subdirs: &mut Vec<(PathBuf, String)>| {
         let _ = list_dir(dir, &mut |e| {
             if e.is_dir {
@@ -434,7 +440,8 @@ pub fn shortcuts(dirs: &KnownDirs) -> Vec<InstalledApp> {
                 if NOT_APP_NAMES.iter().any(|w| lower.contains(w)) || squash(stem).len() < 3 {
                     return;
                 }
-                if !out.iter().any(|a| a.name == stem) {
+                if !seen.contains(stem) {
+                    seen.insert(stem.to_string());
                     out.push(InstalledApp {
                         name: stem.into(),
                         publisher: folder.into(),
@@ -450,12 +457,12 @@ pub fn shortcuts(dirs: &KnownDirs) -> Vec<InstalledApp> {
         .flatten()
     {
         let mut level1 = Vec::new();
-        visit(&root, "", &mut out, &mut level1);
+        visit(&root, "", &mut out, &mut seen, &mut level1);
         for (d, name) in level1 {
             let mut deeper = Vec::new();
-            visit(&d, &name, &mut out, &mut deeper);
+            visit(&d, &name, &mut out, &mut seen, &mut deeper);
             for (d2, _) in deeper {
-                visit(&d2, &name, &mut out, &mut Vec::new());
+                visit(&d2, &name, &mut out, &mut seen, &mut Vec::new());
             }
         }
     }
@@ -505,6 +512,7 @@ pub fn roots(dirs: &KnownDirs) -> Vec<(PathBuf, &'static str)> {
 
 pub fn candidates(dirs: &KnownDirs) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     for (base, place) in roots(dirs) {
         let _ = list_dir(&base, &mut |e| {
             if !e.is_dir || e.is_link {
@@ -517,7 +525,7 @@ pub fn candidates(dirs: &KnownDirs) -> Vec<Candidate> {
                 return;
             }
             let path = e.join_to(&base);
-            if !out.iter().any(|c| c.path == path) {
+            if seen.insert(path.clone()) {
                 out.push(Candidate {
                     path,
                     name: e.name_to_string(),
@@ -960,5 +968,247 @@ mod tests {
             Some("StartMenuExperienceHost")
         );
         assert!(compared_with(&apps).contains("3 Store apps"));
+    }
+
+    #[test]
+    fn protected_table_is_sorted_unique_ascii_lowercase() {
+        let entries = protected_entries();
+        assert_eq!(entries.len(), 144);
+        for &(key, _) in entries {
+            assert!(key.is_ascii(), "non-ASCII key in PROTECTED: {key}");
+            assert_eq!(
+                key,
+                key.to_ascii_lowercase(),
+                "non-lowercase key in PROTECTED: {key}"
+            );
+        }
+        for w in entries.windows(2) {
+            assert!(
+                w[0].0 < w[1].0,
+                "PROTECTED must be strictly ascending: {:?} >= {:?}",
+                w[0].0,
+                w[1].0
+            );
+        }
+    }
+
+    #[test]
+    fn protected_kind_matches_all_entries_ascii_and_unicode() {
+        for &(key, kind) in protected_entries() {
+            assert_eq!(protected_kind(key), Some(kind), "exact: {key}");
+            let upper = key.to_ascii_uppercase();
+            assert_eq!(protected_kind(&upper), Some(kind), "upper: {upper}");
+            let mixed: String = key
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            assert_eq!(protected_kind(&mixed), Some(kind), "mixed: {mixed}");
+        }
+        // Boundary and unmatched ASCII inputs
+        for name in ["", "!", "a", "addon", "addons2", "mopper2", "yarn2", "zzz"] {
+            assert_eq!(protected_kind(name), None, "unmatched ASCII: {name}");
+        }
+        // Non-ASCII inputs: unmatched Unicode and Unicode-to-ASCII case folding (Kelvin sign U+212A -> 'k')
+        assert_eq!(protected_kind("Café"), None);
+        assert_eq!(protected_kind("ÜberApp"), None);
+        assert_eq!(
+            protected_kind("bac\u{212A}up"),
+            Some(ProtectedKind::GenericName)
+        );
+    }
+
+    #[test]
+    fn candidates_deduplicates_paths_preserving_first_seen_order() {
+        let base = std::env::temp_dir().join(format!("mopper-cand-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let shared = base.join("Shared");
+        let progdata = base.join("ProgramData");
+        std::fs::create_dir_all(shared.join("AlphaApp")).unwrap();
+        std::fs::create_dir_all(shared.join(".hidden")).unwrap();
+        std::fs::create_dir_all(shared.join("{GUID}")).unwrap();
+        std::fs::create_dir_all(shared.join("Microsoft")).unwrap();
+        std::fs::create_dir_all(progdata.join("BetaApp")).unwrap();
+        std::fs::write(shared.join("plain-file.txt"), b"").unwrap();
+
+        // Point both appdata and local_appdata at `shared` so every directory in
+        // `shared` is visited twice; the first root ("Roaming AppData") must win.
+        let dirs = KnownDirs {
+            appdata: Some(shared.clone()),
+            local_appdata: Some(shared.clone()),
+            programdata: Some(progdata.clone()),
+            ..Default::default()
+        };
+        let got = candidates(&dirs);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].path, shared.join("AlphaApp"));
+        assert_eq!(got[0].name, "AlphaApp");
+        assert_eq!(got[0].place, "Roaming AppData");
+        assert_eq!(got[1].path, progdata.join("BetaApp"));
+        assert_eq!(got[1].name, "BetaApp");
+        assert_eq!(got[1].place, "ProgramData");
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn shortcuts_deduplicates_stems_case_sensitively_preserving_first_seen() {
+        let base = std::env::temp_dir().join(format!("mopper-lnk-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let rel = Path::new("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
+        let user_menu = base.join("Roaming").join(&rel);
+        let common_menu = base.join("ProgramData").join(&rel);
+
+        std::fs::create_dir_all(user_menu.join("VendorA")).unwrap();
+        std::fs::create_dir_all(common_menu.join("VendorB").join("Sub")).unwrap();
+
+        // Same stem at top-level and inside a subfolder: top-level (empty publisher) wins.
+        std::fs::write(user_menu.join("TopWins.lnk"), b"").unwrap();
+        std::fs::write(user_menu.join("VendorA").join("TopWins.lnk"), b"").unwrap();
+        // Same stem in user Start Menu and common Start Menu: user Start Menu (VendorA) wins.
+        std::fs::write(user_menu.join("VendorA").join("SharedTool.lnk"), b"").unwrap();
+        std::fs::write(common_menu.join("VendorB").join("SharedTool.LNK"), b"").unwrap();
+        // Different casing in a separate subdirectory so case-insensitive filesystems
+        // (Windows NTFS) do not overwrite `SharedTool.LNK`; case-sensitive deduplication keeps both.
+        std::fs::write(
+            common_menu
+                .join("VendorB")
+                .join("Sub")
+                .join("sharedtool.lnk"),
+            b"",
+        )
+        .unwrap();
+
+        let dirs = KnownDirs {
+            appdata: Some(base.join("Roaming")),
+            programdata: Some(base.join("ProgramData")),
+            ..Default::default()
+        };
+        let got = shortcuts(&dirs);
+        let pairs: Vec<_> = got
+            .iter()
+            .map(|a| (a.name.as_str(), a.publisher.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("TopWins", ""),
+                ("SharedTool", "VendorA"),
+                ("sharedtool", "VendorB"),
+            ]
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn candidates_and_shortcuts_scale_to_1000_entries() {
+        let base = std::env::temp_dir().join(format!("mopper-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let roaming = base.join("Roaming");
+        let local = base.join("Local");
+        let programs = local.join("Programs");
+        let programdata = base.join("ProgramData");
+        let pf = base.join("Program Files");
+        let pf86 = base.join("Program Files (x86)");
+        let root_dirs = [
+            (&roaming, "Roaming AppData"),
+            (&local, "Local AppData"),
+            (&programs, "your per-user Programs folder"),
+            (&programdata, "ProgramData"),
+            (&pf, "Program Files"),
+            (&pf86, "Program Files (x86)"),
+        ];
+
+        let mut expected_candidates = Vec::with_capacity(1000);
+        for (dir, _) in &root_dirs {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Distribute 1,000 candidate folders across all 6 roots plus a few protected folders.
+        for i in 0..1000 {
+            let (dir, place) = root_dirs[i % root_dirs.len()];
+            let name = format!("SynthApp_{i:04}");
+            let path = dir.join(&name);
+            std::fs::create_dir_all(&path).unwrap();
+            expected_candidates.push((path, name, place));
+        }
+        for (dir, _) in &root_dirs {
+            std::fs::create_dir_all(dir.join("Microsoft")).unwrap();
+            std::fs::create_dir_all(dir.join("Cache")).unwrap();
+        }
+
+        // Create 1,000 unique Start Menu shortcuts across user and common Start Menu roots,
+        // plus duplicate stems in the second root that must be deduplicated.
+        let rel = Path::new("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
+        let user_menu = roaming.join(&rel);
+        let common_menu = programdata.join(&rel);
+        std::fs::create_dir_all(user_menu.join("SuiteA")).unwrap();
+        std::fs::create_dir_all(common_menu.join("SuiteB")).unwrap();
+        let mut expected_shortcuts = Vec::with_capacity(1000);
+        for i in 0..500 {
+            let name = format!("ShortcutA_{i:04}");
+            std::fs::write(user_menu.join("SuiteA").join(format!("{name}.lnk")), b"").unwrap();
+            expected_shortcuts.push((name, "SuiteA".to_string()));
+        }
+        for i in 0..500 {
+            let name = format!("ShortcutB_{i:04}");
+            std::fs::write(common_menu.join("SuiteB").join(format!("{name}.lnk")), b"").unwrap();
+            expected_shortcuts.push((name, "SuiteB".to_string()));
+        }
+        // Duplicate the first 50 stems into common_menu under SuiteB; SuiteA must win.
+        for i in 0..50 {
+            let name = format!("ShortcutA_{i:04}");
+            std::fs::write(common_menu.join("SuiteB").join(format!("{name}.lnk")), b"").unwrap();
+        }
+
+        let dirs = KnownDirs {
+            appdata: Some(roaming),
+            local_appdata: Some(local),
+            programdata: Some(programdata),
+            program_files: Some(pf),
+            program_files_x86: Some(pf86),
+            ..Default::default()
+        };
+
+        let start = std::time::Instant::now();
+        let got_candidates = candidates(&dirs);
+        let got_shortcuts = shortcuts(&dirs);
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "1,000-entry candidates + shortcuts took {elapsed:?}"
+        );
+
+        let mut actual_candidates: Vec<_> = got_candidates
+            .into_iter()
+            .map(|c| (c.path, c.name, c.place))
+            .collect();
+        actual_candidates.sort();
+        expected_candidates.sort();
+        assert_eq!(actual_candidates, expected_candidates);
+
+        let mut actual_shortcuts: Vec<_> = got_shortcuts
+            .into_iter()
+            .map(|a| (a.name, a.publisher))
+            .collect();
+        actual_shortcuts.sort();
+        expected_shortcuts.sort();
+        assert_eq!(actual_shortcuts, expected_shortcuts);
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
