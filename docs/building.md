@@ -195,8 +195,10 @@ CI (`.github/workflows/windows.yml`) installs the exact toolchain pinned in
 `rust-toolchain.toml` in every job and runs every Cargo build, test and Clippy
 command with `--locked`. It runs `lint` and `build` in parallel on
 `windows-latest` for every push and pull request — cancelling superseded runs
-for pull requests and non-default branches while letting default-branch pushes
-and manual `workflow_dispatch` runs finish — and runs a third job, `size`, only
+for pull requests and non-default branches (a push run and a pull request run
+for the same branch are kept in separate groups, so neither cancels the other)
+while letting default-branch pushes and manual `workflow_dispatch` runs finish
+— and runs a third job, `size`, only
 when the workflow is triggered manually (`workflow_dispatch`):
 
 - `lint` checks formatting (`cargo fmt --all -- --check`) and runs Clippy in
