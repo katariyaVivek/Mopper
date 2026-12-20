@@ -1824,7 +1824,10 @@ impl MopperApp {
             Err(elevated::Failure::Failed(err)) => {
                 self.retry_technical = err.technical().map(str::to_string);
                 if state.done > 0 {
-                    let prefix = format!("Measuring as administrator stopped early. {}", err.summary);
+                    let prefix = format!(
+                        "Measuring as administrator stopped early ({})",
+                        err.summary.trim_end_matches('.')
+                    );
                     self.apply_retry_partial(&jobs, &results, &prefix)
                 } else {
                     err.message()
