@@ -6896,7 +6896,17 @@ impl MopperApp {
                                         );
                                     }
                                 } else if matches!(insp.stage, InspectStage::Ready { .. }) {
-                                    ui.label(RichText::new("Empty folder.").size(12.0).color(MIST));
+                                    let msg = if node.denied {
+                                        "Windows didn't let Mopper read inside this folder, so it can't tell what's inside."
+                                    } else if node.unreadable > 0 {
+                                        "Part of this folder couldn't be read, so Mopper can't tell if it's empty."
+                                    } else {
+                                        "Empty folder."
+                                    };
+                                    ui.add(
+                                        egui::Label::new(RichText::new(msg).size(12.0).color(MIST))
+                                            .wrap(),
+                                    );
                                 }
                             }
                         }
@@ -30885,5 +30895,95 @@ mod tests {
         app.close_inspect();
         assert!(app.inspect_query.is_empty());
         assert!(app.inspect_search_cache.is_none());
+    }
+
+    #[test]
+    fn inspected_block_denied_folder_shows_unreadable_message_instead_of_empty() {
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\System Volume Information"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "System Volume Information".into(),
+                    denied: true,
+                    unreadable: 1,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+        });
+
+        let text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !text.contains("Empty folder."),
+            "denied folder must not say Empty folder.: {text}"
+        );
+        assert!(
+            text.contains(
+                "Windows didn't let Mopper read inside this folder, so it can't tell what's inside."
+            ),
+            "expected denied folder explanation in: {text}"
+        );
+    }
+
+    #[test]
+    fn inspected_block_folded_unreadable_subfolders_shows_partial_unreadable_message() {
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\ProgramData\LockedParent"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "LockedParent".into(),
+                    denied: false,
+                    unreadable: 2,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+        });
+
+        let text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !text.contains("Empty folder."),
+            "folder with unreadable subfolders must not say Empty folder.: {text}"
+        );
+        assert!(
+            text.contains(
+                "Part of this folder couldn't be read, so Mopper can't tell if it's empty."
+            ),
+            "expected partial-unreadable explanation in: {text}"
+        );
+    }
+
+    #[test]
+    fn inspected_block_readable_empty_folder_still_shows_empty_folder() {
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Users\Demo\EmptyDir"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "EmptyDir".into(),
+                    denied: false,
+                    unreadable: 0,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+        });
+
+        let text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            text.contains("Empty folder."),
+            "readable empty folder should still say Empty folder.: {text}"
+        );
     }
 }
