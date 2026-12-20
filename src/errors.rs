@@ -141,13 +141,30 @@ pub enum IoContext {
     LaunchTool { tool: String },
 }
 
-/// Known shell copy-engine `HRESULT` values that map cleanly to Win32 meanings.
+/// Known shell copy-engine `HRESULT` values that map cleanly to Win32 meanings
+/// (values from `sherrors.h`; checked against the `windows` crate at compile
+/// time on Windows below).
 #[cfg(any(windows, test))]
-const COPYENGINE_E_SHARING_VIOLATION_SRC_U32: u32 = 0x8027_000A;
+const COPYENGINE_E_REQUIRES_ELEVATION_U32: u32 = 0x8027_0002;
 #[cfg(any(windows, test))]
-const COPYENGINE_E_ACCESS_DENIED_SRC_U32: u32 = 0x8027_0008;
+const COPYENGINE_E_ACCESS_DENIED_SRC_U32: u32 = 0x8027_0021;
 #[cfg(any(windows, test))]
-const COPYENGINE_E_REQUIRES_ELEVATION_U32: u32 = 0x8027_0023;
+const COPYENGINE_E_SHARING_VIOLATION_SRC_U32: u32 = 0x8027_0027;
+#[cfg(any(windows, test))]
+const COPYENGINE_E_SHARING_VIOLATION_DEST_U32: u32 = 0x8027_0028;
+
+#[cfg(windows)]
+const _: () = {
+    use windows::Win32::UI::Shell as sh;
+    assert!(sh::COPYENGINE_E_REQUIRES_ELEVATION.0 as u32 == COPYENGINE_E_REQUIRES_ELEVATION_U32);
+    assert!(sh::COPYENGINE_E_ACCESS_DENIED_SRC.0 as u32 == COPYENGINE_E_ACCESS_DENIED_SRC_U32);
+    assert!(
+        sh::COPYENGINE_E_SHARING_VIOLATION_SRC.0 as u32 == COPYENGINE_E_SHARING_VIOLATION_SRC_U32
+    );
+    assert!(
+        sh::COPYENGINE_E_SHARING_VIOLATION_DEST.0 as u32 == COPYENGINE_E_SHARING_VIOLATION_DEST_U32
+    );
+};
 
 /// Translates a COM `HRESULT` into a `std::io::Error` so Win32 and shell
 /// copy-engine codes keep their Win32 numbers (preserving `in_use` and `denied`
@@ -158,7 +175,9 @@ const COPYENGINE_E_REQUIRES_ELEVATION_U32: u32 = 0x8027_0023;
 pub fn io_error_from_hresult(hr: u32, os_message: &str) -> io::Error {
     if hr >> 16 == 0x8007 {
         io::Error::from_raw_os_error((hr & 0xFFFF) as i32)
-    } else if hr == COPYENGINE_E_SHARING_VIOLATION_SRC_U32 {
+    } else if hr == COPYENGINE_E_SHARING_VIOLATION_SRC_U32
+        || hr == COPYENGINE_E_SHARING_VIOLATION_DEST_U32
+    {
         io::Error::from_raw_os_error(32) // ERROR_SHARING_VIOLATION
     } else if hr == COPYENGINE_E_ACCESS_DENIED_SRC_U32 || hr == COPYENGINE_E_REQUIRES_ELEVATION_U32
     {
@@ -534,6 +553,33 @@ mod tests {
             win32_denied.technical(),
             Some("Access is denied. (0x80070005)")
         );
+    }
+
+    #[test]
+    fn copy_engine_sharing_and_denied_codes_keep_their_win32_numbers() {
+        // `clean.rs` counts raw OS error 32 as "in use" and 5 as "denied"; the
+        // shell's Recycle Bin reports the same things with its own codes.
+        for (hr, want) in [
+            (0x8027_0027, 32), // COPYENGINE_E_SHARING_VIOLATION_SRC
+            (0x8027_0028, 32), // COPYENGINE_E_SHARING_VIOLATION_DEST
+            (0x8027_0021, 5),  // COPYENGINE_E_ACCESS_DENIED_SRC
+            (0x8027_0002, 5),  // COPYENGINE_E_REQUIRES_ELEVATION
+            (0x8007_0020, 32), // HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)
+        ] {
+            assert_eq!(
+                io_error_from_hresult(hr, "").raw_os_error(),
+                Some(want),
+                "0x{hr:08X}"
+            );
+        }
+        // Codes that mean something else stay unclassified.
+        for hr in [0x8027_000A_u32, 0x8027_0008, 0x8027_0023] {
+            assert_eq!(
+                io_error_from_hresult(hr, "").raw_os_error(),
+                None,
+                "0x{hr:08X}"
+            );
+        }
     }
 
     #[test]
