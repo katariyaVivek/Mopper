@@ -7555,47 +7555,70 @@ impl MopperApp {
         let search_controls = |ui: &mut Ui, input_w: f32, c: &mut Clicks| {
             let mut query = self.apps_query.clone();
             let has_text = !query.is_empty();
-            Frame::new()
+            let label_resp = ui.label(RichText::new("Filter apps").size(12.0).color(MIST));
+            let frame_resp = Frame::new()
                 .fill(ABYSS)
-                .stroke(Stroke::new(1.0, SHORE))
+                .stroke(Stroke::new(1.0, OUTLINE))
                 .corner_radius(6.0)
                 .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.set_min_height(MIN_TARGET);
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let clear_w = if has_text { 36.0 } else { 0.0 };
+                        let clear_w = if has_text { 42.0 } else { 0.0 };
                         let edit_w = (input_w - clear_w).max(96.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut query)
-                                .id_salt("apps_search")
-                                .hint_text(
-                                    RichText::new("Filter by name or publisher")
-                                        .size(13.0)
-                                        .color(MIST),
-                                )
-                                .font(FontId::proportional(13.0))
-                                .text_color(FOAM)
-                                .frame(Frame::NONE)
-                                .desired_width(edit_w),
-                        );
+                        let edit_resp = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut query)
+                                    .id_salt("apps_search")
+                                    .hint_text(
+                                        RichText::new("Filter by name or publisher")
+                                            .size(13.0)
+                                            .color(MIST),
+                                    )
+                                    .font(FontId::proportional(13.0))
+                                    .text_color(FOAM)
+                                    .frame(Frame::NONE)
+                                    .desired_width(edit_w),
+                            )
+                            .labelled_by(label_resp.id);
+                        a11y::text_input(&edit_resp, "Filter apps");
                         if has_text && link(ui, "Clear", 12.0) {
                             query.clear();
                         }
-                    });
+                        edit_resp
+                    })
+                    .inner
                 });
+            paint_focus_ring(ui, frame_resp.response.rect, 6.0, &frame_resp.inner);
             if query != self.apps_query {
                 c.apps_query = Some(query);
             }
-            if visible.filtering {
-                let unit = if visible.total == 1 { "app" } else { "apps" };
-                let summary = format!(
-                    "{} of {} {unit}",
-                    fmt_count(visible.matches as u64),
-                    fmt_count(visible.total as u64)
-                );
-                ui.label(RichText::new(summary).size(12.0).color(MIST));
-            }
+            ui.push_id(("apps_search", "status"), |ui| {
+                if visible.filtering {
+                    let unit = if visible.total == 1 { "app" } else { "apps" };
+                    let summary = format!(
+                        "{} of {} {unit}",
+                        fmt_count(visible.matches as u64),
+                        fmt_count(visible.total as u64)
+                    );
+                    let phase = u8::from(visible.matches > 0);
+                    let status_resp = ui.label(RichText::new(&summary).size(12.0).color(MIST));
+                    a11y::live_status_throttled(
+                        &status_resp,
+                        phase,
+                        &summary,
+                        SEARCH_LIVE_THROTTLE_SECS,
+                    );
+                } else {
+                    let status_resp = ui.interact(
+                        Rect::from_min_size(ui.cursor().min, Vec2::ZERO),
+                        ui.next_auto_id(),
+                        Sense::hover(),
+                    );
+                    a11y::live_status_throttled(&status_resp, 2, "", SEARCH_LIVE_THROTTLE_SECS);
+                }
+            });
         };
 
         Frame::new()
@@ -7610,14 +7633,14 @@ impl MopperApp {
                 let avail = ui.available_width();
                 ui.set_width(avail);
                 let wide_thresh = if self.apps_sizes_updated {
-                    620.0
+                    700.0
                 } else {
-                    520.0
+                    600.0
                 };
                 let reserve = if self.apps_sizes_updated {
-                    400.0
+                    480.0
                 } else {
-                    310.0
+                    390.0
                 };
                 if avail >= wide_thresh {
                     let input_w = 220.0f32.min((avail - reserve).max(150.0));
@@ -7635,7 +7658,7 @@ impl MopperApp {
                         });
                     });
                 } else {
-                    let input_w = (avail - 110.0).clamp(140.0, 240.0);
+                    let input_w = (avail - 185.0).clamp(140.0, 240.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         search_controls(ui, input_w, c);
@@ -33132,6 +33155,261 @@ mod tests {
         assert_eq!(status_zero.live(), Some(a11y::Live::Polite));
         assert!(status_zero.is_live_atomic());
         assert_eq!(status_zero.label(), Some("No matching folders"));
+    }
+
+    #[test]
+    fn apps_search_field_exposes_outline_border_persistent_label_accesskit_focus_ring_and_live_status(
+    ) {
+        // WCAG 2.2 SC 1.4.11: OUTLINE border meets >= 3.0:1 against both DEEP toolbar and ABYSS fill.
+        assert!(
+            contrast_ratio(OUTLINE, DEEP) >= 3.0,
+            "OUTLINE on DEEP must meet 3.0:1 non-text contrast"
+        );
+        assert!(
+            contrast_ratio(OUTLINE, ABYSS) >= 3.0,
+            "OUTLINE on ABYSS must meet 3.0:1 non-text contrast"
+        );
+
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.apps_loaded = true;
+        app.apps_open = true;
+        let mk_app = |name: &str, publisher: &str, bytes: u64| {
+            AppRow::new(
+                InstalledApp {
+                    name: name.into(),
+                    publisher: publisher.into(),
+                    location: None,
+                    source: AppSource::Programs,
+                    removable: true,
+                    entry: None,
+                },
+                Some((bytes, false)),
+                &app.dirs,
+                &app.drives,
+            )
+        };
+        app.apps_view = vec![
+            mk_app("Alpha Studio", "Acme", 300 << 20),
+            mk_app("Alpine Notes", "Acme", 200 << 20),
+            mk_app("Beta Player", "Contoso", 100 << 20),
+        ];
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+
+        let run_frame =
+            |app: &MopperApp, width: f32, time: f64, press_tab: bool| -> egui::FullOutput {
+                let mut events = Vec::new();
+                if press_tab {
+                    events.push(egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    app.apps_block(ui, &mut Clicks::default());
+                });
+                out.textures_delta.clear();
+                out
+            };
+
+        // Empty state: OUTLINE border, persistent visible label, AccessKit TextInput name + labelled_by,
+        // and mounted polite live status region with empty text.
+        let out_empty = run_frame(&app, 760.0, 0.0, false);
+        assert!(
+            has_outline_search_frame(&out_empty.shapes),
+            "apps_search must paint a 1 px OUTLINE border around an ABYSS fill"
+        );
+        let texts_empty = collect_texts(&out_empty.shapes);
+        assert!(
+            texts_empty.iter().any(|t| t == "Filter apps"),
+            "persistent visible label must appear when empty: {texts_empty:?}"
+        );
+        let tree_empty = out_empty
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (label_ak_id, _) = tree_empty
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == a11y::Role::Label
+                    && n.label().or_else(|| n.value()) == Some("Filter apps")
+            })
+            .expect("Filter apps label node must exist in AccessKit tree");
+        let label_ak_id = *label_ak_id;
+        let (input_ak_id, input_empty) = tree_empty
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == a11y::Role::TextInput && n.label() == Some("Filter apps"))
+            .expect("apps_search TextInput node must exist");
+        let input_ak_id = *input_ak_id;
+        assert!(
+            input_empty.labelled_by().contains(&label_ak_id),
+            "apps_search TextInput must reference Filter apps label via labelled_by"
+        );
+        assert_eq!(input_empty.value().unwrap_or(""), "");
+        let (status_ak_id, status_empty) = tree_empty
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == a11y::Role::Status)
+            .expect("apps_search live status node should remain mounted");
+        let status_ak_id = *status_ak_id;
+        assert_eq!(status_empty.live(), Some(a11y::Live::Polite));
+        assert!(status_empty.is_live_atomic());
+        assert_eq!(status_empty.label().unwrap_or(""), "");
+
+        // Keyboard Tab focus paints an unclipped 2 px SHALLOWS focus ring around the search frame.
+        let mut focused_out = None;
+        for step in 1..=12 {
+            let out = run_frame(&app, 760.0, step as f64 * 0.02, true);
+            if out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|t| t.focus == input_ak_id)
+            {
+                focused_out = Some(run_frame(&app, 760.0, step as f64 * 0.02 + 0.01, false));
+                break;
+            }
+        }
+        let out_focus = focused_out.expect("Tab navigation must reach apps_search");
+        let rings = focus_rings(&out_focus);
+        assert!(
+            !rings.is_empty(),
+            "keyboard-focused apps_search must paint a SHALLOWS focus ring"
+        );
+        let (clip, rect, _) = rings[0];
+        assert!(
+            clip.contains_rect(rect),
+            "focus ring {rect:?} must not be clipped by {clip:?}"
+        );
+
+        // Populated query (2 of 3 apps, phase 1) keeps visible label, AccessKit name + labelled_by + value,
+        // and updates the same polite live status node immediately.
+        app.apply(Clicks {
+            apps_query: Some("alp".into()),
+            ..Default::default()
+        });
+        let out_two = run_frame(&app, 760.0, 1.0, false);
+        let texts_two = collect_texts(&out_two.shapes);
+        assert!(
+            texts_two.iter().any(|t| t == "Filter apps"),
+            "persistent visible label must remain visible when populated: {texts_two:?}"
+        );
+        let tree_two = out_two.platform_output.accesskit_update.as_ref().unwrap();
+        let input_two = find_a11y(tree_two, |n| {
+            n.role() == a11y::Role::TextInput && n.label() == Some("Filter apps")
+        });
+        assert_eq!(input_two.value(), Some("alp"));
+        assert!(
+            input_two.labelled_by().contains(&label_ak_id),
+            "apps_search TextInput must preserve labelled_by when populated"
+        );
+        let (status_two_id, status_two) = tree_two
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == a11y::Role::Status)
+            .expect("live status node must exist while filtering");
+        assert_eq!(
+            *status_two_id, status_ak_id,
+            "live status node must keep a stable AccessKit ID across empty and filtered states"
+        );
+        assert_eq!(status_two.live(), Some(a11y::Live::Polite));
+        assert!(status_two.is_live_atomic());
+        assert_eq!(status_two.label(), Some("2 of 3 apps"));
+
+        // Rapid same-phase update within throttle interval holds previous announcement.
+        app.apply(Clicks {
+            apps_query: Some("alpha".into()),
+            ..Default::default()
+        });
+        let out_throttled = run_frame(&app, 760.0, 1.2, false);
+        let tree_throttled = out_throttled
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap();
+        let status_throttled = find_a11y(tree_throttled, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_throttled.label(), Some("2 of 3 apps"));
+
+        // After throttle interval elapses, same-phase count updates.
+        let out_one = run_frame(&app, 760.0, 2.0, false);
+        let tree_one = out_one.platform_output.accesskit_update.as_ref().unwrap();
+        let status_one = find_a11y(tree_one, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_one.label(), Some("1 of 3 apps"));
+
+        // Transition to zero matches (phase 0) announces immediately even within throttle interval.
+        app.apply(Clicks {
+            apps_query: Some("zzz".into()),
+            ..Default::default()
+        });
+        let out_zero = run_frame(&app, 760.0, 2.1, false);
+        let tree_zero = out_zero.platform_output.accesskit_update.as_ref().unwrap();
+        let status_zero = find_a11y(tree_zero, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_zero.live(), Some(a11y::Live::Polite));
+        assert!(status_zero.is_live_atomic());
+        assert_eq!(status_zero.label(), Some("0 of 3 apps"));
+
+        // Clearing the query clears the live status node politely on the same ID.
+        app.apply(Clicks {
+            apps_query: Some(String::new()),
+            ..Default::default()
+        });
+        let out_cleared = run_frame(&app, 760.0, 2.2, false);
+        let tree_cleared = out_cleared
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap();
+        let (status_cleared_id, status_cleared) = tree_cleared
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == a11y::Role::Status)
+            .expect("live status node must stay mounted after clearing");
+        assert_eq!(*status_cleared_id, status_ak_id);
+        assert_eq!(status_cleared.label().unwrap_or(""), "");
+
+        // Narrow layout keeps the search input box at least 140 logical px wide and renders sort controls.
+        app.apply(Clicks {
+            apps_query: Some("alp".into()),
+            ..Default::default()
+        });
+        let out_narrow = run_frame(&app, 420.0, 3.0, false);
+        let narrow_frame_w = out_narrow
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == ABYSS
+                        && r.stroke.color == OUTLINE
+                        && (r.stroke.width - 1.0).abs() < 0.01 =>
+                {
+                    Some(r.rect.width())
+                }
+                _ => None,
+            })
+            .expect("narrow apps_toolbar must paint OUTLINE search frame");
+        assert!(
+            narrow_frame_w >= 140.0,
+            "narrow search frame width {narrow_frame_w} must remain >= 140 logical px"
+        );
+        let narrow_texts = collect_texts(&out_narrow.shapes);
+        assert!(narrow_texts.iter().any(|t| t == "Filter apps"));
+        assert!(narrow_texts.iter().any(|t| t == "Clear"));
+        assert!(narrow_texts.iter().any(|t| t == "Largest"));
     }
 
     #[test]
