@@ -39,6 +39,8 @@ pub struct AppEntry {
 pub enum NotStarted {
     /// You said no to Windows' permission prompt.
     Declined,
+    /// Windows no longer lists the app as installed.
+    AlreadyRemoved,
     /// Anything else, in words.
     Failed(String),
 }
@@ -1587,26 +1589,35 @@ mod win {
     /// `msiexec.exe /x {product code}` for a Windows Installer product, else
     /// its UninstallString. Never the "quiet" one: the uninstaller shows its
     /// own steps and questions.
-    pub fn uninstall_command(e: &AppEntry) -> Result<String, String> {
+    pub fn uninstall_command(e: &AppEntry) -> Result<String, NotStarted> {
         let k = match open_entry(e) {
             Ok(k) => k,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err("Windows no longer lists it".into())
+                return Err(NotStarted::AlreadyRemoved);
             }
-            Err(err) => return Err(format!("Windows didn't let Mopper read its entry ({err})")),
+            Err(err) => {
+                return Err(NotStarted::Failed(format!(
+                    "Windows didn't let Mopper read its entry ({err})"
+                )));
+            }
         };
         if k.get_value::<u32, _>("NoRemove").unwrap_or(0) == 1 {
-            return Err("Windows marks it as one that can't be removed".into());
+            return Err(NotStarted::Failed(
+                "Windows marks it as one that can't be removed".into(),
+            ));
         }
         let code = e.key.rsplit('\\').next().unwrap_or("");
         if k.get_value::<u32, _>("WindowsInstaller").unwrap_or(0) == 1 && is_product_code(code) {
-            let msiexec = resolve_system_binary(SystemRoot::System32, "msiexec.exe")?;
+            let msiexec = resolve_system_binary(SystemRoot::System32, "msiexec.exe")
+                .map_err(NotStarted::Failed)?;
             return Ok(format!("\"{}\" /x {code}", msiexec.display()));
         }
         let s: String = k.get_value("UninstallString").unwrap_or_default();
         let s = expand_vars(s.trim());
         if s.is_empty() {
-            return Err("Windows has no uninstaller for it".into());
+            return Err(NotStarted::Failed(
+                "Windows has no uninstaller for it".into(),
+            ));
         }
         Ok(s)
     }
@@ -2522,11 +2533,11 @@ pub fn still_listed(e: &AppEntry) -> bool {
 
 /// Dev stand-in: there is no uninstaller to read on Linux.
 #[cfg(not(windows))]
-pub fn uninstall_command(e: &AppEntry) -> Result<String, String> {
+pub fn uninstall_command(e: &AppEntry) -> Result<String, NotStarted> {
     if still_listed(e) {
         Ok(format!("(dev stand-in: delete {} to finish)", e.key))
     } else {
-        Err("Windows no longer lists it".into())
+        Err(NotStarted::AlreadyRemoved)
     }
 }
 
@@ -3291,6 +3302,27 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn uninstall_command_returns_already_removed_when_marker_missing() {
+        let marker = std::env::temp_dir().join(format!(
+            "mopper-already-removed-marker-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let entry = AppEntry {
+            machine: false,
+            key: marker.display().to_string(),
+        };
+        assert_eq!(uninstall_command(&entry), Err(NotStarted::AlreadyRemoved));
+
+        std::fs::write(&marker, b"installed").unwrap();
+        let cmd = uninstall_command(&entry).expect("existing marker should yield a command");
+        assert!(cmd.contains(&entry.key), "{cmd}");
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(uninstall_command(&entry), Err(NotStarted::AlreadyRemoved));
+    }
+
     /// The real thing on Windows: an entry in this user's installed-programs
     /// list whose uninstaller removes the entry. Mopper lists it as one you
     /// can uninstall, reads the command Settings would run, starts it, and
@@ -3369,10 +3401,7 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert_eq!(
-            uninstall_command(&entry),
-            Err("Windows no longer lists it".to_string())
-        );
+        assert_eq!(uninstall_command(&entry), Err(NotStarted::AlreadyRemoved));
 
         let (kept, _g1) = make(
             &format!("MopperTest-{pid}-kept"),
@@ -3381,7 +3410,9 @@ mod tests {
         );
         assert_eq!(
             uninstall_command(&kept),
-            Err("Windows marks it as one that can't be removed".to_string())
+            Err(NotStarted::Failed(
+                "Windows marks it as one that can't be removed".to_string()
+            ))
         );
         assert!(!installed_apps()
             .into_iter()
