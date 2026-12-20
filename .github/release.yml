@@ -11,6 +11,8 @@ changelog:
   categories:
     - title: New Features
       labels:
+        - enhancement
+        - accessibility
         - feature
     - title: Bug Fixes
       labels:
@@ -23,6 +25,8 @@ changelog:
         - documentation
     - title: Maintenance
       labels:
+        - github_actions
+        - rust
         - maintenance
     - title: Other Changes
       labels:
