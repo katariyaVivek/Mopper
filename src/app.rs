@@ -10522,6 +10522,22 @@ fn drive_search_row(ui: &mut Ui, m: &FolderMatch) -> bool {
             MIST,
         );
     }
+    let mut acc_label = String::new();
+    for part in [
+        m.name.as_str(),
+        if nested { m.rel_display.as_str() } else { "" },
+        size.as_str(),
+    ]
+    .into_iter()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    {
+        if !acc_label.is_empty() {
+            acc_label.push_str(", ");
+        }
+        acc_label.push_str(part);
+    }
+    a11y::button(&resp, &acc_label, true, None);
     if cut {
         accessible_tooltip(&resp, &m.rel_display);
     }
@@ -31109,6 +31125,161 @@ mod tests {
             Some("Custom button description")
         );
         assert_eq!(find("Full status text").description(), None);
+    }
+
+    #[test]
+    fn drive_search_row_exposes_button_role_and_label_variants() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let top_level = FolderMatch {
+            rel_path: vec!["Games".into()],
+            rel_display: "Games".into(),
+            name: "Games".into(),
+            bytes: 2_500_000_000,
+            unreadable: 0,
+        };
+        let nested = FolderMatch {
+            rel_path: vec!["Users".into(), "alex".into(), "Videos".into()],
+            rel_display: r"Users\alex\Videos".into(),
+            name: "Videos".into(),
+            bytes: 1_200_000_000,
+            unreadable: 0,
+        };
+        let unreadable = FolderMatch {
+            rel_path: vec!["ProgramData".into(), "Cache".into()],
+            rel_display: r"ProgramData\Cache".into(),
+            name: "Cache".into(),
+            bytes: 500_000_000,
+            unreadable: 3,
+        };
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.push_id(("drive_search_row", 0usize), |ui| {
+                drive_search_row(ui, &top_level);
+            });
+            ui.push_id(("drive_search_row", 1usize), |ui| {
+                drive_search_row(ui, &nested);
+            });
+            ui.push_id(("drive_search_row", 2usize), |ui| {
+                drive_search_row(ui, &unreadable);
+            });
+        });
+        out.textures_delta.clear();
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let find = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then_some(n))
+                .unwrap_or_else(|| panic!("missing AccessKit node {label:?}"))
+        };
+
+        let top_label = format!("Games, {}", amount(top_level.bytes));
+        let top_node = find(&top_label);
+        assert_eq!(top_node.role(), egui::accesskit::Role::Button);
+        assert!(!top_node.is_disabled());
+        assert_eq!(top_node.description(), None);
+
+        let nested_label = format!("Videos, {}, {}", nested.rel_display, amount(nested.bytes));
+        let nested_node = find(&nested_label);
+        assert_eq!(nested_node.role(), egui::accesskit::Role::Button);
+        assert!(!nested_node.is_disabled());
+        assert_eq!(nested_node.description(), None);
+
+        let unreadable_label = format!(
+            "Cache, {}, ≥\u{a0}{}",
+            unreadable.rel_display,
+            amount(unreadable.bytes)
+        );
+        let unreadable_node = find(&unreadable_label);
+        assert_eq!(unreadable_node.role(), egui::accesskit::Role::Button);
+        assert!(!unreadable_node.is_disabled());
+        assert_eq!(unreadable_node.description(), None);
+    }
+
+    #[test]
+    fn drive_search_row_elided_preserves_button_metadata_and_sets_description() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let nested_elided = FolderMatch {
+            rel_path: vec![
+                "Users".into(),
+                "alex".into(),
+                "VeryLongWorkspaceFolderNameForElisionCheck".into(),
+            ],
+            rel_display: r"Users\alex\VeryLongWorkspaceFolderNameForElisionCheck".into(),
+            name: "VeryLongWorkspaceFolderNameForElisionCheck".into(),
+            bytes: 3_400_000_000,
+            unreadable: 0,
+        };
+        let top_elided = FolderMatch {
+            rel_path: vec!["ExtremelyLongTopLevelFolderNameThatWillElide".into()],
+            rel_display: "ExtremelyLongTopLevelFolderNameThatWillElide".into(),
+            name: "ExtremelyLongTopLevelFolderNameThatWillElide".into(),
+            bytes: 900_000_000,
+            unreadable: 1,
+        };
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(140.0, 240.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.push_id(("drive_search_row", 0usize), |ui| {
+                drive_search_row(ui, &nested_elided);
+            });
+            ui.push_id(("drive_search_row", 1usize), |ui| {
+                drive_search_row(ui, &top_elided);
+            });
+        });
+        out.textures_delta.clear();
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let find = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then_some(n))
+                .unwrap_or_else(|| panic!("missing AccessKit node {label:?}"))
+        };
+
+        let nested_label = format!(
+            "{}, {}, {}",
+            nested_elided.name,
+            nested_elided.rel_display,
+            amount(nested_elided.bytes)
+        );
+        let nested_node = find(&nested_label);
+        assert_eq!(nested_node.role(), egui::accesskit::Role::Button);
+        assert!(!nested_node.is_disabled());
+        assert_eq!(
+            nested_node.description(),
+            Some(nested_elided.rel_display.as_str())
+        );
+
+        let top_label = format!("{}, ≥\u{a0}{}", top_elided.name, amount(top_elided.bytes));
+        let top_node = find(&top_label);
+        assert_eq!(top_node.role(), egui::accesskit::Role::Button);
+        assert!(!top_node.is_disabled());
+        assert_eq!(
+            top_node.description(),
+            Some(top_elided.rel_display.as_str())
+        );
     }
 
     #[test]
