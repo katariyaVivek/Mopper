@@ -24,6 +24,7 @@ use eframe::egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Frame,
     Id, Margin, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, TextFormat, Ui, UiBuilder, Vec2,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -41,7 +42,7 @@ const RETRY_TRACK_STROKE: Color32 = OUTLINE;
 const FOAM: Color32 = Color32::from_rgb(0xEA, 0xF3, 0xFA);
 const MIST: Color32 = Color32::from_rgb(0x93, 0xAE, 0xC4);
 const WATER: Color32 = Color32::from_rgb(0x0B, 0x70, 0xA4);
-const WATER_HOVER: Color32 = Color32::from_rgb(0x0F, 0x7E, 0xB8);
+const WATER_HOVER: Color32 = Color32::from_rgb(0x09, 0x63, 0x91);
 const WATER_PRESSED: Color32 = Color32::from_rgb(0x08, 0x57, 0x80);
 const SHALLOWS: Color32 = Color32::from_rgb(0x8F, 0xD8, 0xFF);
 const SAFE: Color32 = Color32::from_rgb(0x3C, 0xCB, 0x9A);
@@ -54,6 +55,8 @@ const ROW_MID_MIN_W: f32 = 60.0;
 const APPS_SHOWN: usize = 12;
 /// *Inspected folder* shows its largest this many child folders until *Show all*.
 const INSPECT_CHILDREN_SHOWN: usize = 12;
+/// *Largest on C:* search shows its largest this many matches until *Show more*.
+const DRIVE_SEARCH_LIMIT: usize = 10;
 /// How long Windows must go on not listing an uninstalled app before Mopper
 /// looks for what it left, or how long an app must stay listed after its
 /// uninstaller process exits before Mopper stops blocking.
@@ -218,6 +221,9 @@ struct Clicks {
     /// scroll it into view on the next frame.
     scroll_to_open: bool,
     group_box: Option<Group>,
+    clear_group: Option<Group>,
+    clear_selection: bool,
+    reset_selection: bool,
     show_more: Option<Group>,
     managed: bool,
     directions: Option<&'static str>,
@@ -226,6 +232,8 @@ struct Clicks {
     explorer: Option<PathBuf>,
     folder: Option<Vec<String>>,
     largest_all: bool,
+    drive_query: Option<String>,
+    drive_search_all: bool,
     folder_children_all: Option<Vec<String>>,
     drive: Option<usize>,
     scan_drive: Option<usize>,
@@ -264,21 +272,49 @@ struct Clicks {
     inspect_confirm: bool,
     inspect_close: bool,
     inspect_child: Option<String>,
+    inspect_descendant: Option<Vec<String>>,
     inspect_breadcrumb: Option<PathBuf>,
     inspect_show_all: bool,
+    inspect_query: Option<String>,
+    inspect_search_all: bool,
     close_guard: Option<CloseGuardClick>,
 }
 
-type InspectResult = (DirNode, Vec<(String, u64)>);
+enum InspectOutcome {
+    Ready {
+        root_node: DirNode,
+        big_files: Vec<(String, u64)>,
+    },
+    Link,
+    File {
+        size: u64,
+    },
+    Error(String),
+}
 
 /// A running `mopper-inspect` thread. Dropping it cancels the walk.
 struct InspectWalk {
-    handle: Option<std::thread::JoinHandle<InspectResult>>,
+    handle: Option<std::thread::JoinHandle<InspectOutcome>>,
     cancel: Arc<AtomicBool>,
     counters: Arc<walk::Counters>,
 }
 
 impl Drop for InspectWalk {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+type BigFilesResult = (u64, Vec<(String, u64)>);
+
+/// A running `mopper-inspect-files` thread for `top_direct_files`.
+/// Dropping it cancels the refresh so stale results are ignored.
+struct BigFilesRefresh {
+    handle: Option<std::thread::JoinHandle<BigFilesResult>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for BigFilesRefresh {
     fn drop(&mut self) {
         self.cancel.store(true, Relaxed);
     }
@@ -323,6 +359,8 @@ struct InspectedFolder {
     show_all: bool,
     stage: InspectStage,
     cache: Option<InspectedCache>,
+    big_files_gen: u64,
+    big_files_refresh: Option<BigFilesRefresh>,
 }
 
 impl InspectedFolder {
@@ -346,30 +384,53 @@ impl InspectedFolder {
     }
 
     fn refresh_big_files(&mut self) {
+        self.big_files_gen = self.big_files_gen.wrapping_add(1);
+        let generation = self.big_files_gen;
+        // Dropping any prior handle sets its cancel flag.
+        self.big_files_refresh = None;
         let path = self.current_path();
-        if let InspectStage::Ready { big_files, .. } = &mut self.stage {
-            *big_files = top_direct_files(&path);
+        let InspectStage::Ready { big_files, .. } = &mut self.stage else {
+            return;
+        };
+        big_files.clear();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_flag = cancel.clone();
+        let repaint = repaint_window();
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("mopper-inspect-files".into())
+            .spawn(move || {
+                let files = if c_flag.load(Relaxed) {
+                    Vec::new()
+                } else {
+                    top_direct_files(&path)
+                };
+                repaint();
+                (generation, files)
+            })
+        {
+            self.big_files_refresh = Some(BigFilesRefresh {
+                handle: Some(handle),
+                cancel,
+            });
         }
     }
 
     fn is_measuring(&self) -> bool {
         matches!(self.stage, InspectStage::Measuring { .. })
     }
+
+    fn is_refreshing_big_files(&self) -> bool {
+        self.big_files_refresh.is_some()
+    }
 }
 
-/// Largest direct files in a single directory (at most 5), ignoring cloud-only
-/// placeholders. Used only for the on-demand *Inspected folder* card so
-/// `DirNode` stays lean for full-drive scans.
+/// Largest direct files in a single directory (at most 5), ignoring links and
+/// cloud-only placeholders. Used only for the on-demand *Inspected folder*
+/// card so `DirNode` stays lean for full-drive scans.
 fn top_direct_files(path: &Path) -> Vec<(String, u64)> {
-    let mut big: Vec<(String, u64)> = Vec::new();
-    let _ = walk::list_dir(path, &mut |e| {
-        if !e.is_dir && !e.cloud {
-            big.push((e.name_to_string(), e.size));
-        }
-    });
-    big.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-    big.truncate(5);
-    big
+    let mut top = walk::TopFiles::new(5);
+    let _ = walk::list_dir(path, &mut |e| top.consider(&e));
+    top.into_vec()
 }
 
 /// Sort order for *Installed apps* (explicit user choice; defaults to Largest).
@@ -423,6 +484,121 @@ struct VisibleAppsKey {
 struct VisibleAppsCache {
     key: VisibleAppsKey,
     visible: VisibleApps,
+}
+
+/// One folder match returned by in-memory `DirNode` search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FolderMatch {
+    /// Path segments relative to the searched root node.
+    rel_path: Vec<String>,
+    /// Display relative path using the platform path separator.
+    rel_display: String,
+    /// Leaf folder name (last segment of `rel_path`).
+    name: String,
+    bytes: u64,
+    unreadable: u32,
+}
+
+/// Inputs that determine `MopperApp::drive_search_cache`.
+#[derive(Clone, PartialEq, Eq)]
+struct DriveSearchKey {
+    query: String,
+    drive_sel: usize,
+    tree_rev: u64,
+    tree_bytes: u64,
+    tree_children_len: usize,
+    tree_children_ptr: usize,
+}
+
+struct DriveSearchCache {
+    key: DriveSearchKey,
+    matches: Vec<FolderMatch>,
+}
+
+/// Inputs that determine `MopperApp::inspect_search_cache`.
+#[derive(Clone, PartialEq, Eq)]
+struct InspectSearchKey {
+    query: String,
+    root_path: PathBuf,
+    rel_path: Vec<String>,
+    stage_ready: bool,
+    node_bytes: u64,
+    node_children_len: usize,
+    node_children_ptr: usize,
+}
+
+struct InspectSearchCache {
+    key: InspectSearchKey,
+    matches: Vec<FolderMatch>,
+}
+
+/// Searches all descendant folders in `root` using case-insensitive substring
+/// matching against each folder name and relative path (normalizing `/` and
+/// `\`). Results are sorted largest-first, tie-breaking by relative path.
+fn search_dir_tree(root: &DirNode, query: &str) -> Vec<FolderMatch> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let q_slash = q.replace('\\', "/");
+    let sep = std::path::MAIN_SEPARATOR_STR;
+
+    struct SearchSpec<'a> {
+        q: &'a str,
+        q_slash: &'a str,
+        sep: &'a str,
+    }
+
+    fn walk_matches(
+        node: &DirNode,
+        spec: &SearchSpec<'_>,
+        prefix_segs: &mut Vec<String>,
+        prefix_display: &str,
+        prefix_norm: &str,
+        out: &mut Vec<FolderMatch>,
+    ) {
+        for child in &node.children {
+            prefix_segs.push(child.name.clone());
+            let rel_display = if prefix_display.is_empty() {
+                child.name.clone()
+            } else {
+                format!("{prefix_display}{}{}", spec.sep, child.name)
+            };
+            let rel_norm = if prefix_norm.is_empty() {
+                child.name.to_lowercase()
+            } else {
+                format!("{prefix_norm}/{}", child.name.to_lowercase())
+            };
+            if child.name.to_lowercase().contains(spec.q) || rel_norm.contains(spec.q_slash) {
+                out.push(FolderMatch {
+                    rel_path: prefix_segs.clone(),
+                    rel_display: rel_display.clone(),
+                    name: child.name.clone(),
+                    bytes: child.bytes,
+                    unreadable: child.unreadable,
+                });
+            }
+            if !child.children.is_empty() {
+                walk_matches(child, spec, prefix_segs, &rel_display, &rel_norm, out);
+            }
+            prefix_segs.pop();
+        }
+    }
+
+    let spec = SearchSpec {
+        q: &q,
+        q_slash: &q_slash,
+        sep,
+    };
+    let mut out = Vec::new();
+    let mut segs = Vec::new();
+    walk_matches(root, &spec, &mut segs, "", "", &mut out);
+    out.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.rel_display.cmp(&b.rel_display))
+    });
+    out
 }
 
 /// The drive index that holds `own`, falling back to drive 0 (matching
@@ -772,6 +948,13 @@ pub struct MopperApp {
     include_personal: std::collections::HashSet<(usize, usize)>,
     open_folder: Vec<String>,
     largest_all: bool,
+    /// Live search query inside *Largest on C:* (in-memory `d.tree` search).
+    drive_query: String,
+    drive_search_all: bool,
+    /// Monotonic revision bumped whenever any drive's `tree` is replaced or updated.
+    drive_tree_rev: u64,
+    /// Cached matches for `drive_query` against the active drive's `d.tree`.
+    drive_search_cache: Option<DriveSearchCache>,
     folder_children_all: std::collections::HashSet<Vec<String>>,
     /// Cached explanations for the active `open_folder` chain (up to depth 3).
     folder_explanations: std::collections::HashMap<PathBuf, knowledge::Explanation>,
@@ -848,6 +1031,11 @@ pub struct MopperApp {
     reduced_motion: bool,
     /// On-demand folder inspector card (read-only, unlimited depth).
     inspected: Option<InspectedFolder>,
+    /// Live filter query inside *Inspected folder* (in-memory subtree search).
+    inspect_query: String,
+    inspect_search_all: bool,
+    /// Cached matches for `inspect_query` against the inspected `DirNode` subtree.
+    inspect_search_cache: Option<InspectSearchCache>,
     /// Non-blocking native folder picker thread (`mopper-pick`).
     picker: Option<std::thread::JoinHandle<Option<PathBuf>>>,
     /// How to pick a folder: `platform::pick_folder`; tests swap it.
@@ -896,6 +1084,10 @@ impl MopperApp {
             include_personal: Default::default(),
             open_folder: vec![],
             largest_all: false,
+            drive_query: String::new(),
+            drive_search_all: false,
+            drive_tree_rev: 0,
+            drive_search_cache: None,
             folder_children_all: Default::default(),
             folder_explanations: std::collections::HashMap::new(),
             folder_explanations_apps_loaded: false,
@@ -950,6 +1142,9 @@ impl MopperApp {
             reduced_motion: platform::reduced_motion(),
             copied: None,
             inspected: None,
+            inspect_query: String::new(),
+            inspect_search_all: false,
+            inspect_search_cache: None,
             picker: None,
             pick_fn: platform::pick_folder,
         }
@@ -1003,6 +1198,9 @@ impl MopperApp {
     /// previous inspection walk and frees its temporary `DirNode`.
     fn open_inspect(&mut self, raw_path: PathBuf, confirmed: bool) {
         self.inspected = None;
+        self.inspect_query.clear();
+        self.inspect_search_all = false;
+        self.inspect_search_cache = None;
         let path = platform::normalize_inspect_path(&raw_path);
         if !confirmed {
             if let Some((drive_label, drive_kind)) = self.drive_needs_consent(&path) {
@@ -1015,81 +1213,96 @@ impl MopperApp {
                         drive_kind,
                     },
                     cache: None,
+                    big_files_gen: 0,
+                    big_files_refresh: None,
                 });
                 return;
             }
         }
-        // Check from the root down. Looking up the leaf first would follow
-        // a junction in an ancestor before we had a chance to refuse it.
-        let kind = if !path.is_absolute()
+        let stage = if !path.is_absolute()
             || path
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
         {
-            platform::PathKind::Unreadable(
-                "Choose an absolute path without parent traversal.".into(),
+            InspectStage::Error(
+                "Couldn't open that folder: Choose an absolute path without parent traversal."
+                    .into(),
             )
         } else {
-            let mut kind = platform::PathKind::Dir;
-            for entry in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-                kind = platform::inspect_path_kind(entry);
-                if !matches!(kind, platform::PathKind::Dir) {
-                    break;
-                }
-            }
-            kind
-        };
-        let stage = match kind {
-            platform::PathKind::Link => InspectStage::Link,
-            platform::PathKind::File(size) => InspectStage::File { size },
-            platform::PathKind::NotFound => InspectStage::Error("That folder wasn't found.".into()),
-            platform::PathKind::Unreadable(e) => {
-                InspectStage::Error(format!("Couldn't open that folder: {e}"))
-            }
-            platform::PathKind::Dir => {
-                let preview = self.cached_preview(&path);
-                let cancel = Arc::new(AtomicBool::new(false));
-                let counters = Arc::new(walk::Counters::default());
-                let c_flag = cancel.clone();
-                let c_cnt = counters.clone();
-                let walk_path = path.clone();
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                let repaint = repaint_window();
-                match std::thread::Builder::new()
-                    .name("mopper-inspect".into())
-                    .spawn(move || {
-                        let w = walk::Walker {
-                            cancel: &c_flag,
-                            counters: &c_cnt,
-                            keep_min: 0,
-                            max_depth: usize::MAX,
-                            older_than: 0,
-                            denied: None,
-                        };
-                        let node = w.walk(&walk_path, name);
-                        let big_files = if c_flag.load(Relaxed) {
-                            Vec::new()
-                        } else {
-                            top_direct_files(&walk_path)
-                        };
-                        repaint();
-                        (node, big_files)
-                    }) {
-                    Ok(handle) => InspectStage::Measuring {
-                        preview,
-                        walk: InspectWalk {
-                            handle: Some(handle),
-                            cancel,
-                            counters,
-                        },
-                    },
-                    Err(e) => {
-                        InspectStage::Error(format!("Couldn't start measuring that folder: {e}"))
+            let preview = self.cached_preview(&path);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let counters = Arc::new(walk::Counters::default());
+            let c_flag = cancel.clone();
+            let c_cnt = counters.clone();
+            let walk_path = path.clone();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let repaint = repaint_window();
+            match std::thread::Builder::new()
+                .name("mopper-inspect".into())
+                .spawn(move || {
+                    // Check from the root down off the UI thread. Looking up the
+                    // leaf first would follow a junction in an ancestor before we
+                    // had a chance to refuse it.
+                    let mut kind = platform::PathKind::Dir;
+                    for entry in walk_path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+                        if c_flag.load(Relaxed) {
+                            repaint();
+                            return InspectOutcome::Error(String::new());
+                        }
+                        kind = platform::inspect_path_kind(entry);
+                        if !matches!(kind, platform::PathKind::Dir) {
+                            break;
+                        }
                     }
-                }
+                    let outcome = match kind {
+                        platform::PathKind::Link => InspectOutcome::Link,
+                        platform::PathKind::File(size) => InspectOutcome::File { size },
+                        platform::PathKind::NotFound => {
+                            InspectOutcome::Error("That folder wasn't found.".into())
+                        }
+                        platform::PathKind::Unreadable(e) => {
+                            InspectOutcome::Error(format!("Couldn't open that folder: {e}"))
+                        }
+                        platform::PathKind::Dir => {
+                            if c_flag.load(Relaxed) {
+                                InspectOutcome::Error(String::new())
+                            } else {
+                                let w = walk::Walker {
+                                    cancel: &c_flag,
+                                    counters: &c_cnt,
+                                    keep_min: 0,
+                                    max_depth: usize::MAX,
+                                    older_than: 0,
+                                    denied: None,
+                                };
+                                let (node, big_files) = w.walk_with_top_files(&walk_path, name, 5);
+                                let big_files = if c_flag.load(Relaxed) {
+                                    Vec::new()
+                                } else {
+                                    big_files
+                                };
+                                InspectOutcome::Ready {
+                                    root_node: node,
+                                    big_files,
+                                }
+                            }
+                        }
+                    };
+                    repaint();
+                    outcome
+                }) {
+                Ok(handle) => InspectStage::Measuring {
+                    preview,
+                    walk: InspectWalk {
+                        handle: Some(handle),
+                        cancel,
+                        counters,
+                    },
+                },
+                Err(e) => InspectStage::Error(format!("Couldn't start measuring that folder: {e}")),
             }
         };
         self.inspected = Some(InspectedFolder {
@@ -1098,12 +1311,17 @@ impl MopperApp {
             show_all: false,
             stage,
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
     }
 
     fn close_inspect(&mut self) {
         // Dropping `InspectWalk` sets its cancel flag and frees any `DirNode`.
         self.inspected = None;
+        self.inspect_query.clear();
+        self.inspect_search_all = false;
+        self.inspect_search_cache = None;
     }
 
     fn navigate_breadcrumb(&mut self, target: PathBuf) {
@@ -1123,6 +1341,9 @@ impl MopperApp {
                 insp.show_all = false;
                 insp.cache = None;
                 insp.refresh_big_files();
+                self.inspect_query.clear();
+                self.inspect_search_all = false;
+                self.inspect_search_cache = None;
                 return;
             }
         }
@@ -1147,9 +1368,10 @@ impl MopperApp {
         }
     }
 
-    /// Poll the non-blocking folder picker and `mopper-inspect` thread.
-    /// Returns `Some(Duration)` only while a walk is actively running so idle
-    /// repaints stay at zero.
+    /// Poll the non-blocking folder picker, `mopper-inspect` walk thread, and
+    /// `mopper-inspect-files` direct-file refresh thread.
+    /// Returns `Some(Duration)` only while a walk or direct-file refresh is
+    /// actively running so idle repaints stay at zero.
     fn poll_inspect(&mut self) -> Option<Duration> {
         if self.picker.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(h) = self.picker.take() {
@@ -1158,29 +1380,62 @@ impl MopperApp {
                 }
             }
         }
-        let finished = matches!(
+        let walk_finished = matches!(
             &self.inspected,
             Some(InspectedFolder { stage: InspectStage::Measuring { walk, .. }, .. })
                 if walk.handle.as_ref().is_some_and(|h| h.is_finished())
         );
-        if finished {
+        if walk_finished {
             if let Some(insp) = self.inspected.as_mut() {
                 let old = std::mem::replace(&mut insp.stage, InspectStage::Error(String::new()));
                 if let InspectStage::Measuring { mut walk, .. } = old {
                     insp.stage = match walk.handle.take().map(|h| h.join()) {
-                        Some(Ok((root_node, big_files))) => InspectStage::Ready {
+                        Some(Ok(InspectOutcome::Ready {
+                            root_node,
+                            big_files,
+                        })) => InspectStage::Ready {
                             root_node,
                             big_files,
                         },
+                        Some(Ok(InspectOutcome::Link)) => InspectStage::Link,
+                        Some(Ok(InspectOutcome::File { size })) => InspectStage::File { size },
+                        Some(Ok(InspectOutcome::Error(msg))) => InspectStage::Error(msg),
                         _ => InspectStage::Error(
                             "Measuring that folder stopped unexpectedly.".into(),
                         ),
                     };
+                    insp.cache = None;
+                    if matches!(insp.stage, InspectStage::Ready { .. }) && !insp.rel_path.is_empty()
+                    {
+                        insp.refresh_big_files();
+                    }
                 }
             }
-            return None;
         }
-        if self.inspected.as_ref().is_some_and(|i| i.is_measuring()) {
+        let refresh_finished = self
+            .inspected
+            .as_ref()
+            .and_then(|i| i.big_files_refresh.as_ref())
+            .and_then(|r| r.handle.as_ref())
+            .is_some_and(|h| h.is_finished());
+        if refresh_finished {
+            if let Some(insp) = self.inspected.as_mut() {
+                if let Some(mut refresh) = insp.big_files_refresh.take() {
+                    if let Some(Ok((res_gen, files))) = refresh.handle.take().map(|h| h.join()) {
+                        if res_gen == insp.big_files_gen {
+                            if let InspectStage::Ready { big_files, .. } = &mut insp.stage {
+                                *big_files = files;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self
+            .inspected
+            .as_ref()
+            .is_some_and(|i| i.is_measuring() || i.is_refreshing_big_files())
+        {
             Some(Duration::from_millis(250))
         } else {
             None
@@ -1567,6 +1822,10 @@ impl MopperApp {
                 }
             }
         }
+        if !drive_done.is_empty() {
+            self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+            self.drive_search_cache = None;
+        }
         for (i, done) in drive_done {
             if let Some(d) = self.drives.get_mut(i) {
                 d.denied.retain(|p| !done.contains(p.as_path()));
@@ -1655,6 +1914,10 @@ impl MopperApp {
         self.include_personal.clear();
         self.open_folder.clear();
         self.largest_all = false;
+        self.drive_query.clear();
+        self.drive_search_all = false;
+        self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+        self.drive_search_cache = None;
         self.folder_children_all.clear();
         self.show_more = [false, false];
         self.outcome.clear();
@@ -1698,7 +1961,13 @@ impl MopperApp {
     fn drain_events(&mut self) {
         while let Ok(e) = self.scan.events.try_recv() {
             if self.restarting {
-                self.restarting = !matches!(e, ScanEvent::Restarted);
+                if matches!(e, ScanEvent::Restarted) {
+                    self.restarting = false;
+                    self.drive_query.clear();
+                    self.drive_search_all = false;
+                    self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+                    self.drive_search_cache = None;
+                }
                 continue;
             }
             match e {
@@ -1737,6 +2006,8 @@ impl MopperApp {
                     }
                     self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
                     self.visible_apps_cache = None;
+                    self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+                    self.drive_search_cache = None;
                 }
                 ScanEvent::Phase(p) => self.phase = p,
                 ScanEvent::Finding(f) => {
@@ -1771,6 +2042,7 @@ impl MopperApp {
                         d.tree.files += files.len() as u64;
                         d.tree.other_bytes += bytes;
                         d.root_files = files;
+                        self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                     }
                 }
                 ScanEvent::DriveChild { drive, node } => {
@@ -1780,6 +2052,7 @@ impl MopperApp {
                         d.tree.unreadable += node.unreadable;
                         d.tree.children.push(node);
                         d.tree.children.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+                        self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                     }
                 }
                 ScanEvent::RecycleBin { drive, bytes } => {
@@ -1879,7 +2152,12 @@ impl MopperApp {
                     }
                 }
                 // Only expected while restarting, where it is handled above.
-                ScanEvent::Restarted => {}
+                ScanEvent::Restarted => {
+                    self.drive_query.clear();
+                    self.drive_search_all = false;
+                    self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+                    self.drive_search_cache = None;
+                }
             }
         }
     }
@@ -1921,6 +2199,15 @@ impl MopperApp {
             && !matches!(self.outcome.get(i), Some(Some(Ok(_))))
     }
 
+    /// Whether finding `i` is checked under Mopper's recommended defaults
+    /// (decision 9: verified, preselected caches that can still be selected).
+    fn recommended_checked(&self, i: usize) -> bool {
+        self.findings
+            .get(i)
+            .is_some_and(|f| f.group == Group::CachesTemp && f.default_selected())
+            && self.is_row_selectable(i)
+    }
+
     /// The ticked findings on the selected drive.
     fn selection(&self) -> Sel {
         let mut s = Sel::default();
@@ -1935,9 +2222,10 @@ impl MopperApp {
                 Action::DeleteNow => (&mut s.now, &mut s.can_now),
                 Action::Recycle => (&mut s.rec, &mut s.can_rec),
             };
-            *all += self.reclaimable(i);
+            let reclaimable = self.reclaimable(i);
+            *all += reclaimable;
             if f.cleanable() {
-                *can += self.reclaimable(i);
+                *can += reclaimable;
             }
         }
         s
@@ -2384,14 +2672,46 @@ impl MopperApp {
         Some((next, keys, new_changes))
     }
 
-    fn take_pending_save(&mut self) -> Option<PendingSave> {
-        match self.history.pending.take() {
+    fn pending_save(&self) -> Option<&PendingSave> {
+        match &self.history.pending {
             Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn merge_pending_save(&mut self, snapshot: history::History, kind: SaveKind) -> PendingSave {
+        match self.history.pending.take() {
+            Some(PendingOp::Save(mut p) | PendingOp::RetryOn(mut p)) => {
+                p.snapshot = snapshot;
+                if !p.from_off {
+                    p.kind = kind;
+                }
+                p
+            }
             other => {
                 self.history.pending = other;
-                None
+                PendingSave {
+                    snapshot,
+                    from_off: false,
+                    kind,
+                    keys: Vec::new(),
+                    changes: Vec::new(),
+                    cleaned: Vec::new(),
+                    note_on_ok: None,
+                }
             }
         }
+    }
+
+    fn dispatch_history_op(
+        &mut self,
+        pending: PendingOp,
+        job: impl FnOnce(u64) -> history::HistoryJob,
+    ) {
+        self.history.op_gen += 1;
+        let op_gen = self.history.op_gen;
+        self.history.pending = Some(pending);
+        self.history.worker.enqueue(job(op_gen));
     }
 
     /// Puts this scan's complete sizes in the history, tracking recorded keys
@@ -2407,11 +2727,9 @@ impl MopperApp {
         let history::Loaded::On(committed) = &self.history.state else {
             return;
         };
-        let (base, extra_kept) = match &self.history.pending {
-            Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => {
-                (p.snapshot.clone(), p.keys.clone())
-            }
-            _ => (committed.clone(), Vec::new()),
+        let (base, extra_kept) = match self.pending_save() {
+            Some(p) => (p.snapshot.clone(), p.keys.clone()),
+            None => (committed.clone(), Vec::new()),
         };
         let Some((next, keys, new_changes)) = self.prepare_scan_measurements(&base, &extra_kept)
         else {
@@ -2420,28 +2738,15 @@ impl MopperApp {
         if keys.is_empty() {
             return;
         }
-        let mut pending = self.take_pending_save().unwrap_or(PendingSave {
-            snapshot: next.clone(),
-            from_off: false,
-            kind: SaveKind::Scan,
-            keys: Vec::new(),
-            changes: Vec::new(),
-            cleaned: Vec::new(),
-            note_on_ok: None,
-        });
-        pending.snapshot = next.clone();
-        if !pending.from_off {
-            pending.kind = SaveKind::Scan;
-        }
+        let mut pending = self.merge_pending_save(next.clone(), SaveKind::Scan);
         pending.keys.extend(keys);
         pending.changes.extend(new_changes);
-        self.history.op_gen += 1;
-        let op_gen = self.history.op_gen;
-        self.history.pending = Some(PendingOp::Save(pending));
-        self.history.worker.enqueue(history::HistoryJob::Save {
-            op_gen,
-            dir,
-            history: next,
+        self.dispatch_history_op(PendingOp::Save(pending), |op_gen| {
+            history::HistoryJob::Save {
+                op_gen,
+                dir,
+                history: next,
+            }
         });
     }
 
@@ -2457,10 +2762,9 @@ impl MopperApp {
         let history::Loaded::On(committed) = &self.history.state else {
             return;
         };
-        let mut next = match &self.history.pending {
-            Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => p.snapshot.clone(),
-            _ => committed.clone(),
-        };
+        let mut next = self
+            .pending_save()
+            .map_or_else(|| committed.clone(), |p| p.snapshot.clone());
         let now = (self.clock)();
         let mut recorded = Vec::new();
         let mut skipped = 0usize;
@@ -2492,30 +2796,17 @@ impl MopperApp {
             }
         });
         if !recorded.is_empty() {
-            let mut pending = self.take_pending_save().unwrap_or(PendingSave {
-                snapshot: next.clone(),
-                from_off: false,
-                kind: SaveKind::Cleaned,
-                keys: Vec::new(),
-                changes: Vec::new(),
-                cleaned: Vec::new(),
-                note_on_ok: None,
-            });
-            pending.snapshot = next.clone();
-            if !pending.from_off {
-                pending.kind = SaveKind::Cleaned;
-            }
+            let mut pending = self.merge_pending_save(next.clone(), SaveKind::Cleaned);
             pending.cleaned.extend(recorded);
             if skip_note.is_some() {
                 pending.note_on_ok = skip_note;
             }
-            self.history.op_gen += 1;
-            let op_gen = self.history.op_gen;
-            self.history.pending = Some(PendingOp::Save(pending));
-            self.history.worker.enqueue(history::HistoryJob::Save {
-                op_gen,
-                dir,
-                history: next,
+            self.dispatch_history_op(PendingOp::Save(pending), |op_gen| {
+                history::HistoryJob::Save {
+                    op_gen,
+                    dir,
+                    history: next,
+                }
             });
         } else if let Some(msg) = skip_note {
             self.history.note = Some(msg);
@@ -2541,22 +2832,22 @@ impl MopperApp {
         self.history.state = history::Loaded::On(next.clone());
         self.history.error = None;
         self.history.note = None;
-        self.history.op_gen += 1;
-        let op_gen = self.history.op_gen;
-        self.history.pending = Some(PendingOp::Save(PendingSave {
-            snapshot: next.clone(),
-            from_off: true,
-            kind: SaveKind::TurnOn,
-            keys,
-            changes,
-            cleaned: Vec::new(),
-            note_on_ok: None,
-        }));
-        self.history.worker.enqueue(history::HistoryJob::Save {
-            op_gen,
-            dir,
-            history: next,
-        });
+        self.dispatch_history_op(
+            PendingOp::Save(PendingSave {
+                snapshot: next.clone(),
+                from_off: true,
+                kind: SaveKind::TurnOn,
+                keys,
+                changes,
+                cleaned: Vec::new(),
+                note_on_ok: None,
+            }),
+            |op_gen| history::HistoryJob::Save {
+                op_gen,
+                dir,
+                history: next,
+            },
+        );
     }
 
     /// *Try again*: reloads `history.txt` and records the current scan if
@@ -2571,69 +2862,34 @@ impl MopperApp {
             return;
         };
         match &self.history.state {
-            history::Loaded::Unreadable(_) => {
-                self.history.op_gen += 1;
-                let op_gen = self.history.op_gen;
-                self.history.pending = Some(PendingOp::Load {
-                    was_unreadable: true,
-                });
-                self.history
-                    .worker
-                    .enqueue(history::HistoryJob::LoadOrRetrySave {
+            history::Loaded::Unreadable(_) | history::Loaded::Off => {
+                let was_unreadable = matches!(self.history.state, history::Loaded::Unreadable(_));
+                self.dispatch_history_op(PendingOp::Load { was_unreadable }, |op_gen| {
+                    history::HistoryJob::LoadOrRetrySave {
                         op_gen,
                         dir,
                         pending_save: None,
-                    });
+                    }
+                });
             }
             history::Loaded::On(committed) => {
-                let (base, extra_kept) = match &self.history.pending {
-                    Some(PendingOp::Save(p) | PendingOp::RetryOn(p)) => {
-                        (p.snapshot.clone(), p.keys.clone())
-                    }
-                    _ => (committed.clone(), Vec::new()),
+                let (base, extra_kept) = match self.pending_save() {
+                    Some(p) => (p.snapshot.clone(), p.keys.clone()),
+                    None => (committed.clone(), Vec::new()),
                 };
                 let (next, keys, new_changes) = self
                     .prepare_scan_measurements(&base, &extra_kept)
                     .unwrap_or((base, Vec::new(), Vec::new()));
-                let mut pending = self.take_pending_save().unwrap_or(PendingSave {
-                    snapshot: next.clone(),
-                    from_off: false,
-                    kind: SaveKind::Retry,
-                    keys: Vec::new(),
-                    changes: Vec::new(),
-                    cleaned: Vec::new(),
-                    note_on_ok: None,
-                });
-                pending.snapshot = next.clone();
-                if !pending.from_off {
-                    pending.kind = SaveKind::Retry;
-                }
+                let mut pending = self.merge_pending_save(next.clone(), SaveKind::Retry);
                 pending.keys.extend(keys);
                 pending.changes.extend(new_changes);
-                self.history.op_gen += 1;
-                let op_gen = self.history.op_gen;
-                self.history.pending = Some(PendingOp::RetryOn(pending));
-                self.history
-                    .worker
-                    .enqueue(history::HistoryJob::LoadOrRetrySave {
+                self.dispatch_history_op(PendingOp::RetryOn(pending), |op_gen| {
+                    history::HistoryJob::LoadOrRetrySave {
                         op_gen,
                         dir,
                         pending_save: Some(next),
-                    });
-            }
-            history::Loaded::Off => {
-                self.history.op_gen += 1;
-                let op_gen = self.history.op_gen;
-                self.history.pending = Some(PendingOp::Load {
-                    was_unreadable: false,
+                    }
                 });
-                self.history
-                    .worker
-                    .enqueue(history::HistoryJob::LoadOrRetrySave {
-                        op_gen,
-                        dir,
-                        pending_save: None,
-                    });
             }
         }
     }
@@ -2648,12 +2904,10 @@ impl MopperApp {
         self.history.recorded_once = false;
         self.history.skipped.clear();
         self.history.open = false;
-        self.history.op_gen += 1;
-        let op_gen = self.history.op_gen;
-        self.history.pending = Some(PendingOp::Forget);
-        self.history
-            .worker
-            .enqueue(history::HistoryJob::Forget { op_gen, dir });
+        self.dispatch_history_op(PendingOp::Forget, |op_gen| history::HistoryJob::Forget {
+            op_gen,
+            dir,
+        });
     }
 
     /// Cancels a failed *Forget history* attempt: clears the delete error,
@@ -3491,6 +3745,8 @@ impl MopperApp {
         self.sync_folder_explanations();
         self.sync_visible_apps();
         self.sync_inspected_cache();
+        self.sync_drive_search();
+        self.sync_inspect_search();
         let sel = self.selection();
         let mut c = Clicks::default();
         let modal_open = matches!(
@@ -3532,7 +3788,10 @@ impl MopperApp {
                     .inner_margin(Margin::symmetric(16, 0))
                     .stroke(Stroke::new(1.0, SHORE)),
             )
-            .show(ui, |ui| self.header(ui, &mut c));
+            .show(ui, |ui| {
+                let header_resp = ui.scope(|ui| self.header(ui, &mut c));
+                a11y::landmark(&header_resp.response, a11y::Role::Banner, "Header");
+            });
         // Draw the main area before the dock so Tab/Shift+Tab and AccessKit
         // traverse Header -> Left column -> Checklist -> Dock in visual reading order.
         egui::CentralPanel::default()
@@ -3565,15 +3824,24 @@ impl MopperApp {
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = 18.0;
                                     let down = egui::Layout::top_down(egui::Align::Min);
-                                    ui.allocate_ui_with_layout(Vec2::new(300.0, h), down, |ui| {
-                                        ui.set_width(300.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("left")
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                self.left_column_with(ui, &mut c, sel);
-                                            });
-                                    });
+                                    let left_resp = ui.allocate_ui_with_layout(
+                                        Vec2::new(300.0, h),
+                                        down,
+                                        |ui| {
+                                            ui.set_width(300.0);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("left")
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    self.left_column_with(ui, &mut c, sel);
+                                                });
+                                        },
+                                    );
+                                    a11y::landmark(
+                                        &left_resp.response,
+                                        a11y::Role::Region,
+                                        "Drive summary",
+                                    );
                                     ui.allocate_ui_with_layout(
                                         Vec2::new(ui.available_width(), h),
                                         down,
@@ -3581,23 +3849,31 @@ impl MopperApp {
                                     );
                                 });
                             } else {
-                                self.narrow_strip_with(ui, &mut c, sel);
+                                let strip_resp =
+                                    ui.scope(|ui| self.narrow_strip_with(ui, &mut c, sel));
+                                a11y::landmark(
+                                    &strip_resp.response,
+                                    a11y::Role::Region,
+                                    "Drive summary",
+                                );
                                 self.checklist(ui, &mut c, true);
                             }
                         });
                 });
 
-                ui.scope_builder(egui::UiBuilder::new().max_rect(dock_rect), |ui| {
-                    ui.shrink_clip_rect(dock_rect);
-                    Frame::new()
-                        .fill(DEEP)
-                        .inner_margin(Margin::symmetric(16, 0))
-                        .stroke(Stroke::new(1.0, SHORE))
-                        .show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            self.dock_with(ui, &mut c, sel);
-                        });
-                });
+                let dock_resp =
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(dock_rect), |ui| {
+                        ui.shrink_clip_rect(dock_rect);
+                        Frame::new()
+                            .fill(DEEP)
+                            .inner_margin(Margin::symmetric(16, 0))
+                            .stroke(Stroke::new(1.0, SHORE))
+                            .show(ui, |ui| {
+                                ui.set_min_size(ui.available_size());
+                                self.dock_with(ui, &mut c, sel);
+                            });
+                    });
+                a11y::landmark(&dock_resp.response, a11y::Role::Region, "Clean actions");
             });
         if modal_open {
             self.close_guard_overlay(ui.ctx(), &mut c);
@@ -4016,6 +4292,9 @@ impl MopperApp {
         // The question names an amount; any change to what it covers withdraws it.
         let selection_changed = c.toggle_check.is_some()
             || c.group_box.is_some()
+            || c.clear_group.is_some()
+            || c.clear_selection
+            || c.reset_selection
             || c.personal.is_some()
             || c.drive.is_some_and(|d| d != self.drive_sel);
         if selection_changed && matches!(self.clean_state, CleanState::Confirm) {
@@ -4117,6 +4396,38 @@ impl MopperApp {
                 self.checked[i] = !all;
             }
         }
+        if !matches!(self.clean_state, CleanState::Running { .. }) {
+            if let Some(g) = c.clear_group {
+                for i in self.on_drive(g) {
+                    self.checked[i] = false;
+                }
+                let mut personal = std::mem::take(&mut self.include_personal);
+                personal.retain(|&(i, _)| {
+                    self.finding_drive_of(i) != self.drive_sel || self.findings[i].group != g
+                });
+                self.include_personal = personal;
+            }
+            if c.clear_selection {
+                for i in 0..self.findings.len() {
+                    if self.finding_drive_of(i) == self.drive_sel {
+                        self.checked[i] = false;
+                    }
+                }
+                let mut personal = std::mem::take(&mut self.include_personal);
+                personal.retain(|&(i, _)| self.finding_drive_of(i) != self.drive_sel);
+                self.include_personal = personal;
+            }
+            if c.reset_selection {
+                for i in 0..self.findings.len() {
+                    if self.finding_drive_of(i) == self.drive_sel {
+                        self.checked[i] = self.recommended_checked(i);
+                    }
+                }
+                let mut personal = std::mem::take(&mut self.include_personal);
+                personal.retain(|&(i, _)| self.finding_drive_of(i) != self.drive_sel);
+                self.include_personal = personal;
+            }
+        }
         if let Some(g) = c.show_more {
             self.show_more[g as usize] = !self.show_more[g as usize];
         }
@@ -4155,11 +4466,24 @@ impl MopperApp {
                 self.folder_children_all.insert(p);
             }
         }
+        if let Some(q) = c.drive_query {
+            if q != self.drive_query {
+                self.drive_query = q;
+                self.drive_search_all = false;
+                self.sync_drive_search();
+            }
+        }
+        if c.drive_search_all {
+            self.drive_search_all = !self.drive_search_all;
+        }
         if let Some(d) = c.drive {
             if d != self.drive_sel {
                 self.drive_sel = d;
                 self.open_folder.clear();
                 self.largest_all = false;
+                self.drive_query.clear();
+                self.drive_search_all = false;
+                self.drive_search_cache = None;
                 self.folder_children_all.clear();
                 self.open_row = None;
                 self.scroll_to_row = None;
@@ -4181,6 +4505,8 @@ impl MopperApp {
                         s.root_files.clear();
                         s.denied.clear();
                         self.scans_running += 1;
+                        self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+                        self.drive_search_cache = None;
                     }
                 }
             }
@@ -4322,6 +4648,20 @@ impl MopperApp {
                 insp.show_all = false;
                 insp.cache = None;
                 insp.refresh_big_files();
+                self.inspect_query.clear();
+                self.inspect_search_all = false;
+                self.inspect_search_cache = None;
+            }
+        }
+        if let Some(descendant) = c.inspect_descendant {
+            if let Some(insp) = self.inspected.as_mut() {
+                insp.rel_path.extend(descendant);
+                insp.show_all = false;
+                insp.cache = None;
+                insp.refresh_big_files();
+                self.inspect_query.clear();
+                self.inspect_search_all = false;
+                self.inspect_search_cache = None;
             }
         }
         if let Some(target) = c.inspect_breadcrumb {
@@ -4331,6 +4671,16 @@ impl MopperApp {
             if let Some(insp) = self.inspected.as_mut() {
                 insp.show_all = !insp.show_all;
             }
+        }
+        if let Some(q) = c.inspect_query {
+            if q != self.inspect_query {
+                self.inspect_query = q;
+                self.inspect_search_all = false;
+                self.sync_inspect_search();
+            }
+        }
+        if c.inspect_search_all {
+            self.inspect_search_all = !self.inspect_search_all;
         }
     }
 
@@ -4360,6 +4710,8 @@ impl MopperApp {
             FontId::new(15.0, semi()),
             FOAM,
         );
+        let title_resp = ui.interact(name, ui.scope_id().with("app-title"), Sense::hover());
+        a11y::heading(&title_resp, "Mopper", 1);
 
         // Reserve a fixed slot for Scan again immediately to the right of Mopper whenever idle.
         let mut left_end = name.max.x;
@@ -4497,6 +4849,7 @@ impl MopperApp {
             ui.scope_id().with("ro"),
             Sense::focusable_noninteractive(),
         );
+        a11y::static_text(&pill_resp, pill_text);
         paint_focus_ring(ui, pill, 11.0, &pill_resp);
         accessible_tooltip(
             &pill_resp,
@@ -4831,40 +5184,84 @@ impl MopperApp {
         if primary.size().x > room && room > 0.0 {
             primary = p.layout(primary.text().to_string(), primary_font, FOAM, room);
         }
+        #[derive(Clone, Copy)]
+        enum DockLink {
+            Recovery(RecoveryAction),
+            ClearSelection,
+            ResetSelection,
+        }
+        impl DockLink {
+            fn label(self) -> &'static str {
+                match self {
+                    DockLink::Recovery(a) => a.label(),
+                    DockLink::ClearSelection => "Clear selection",
+                    DockLink::ResetSelection => "Reset to recommended",
+                }
+            }
+            fn trigger(self, c: &mut Clicks) {
+                match self {
+                    DockLink::Recovery(a) => a.trigger(c),
+                    DockLink::ClearSelection => c.clear_selection = true,
+                    DockLink::ResetSelection => c.reset_selection = true,
+                }
+            }
+        }
         let sec_color = if caution { CAUTION } else { MIST };
-        let mut kept_actions: Vec<(RecoveryAction, Arc<egui::Galley>)> = Vec::new();
+        let mut kept_actions: Vec<(DockLink, Arc<egui::Galley>)> = Vec::new();
         let mut actions_w = 0.0f32;
+        let mut candidates: Vec<DockLink> = Vec::new();
         if let Some(l) = done.filter(|_| !confirm) {
-            let mut candidates: Vec<RecoveryAction> = Vec::new();
             if let Some(idx) = l.first_issue {
                 if l.refused > 0 || l.left > 0 || l.problems > 0 {
-                    candidates.push(RecoveryAction::OpenFinding(idx));
+                    candidates.push(DockLink::Recovery(RecoveryAction::OpenFinding(idx)));
                 }
             }
             if l.recycled > 0 {
-                candidates.push(RecoveryAction::Tool(WinTool::RecycleBin));
+                candidates.push(DockLink::Recovery(RecoveryAction::Tool(
+                    WinTool::RecycleBin,
+                )));
             }
-            if !candidates.is_empty() {
-                let base_w = secondary.first().map_or(0.0, |s| {
-                    p.layout_no_wrap(s.clone(), FontId::proportional(13.0), sec_color)
-                        .size()
-                        .x
-                });
-                let sep_w = p
-                    .layout_no_wrap(" · ".into(), FontId::proportional(13.0), MIST)
+        } else if !running && !confirm && done.is_none() {
+            let mut has_checked = false;
+            let mut differs_from_recommended = self
+                .include_personal
+                .iter()
+                .any(|&(i, _)| self.finding_drive_of(i) == self.drive_sel);
+            for i in 0..self.findings.len() {
+                if self.finding_drive_of(i) != self.drive_sel {
+                    continue;
+                }
+                if self.checked[i] && self.is_row_selectable(i) {
+                    has_checked = true;
+                }
+                if self.checked[i] != self.recommended_checked(i) {
+                    differs_from_recommended = true;
+                }
+            }
+            if has_checked {
+                candidates.push(DockLink::ClearSelection);
+            }
+            if differs_from_recommended {
+                candidates.push(DockLink::ResetSelection);
+            }
+        }
+        if !candidates.is_empty() {
+            let base_w = secondary.first().map_or(0.0, |s| {
+                p.layout_no_wrap(s.clone(), FontId::proportional(13.0), sec_color)
                     .size()
-                    .x;
-                for action in candidates {
-                    let ag = p.layout_no_wrap(
-                        action.label().into(),
-                        FontId::proportional(13.0),
-                        SHALLOWS,
-                    );
-                    let need = if kept_actions.is_empty() { 12.0 } else { sep_w } + ag.size().x;
-                    if base_w + actions_w + need <= room {
-                        actions_w += need;
-                        kept_actions.push((action, ag));
-                    }
+                    .x
+            });
+            let sep_w = p
+                .layout_no_wrap(" · ".into(), FontId::proportional(13.0), MIST)
+                .size()
+                .x;
+            for action in candidates {
+                let ag =
+                    p.layout_no_wrap(action.label().into(), FontId::proportional(13.0), SHALLOWS);
+                let need = if kept_actions.is_empty() { 12.0 } else { sep_w } + ag.size().x;
+                if base_w + actions_w + need <= room {
+                    actions_w += need;
+                    kept_actions.push((action, ag));
                 }
             }
         }
@@ -5099,12 +5496,13 @@ impl MopperApp {
                 _ => "Not scanned".into(),
             }
         };
-        ui.label(
-            RichText::new(headline)
+        let headline_resp = ui.label(
+            RichText::new(&headline)
                 .size(28.0)
                 .family(display())
                 .color(FOAM),
         );
+        a11y::heading(&headline_resp, &headline, 2);
         let after = if now > 0 {
             format!("about {} after cleaning", amount(d.info.free + now))
         } else if d.info.total == 0 && matches!(d.status, DriveStatus::NotScanned) {
@@ -5289,7 +5687,8 @@ impl MopperApp {
             }
             DriveStatus::NotScanned | DriveStatus::Failed(_) => format!("Largest on {letter}"),
         };
-        ui.label(RichText::new(title).size(12.0).color(MIST));
+        let title_resp = ui.label(RichText::new(&title).size(12.0).color(MIST));
+        a11y::heading(&title_resp, &title, 3);
         ui.add_space(4.0);
         let scan_blocker = self.scan_drive_blocker();
         match &d.status {
@@ -5326,108 +5725,192 @@ impl MopperApp {
             | DriveStatus::Scanning(_)
             | DriveStatus::Done(_) => {}
         }
-        let mut items: Vec<(String, u64, bool, u32)> = d
-            .tree
-            .children
-            .iter()
-            .map(|n| (n.name.clone(), n.bytes, true, n.unreadable))
-            .collect();
-        items.extend(
-            d.root_files
-                .iter()
-                .filter(|f| f.1 >= 1 << 30)
-                .map(|f| (f.0.clone(), f.1, false, 0)),
+        let show_search = matches!(
+            d.status,
+            DriveStatus::Scanning(_) | DriveStatus::Stopped | DriveStatus::Done(_)
         );
-        items.sort_by_key(|a| std::cmp::Reverse(a.1));
-        if items.is_empty() {
-            match &d.status {
-                DriveStatus::Queued | DriveStatus::Scanning(_) => {
-                    ui.label(RichText::new("Scanning…").size(13.0).color(MIST));
-                }
-                DriveStatus::Done(_) => {
-                    ui.label(RichText::new("No large folders.").size(13.0).color(MIST));
-                }
-                DriveStatus::NotScanned | DriveStatus::Failed(_) => unreachable!(),
-                DriveStatus::Stopped => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new("Scan stopped").size(13.0).color(MIST));
-                        ui.label(RichText::new("·").size(13.0).color(MIST));
-                        if link_with_blocker(
-                            ui,
-                            ui.scope_id().with("largest-scan-stopped"),
-                            &format!("Scan {letter}"),
-                            13.0,
-                            scan_blocker,
-                        ) {
-                            c.scan_drive = Some(self.drive_sel);
-                        }
-                    });
-                }
-            }
+        let search_matches = if show_search && !self.drive_query.trim().is_empty() {
+            Some(self.drive_search_cached(d))
         } else {
-            let m = self.motion();
-            const ROOT_LIMIT: usize = 5;
-            let visible = if self.largest_all {
-                items.len()
-            } else {
-                items.len().min(ROOT_LIMIT)
-            };
-            for (name, bytes, is_dir, unreadable) in &items[..visible] {
-                let path = vec![name.clone()];
-                let open = *is_dir && self.open_folder.first() == Some(name);
-                let disc_id = Id::unique(("folder_disc", self.drive_sel, &path));
-                let chev_t = if *is_dir {
-                    motion::animate_bool(ui.ctx(), disc_id.with("chev"), open, m.chevron())
+            None
+        };
+        if show_search {
+            let mut query = self.drive_query.clone();
+            let summary = search_matches.as_ref().map(|m| {
+                if m.is_empty() {
+                    (0u8, "No matching folders".to_string())
                 } else {
-                    0.0
-                };
-                if folder_row(
-                    ui,
-                    FolderRow {
-                        name,
-                        bytes: *bytes,
-                        partial: *unreadable > 0,
-                        can_open: *is_dir,
-                        open,
-                        openness: chev_t,
-                        depth: 0,
-                    },
-                ) && *is_dir
-                {
-                    c.folder = Some(path.clone());
+                    (1u8, plural(m.len() as u64, "folder", "folders"))
                 }
-                if *unreadable > 0 {
-                    small_note(
-                        ui,
-                        &format!(
-                            "{unreadable} folder{} couldn't be read",
-                            if *unreadable == 1 { "" } else { "s" }
-                        ),
-                        22.0,
-                    );
-                }
-                if *is_dir {
-                    reveal(ui, disc_id, open, m.disclosure(), |ui| {
-                        self.folder_detail(ui, d, &path, c, 1);
-                    });
-                }
+            });
+            let avail = ui.available_width();
+            search_field(
+                ui,
+                &mut query,
+                &SearchFieldConfig {
+                    id_salt: "drive_search",
+                    label: "Search folders",
+                    hint: "Search folders…",
+                    desired_width: (avail - 18.0).max(60.0),
+                    live_status: summary.as_ref().map(|(phase, text)| SearchLiveStatus {
+                        phase: *phase,
+                        text,
+                    }),
+                    inline_status: false,
+                },
+            );
+            if query != self.drive_query {
+                c.drive_query = Some(query);
             }
-            if items.len() > ROOT_LIMIT {
-                let text = if self.largest_all {
+            ui.add_space(4.0);
+        }
+        if let Some(matches) = search_matches {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Covers folders 1 MB or larger")
+                        .size(11.0)
+                        .color(MIST),
+                )
+                .wrap(),
+            );
+            ui.add_space(2.0);
+            let visible = if self.drive_search_all {
+                matches.len()
+            } else {
+                matches.len().min(DRIVE_SEARCH_LIMIT)
+            };
+            for (idx, m) in matches[..visible].iter().enumerate() {
+                ui.push_id(("drive_search_row", idx), |ui| {
+                    if drive_search_row(ui, m) {
+                        let mut full = d.info.root.clone();
+                        for seg in &m.rel_path {
+                            full.push(seg);
+                        }
+                        c.inspect = Some(full);
+                    }
+                });
+            }
+            if matches.len() > DRIVE_SEARCH_LIMIT {
+                let text = if self.drive_search_all {
                     "Show fewer".to_string()
                 } else {
-                    let hidden = &items[ROOT_LIMIT..];
-                    let hidden_bytes: u64 = hidden.iter().map(|item| item.1).sum();
-                    format!("Show {} more · {}", hidden.len(), amount(hidden_bytes))
+                    format!(
+                        "Show {} more",
+                        fmt_count((matches.len() - DRIVE_SEARCH_LIMIT) as u64)
+                    )
                 };
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
                     if link(ui, &text, 12.0) {
-                        c.largest_all = true;
+                        c.drive_search_all = true;
                     }
                 });
+            }
+        } else {
+            let mut items: Vec<(String, u64, bool, u32)> = d
+                .tree
+                .children
+                .iter()
+                .map(|n| (n.name.clone(), n.bytes, true, n.unreadable))
+                .collect();
+            items.extend(
+                d.root_files
+                    .iter()
+                    .filter(|f| f.1 >= 1 << 30)
+                    .map(|f| (f.0.clone(), f.1, false, 0)),
+            );
+            items.sort_by_key(|a| std::cmp::Reverse(a.1));
+            if items.is_empty() {
+                match &d.status {
+                    DriveStatus::Queued | DriveStatus::Scanning(_) => {
+                        ui.label(RichText::new("Scanning…").size(13.0).color(MIST));
+                    }
+                    DriveStatus::Done(_) => {
+                        ui.label(RichText::new("No large folders.").size(13.0).color(MIST));
+                    }
+                    DriveStatus::NotScanned | DriveStatus::Failed(_) => unreachable!(),
+                    DriveStatus::Stopped => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Scan stopped").size(13.0).color(MIST));
+                            ui.label(RichText::new("·").size(13.0).color(MIST));
+                            if link_with_blocker(
+                                ui,
+                                ui.scope_id().with("largest-scan-stopped"),
+                                &format!("Scan {letter}"),
+                                13.0,
+                                scan_blocker,
+                            ) {
+                                c.scan_drive = Some(self.drive_sel);
+                            }
+                        });
+                    }
+                }
+            } else {
+                let m = self.motion();
+                const ROOT_LIMIT: usize = 5;
+                let visible = if self.largest_all {
+                    items.len()
+                } else {
+                    items.len().min(ROOT_LIMIT)
+                };
+                for (name, bytes, is_dir, unreadable) in &items[..visible] {
+                    let path = vec![name.clone()];
+                    let open = *is_dir && self.open_folder.first() == Some(name);
+                    let disc_id = Id::unique(("folder_disc", self.drive_sel, &path));
+                    let chev_t = if *is_dir {
+                        motion::animate_bool(ui.ctx(), disc_id.with("chev"), open, m.chevron())
+                    } else {
+                        0.0
+                    };
+                    if folder_row(
+                        ui,
+                        FolderRow {
+                            name,
+                            bytes: *bytes,
+                            partial: *unreadable > 0,
+                            can_open: *is_dir,
+                            open,
+                            openness: chev_t,
+                            depth: 0,
+                        },
+                    ) && *is_dir
+                    {
+                        c.folder = Some(path.clone());
+                    }
+                    if *unreadable > 0 {
+                        small_note(
+                            ui,
+                            &format!(
+                                "{unreadable} folder{} couldn't be read",
+                                if *unreadable == 1 { "" } else { "s" }
+                            ),
+                            22.0,
+                        );
+                    }
+                    if *is_dir {
+                        reveal(ui, disc_id, open, m.disclosure(), |ui| {
+                            self.folder_detail(ui, d, &path, c, 1);
+                        });
+                    }
+                }
+                if items.len() > ROOT_LIMIT {
+                    let text = if self.largest_all {
+                        "Show fewer".to_string()
+                    } else {
+                        let hidden = &items[ROOT_LIMIT..];
+                        let hidden_bytes: u64 = hidden.iter().map(|item| item.1).sum();
+                        format!("Show {} more · {}", hidden.len(), amount(hidden_bytes))
+                    };
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        if link(ui, &text, 12.0) {
+                            c.largest_all = true;
+                        }
+                    });
+                }
             }
         }
         ui.add_space(10.0);
@@ -5584,6 +6067,113 @@ impl MopperApp {
         });
     }
 
+    fn drive_search_key(&self, d: &DriveState) -> DriveSearchKey {
+        DriveSearchKey {
+            query: self.drive_query.trim().to_string(),
+            drive_sel: self.drive_sel,
+            tree_rev: self.drive_tree_rev,
+            tree_bytes: d.tree.bytes,
+            tree_children_len: d.tree.children.len(),
+            tree_children_ptr: d.tree.children.as_ptr() as usize,
+        }
+    }
+
+    /// Populates or refreshes `drive_search_cache` when `drive_query` is active
+    /// and the query, selected drive, or drive tree has changed.
+    fn sync_drive_search(&mut self) {
+        if self.drive_query.trim().is_empty() {
+            self.drive_search_cache = None;
+            return;
+        }
+        let Some(d) = self.drives.get(self.drive_sel) else {
+            self.drive_search_cache = None;
+            return;
+        };
+        let key = self.drive_search_key(d);
+        if self
+            .drive_search_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key)
+        {
+            return;
+        }
+        let matches = search_dir_tree(&d.tree, &self.drive_query);
+        self.drive_search_cache = Some(DriveSearchCache { key, matches });
+    }
+
+    /// Borrows cached drive search matches when valid, falling back to an
+    /// on-demand search when uninitialized or after direct mutation in tests.
+    fn drive_search_cached(&self, d: &DriveState) -> std::borrow::Cow<'_, [FolderMatch]> {
+        if self.drive_query.trim().is_empty() {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        let key = self.drive_search_key(d);
+        if let Some(cache) = &self.drive_search_cache {
+            if cache.key == key {
+                return std::borrow::Cow::Borrowed(&cache.matches);
+            }
+        }
+        std::borrow::Cow::Owned(search_dir_tree(&d.tree, &self.drive_query))
+    }
+
+    fn inspect_search_key(&self, insp: &InspectedFolder, node: &DirNode) -> InspectSearchKey {
+        InspectSearchKey {
+            query: self.inspect_query.trim().to_string(),
+            root_path: insp.root_path.clone(),
+            rel_path: insp.rel_path.clone(),
+            stage_ready: matches!(insp.stage, InspectStage::Ready { .. }),
+            node_bytes: node.bytes,
+            node_children_len: node.children.len(),
+            node_children_ptr: node.children.as_ptr() as usize,
+        }
+    }
+
+    /// Populates or refreshes `inspect_search_cache` when `inspect_query` is
+    /// active and the inspected subtree or query has changed.
+    fn sync_inspect_search(&mut self) {
+        if self.inspect_query.trim().is_empty() {
+            self.inspect_search_cache = None;
+            return;
+        }
+        let Some(insp) = &self.inspected else {
+            self.inspect_search_cache = None;
+            return;
+        };
+        let Some(node) = insp.current_node() else {
+            self.inspect_search_cache = None;
+            return;
+        };
+        let key = self.inspect_search_key(insp, node);
+        if self
+            .inspect_search_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key)
+        {
+            return;
+        }
+        let matches = search_dir_tree(node, &self.inspect_query);
+        self.inspect_search_cache = Some(InspectSearchCache { key, matches });
+    }
+
+    /// Borrows cached inspected-folder search matches when valid, falling back
+    /// to an on-demand search when uninitialized or after direct mutation in tests.
+    fn inspect_search_cached(
+        &self,
+        insp: &InspectedFolder,
+        node: &DirNode,
+    ) -> std::borrow::Cow<'_, [FolderMatch]> {
+        if self.inspect_query.trim().is_empty() {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        let key = self.inspect_search_key(insp, node);
+        if let Some(cache) = &self.inspect_search_cache {
+            if cache.key == key {
+                return std::borrow::Cow::Borrowed(&cache.matches);
+            }
+        }
+        std::borrow::Cow::Owned(search_dir_tree(node, &self.inspect_query))
+    }
+
     fn folder_detail(
         &self,
         ui: &mut Ui,
@@ -5641,6 +6231,7 @@ impl MopperApp {
                     ui.add(label);
                 } else {
                     let resp = ui.add(label.sense(Sense::focusable_noninteractive()));
+                    paint_focus_ring(ui, resp.rect.expand(2.0), 3.0, &resp);
                     accessible_tooltip(
                         &resp,
                         &format!("{}\n\n{}", ex.badge, ex.evidence.join("\n")),
@@ -5809,12 +6400,13 @@ impl MopperApp {
                                         _ => "Not scanned".into(),
                                     }
                                 };
-                                ui.label(
-                                    RichText::new(headline)
+                                let headline_resp = ui.label(
+                                    RichText::new(&headline)
                                         .size(28.0)
                                         .family(display())
                                         .color(FOAM),
                                 );
+                                a11y::heading(&headline_resp, &headline, 2);
                                 let after = if now > 0 {
                                     format!(
                                         "about {} after cleaning · {}",
@@ -5926,54 +6518,57 @@ impl MopperApp {
     // ---------------------------------------------------------- checklist --
 
     fn checklist(&self, ui: &mut Ui, c: &mut Clicks, narrow: bool) {
-        egui::ScrollArea::vertical()
-            .id_salt("list")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.set_width(ui.available_width() - 6.0);
-                if self.inspected.is_some() {
-                    self.inspected_block(ui, c);
-                    ui.add_space(10.0);
-                }
-                if let Some(d) = self.drives.get(self.drive_sel) {
-                    if matches!(
-                        d.status,
-                        DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
-                    ) {
-                        self.drive_prompt_card(ui, d, c);
+        let main_resp = ui.scope(|ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("list")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_width(ui.available_width() - 6.0);
+                    if self.inspected.is_some() {
+                        self.inspected_block(ui, c);
                         ui.add_space(10.0);
                     }
-                }
-                if matches!(self.history.state, history::Loaded::Unreadable(_))
-                    || self.history.error.is_some()
-                {
-                    self.history_warning_card(ui, c);
+                    if let Some(d) = self.drives.get(self.drive_sel) {
+                        if matches!(
+                            d.status,
+                            DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
+                        ) {
+                            self.drive_prompt_card(ui, d, c);
+                            ui.add_space(10.0);
+                        }
+                    }
+                    if matches!(self.history.state, history::Loaded::Unreadable(_))
+                        || self.history.error.is_some()
+                    {
+                        self.history_warning_card(ui, c);
+                        ui.add_space(10.0);
+                    }
+                    let grew = self.grew_rows();
+                    if !grew.is_empty() {
+                        self.grew_block(ui, &grew, c);
+                        ui.add_space(10.0);
+                    }
+                    let managed = self.managed();
+                    if !managed.is_empty() {
+                        self.managed_block(ui, &managed, c);
+                        ui.add_space(10.0);
+                    }
+                    self.group(ui, Group::CachesTemp, c, narrow);
                     ui.add_space(10.0);
-                }
-                let grew = self.grew_rows();
-                if !grew.is_empty() {
-                    self.grew_block(ui, &grew, c);
+                    self.group(ui, Group::Leftovers, c, narrow);
                     ui.add_space(10.0);
-                }
-                let managed = self.managed();
-                if !managed.is_empty() {
-                    self.managed_block(ui, &managed, c);
-                    ui.add_space(10.0);
-                }
-                self.group(ui, Group::CachesTemp, c, narrow);
-                ui.add_space(10.0);
-                self.group(ui, Group::Leftovers, c, narrow);
-                ui.add_space(10.0);
-                // Stays while open, so what an uninstalled last app left is shown.
-                if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
-                    self.apps_block(ui, c);
-                    ui.add_space(10.0);
-                }
-                ui.add_space(6.0);
-                self.history_block(ui, c);
-                ui.add_space(16.0);
-            });
+                    // Stays while open, so what an uninstalled last app left is shown.
+                    if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
+                        self.apps_block(ui, c);
+                        ui.add_space(10.0);
+                    }
+                    ui.add_space(6.0);
+                    self.history_block(ui, c);
+                    ui.add_space(16.0);
+                });
+        });
+        a11y::landmark(&main_resp.response, a11y::Role::Main, "Cleanup checklist");
     }
 
     /// *Inspected folder*: read-only, unlimited-depth inspection card at the
@@ -6077,7 +6672,8 @@ impl MopperApp {
                         egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                            ui.add(egui::Label::new(RichText::new(&title).size(18.0).family(semi()).color(FOAM)).wrap());
+                            let title_resp = ui.add(egui::Label::new(RichText::new(&title).size(18.0).family(semi()).color(FOAM)).wrap());
+                            a11y::heading(&title_resp, &title, 2);
                             if matches!(insp.stage, InspectStage::Ready { .. } | InspectStage::Measuring { .. } | InspectStage::File { .. }) {
                                 Frame::new()
                                     .fill(CURRENT)
@@ -6153,7 +6749,8 @@ impl MopperApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    ui.label(RichText::new("Why Mopper thinks this").size(12.0).family(semi()).color(FOAM));
+                                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).family(semi()).color(FOAM));
+                                    a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                                     for line in &ex.evidence {
                                         ui.add(egui::Label::new(RichText::new(line).size(12.0).color(MIST)).wrap());
                                     }
@@ -6186,82 +6783,200 @@ impl MopperApp {
 
                         // Child folders, top direct files, and Files and small folders summary
                         if let Some(node) = node_opt {
-                            let shown = if insp.show_all {
-                                node.children.len()
-                            } else {
-                                node.children.len().min(INSPECT_CHILDREN_SHOWN)
-                            };
-                            let big_files: &[(String, u64)] = match &insp.stage {
-                                InspectStage::Ready { big_files, .. } => big_files,
-                                _ => &[],
-                            };
-                            let big_sum: u64 = big_files.iter().map(|(_, b)| *b).sum();
-                            let rest_other = node.other_bytes.saturating_sub(big_sum);
-                            let has_rows = !node.children.is_empty() || !big_files.is_empty() || rest_other > 0;
-                            if has_rows {
-                                ui.add_space(2.0);
-                                let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
-                                let list_top = ui.cursor().min.y;
-                                let clip = ui.clip_rect();
-                                let (first, last) = if shown == 0 || !clip.is_positive() {
-                                    (0, 0)
-                                } else {
-                                    let first = (((clip.min.y - list_top) / stride).floor() - 1.0)
-                                        .max(0.0)
-                                        as usize;
-                                    let last = ((((clip.max.y - list_top) / stride).ceil() + 1.0)
-                                        .max(0.0)
-                                        as usize)
-                                        .min(shown);
-                                    (first.min(last), last)
-                                };
-                                if first > 0 {
-                                    ui.add_space(first as f32 * stride);
-                                }
-                                for (idx, child) in node.children[first..last].iter().enumerate() {
-                                    ui.push_id(first + idx, |ui| {
-                                        hline(ui);
-                                        let sz = if child.unreadable > 0 {
-                                            format!("≥\u{a0}{}", amount(child.bytes))
-                                        } else {
-                                            amount(child.bytes)
-                                        };
-                                        if inspect_item_row(ui, &child.name, &sz, true) {
-                                            c.inspect_child = Some(child.name.clone());
-                                        }
-                                    });
-                                }
-                                // Keep later auto ids (Show all, file rows, the
-                                // checklist below) independent of how many rows
-                                // scrolling left on screen: advance the counter as
-                                // if every row had been drawn.
-                                ui.skip_ahead_auto_ids(shown - (last - first));
-                                if last < shown {
-                                    ui.add_space((shown - last) as f32 * stride);
-                                }
-                                if node.children.len() > INSPECT_CHILDREN_SHOWN {
-                                    hline(ui);
-                                    ui.add_space(6.0);
-                                    let label = if insp.show_all {
-                                        "Show fewer".to_string()
-                                    } else {
-                                        format!("Show all {} folders", fmt_count(node.children.len() as u64))
-                                    };
-                                    if link(ui, &label, 12.0) {
-                                        c.inspect_show_all = true;
+                            let can_filter = matches!(
+                                insp.stage,
+                                InspectStage::Ready { .. }
+                                    | InspectStage::Measuring {
+                                        preview: Some(_),
+                                        ..
                                     }
-                                    ui.add_space(4.0);
+                            ) && (!node.children.is_empty() || !self.inspect_query.is_empty());
+                            if can_filter {
+                                ui.add_space(2.0);
+                                let mut query = self.inspect_query.clone();
+                                let avail = ui.available_width();
+                                let input_w = 240.0f32.min((avail - 120.0).max(140.0));
+                                let filtering = !self.inspect_query.trim().is_empty();
+                                let matches = if filtering {
+                                    Some(self.inspect_search_cached(insp, node))
+                                } else {
+                                    None
+                                };
+                                let summary = matches.as_ref().map(|m| {
+                                    if m.is_empty() {
+                                        (0u8, "No matching folders".to_string())
+                                    } else {
+                                        (1u8, plural(m.len() as u64, "folder", "folders"))
+                                    }
+                                });
+                                search_field(
+                                    ui,
+                                    &mut query,
+                                    &SearchFieldConfig {
+                                        id_salt: "inspect_search",
+                                        label: "Filter subfolders",
+                                        hint: "Filter subfolders…",
+                                        desired_width: input_w,
+                                        live_status: summary.as_ref().map(|(phase, text)| {
+                                            SearchLiveStatus {
+                                                phase: *phase,
+                                                text,
+                                            }
+                                        }),
+                                        inline_status: true,
+                                    },
+                                );
+                                if query != self.inspect_query {
+                                    c.inspect_query = Some(query);
                                 }
-                                for (fname, fbytes) in big_files {
-                                    hline(ui);
-                                    inspect_item_row(ui, fname, &amount(*fbytes), false);
+                                if let Some(matches) = matches {
+                                    if matches.is_empty() {
+                                        ui.label(
+                                            RichText::new("No matching subfolders.")
+                                                .size(12.0)
+                                                .color(MIST),
+                                        );
+                                    } else {
+                                        ui.add_space(2.0);
+                                        let shown = if self.inspect_search_all {
+                                            matches.len()
+                                        } else {
+                                            matches.len().min(INSPECT_CHILDREN_SHOWN)
+                                        };
+                                        for (idx, m) in matches[..shown].iter().enumerate() {
+                                            ui.push_id(("inspect_match", idx), |ui| {
+                                                hline(ui);
+                                                let sz = if m.unreadable > 0 {
+                                                    format!("≥\u{a0}{}", amount(m.bytes))
+                                                } else {
+                                                    amount(m.bytes)
+                                                };
+                                                if inspect_item_row(ui, &m.rel_display, &sz, true) {
+                                                    c.inspect_descendant = Some(m.rel_path.clone());
+                                                }
+                                            });
+                                        }
+                                        if matches.len() > INSPECT_CHILDREN_SHOWN {
+                                            hline(ui);
+                                            ui.add_space(6.0);
+                                            let label = if self.inspect_search_all {
+                                                "Show fewer".to_string()
+                                            } else {
+                                                format!(
+                                                    "Show all {} folders",
+                                                    fmt_count(matches.len() as u64)
+                                                )
+                                            };
+                                            if link(ui, &label, 12.0) {
+                                                c.inspect_search_all = true;
+                                            }
+                                            ui.add_space(4.0);
+                                        }
+                                    }
                                 }
-                                if rest_other > 0 {
-                                    hline(ui);
-                                    inspect_item_row(ui, "Files and small folders", &amount(rest_other), false);
+                            }
+                            if !can_filter || self.inspect_query.trim().is_empty() {
+                                let shown = if insp.show_all {
+                                    node.children.len()
+                                } else {
+                                    node.children.len().min(INSPECT_CHILDREN_SHOWN)
+                                };
+                                let big_files: &[(String, u64)] = match &insp.stage {
+                                    InspectStage::Ready { big_files, .. } => big_files,
+                                    _ => &[],
+                                };
+                                let big_sum: u64 = big_files.iter().map(|(_, b)| *b).sum();
+                                let rest_other = node.other_bytes.saturating_sub(big_sum);
+                                let has_rows = !node.children.is_empty()
+                                    || !big_files.is_empty()
+                                    || rest_other > 0;
+                                if has_rows {
+                                    ui.add_space(2.0);
+                                    let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
+                                    let list_top = ui.cursor().min.y;
+                                    let clip = ui.clip_rect();
+                                    let (first, last) = if shown == 0 || !clip.is_positive() {
+                                        (0, 0)
+                                    } else {
+                                        let first = (((clip.min.y - list_top) / stride).floor()
+                                            - 1.0)
+                                            .max(0.0)
+                                            as usize;
+                                        let last = ((((clip.max.y - list_top) / stride).ceil()
+                                            + 1.0)
+                                            .max(0.0)
+                                            as usize)
+                                            .min(shown);
+                                        (first.min(last), last)
+                                    };
+                                    if first > 0 {
+                                        ui.add_space(first as f32 * stride);
+                                    }
+                                    for (idx, child) in
+                                        node.children[first..last].iter().enumerate()
+                                    {
+                                        ui.push_id(first + idx, |ui| {
+                                            hline(ui);
+                                            let sz = if child.unreadable > 0 {
+                                                format!("≥\u{a0}{}", amount(child.bytes))
+                                            } else {
+                                                amount(child.bytes)
+                                            };
+                                            if inspect_item_row(ui, &child.name, &sz, true) {
+                                                c.inspect_child = Some(child.name.clone());
+                                            }
+                                        });
+                                    }
+                                    // Keep later auto ids (Show all, file rows, the
+                                    // checklist below) independent of how many rows
+                                    // scrolling left on screen: advance the counter as
+                                    // if every row had been drawn.
+                                    ui.skip_ahead_auto_ids(shown - (last - first));
+                                    if last < shown {
+                                        ui.add_space((shown - last) as f32 * stride);
+                                    }
+                                    if node.children.len() > INSPECT_CHILDREN_SHOWN {
+                                        hline(ui);
+                                        ui.add_space(6.0);
+                                        let label = if insp.show_all {
+                                            "Show fewer".to_string()
+                                        } else {
+                                            format!(
+                                                "Show all {} folders",
+                                                fmt_count(node.children.len() as u64)
+                                            )
+                                        };
+                                        if link(ui, &label, 12.0) {
+                                            c.inspect_show_all = true;
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                    for (fname, fbytes) in big_files {
+                                        hline(ui);
+                                        inspect_item_row(ui, fname, &amount(*fbytes), false);
+                                    }
+                                    if rest_other > 0 {
+                                        hline(ui);
+                                        inspect_item_row(
+                                            ui,
+                                            "Files and small folders",
+                                            &amount(rest_other),
+                                            false,
+                                        );
+                                    }
+                                } else if matches!(insp.stage, InspectStage::Ready { .. }) {
+                                    let msg = if node.denied {
+                                        "Windows didn't let Mopper read inside this folder, so it can't tell what's inside."
+                                    } else if node.unreadable > 0 {
+                                        "Part of this folder couldn't be read, so Mopper can't tell if it's empty."
+                                    } else {
+                                        "Empty folder."
+                                    };
+                                    ui.add(
+                                        egui::Label::new(RichText::new(msg).size(12.0).color(MIST))
+                                            .wrap(),
+                                    );
                                 }
-                            } else if matches!(insp.stage, InspectStage::Ready { .. }) {
-                                ui.label(RichText::new("Empty folder.").size(12.0).color(MIST));
                             }
                         }
                     }
@@ -6335,12 +7050,13 @@ impl MopperApp {
                         let text_col = ui.vertical(|ui| {
                             ui.set_width((avail - btn_w - 16.0).max(160.0));
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            ui.label(
+                            let h_resp = ui.label(
                                 RichText::new(&heading)
                                     .size(15.0)
                                     .family(semi())
                                     .color(heading_color),
                             );
+                            a11y::heading(&h_resp, &heading, 2);
                             ui.add(
                                 egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
                             );
@@ -6359,6 +7075,7 @@ impl MopperApp {
                                 .family(semi())
                                 .color(heading_color),
                         );
+                        a11y::heading(&h_resp, &heading, 2);
                         let b_resp = ui.add(
                             egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
                         );
@@ -6457,6 +7174,7 @@ impl MopperApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let title_r = ui.label(RichText::new(title).size(15.0).family(semi()).color(FOAM));
+                a11y::heading(&title_r, title, 2);
                 ui.add_space(4.0);
                 let body_r =
                     ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
@@ -7563,7 +8281,8 @@ impl MopperApp {
         let title = |ui: &mut Ui, t: &str| {
             ui.horizontal(|ui| {
                 ui.add_space(indent);
-                ui.label(RichText::new(t).size(13.0).family(semi()).color(FOAM));
+                let r = ui.label(RichText::new(t).size(13.0).family(semi()).color(FOAM));
+                a11y::heading(&r, t, 2);
             });
             ui.add_space(2.0);
         };
@@ -7817,22 +8536,61 @@ impl MopperApp {
     }
 
     fn group(&self, ui: &mut Ui, g: Group, c: &mut Clicks, narrow: bool) {
+        let more = self.show_more[g as usize];
         let mut has_items = false;
         let mut total = 0u64;
         let mut rec_total = 0usize;
         let mut rec_on = 0usize;
+        let mut checked_count = 0usize;
+        let mut hidden = (0usize, 0u64, 0u64);
+        let mut visible_rows: Vec<(usize, u64, u64)> =
+            Vec::with_capacity(self.order[g as usize].len());
         for i in self.on_drive_iter(g) {
             has_items = true;
-            total += self.reclaimable(i);
-            if g == Group::CachesTemp
-                && self.findings[i].default_selected()
-                && self.is_row_selectable(i)
-            {
+            let f = &self.findings[i];
+            let (all_personal, kept, personal_hash) = if f.personal.is_empty() {
+                (0u64, 0u64, 0u64)
+            } else {
+                let mut all_p = 0u64;
+                let mut kept_p = 0u64;
+                let mut ph = fnv_mix(0xcbf29ce484222325, f.personal.len() as u64);
+                for (k, p) in f.personal.iter().enumerate() {
+                    all_p += p.bytes;
+                    if self.include_personal.contains(&(i, k)) {
+                        ph = fnv_mix(ph, (k as u64).wrapping_add(1));
+                    } else {
+                        kept_p += p.bytes;
+                    }
+                }
+                (all_p, kept_p, ph)
+            };
+            let reclaimable = f.bytes.saturating_sub(kept);
+            let selectable = self.is_row_selectable(i);
+            total += reclaimable;
+            if self.checked[i] && selectable {
+                checked_count += 1;
+            }
+            if g == Group::CachesTemp && f.default_selected() && selectable {
                 rec_total += 1;
                 if self.checked[i] {
                     rec_on += 1;
                 }
             }
+            // Sized as first measured, so cleaning never moves a row (decision 12).
+            let first_size = match &self.outcome[i] {
+                Some(Ok(r)) => r.measured,
+                _ => f.bytes.saturating_sub(all_personal),
+            };
+            if !more && first_size < SMALL_ROW {
+                hidden.0 += 1;
+                hidden.1 += reclaimable;
+                if self.checked[i] && selectable {
+                    hidden.2 += reclaimable;
+                }
+                continue;
+            }
+            let fp = row_height_fingerprint(f, self.outcome[i].as_ref(), personal_hash);
+            visible_rows.push((i, reclaimable, fp));
         }
         let (name, sub, stripe) = match g {
             Group::CachesTemp => (
@@ -7883,29 +8641,68 @@ impl MopperApp {
                 c.group_box = Some(g);
             }
         }
-        let p = ui.painter();
-        p.text(
-            Pos2::new(rect.min.x + 50.0, rect.min.y + 18.0),
-            Align2::LEFT_CENTER,
-            name,
-            FontId::new(15.0, semi()),
+        let p = ui.painter().clone();
+        let title_g = p.layout_no_wrap(name.into(), FontId::new(15.0, semi()), FOAM);
+        let title_max_x = rect.min.x + 50.0 + title_g.size().x;
+        p.galley(
+            Pos2::new(
+                rect.min.x + 50.0,
+                rect.min.y + 18.0 - title_g.size().y / 2.0,
+            ),
+            title_g,
             FOAM,
         );
-        let w = rect.width() - 50.0 - SIZE_COL - 52.0;
+        let total_text = has_items.then(|| amount(total));
+        let total_min_x = if let Some(t) = &total_text {
+            let tg = layout_tabular(&p, t, FontId::new(15.0, semi()), FOAM);
+            let tr = Align2::RIGHT_CENTER
+                .anchor_size(Pos2::new(rect.max.x - 40.0, rect.center().y), tg.size());
+            p.galley(tr.min, tg, FOAM);
+            tr.min.x
+        } else {
+            rect.max.x - 40.0
+        };
+        let show_clear = checked_count > 0 && matches!(self.clean_state, CleanState::Idle);
+        let clear_link = show_clear.then(|| {
+            let cg = p.layout_no_wrap("Clear".into(), FontId::proportional(13.0), SHALLOWS);
+            let clear_max_x = (total_min_x - 12.0).min(rect.max.x - SIZE_COL - 40.0);
+            let clear_min_x = clear_max_x - cg.size().x;
+            (cg, clear_min_x)
+        });
+        let clear_link = clear_link.filter(|&(_, clear_min_x)| clear_min_x >= title_max_x + 12.0);
+        let sub_max_x = match &clear_link {
+            Some((_, clear_min_x)) => (*clear_min_x - 12.0).min(rect.max.x - SIZE_COL - 52.0),
+            None => rect.max.x - SIZE_COL - 52.0,
+        };
+        let w = (sub_max_x - (rect.min.x + 50.0)).max(0.0);
         p.galley(
             Pos2::new(rect.min.x + 50.0, rect.min.y + 30.0),
-            trunc(p, sub, 13.0, MIST, w, false),
+            trunc(&p, sub, 13.0, MIST, w, false),
             MIST,
         );
-        let total_text = has_items.then(|| amount(total));
-        if let Some(t) = &total_text {
-            size_text(p, rect, t, FOAM);
-        }
         let hdr_label = match &total_text {
             Some(t) => format!("{name}, {sub}, {t}"),
             None => format!("{name}, {sub}"),
         };
-        a11y::heading(&hdr_resp, &hdr_label);
+        a11y::heading(&hdr_resp, &hdr_label, 2);
+        if let Some((cg, clear_min_x)) = clear_link {
+            let lr = Rect::from_min_size(
+                Pos2::new(clear_min_x, rect.center().y - cg.size().y / 2.0),
+                cg.size(),
+            );
+            p.galley(lr.min, cg, SHALLOWS);
+            let hit = lr.expand(4.0);
+            let r = ui.interact(
+                hit,
+                ui.scope_id().with(("gclear", g as usize)),
+                Sense::click(),
+            );
+            paint_focus_ring(ui, hit, 4.0, &r);
+            a11y::link(&r, &format!("Clear {name}"));
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                c.clear_group = Some(g);
+            }
+        }
 
         if !has_items {
             hline(ui);
@@ -7938,31 +8735,117 @@ impl MopperApp {
             note_row(ui, &msg);
             return;
         }
-        let more = self.show_more[g as usize];
-        let mut hidden = (0usize, 0u64, 0u64);
-        for i in self.on_drive_iter(g) {
-            let f = &self.findings[i];
-            // Sized as first measured, so cleaning never moves a row (decision 12).
-            let first_size = match &self.outcome[i] {
-                Some(Ok(r)) => r.measured,
-                _ => f.reclaimable(),
-            };
-            if !more && first_size < SMALL_ROW {
-                hidden.0 += 1;
-                hidden.1 += self.reclaimable(i);
-                if self.checked[i] && self.is_row_selectable(i) {
-                    hidden.2 += self.reclaimable(i);
+        if !visible_rows.is_empty() {
+            let cache_id = ui.scope_id().with(("group_row_heights", g as usize));
+            let width_bucket = ui.available_width().round() as i32;
+            let mut cache = ui.ctx().data_mut(|d| {
+                std::mem::take(d.get_temp_mut_or_default::<GroupRowHeightCache>(cache_id))
+            });
+            cache.sync_layout(width_bucket, narrow, self.findings.len());
+
+            let gap = ui.spacing().item_spacing.y;
+            let list_top = ui.cursor().min.y;
+            let clip = ui.clip_rect();
+            let clip_positive = clip.is_positive();
+            let (win_start, win_end) = if !clip_positive {
+                (0, 0)
+            } else {
+                let mut y = list_top;
+                let mut first_vis: Option<usize> = None;
+                let mut last_vis = 0usize;
+                for (pos, &(i, _, fp)) in visible_rows.iter().enumerate() {
+                    let est_h = cache.height_for(i, fp);
+                    let mut stride = 1.0 + est_h + 2.0 * gap;
+                    if self.open_row == Some(i) || cache.animating_rows.contains(&i) {
+                        let disc_id = Id::unique(("row_disc", i));
+                        let reveal_h = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<f32>(disc_id.with("height")))
+                            .unwrap_or(0.0);
+                        stride += reveal_h;
+                    }
+                    let next_y = y + stride;
+                    if next_y > clip.min.y && y < clip.max.y {
+                        if first_vis.is_none() {
+                            first_vis = Some(pos);
+                        }
+                        last_vis = pos;
+                    }
+                    y = next_y;
                 }
-                continue;
+                match first_vis {
+                    Some(first) => (
+                        first.saturating_sub(1),
+                        (last_vis + 2).min(visible_rows.len()),
+                    ),
+                    None => {
+                        if list_top >= clip.max.y {
+                            (0, 1)
+                        } else if y <= clip.min.y {
+                            (visible_rows.len() - 1, visible_rows.len())
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                }
+            };
+
+            let focused_id = ui.ctx().memory(|m| m.focused());
+            let list_scope = ui.scope_id();
+            let mut skipped_space = 0.0f32;
+            let mut skipped_ids = 0usize;
+            let flush_skipped = |ui: &mut Ui, space: &mut f32, ids: &mut usize| {
+                if *space > 0.0 {
+                    ui.add_space(*space);
+                    *space = 0.0;
+                }
+                if *ids > 0 {
+                    ui.skip_ahead_auto_ids(*ids);
+                    *ids = 0;
+                }
+            };
+
+            for (pos, &(i, reclaimable, fp)) in visible_rows.iter().enumerate() {
+                let in_window = pos >= win_start && pos < win_end;
+                let is_focused = focused_id.is_some_and(|fid| {
+                    // Match `ui.push_id(i, ...)`, which wraps `i` in `IdSalt::new(i)` before `scope_id.with(...)`.
+                    let row_scope = list_scope.with(egui::IdSalt::new(i));
+                    fid == row_scope.with(("cb", i)) || fid == row_scope.with(("row", i))
+                });
+                let must_render = if clip_positive {
+                    in_window
+                        || is_focused
+                        || self.open_row == Some(i)
+                        || self.scroll_to_row == Some(i)
+                        || cache.animating_rows.contains(&i)
+                } else {
+                    self.scroll_to_row == Some(i)
+                };
+                if !must_render {
+                    let est_h = cache.height_for(i, fp);
+                    skipped_space += 1.0 + est_h + 2.0 * gap;
+                    skipped_ids += 1;
+                    continue;
+                }
+                flush_skipped(ui, &mut skipped_space, &mut skipped_ids);
+                let (measured_h, reveal_active) = ui
+                    .push_id(i, |ui| {
+                        hline(ui);
+                        self.row_with_reclaimable(ui, i, reclaimable, c, narrow)
+                    })
+                    .inner;
+                cache.record_height(i, fp, measured_h);
+                cache.set_animating(i, self.open_row == Some(i) || reveal_active);
             }
-            hline(ui);
-            self.row(ui, i, c, narrow);
+            flush_skipped(ui, &mut skipped_space, &mut skipped_ids);
+
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
         }
         if hidden.0 > 0 || more {
             hline(ui);
             let text = if more {
                 "Show fewer".to_string()
-            } else if g == Group::CachesTemp {
+            } else if g == Group::CachesTemp || hidden.2 > 0 {
                 format!(
                     "Show {} more · {} of {} selected",
                     hidden.0,
@@ -7986,20 +8869,41 @@ impl MopperApp {
         }
     }
 
+    #[cfg(test)]
     fn row(&self, ui: &mut Ui, i: usize, c: &mut Clicks, narrow: bool) {
+        let _ = self.row_with_reclaimable(ui, i, self.reclaimable(i), c, narrow);
+    }
+
+    fn row_with_reclaimable(
+        &self,
+        ui: &mut Ui,
+        i: usize,
+        reclaimable: u64,
+        c: &mut Clicks,
+        narrow: bool,
+    ) -> (f32, bool) {
         let f = &self.findings[i];
         let open = self.open_row == Some(i);
-        let line = row_line(f, self.outcome[i].as_ref(), self.kept_label(i).as_deref());
+        let kept_label = if self.outcome[i].is_none()
+            && f.group == Group::Leftovers
+            && !f.personal.is_empty()
+            && f.hold().is_none()
+        {
+            self.kept_label(i)
+        } else {
+            None
+        };
+        let line = row_line(f, self.outcome[i].as_ref(), kept_label.as_deref());
         // A lower bound when part of it couldn't be read (decision 20).
         let size = if f.unreadable > 0 {
-            format!("≥\u{a0}{}", amount(self.reclaimable(i)))
+            format!("≥\u{a0}{}", amount(reclaimable))
         } else {
-            amount(self.reclaimable(i))
+            amount(reclaimable)
         };
         let m = self.motion();
         let disc_id = Id::unique(("row_disc", i));
         let chev_t = motion::animate_bool(ui.ctx(), disc_id.with("chev"), open, m.chevron());
-        match finding_row(
+        let (action, measured_h) = finding_row(
             ui,
             i,
             &f.title,
@@ -8011,22 +8915,46 @@ impl MopperApp {
             narrow,
             self.scroll_to_row == Some(i),
             chev_t,
-        ) {
+        );
+        match action {
             FindingRowAction::ToggleCheck => c.toggle_check = Some(i),
             FindingRowAction::ToggleOpen => c.toggle_open = Some(i),
             FindingRowAction::None => {}
         }
-        reveal(ui, disc_id, open, m.disclosure(), |ui| {
+        let reveal_active = reveal(ui, disc_id, open, m.disclosure(), |ui| {
             self.opened(ui, i, c);
         });
+        (measured_h, reveal_active)
     }
 
     /// The opened row: consequence, evidence, kept data and a receipt whose
     /// amounts end on the size column's edge.
     fn opened(&self, ui: &mut Ui, i: usize, c: &mut Clicks) {
         let f = &self.findings[i];
-        let kept = self.kept(i);
-        let included: u64 = f.personal.iter().map(|p| p.bytes).sum::<u64>() - kept;
+        let mut kept = 0u64;
+        let mut included = 0u64;
+        let mut first_kept_label: Option<&str> = None;
+        let mut multiple_kept_labels = false;
+        for (k, p) in f.personal.iter().enumerate() {
+            if self.include_personal.contains(&(i, k)) {
+                included += p.bytes;
+            } else {
+                kept += p.bytes;
+                match first_kept_label {
+                    None => first_kept_label = Some(p.label.as_str()),
+                    Some(first) if first != p.label.as_str() => multiple_kept_labels = true,
+                    Some(_) => {}
+                }
+            }
+        }
+        let kept_label = first_kept_label.map(|first| {
+            if multiple_kept_labels {
+                "Personal data"
+            } else {
+                first
+            }
+        });
+        let reclaimable = f.bytes.saturating_sub(kept);
         Frame::new().fill(CURRENT).inner_margin(Margin { left: 50, right: 40, top: 4, bottom: 16 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
@@ -8042,9 +8970,10 @@ impl MopperApp {
                         });
                         ui.add_space(4.0);
                     }
-                    ui.add(egui::Label::new(RichText::new(opened_sentence(f, kept, self.kept_label(i).as_deref())).size(15.0).color(FOAM)).wrap());
+                    ui.add(egui::Label::new(RichText::new(opened_sentence(f, kept, kept_label)).size(15.0).color(FOAM)).wrap());
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
+                    let ev_resp = ui.label(RichText::new("Why Mopper thinks this").size(12.0).color(MIST));
+                    a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                     for e in &f.evidence {
                         bullet(ui, e);
                     }
@@ -8079,7 +9008,7 @@ impl MopperApp {
                         if !f.personal.is_empty() {
                             let verb = if self.open_kept { "hide" } else { "show" };
                             let summary = match (kept, included) {
-                                (k, 0) => format!("{} kept · {}", self.kept_label(i).unwrap_or_else(|| "Personal data".into()), amount(k)),
+                                (k, 0) => format!("{} kept · {}", kept_label.unwrap_or("Personal data"), amount(k)),
                                 (0, n) => format!("Personal data included · {}", amount(n)),
                                 (k, n) => format!("Personal data · {} kept, {} included", amount(k), amount(n)),
                             };
@@ -8100,19 +9029,42 @@ impl MopperApp {
                             "This may be your only copy. Mopper leaves it in place."
                         };
                         ui.add(egui::Label::new(RichText::new(why).size(12.0).color(MIST)).wrap());
-                        for (k, pd) in f.personal.iter().enumerate() {
+                        let count = f.personal.len();
+                        let stride = MIN_TARGET + ui.spacing().item_spacing.y;
+                        let list_top = ui.cursor().min.y;
+                        let clip = ui.clip_rect();
+                        let (first, last) = if !clip.is_positive() {
+                            (0, 0)
+                        } else {
+                            let first =
+                                (((clip.min.y - list_top) / stride).floor() - 1.0).max(0.0) as usize;
+                            let last = ((((clip.max.y - list_top) / stride).ceil() + 1.0).max(0.0)
+                                as usize)
+                                .min(count);
+                            (first.min(last), last)
+                        };
+                        if first > 0 {
+                            ui.add_space(first as f32 * stride);
+                        }
+                        for (k, pd) in f.personal.iter().enumerate().skip(first).take(last - first) {
                             let inc = self.include_personal.contains(&(i, k));
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(MIN_TARGET);
-                                let state = if inc { "to the Recycle Bin" } else { "kept" };
-                                ui.label(RichText::new(format!("{} · {} · {state}", pd.label, amount(pd.bytes))).size(12.0).color(if inc { CAUTION } else { FOAM }));
-                                if f.cleanable() && self.outcome[i].is_none() && link(ui, if inc { "Keep it" } else { "Include it" }, 12.0) {
-                                    c.personal = Some((i, k));
-                                }
-                                if link(ui, "Show", 12.0) {
-                                    c.explorer = Some(pd.path.clone());
-                                }
+                            ui.push_id(k, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(MIN_TARGET);
+                                    let state = if inc { "to the Recycle Bin" } else { "kept" };
+                                    ui.label(RichText::new(format!("{} · {} · {state}", pd.label, amount(pd.bytes))).size(12.0).color(if inc { CAUTION } else { FOAM }));
+                                    if f.cleanable() && self.outcome[i].is_none() && link(ui, if inc { "Keep it" } else { "Include it" }, 12.0) {
+                                        c.personal = Some((i, k));
+                                    }
+                                    if link(ui, "Show", 12.0) {
+                                        c.explorer = Some(pd.path.clone());
+                                    }
+                                });
                             });
+                        }
+                        ui.skip_ahead_auto_ids(count - (last - first));
+                        if last < count {
+                            ui.add_space((count - last) as f32 * stride);
                         }
                     }
                 });
@@ -8124,7 +9076,7 @@ impl MopperApp {
                             let can_retry = matches!(self.clean_state, CleanState::Idle) && self.retry.is_none();
                             what_happened(ui, i, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default(), can_retry, self.can_scan_again(), c);
                         }
-                        None => receipt(ui, f, self.reclaimable(i), kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
+                        None => receipt(ui, f, reclaimable, kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
                     }
                 });
             });
@@ -8897,17 +9849,18 @@ fn paint_progress_edge(
 }
 
 /// Clipped vertical reveal helper using cubic ease-out openness (`0.0..=1.0`).
-fn reveal(ui: &mut Ui, id: Id, open: bool, duration: f32, add_body: impl FnOnce(&mut Ui)) {
+/// Returns `true` while the body is visible or animating (`openness > 0.0`).
+fn reveal(ui: &mut Ui, id: Id, open: bool, duration: f32, add_body: impl FnOnce(&mut Ui)) -> bool {
     let openness = motion::animate_bool(ui.ctx(), id.with("open"), open, duration);
     if openness <= 0.0 {
-        return;
+        return false;
     }
     let h_id = id.with("height");
     if openness >= 1.0 {
         let resp = ui.scope_builder(UiBuilder::new(), add_body);
         ui.ctx()
             .data_mut(|d| d.insert_temp(h_id, resp.response.rect.height()));
-        return;
+        return true;
     }
     let prev_h: Option<f32> = ui.ctx().data(|d| d.get_temp(h_id));
     let avail_w = ui.available_width();
@@ -8931,6 +9884,7 @@ fn reveal(ui: &mut Ui, id: Id, open: bool, duration: f32, add_body: impl FnOnce(
     add_body(&mut child_ui);
     let measured_h = child_ui.min_rect().height();
     child_ui.ctx().data_mut(|d| d.insert_temp(h_id, measured_h));
+    true
 }
 
 fn disclosure_rotated(p: &egui::Painter, c: Pos2, openness: f32, scale: f32) {
@@ -9113,6 +10067,106 @@ fn disclosure_header(ui: &mut Ui, m: Motion, open: bool, h: &CardHeader<'_>) -> 
     resp
 }
 
+#[derive(Clone, Copy)]
+struct CachedRowHeight {
+    height: f32,
+    fingerprint: u64,
+}
+
+#[derive(Clone, Default)]
+struct GroupRowHeightCache {
+    width_bucket: i32,
+    narrow: bool,
+    findings_len: usize,
+    heights: HashMap<usize, CachedRowHeight>,
+    animating_rows: Vec<usize>,
+}
+
+impl GroupRowHeightCache {
+    fn sync_layout(&mut self, width_bucket: i32, narrow: bool, findings_len: usize) {
+        if (self.width_bucket - width_bucket).abs() > 4
+            || self.narrow != narrow
+            || findings_len < self.findings_len
+        {
+            self.heights.clear();
+            self.width_bucket = width_bucket;
+            self.narrow = narrow;
+            self.findings_len = findings_len;
+        } else {
+            self.findings_len = findings_len;
+        }
+    }
+
+    fn height_for(&self, i: usize, fingerprint: u64) -> f32 {
+        self.heights
+            .get(&i)
+            .filter(|entry| entry.fingerprint == fingerprint)
+            .map_or(ROW_H, |entry| entry.height)
+    }
+
+    fn record_height(&mut self, i: usize, fingerprint: u64, height: f32) {
+        self.heights.insert(
+            i,
+            CachedRowHeight {
+                height,
+                fingerprint,
+            },
+        );
+    }
+
+    fn set_animating(&mut self, i: usize, active: bool) {
+        if active {
+            if !self.animating_rows.contains(&i) {
+                self.animating_rows.push(i);
+            }
+        } else if let Some(idx) = self.animating_rows.iter().position(|&r| r == i) {
+            self.animating_rows.swap_remove(idx);
+        }
+    }
+}
+
+#[inline]
+fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x100000001b3)
+}
+
+fn row_height_fingerprint(
+    f: &Finding,
+    outcome: Option<&Result<Receipt, CleanError>>,
+    personal_hash: u64,
+) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv_mix(h, f.group as u64);
+    h = fnv_mix(h, f.bytes);
+    h = fnv_mix(h, f.consequence.len() as u64);
+    h = fnv_mix(h, personal_hash);
+    match outcome {
+        None => h = fnv_mix(h, 0),
+        Some(Ok(r)) => {
+            let (left, left_bytes) = r.left();
+            h = fnv_mix(h, 1);
+            h = fnv_mix(h, r.deleted.bytes);
+            h = fnv_mix(h, r.recycled.bytes);
+            h = fnv_mix(h, u64::from(r.deleted.is_empty()));
+            h = fnv_mix(h, u64::from(r.recycled.is_empty()));
+            h = fnv_mix(h, u64::from(r.stopped));
+            h = fnv_mix(h, left);
+            h = fnv_mix(h, left_bytes);
+            h = fnv_mix(h, r.problems.len() as u64);
+        }
+        Some(Err(CleanError::Refused(clean::Refused::AppRunning { app, .. }))) => {
+            h = fnv_mix(h, 2);
+            h = fnv_mix(h, app.len() as u64);
+        }
+        Some(Err(CleanError::Refused(clean::Refused::RunningInside(exe)))) => {
+            h = fnv_mix(h, 3);
+            h = fnv_mix(h, exe.len() as u64);
+        }
+        Some(Err(_)) => h = fnv_mix(h, 4),
+    }
+    h
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FindingRowAction {
     None,
@@ -9134,7 +10188,7 @@ fn finding_row(
     narrow: bool,
     scroll_here: bool,
     openness: f32,
-) -> FindingRowAction {
+) -> (FindingRowAction, f32) {
     // Lay out the consequence first: the row grows to fit it (decision 8),
     // it is never cut off.
     let width = ui.available_width();
@@ -9220,7 +10274,7 @@ fn finding_row(
         accessible_tooltip(&row_resp, title);
     }
 
-    if cb_resp.as_ref().is_some_and(egui::Response::clicked)
+    let action = if cb_resp.as_ref().is_some_and(egui::Response::clicked)
         || (selectable
             && row_resp.has_focus()
             && ui
@@ -9232,7 +10286,8 @@ fn finding_row(
         FindingRowAction::ToggleOpen
     } else {
         FindingRowAction::None
-    }
+    };
+    (action, h)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -9422,6 +10477,87 @@ fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
         accessible_tooltip(&resp, name);
     }
     is_dir && resp.clicked()
+}
+
+/// One search-result row inside *Largest on C:*. Reserves the right-aligned
+/// size column first so sizes never clip, and shows the relative path underneath
+/// when the match is nested. Returns true when clicked.
+fn drive_search_row(ui: &mut Ui, m: &FolderMatch) -> bool {
+    let nested = m.rel_path.len() > 1;
+    let h = if nested { 38.0 } else { 28.0 };
+    let width = ui.available_width();
+    let size = format!(
+        "{}{}",
+        if m.unreadable > 0 { "≥\u{a0}" } else { "" },
+        amount(m.bytes)
+    );
+    let x_off = 6.0;
+    let (sg, ng, pg) = {
+        let p = ui.painter();
+        let sg = layout_tabular(p, &size, FontId::proportional(12.0), MIST);
+        let name_w = (width - 6.0 - sg.size().x - 8.0 - x_off).max(20.0);
+        let ng = trunc(p, &m.name, 13.0, FOAM, name_w, false);
+        let pg = if nested {
+            Some(trunc(
+                p,
+                &m.rel_display,
+                11.0,
+                MIST,
+                (width - 12.0).max(20.0),
+                false,
+            ))
+        } else {
+            None
+        };
+        (sg, ng, pg)
+    };
+    let cut = ng.elided || pg.as_ref().is_some_and(|g| g.elided);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    let state = ControlState::of(ui, &resp, true);
+    paint_row_bg(ui, rect, 6.0, false, true, &resp, state);
+    let p = ui.painter();
+    let top_y = if nested {
+        rect.min.y + 11.0
+    } else {
+        rect.center().y
+    };
+    p.galley(
+        Pos2::new(rect.min.x + x_off, top_y - ng.size().y / 2.0),
+        ng,
+        FOAM,
+    );
+    let size_rect = Align2::RIGHT_CENTER.anchor_size(Pos2::new(rect.max.x - 6.0, top_y), sg.size());
+    p.galley(size_rect.min, sg, MIST);
+    if let Some(pg) = pg {
+        p.galley(
+            Pos2::new(rect.min.x + x_off, rect.max.y - 4.0 - pg.size().y),
+            pg,
+            MIST,
+        );
+    }
+    let mut acc_label = String::new();
+    for part in [
+        m.name.as_str(),
+        if nested { m.rel_display.as_str() } else { "" },
+        size.as_str(),
+    ]
+    .into_iter()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    {
+        if !acc_label.is_empty() {
+            acc_label.push_str(", ");
+        }
+        acc_label.push_str(part);
+    }
+    a11y::button(&resp, &acc_label, true, None);
+    if cut {
+        accessible_tooltip(&resp, &m.rel_display);
+    }
+    resp.clicked()
 }
 
 /// Water-styled drop overlay shown while dragging files/folders over Mopper.
@@ -9698,6 +10834,7 @@ fn small_note(ui: &mut Ui, text: &str, indent: f32) {
 /// auto-hide timeout, and dismisses on Escape without moving keyboard focus
 /// off the trigger widget or leaking Escape to unrelated handlers.
 fn accessible_tooltip(resp: &egui::Response, text: &str) {
+    a11y::describe(resp, text);
     let ctx = &resp.ctx;
     let id = resp.id;
     let dismiss_key = id.with("accessible_tooltip_dismissed");
@@ -9900,6 +11037,102 @@ fn paint_focus_ring(ui: &Ui, rect: Rect, rounding: impl Into<CornerRadius>, resp
     }
 }
 
+/// Minimum interval (seconds) between same-phase polite live-status updates
+/// while typing in a search field. Distinct phases (empty vs. non-empty
+/// results) announce immediately.
+const SEARCH_LIVE_THROTTLE_SECS: f64 = 0.75;
+
+/// Dynamic match count status announced via `a11y::live_status_throttled`.
+struct SearchLiveStatus<'a> {
+    phase: u8,
+    text: &'a str,
+}
+
+/// Configuration for [`search_field`], shared across folder search surfaces
+/// and generic enough for future adoption by `apps_toolbar`.
+struct SearchFieldConfig<'a> {
+    id_salt: &'a str,
+    label: &'a str,
+    hint: &'a str,
+    desired_width: f32,
+    live_status: Option<SearchLiveStatus<'a>>,
+    inline_status: bool,
+}
+
+/// Renders an accessible single-line search field with a persistent visible
+/// label, a 1 px `OUTLINE` border over an `ABYSS` fill (WCAG 2.2 SC 1.4.11),
+/// explicit AccessKit naming (`a11y::text_input`), an inline `Clear` action
+/// when non-empty, keyboard-only `paint_focus_ring`, and an optional polite
+/// throttled live match-count status (`a11y::live_status_throttled`).
+fn search_field(ui: &mut Ui, query: &mut String, cfg: &SearchFieldConfig<'_>) -> egui::Response {
+    ui.label(RichText::new(cfg.label).size(12.0).color(MIST));
+
+    let draw_box = |ui: &mut Ui, query: &mut String| {
+        let has_text = !query.is_empty();
+        let frame_resp = Frame::new()
+            .fill(ABYSS)
+            .stroke(Stroke::new(1.0, OUTLINE))
+            .corner_radius(6.0)
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(MIN_TARGET);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let clear_w = if has_text { 42.0 } else { 0.0 };
+                    let edit_w = (cfg.desired_width - clear_w).max(60.0);
+                    let edit_resp = ui.add(
+                        egui::TextEdit::singleline(query)
+                            .id_salt(cfg.id_salt)
+                            .hint_text(RichText::new(cfg.hint).size(13.0).color(MIST))
+                            .font(FontId::proportional(13.0))
+                            .text_color(FOAM)
+                            .frame(Frame::NONE)
+                            .desired_width(edit_w),
+                    );
+                    a11y::text_input(&edit_resp, cfg.label);
+                    if has_text && link(ui, "Clear", 12.0) {
+                        query.clear();
+                    }
+                    edit_resp
+                })
+                .inner
+            });
+        paint_focus_ring(ui, frame_resp.response.rect, 6.0, &frame_resp.inner);
+        frame_resp.inner
+    };
+
+    let draw_status = |ui: &mut Ui, status: &SearchLiveStatus<'_>| {
+        ui.push_id((cfg.id_salt, "status"), |ui| {
+            let status_resp = ui.label(RichText::new(status.text).size(12.0).color(MIST));
+            a11y::live_status_throttled(
+                &status_resp,
+                status.phase,
+                status.text,
+                SEARCH_LIVE_THROTTLE_SECS,
+            );
+        });
+    };
+
+    if cfg.inline_status {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let edit_resp = draw_box(ui, query);
+            if let Some(status) = &cfg.live_status {
+                draw_status(ui, status);
+            }
+            edit_resp
+        })
+        .inner
+    } else {
+        let edit_resp = draw_box(ui, query);
+        if let Some(status) = &cfg.live_status {
+            ui.add_space(4.0);
+            draw_status(ui, status);
+        }
+        edit_resp
+    }
+}
+
 fn paint_button(
     ui: &Ui,
     rect: Rect,
@@ -9916,14 +11149,20 @@ fn paint_button(
         return;
     }
     if filled {
-        let fill = if state.pressed {
-            WATER_PRESSED
+        let (fill, border) = if state.pressed {
+            (WATER_PRESSED, OUTLINE)
         } else if state.hovered {
-            WATER_HOVER
+            (WATER_HOVER, MIST)
         } else {
-            WATER
+            (WATER, OUTLINE)
         };
         p.rect_filled(rect, 8.0, fill);
+        p.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
     } else {
         if state.pressed {
             p.rect_filled(rect, 8.0, ABYSS);
@@ -16040,6 +17279,77 @@ mod tests {
     }
 
     #[test]
+    fn remember_merges_into_queued_turn_on_save_preserving_from_off_and_kind() {
+        let (base, dirs, ex) = setup("history-remember-merge-turn-on");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 180 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, false, 1);
+
+        app.history.worker.set_paused(true);
+        app.turn_history_on();
+        app.auto_done = true;
+        app.scans_running = 0;
+        app.remember();
+
+        assert!(matches!(
+            &app.history.pending,
+            Some(PendingOp::Save(p))
+                if p.from_off
+                    && p.kind == SaveKind::TurnOn
+                    && p.keys.iter().any(|k| k == "rule:thumbnails")
+        ));
+
+        app.history.worker.set_paused(false);
+        app.flush_history();
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert!(app.history.kept_keys.contains("rule:thumbnails"));
+        let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+        assert!(file.contains("\trule:thumbnails\n"), "{file}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remember_cleaned_merges_into_queued_turn_on_save_preserving_from_off_and_kind() {
+        let (base, dirs, ex) = setup("history-cleaned-merge-turn-on");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 200 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        app.history.worker.set_paused(true);
+        app.turn_history_on();
+        app.findings[0].bytes = 0;
+        app.remember_cleaned(&[(0, 200 * MB_)]);
+
+        assert!(matches!(
+            &app.history.pending,
+            Some(PendingOp::Save(p))
+                if p.from_off
+                    && p.kind == SaveKind::TurnOn
+                    && p.keys.iter().any(|k| k == "rule:thumbnails")
+                    && p.cleaned.len() == 1
+        ));
+
+        app.history.worker.set_paused(false);
+        app.flush_history();
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert!(app.history.kept_keys.contains("rule:thumbnails"));
+        let file = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+        assert!(file.contains("\trule:thumbnails\n"), "{file}");
+        assert!(
+            file.lines()
+                .any(|l| l.starts_with("c\t") && l.ends_with("\trule:thumbnails")),
+            "{file}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn forget_while_save_queued_leaves_no_file_and_discards_superseded_save() {
         let (base, dirs, ex) = setup("history-save-then-forget");
         let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
@@ -16534,6 +17844,22 @@ mod tests {
             .any(|s| matches!(s, Shape::Rect(r) if r.stroke.color == color && r.stroke.width > 0.0))
     }
 
+    fn has_inside_rect_stroke(
+        shapes: &[egui::epaint::ClippedShape],
+        color: Color32,
+        width: f32,
+    ) -> bool {
+        collect_shapes(shapes).into_iter().any(|s| {
+            matches!(
+                s,
+                Shape::Rect(r)
+                    if r.stroke.color == color
+                        && (r.stroke.width - width).abs() < 0.01
+                        && r.stroke_kind == egui::StrokeKind::Inside
+            )
+        })
+    }
+
     fn has_line_color(shapes: &[egui::epaint::ClippedShape], color: Color32) -> bool {
         collect_shapes(shapes)
             .into_iter()
@@ -16591,11 +17917,13 @@ mod tests {
 
         crate::walk::LISTED.lock().unwrap().clear();
         app.open_inspect(link_path.join("secret.bin"), false);
+        wait_inspect(&mut app);
         assert!(matches!(
             app.inspected.as_ref().map(|i| &i.stage),
             Some(InspectStage::Link)
         ));
         app.open_inspect(link_path.clone(), false);
+        wait_inspect(&mut app);
         assert!(matches!(
             app.inspected.as_ref().map(|i| &i.stage),
             Some(InspectStage::Link)
@@ -16776,6 +18104,7 @@ mod tests {
                 ..Default::default()
             });
         }
+        wait_inspect(&mut app);
         assert_eq!(app.inspected.as_ref().unwrap().current_path(), deep);
         assert_eq!(
             app.inspected
@@ -16784,12 +18113,20 @@ mod tests {
                 .map(|n| n.bytes),
             Some(512)
         );
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(big_files, &[("shader.bin".into(), 512)]);
+        } else {
+            panic!("expected Ready stage after drilling down");
+        }
 
         // Click ancestor breadcrumb back to `Blender`.
         app.apply(Clicks {
             inspect_breadcrumb: Some(app_dir.join("Blender")),
             ..Default::default()
         });
+        wait_inspect(&mut app);
         assert_eq!(
             app.inspected.as_ref().unwrap().current_path(),
             app_dir.join("Blender")
@@ -16800,6 +18137,10 @@ mod tests {
                 .and_then(|i| i.current_node())
                 .map(|n| n.bytes),
             Some(512)
+        );
+        assert!(
+            app.poll_inspect().is_none(),
+            "no idle repaints after breadcrumb refresh finishes"
         );
 
         // Close card: frees DirNode and returns to zero idle repaints.
@@ -16827,6 +18168,7 @@ mod tests {
         app.drain_events();
 
         app.open_inspect(file.clone(), false);
+        wait_inspect(&mut app);
         assert!(matches!(
             app.inspected.as_ref().map(|i| &i.stage),
             Some(InspectStage::File { size: 1536 })
@@ -16946,6 +18288,290 @@ mod tests {
                 .map(|n| n.bytes),
             Some(2048)
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Rapid subfolder and breadcrumb clicks discard stale direct-file listings
+    /// via the generation guard, cached-preview navigation during `Measuring`
+    /// refreshes `big_files` for `current_path()`, and idle repaints return to
+    /// zero once settled.
+    #[test]
+    fn inspect_rapid_navigation_discards_stale_big_files() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-inspect-rapid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Root");
+        let alpha = root.join("Alpha");
+        let beta = root.join("Beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::write(root.join("root_big.bin"), vec![0u8; 2048]).unwrap();
+        std::fs::write(alpha.join("alpha_big.bin"), vec![0u8; 4096]).unwrap();
+        std::fs::write(beta.join("beta_big.bin"), vec![0u8; 8192]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        app.drain_events();
+
+        app.open_inspect(root.clone(), false);
+        wait_inspect(&mut app);
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(big_files, &[("root_big.bin".into(), 2048)]);
+        } else {
+            panic!("expected Ready stage");
+        }
+
+        // Rapidly navigate Alpha -> Root (breadcrumb) -> Beta without waiting.
+        app.apply(Clicks {
+            inspect_child: Some("Alpha".into()),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            inspect_breadcrumb: Some(root.clone()),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            inspect_child: Some("Beta".into()),
+            ..Default::default()
+        });
+        wait_inspect(&mut app);
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(big_files, &[("beta_big.bin".into(), 8192)]);
+        } else {
+            panic!("expected Ready stage after rapid navigation");
+        }
+        assert!(app.poll_inspect().is_none(), "zero idle repaints when idle");
+
+        // Explicitly verify that a stale-generation result is discarded even if
+        // its thread finishes after a newer navigation.
+        {
+            let insp = app.inspected.as_mut().unwrap();
+            let stale_gen = insp.big_files_gen.wrapping_sub(1);
+            insp.big_files_refresh = Some(BigFilesRefresh {
+                handle: Some(std::thread::spawn(move || {
+                    (stale_gen, vec![("stale.bin".into(), 999_999)])
+                })),
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        wait_inspect(&mut app);
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(
+                big_files,
+                &[("beta_big.bin".into(), 8192)],
+                "stale generation must not overwrite current big_files"
+            );
+        } else {
+            panic!("expected Ready stage after stale refresh");
+        }
+
+        // Navigating inside a cached preview while `Measuring` is running must
+        // refresh `big_files` for `current_path()` when `Measuring` becomes `Ready`.
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let mut preview = node("Root", 14_336);
+        preview.children = vec![node("Alpha", 4096), node("Beta", 8192)];
+        let finished_root = preview.clone();
+        app.inspected = Some(InspectedFolder {
+            root_path: root.clone(),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Measuring {
+                preview: Some(preview),
+                walk: InspectWalk {
+                    handle: Some(std::thread::spawn(move || {
+                        let _ = gate_rx.recv();
+                        InspectOutcome::Ready {
+                            root_node: finished_root,
+                            big_files: vec![("root_big.bin".into(), 2048)],
+                        }
+                    })),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    counters: Arc::new(walk::Counters::default()),
+                },
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        app.apply(Clicks {
+            inspect_child: Some("Alpha".into()),
+            ..Default::default()
+        });
+        let _ = gate_tx.send(());
+        wait_inspect(&mut app);
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(
+                big_files,
+                &[("alpha_big.bin".into(), 4096)],
+                "transition from Measuring to Ready with non-empty rel_path must refresh big_files for current_path()"
+            );
+        } else {
+            panic!("expected Ready stage after preview transition");
+        }
+        assert!(app.poll_inspect().is_none(), "zero idle repaints when idle");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `open_inspect`, `inspect_child`, `inspect_descendant`, and
+    /// `inspect_breadcrumb` dispatch directory I/O to background threads rather
+    /// than blocking the UI caller thread.
+    #[test]
+    fn inspect_open_and_navigation_avoid_sync_io_on_caller_thread() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-inspect-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ManyEntries");
+        let sub = root.join("Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        for i in 0..400 {
+            std::fs::write(root.join(format!("r_{i:04}.txt")), b"abcd").unwrap();
+            std::fs::write(sub.join(format!("s_{i:04}.txt")), b"efgh").unwrap();
+        }
+        std::fs::write(sub.join("largest_sub.bin"), vec![0u8; 65_536]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        app.drain_events();
+
+        // Warm up thread spawning once before timing.
+        app.open_inspect(root.clone(), false);
+        wait_inspect(&mut app);
+
+        let t_open = Instant::now();
+        app.open_inspect(root.clone(), false);
+        let open_us = t_open.elapsed().as_micros();
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Measuring { .. })
+            ),
+            "open_inspect must return immediately in Measuring stage"
+        );
+        wait_inspect(&mut app);
+
+        let t_child = Instant::now();
+        app.apply(Clicks {
+            inspect_child: Some("Sub".into()),
+            ..Default::default()
+        });
+        let child_us = t_child.elapsed().as_micros();
+        {
+            let insp = app.inspected.as_ref().unwrap();
+            assert!(
+                insp.is_refreshing_big_files(),
+                "inspect_child must schedule background big_files refresh"
+            );
+            if let InspectStage::Ready { big_files, .. } = &insp.stage {
+                assert!(
+                    big_files.is_empty(),
+                    "inspect_child must clear big_files instead of running top_direct_files synchronously"
+                );
+            }
+        }
+        wait_inspect(&mut app);
+        if let Some(InspectStage::Ready { big_files, .. }) =
+            app.inspected.as_ref().map(|i| &i.stage)
+        {
+            assert_eq!(big_files[0], ("largest_sub.bin".into(), 65_536));
+        }
+
+        let t_crumb = Instant::now();
+        app.apply(Clicks {
+            inspect_breadcrumb: Some(root.clone()),
+            ..Default::default()
+        });
+        let crumb_us = t_crumb.elapsed().as_micros();
+        {
+            let insp = app.inspected.as_ref().unwrap();
+            assert!(
+                insp.is_refreshing_big_files(),
+                "inspect_breadcrumb must schedule background big_files refresh"
+            );
+            if let InspectStage::Ready { big_files, .. } = &insp.stage {
+                assert!(big_files.is_empty());
+            }
+        }
+        wait_inspect(&mut app);
+        assert!(app.poll_inspect().is_none(), "zero idle repaints when idle");
+
+        eprintln!(
+            "INSPECT DISPATCH LATENCY (us): open_inspect={open_us}, inspect_child={child_us}, inspect_breadcrumb={crumb_us}"
+        );
+        let max_us = if cfg!(debug_assertions) {
+            25_000
+        } else {
+            5_000
+        };
+        assert!(open_us < max_us, "open_inspect took {open_us} us");
+        assert!(child_us < max_us, "inspect_child took {child_us} us");
+        assert!(crumb_us < max_us, "inspect_breadcrumb took {crumb_us} us");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_inspect_lists_root_once_and_returns_top_five_direct_files() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-inspect-one-pass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("FlatRoot");
+        let sub = root.join("Nested");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        for i in 0..30 {
+            std::fs::write(root.join(format!("small_{i:02}.txt")), vec![0u8; i + 1]).unwrap();
+        }
+        let expected: Vec<(String, u64)> = vec![
+            ("alpha.bin".into(), 50_000),
+            ("beta.bin".into(), 40_000),
+            ("gamma.bin".into(), 30_000),
+            ("delta.bin".into(), 20_000),
+            ("epsilon.bin".into(), 10_000),
+        ];
+        for (name, sz) in &expected {
+            std::fs::write(root.join(name), vec![0u8; *sz as usize]).unwrap();
+        }
+        // Larger file inside a subfolder must not appear in root's direct big_files.
+        std::fs::write(sub.join("deep_huge.bin"), vec![0u8; 100_000]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(sub.join("deep_huge.bin"), root.join("link_huge.bin")).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        app.drain_events();
+
+        let listed_start = crate::walk::LISTED.lock().unwrap().len();
+        app.open_inspect(root.clone(), false);
+        wait_inspect(&mut app);
+        let root_listings = crate::walk::LISTED.lock().unwrap()[listed_start..]
+            .iter()
+            .filter(|p| p.as_path() == root.as_path())
+            .count();
+
+        assert_eq!(
+            root_listings, 1,
+            "open_inspect must list the root directory only once"
+        );
+        match app.inspected.as_ref().map(|i| &i.stage) {
+            Some(InspectStage::Ready {
+                root_node,
+                big_files,
+            }) => {
+                assert_eq!(big_files, &expected);
+                assert_eq!(root_node.files, 36);
+            }
+            _ => panic!("expected Ready inspect stage"),
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -17563,7 +19189,7 @@ mod tests {
     fn control_primitives_show_hover_press_focus_and_respect_disabled() {
         let size = Vec2::new(600.0, 200.0);
 
-        // 1. Filled enabled button: rest WATER, hover WATER_HOVER + PointingHand, press WATER_PRESSED, focus SHALLOWS ring.
+        // 1. Filled enabled button: rest WATER + 1px OUTLINE inside stroke, hover WATER_HOVER + 1px MIST inside stroke + PointingHand, press WATER_PRESSED + 1px OUTLINE inside stroke, focus SHALLOWS ring.
         {
             let ctx = egui::Context::default();
             setup_style(&ctx);
@@ -17573,6 +19199,8 @@ mod tests {
                 rect = ui.min_rect();
             });
             assert!(has_rect_fill(&rest.shapes, WATER));
+            assert!(has_inside_rect_stroke(&rest.shapes, OUTLINE, 1.0));
+            assert!(!has_inside_rect_stroke(&rest.shapes, MIST, 1.0));
             assert!(!has_focus_ring(&rest.shapes));
             assert_eq!(rest.platform_output.cursor_icon, egui::CursorIcon::Default);
 
@@ -17582,6 +19210,8 @@ mod tests {
                     button(ui, "Clean now", true, true);
                 });
             assert!(has_rect_fill(&hovered.shapes, WATER_HOVER));
+            assert!(has_inside_rect_stroke(&hovered.shapes, MIST, 1.0));
+            assert!(!has_inside_rect_stroke(&hovered.shapes, OUTLINE, 1.0));
             assert_eq!(
                 hovered.platform_output.cursor_icon,
                 egui::CursorIcon::PointingHand
@@ -17604,6 +19234,8 @@ mod tests {
                 },
             );
             assert!(has_rect_fill(&pressed.shapes, WATER_PRESSED));
+            assert!(has_inside_rect_stroke(&pressed.shapes, OUTLINE, 1.0));
+            assert!(!has_inside_rect_stroke(&pressed.shapes, MIST, 1.0));
 
             // Focus via Tab, then activate via Enter.
             let _ = run_frame_events(&ctx, size, vec![egui::Event::PointerGone], |ui| {
@@ -19930,6 +21562,8 @@ mod tests {
                 big_files: vec![],
             },
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
 
         // Direct `inspected_block` call with an empty cache falls back cleanly.
@@ -20136,6 +21770,8 @@ mod tests {
                 big_files: vec![("big.bin".into(), 50 * MB)],
             },
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
 
         let ctx = egui::Context::default();
@@ -20311,6 +21947,8 @@ mod tests {
                 big_files: vec![],
             },
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
 
         let ctx = egui::Context::default();
@@ -20379,6 +22017,8 @@ mod tests {
                 big_files: vec![],
             },
             cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
 
         let ctx = egui::Context::default();
@@ -20501,10 +22141,14 @@ mod tests {
                 DEEP,
             ),
             (
-                "tank outline / unchecked box OUTLINE on DEEP",
+                "tank outline / unchecked box / filled button border OUTLINE on DEEP",
                 OUTLINE,
                 DEEP,
             ),
+            ("filled button border OUTLINE on CURRENT", OUTLINE, CURRENT),
+            ("filled button hover border MIST on CURRENT", MIST, CURRENT),
+            ("filled button hover border MIST on DEEP", MIST, DEEP),
+            ("filled button hover border MIST on ABYSS", MIST, ABYSS),
             (
                 "retry progress track RETRY_TRACK_STROKE on ABYSS",
                 RETRY_TRACK_STROKE,
@@ -20521,12 +22165,26 @@ mod tests {
             let ratio = contrast_ratio(fg, bg);
             assert!(ratio >= 3.0, "{name} contrast {ratio:.2}:1 is below 3.0:1");
         }
-        // Selected chip text must also meet WCAG AA normal text contrast (>= 4.5:1).
+        // Selected chip and primary filled button text must meet WCAG AA normal text contrast (>= 4.5:1).
         let chip_text = contrast_ratio(FOAM, CURRENT);
         assert!(
             chip_text >= 4.5,
             "selected chip FOAM on CURRENT contrast {chip_text:.2}:1 is below 4.5:1"
         );
+        for (name, bg) in [
+            ("WATER", WATER),
+            ("WATER_HOVER", WATER_HOVER),
+            ("WATER_PRESSED", WATER_PRESSED),
+        ] {
+            let ratio = contrast_ratio(FOAM, bg);
+            assert!(
+                ratio >= 4.5,
+                "primary button FOAM on {name} contrast {ratio:.2}:1 is below 4.5:1"
+            );
+        }
+        assert_ne!(WATER, WATER_HOVER);
+        assert_ne!(WATER, WATER_PRESSED);
+        assert_ne!(WATER_HOVER, WATER_PRESSED);
 
         // Verify setup_style() scrollbar fills meet >= 3.0:1 on both ABYSS and DEEP
         // and keep hover/active states visually distinct from inactive.
@@ -21753,6 +23411,8 @@ mod tests {
     fn focus_ring_color_meets_wcag_non_text_contrast() {
         for (name, bg) in [
             ("WATER", WATER),
+            ("WATER_HOVER", WATER_HOVER),
+            ("WATER_PRESSED", WATER_PRESSED),
             ("ABYSS", ABYSS),
             ("DEEP", DEEP),
             ("CURRENT", CURRENT),
@@ -21918,7 +23578,8 @@ mod tests {
             .iter()
             .find(|r| !r.hold.is_empty())
             .map(|r| r.id);
-        let selectable = make_finding("Selectable cache", None, r"C:\cache");
+        let mut selectable = make_finding("Selectable cache", None, r"C:\cache");
+        selectable.preselect = false;
         let non_selectable = make_finding("Non-selectable item", held_rule, r"C:\held");
         assert!(selectable.selectable());
         assert!(!non_selectable.selectable());
@@ -23690,6 +25351,325 @@ mod tests {
         assert_eq!(note_node.value(), None);
     }
 
+    fn a11y_tree_sized(size: Vec2, draw: impl FnMut(&mut Ui)) -> egui::accesskit::TreeUpdate {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, draw);
+        out.textures_delta.clear();
+        out.platform_output
+            .accesskit_update
+            .expect("accesskit update must be present")
+    }
+
+    fn find_a11y_with_id(
+        tree: &egui::accesskit::TreeUpdate,
+        pred: impl Fn(&egui::accesskit::Node) -> bool,
+    ) -> (egui::accesskit::NodeId, &egui::accesskit::Node) {
+        tree.nodes
+            .iter()
+            .find_map(|(id, n)| pred(n).then_some((*id, n)))
+            .unwrap_or_else(|| {
+                let summary: Vec<_> = tree
+                    .nodes
+                    .iter()
+                    .map(|(_, n)| (n.role(), n.level(), n.label().map(sp)))
+                    .collect();
+                panic!("expected AccessKit node not found; saw {summary:?}");
+            })
+    }
+
+    fn a11y_is_descendant(
+        tree: &egui::accesskit::TreeUpdate,
+        ancestor: egui::accesskit::NodeId,
+        target: egui::accesskit::NodeId,
+    ) -> bool {
+        let mut stack = vec![ancestor];
+        while let Some(id) = stack.pop() {
+            if let Some((_, node)) = tree.nodes.iter().find(|(nid, _)| *nid == id) {
+                for &child in node.children() {
+                    if child == target {
+                        return true;
+                    }
+                    stack.push(child);
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a11y_dashboard_landmarks_and_heading_hierarchy() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut d = test_drive(Path::new(r"C:\"));
+        d.total = 500 << 30;
+        d.free = 120 << 30;
+        tx.send(ScanEvent::Drives(vec![d])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.history.dir = Some(PathBuf::from(r"C:\Users\me\AppData\Local\Mopper"));
+        app.history.state = history::Loaded::Off;
+
+        let mut f = test_finding(
+            "Thumbnails",
+            "Rebuilt automatically.",
+            None,
+            200 << 20,
+            r"C:\thumbs",
+        );
+        f.evidence = vec!["Matched Windows thumbnail cache.".into()];
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+
+        // Wide layout: Header banner, Drive summary region, Cleanup checklist main, Clean actions region.
+        let wide = a11y_tree_sized(Vec2::new(1280.0, 1200.0), |ui| app.draw(ui));
+
+        let (banner_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Banner && n.label() == Some("Header")
+        });
+        let (mopper_id, mopper) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Mopper")
+        });
+        assert_eq!(mopper.level(), Some(0));
+        assert!(a11y_is_descendant(&wide, banner_id, mopper_id));
+        let (scan_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan again")
+        });
+        assert!(a11y_is_descendant(&wide, banner_id, scan_id));
+
+        let (summary_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Drive summary")
+        });
+        let free_label = format!("{} free", amount(120 << 30));
+        let (free_id, free_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some(free_label.as_str())
+        });
+        assert_eq!(free_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, summary_id, free_id));
+
+        let (largest_id, largest_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Largest on C: · file sizes")
+        });
+        assert_eq!(largest_h.level(), Some(2));
+        assert!(a11y_is_descendant(&wide, summary_id, largest_id));
+
+        let (main_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Main && n.label() == Some("Cleanup checklist")
+        });
+        let (caches_id, caches_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading
+                && n.label()
+                    .is_some_and(|l| l.starts_with("Caches & temporary files"))
+        });
+        assert_eq!(caches_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, main_id, caches_id));
+
+        let (ev_id, ev_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Why Mopper thinks this")
+        });
+        assert_eq!(ev_h.level(), Some(2));
+        assert!(a11y_is_descendant(&wide, main_id, ev_id));
+
+        let (hist_id, hist_h) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("History · off")
+        });
+        assert_eq!(hist_h.level(), Some(1));
+        assert!(a11y_is_descendant(&wide, main_id, hist_id));
+
+        let (dock_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Clean actions")
+        });
+        let (clean_id, _) = find_a11y_with_id(&wide, |n| {
+            n.role() == a11y::Role::Button && n.label().is_some_and(|l| l.starts_with("Free"))
+        });
+        assert!(a11y_is_descendant(&wide, dock_id, clean_id));
+
+        // Narrow layout: narrow_strip_with gets Drive summary region + level-2 free-space heading.
+        let narrow = a11y_tree_sized(Vec2::new(800.0, 1200.0), |ui| app.draw(ui));
+        let (n_summary_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Drive summary")
+        });
+        let (n_free_id, n_free_h) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some(free_label.as_str())
+        });
+        assert_eq!(n_free_h.level(), Some(1));
+        assert!(a11y_is_descendant(&narrow, n_summary_id, n_free_id));
+        let (n_main_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Main && n.label() == Some("Cleanup checklist")
+        });
+        let (n_caches_id, _) = find_a11y_with_id(&narrow, |n| {
+            n.role() == a11y::Role::Heading
+                && n.label()
+                    .is_some_and(|l| l.starts_with("Caches & temporary files"))
+        });
+        assert!(a11y_is_descendant(&narrow, n_main_id, n_caches_id));
+
+        // Card headings: drive_prompt_card (wide + narrow), history_warning_card, and inspected_block.
+        app.drives[0].status = DriveStatus::NotScanned;
+        let prompt_wide = a11y_tree_sized(Vec2::new(900.0, 400.0), |ui| {
+            app.drive_prompt_card(ui, &app.drives[0], &mut Clicks::default())
+        });
+        let pw_h = find_a11y(&prompt_wide, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("C: hasn't been scanned yet")
+        });
+        assert_eq!(pw_h.level(), Some(1));
+
+        let prompt_narrow = a11y_tree_sized(Vec2::new(260.0, 400.0), |ui| {
+            app.drive_prompt_card(ui, &app.drives[0], &mut Clicks::default())
+        });
+        let pn_h = find_a11y(&prompt_narrow, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("C: hasn't been scanned yet")
+        });
+        assert_eq!(pn_h.level(), Some(1));
+
+        app.history.state = history::Loaded::Unreadable("corrupt header".into());
+        let warn_tree = a11y_tree(|ui| app.history_warning_card(ui, &mut Clicks::default()));
+        let warn_h = find_a11y(&warn_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("History · can't be read")
+        });
+        assert_eq!(warn_h.level(), Some(1));
+
+        let mut root_node = node("DemoFolder", 50 << 20);
+        root_node.unreadable = 1;
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\DemoFolder"),
+            rel_path: Vec::new(),
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: Vec::new(),
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let insp_tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let insp_h2 = find_a11y(&insp_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("DemoFolder")
+        });
+        assert_eq!(insp_h2.level(), Some(1));
+        let insp_h3 = find_a11y(&insp_tree, |n| {
+            n.role() == a11y::Role::Heading && n.label() == Some("Why Mopper thinks this")
+        });
+        assert_eq!(insp_h3.level(), Some(2));
+    }
+
+    #[test]
+    fn a11y_painted_headings_do_not_block_adjacent_clicks() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.findings.push(test_finding(
+            "Thumbnails",
+            "Rebuilt automatically.",
+            None,
+            200 << 20,
+            r"C:\thumbs",
+        ));
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+
+        // Locate Scan again button rect from AccessKit tree and verify clicking it triggers scan_again.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let t0 = a11y_tree_at(&ctx, 0.0, |ui| {
+            app.header(ui, &mut Clicks::default());
+        });
+        let scan_btn = find_a11y(&t0, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Scan again")
+        });
+        let b = scan_btn.bounds().expect("Scan again must have bounds");
+        let click_pos = Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+        let mut clicks = Clicks::default();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| app.header(ui, &mut clicks),
+        );
+        assert!(
+            clicks.scan_again,
+            "clicking Scan again must not be blocked by Mopper heading"
+        );
+
+        // Locate group checkbox rect from AccessKit tree and verify clicking it triggers group_box.
+        let ctx2 = egui::Context::default();
+        setup_style(&ctx2);
+        let t1 = a11y_tree_at(&ctx2, 0.0, |ui| {
+            app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+        });
+        let gbox = find_a11y(&t1, |n| {
+            n.role() == a11y::Role::CheckBox
+                && n.label().is_some_and(|l| l.contains("verified caches"))
+        });
+        let gb = gbox.bounds().expect("group checkbox must have bounds");
+        let gb_pos = Pos2::new(
+            ((gb.x0 + gb.x1) * 0.5) as f32,
+            ((gb.y0 + gb.y1) * 0.5) as f32,
+        );
+        let mut g_clicks = Clicks::default();
+        let _ = ctx2.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1200.0))),
+                events: vec![
+                    egui::Event::PointerMoved(gb_pos),
+                    egui::Event::PointerButton {
+                        pos: gb_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: gb_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| app.group(ui, Group::CachesTemp, &mut g_clicks, false),
+        );
+        assert_eq!(
+            g_clicks.group_box,
+            Some(Group::CachesTemp),
+            "clicking group checkbox must not be blocked by group heading"
+        );
+    }
+
     #[test]
     fn stopping_a_scan_marks_drives_stopped_skips_history_and_allows_rescan() {
         let (base, mut dirs, ex) = setup("ui-stop-scan");
@@ -24783,9 +26763,14 @@ mod tests {
             .iter()
             .position(|(r, l)| *r == egui::accesskit::Role::Button && l == "Stop")
             .unwrap_or_else(|| panic!("expected Stop button in visited: {visited:?}"));
+        let pill_text = if crate::rules::DECISION_25 {
+            "Cleans only when you confirm"
+        } else {
+            "Cleans the thumbnail cache only"
+        };
         let i_ro = visited
             .iter()
-            .position(|(r, l)| *r != egui::accesskit::Role::Status && l.is_empty())
+            .position(|(r, l)| *r == egui::accesskit::Role::Label && l == pill_text)
             .unwrap_or_else(|| panic!("expected confirmation pill in visited: {visited:?}"));
         assert!(
             i_status < i_stop && i_stop < i_ro,
@@ -25529,12 +27514,17 @@ mod tests {
                 walk: InspectWalk {
                     handle: Some(std::thread::spawn(move || {
                         let _ = rx.recv();
-                        (DirNode::default(), vec![])
+                        InspectOutcome::Ready {
+                            root_node: DirNode::default(),
+                            big_files: vec![],
+                        }
                     })),
                     cancel: Arc::new(AtomicBool::new(false)),
                     counters: Arc::new(walk::Counters::default()),
                 },
             },
+            big_files_gen: 0,
+            big_files_refresh: None,
         });
         let (cmds, _) = draw_frame(&ctx, &mut inspecting, true, vec![]);
         assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
@@ -28509,5 +30499,2618 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         assert!(!app.scan.shutdown.load(Ordering::Relaxed));
         let _ = tx.send(());
+    }
+
+    fn sample_leftover_finding(title: &str, bytes: u64, root: &Path) -> Finding {
+        let mut f = sample_cache_finding(title, bytes, root);
+        f.group = Group::Leftovers;
+        f.confidence = Confidence::Possible;
+        f.action = Action::Recycle;
+        f.preselect = false;
+        f.rule = Some("leftover");
+        f.personal = vec![PersonalData {
+            label: "Saved games".into(),
+            path: root.join(title).join("Saves"),
+            bytes: 10 * 1024 * 1024,
+        }];
+        f
+    }
+
+    fn push_test_finding(app: &mut MopperApp, f: Finding, checked: bool) -> usize {
+        let i = app.findings.len();
+        app.order[f.group as usize].push(i);
+        app.checked.push(checked);
+        app.outcome.push(None);
+        app.findings.push(f);
+        i
+    }
+
+    #[test]
+    fn clear_group_clears_only_target_group_on_active_drive_and_personal_data() {
+        let c_root = PathBuf::from(r"C:\");
+        let d_root = PathBuf::from(r"D:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        for root in [&c_root, &d_root] {
+            app.drives.push(DriveState {
+                info: test_drive(root),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(1.0),
+                denied: vec![],
+            });
+        }
+        let c_verified = push_test_finding(
+            &mut app,
+            sample_cache_finding("Chrome cache", 250 * 1024 * 1024, &c_root),
+            true,
+        );
+        let mut possible_f = sample_cache_finding("Unknown cache", 180 * 1024 * 1024, &c_root);
+        possible_f.confidence = Confidence::Possible;
+        possible_f.preselect = false;
+        let c_possible = push_test_finding(&mut app, possible_f, true);
+        let c_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("OldApp", 300 * 1024 * 1024, &c_root),
+            true,
+        );
+        let d_cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("D cache", 220 * 1024 * 1024, &d_root),
+            true,
+        );
+        let d_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("D OldApp", 260 * 1024 * 1024, &d_root),
+            true,
+        );
+        app.include_personal.insert((c_leftover, 0));
+        app.include_personal.insert((d_leftover, 0));
+        app.drive_sel = 0;
+
+        // Clearing Leftovers on C: clears C: leftover and its personal data, leaving C: caches and D: intact.
+        app.apply(Clicks {
+            clear_group: Some(Group::Leftovers),
+            ..Default::default()
+        });
+        assert!(!app.checked[c_leftover]);
+        assert!(!app.include_personal.contains(&(c_leftover, 0)));
+        assert!(app.checked[c_verified]);
+        assert!(app.checked[c_possible]);
+        assert!(app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+
+        // Clearing CachesTemp on C: clears both verified and manually checked Possible caches, leaving D: intact.
+        app.apply(Clicks {
+            clear_group: Some(Group::CachesTemp),
+            ..Default::default()
+        });
+        assert!(!app.checked[c_verified]);
+        assert!(!app.checked[c_possible]);
+        assert!(app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+    }
+
+    #[test]
+    fn clear_selection_and_reset_selection_respect_decision_9_and_drive_isolation() {
+        let c_root = PathBuf::from(r"C:\");
+        let d_root = PathBuf::from(r"D:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        for root in [&c_root, &d_root] {
+            app.drives.push(DriveState {
+                info: test_drive(root),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(1.0),
+                denied: vec![],
+            });
+        }
+        let c_default = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &c_root),
+            true,
+        );
+        let mut no_preselect = sample_cache_finding("Crash dumps", 150 * 1024 * 1024, &c_root);
+        no_preselect.preselect = false;
+        let c_no_preselect = push_test_finding(&mut app, no_preselect, true);
+
+        let mut possible_f = sample_cache_finding("Possible cache", 160 * 1024 * 1024, &c_root);
+        possible_f.confidence = Confidence::Possible;
+        possible_f.preselect = true;
+        let c_possible = push_test_finding(&mut app, possible_f, true);
+
+        let mut held_f = sample_cache_finding("Spotify offline cache", 200 * 1024 * 1024, &c_root);
+        held_f.rule = Some("spotify");
+        assert!(!held_f.selectable());
+        let c_held = push_test_finding(&mut app, held_f, false);
+
+        let c_cleaned = push_test_finding(
+            &mut app,
+            sample_cache_finding("Already cleaned", 180 * 1024 * 1024, &c_root),
+            false,
+        );
+        let mut r = Receipt {
+            measured: 180 * 1024 * 1024,
+            ..Default::default()
+        };
+        r.deleted.bytes = 180 * 1024 * 1024;
+        app.outcome[c_cleaned] = Some(Ok(r));
+
+        let c_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("OldApp", 240 * 1024 * 1024, &c_root),
+            true,
+        );
+        let d_cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("D cache", 210 * 1024 * 1024, &d_root),
+            false,
+        );
+        let d_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("D OldApp", 220 * 1024 * 1024, &d_root),
+            true,
+        );
+        app.include_personal.insert((c_leftover, 0));
+        app.include_personal.insert((d_leftover, 0));
+        app.drive_sel = 0;
+
+        // Clear selection on C: unchecks all C: rows and personal data, leaving D: unchanged.
+        app.apply(Clicks {
+            clear_selection: true,
+            ..Default::default()
+        });
+        for i in [
+            c_default,
+            c_no_preselect,
+            c_possible,
+            c_held,
+            c_cleaned,
+            c_leftover,
+        ] {
+            assert!(!app.checked[i], "row {i} on C: should be cleared");
+        }
+        assert!(!app.include_personal.contains(&(c_leftover, 0)));
+        assert!(!app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+
+        // Re-check non-default rows and include personal data, then reset to recommended.
+        app.checked[c_no_preselect] = true;
+        app.checked[c_possible] = true;
+        app.checked[c_leftover] = true;
+        app.include_personal.insert((c_leftover, 0));
+
+        app.apply(Clicks {
+            reset_selection: true,
+            ..Default::default()
+        });
+        assert!(
+            app.checked[c_default],
+            "default_selected cache must be ticked"
+        );
+        assert!(
+            !app.checked[c_no_preselect],
+            "preselect: false must stay unticked"
+        );
+        assert!(
+            !app.checked[c_possible],
+            "Confidence::Possible must stay unticked (decision 9)"
+        );
+        assert!(!app.checked[c_held], "unselectable row must stay unticked");
+        assert!(
+            !app.checked[c_cleaned],
+            "already-cleaned row must stay unticked"
+        );
+        assert!(
+            !app.checked[c_leftover],
+            "Group::Leftovers must stay unticked (decision 9)"
+        );
+        assert!(!app.include_personal.contains(&(c_leftover, 0)));
+        // Drive D: remains untouched.
+        assert!(!app.checked[d_cache]);
+        assert!(app.checked[d_leftover]);
+        assert!(app.include_personal.contains(&(d_leftover, 0)));
+    }
+
+    #[test]
+    fn bulk_selection_actions_withdraw_confirm_and_clear_last_clean() {
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let _ = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &root),
+            true,
+        );
+
+        let make_last_clean = || Cleaned {
+            drive: 0,
+            deleted: 100,
+            recycled: 0,
+            left: 0,
+            problems: 0,
+            refused: 0,
+            first_issue: None,
+            stopped: false,
+        };
+
+        for clicks in [
+            Clicks {
+                clear_group: Some(Group::CachesTemp),
+                ..Default::default()
+            },
+            Clicks {
+                clear_selection: true,
+                ..Default::default()
+            },
+            Clicks {
+                reset_selection: true,
+                ..Default::default()
+            },
+        ] {
+            app.clean_state = CleanState::Confirm;
+            app.last_clean = Some(make_last_clean());
+            app.apply(clicks);
+            assert!(matches!(app.clean_state, CleanState::Idle));
+            assert!(app.last_clean.is_none());
+        }
+    }
+
+    #[test]
+    fn group_header_clear_links_and_leftovers_hidden_summary() {
+        use egui::accesskit::Role;
+
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let _cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &root),
+            true,
+        );
+        let _big_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("BigOldApp", 250 * 1024 * 1024, &root),
+            false,
+        );
+        let _small_leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("SmallOldApp", 40 * 1024 * 1024, &root),
+            true,
+        );
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.apps_loaded = true;
+
+        // AccessKit exposes Clear links for both groups when checked and idle.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let out = step(&ctx, frame_input(), &mut app);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let links: Vec<String> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                (n.role() == Role::Link)
+                    .then(|| n.label().map(str::to_string))
+                    .flatten()
+            })
+            .collect();
+        assert!(
+            links.iter().any(|l| l == "Clear Caches & temporary files"),
+            "expected CachesTemp Clear link in {links:?}"
+        );
+        assert!(
+            links.iter().any(|l| l == "Clear App leftovers"),
+            "expected Leftovers Clear link in {links:?}"
+        );
+
+        // Collapsed Leftovers summary includes selected bytes when hidden.2 > 0.
+        let leftovers_texts = painted_at(900.0, |ui| {
+            app.group(ui, Group::Leftovers, &mut Clicks::default(), false);
+        });
+        assert!(
+            leftovers_texts
+                .iter()
+                .any(|t| t.contains("Show 1 more ·") && t.contains("selected")),
+            "expected selected count in collapsed Leftovers summary: {leftovers_texts:?}"
+        );
+
+        // Clicking Clear in Leftovers header produces clear_group: Some(Group::Leftovers).
+        let c = click_text(900.0, "Clear", |ui, c| {
+            app.group(ui, Group::Leftovers, c, false);
+        });
+        assert_eq!(c.clear_group, Some(Group::Leftovers));
+        app.apply(c);
+
+        // After clearing, Leftovers header hides Clear and collapsed summary omits "selected".
+        let after_texts = painted_at(900.0, |ui| {
+            app.group(ui, Group::Leftovers, &mut Clicks::default(), false);
+        });
+        assert!(!after_texts.iter().any(|t| t == "Clear"), "{after_texts:?}");
+        assert!(
+            after_texts
+                .iter()
+                .any(|t| t.contains("Show 1 more ·") && !t.contains("selected")),
+            "collapsed Leftovers summary should drop selected text once cleared: {after_texts:?}"
+        );
+
+        // Bulk controls are hidden during CleanState::Confirm.
+        app.clean_state = CleanState::Confirm;
+        let confirm_texts = painted_at(900.0, |ui| {
+            app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+        });
+        assert!(
+            !confirm_texts.iter().any(|t| t == "Clear"),
+            "group Clear link must hide during Confirm: {confirm_texts:?}"
+        );
+    }
+
+    #[test]
+    fn dock_clear_and_reset_links_visibility_and_narrow_width_dropping() {
+        use egui::accesskit::Role;
+
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+        let _cache = push_test_finding(
+            &mut app,
+            sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &root),
+            true,
+        );
+        let leftover = push_test_finding(
+            &mut app,
+            sample_leftover_finding("OldApp", 200 * 1024 * 1024, &root),
+            false,
+        );
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        let dock_texts = |app: &MopperApp, width: f32| {
+            let sel = app.selection();
+            painted_at(width, |ui| {
+                ui.set_min_height(72.0);
+                app.dock_with(ui, &mut Clicks::default(), sel);
+            })
+        };
+
+        // At recommended defaults: Clear selection is shown, Reset to recommended is hidden.
+        let t = dock_texts(&app, 1100.0);
+        assert!(t.iter().any(|s| s == "Clear selection"), "{t:?}");
+        assert!(!t.iter().any(|s| s == "Reset to recommended"), "{t:?}");
+
+        // Verify AccessKit registers Clear selection as Role::Link.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let out = step(&ctx, frame_input(), &mut app);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == Role::Link && n.label() == Some("Clear selection")),
+            "Clear selection must be registered via a11y::link"
+        );
+
+        // Clicking Clear selection hides Clear selection and reveals Reset to recommended.
+        let sel = app.selection();
+        let c = click_text(1100.0, "Clear selection", |ui, c| {
+            ui.set_min_height(72.0);
+            app.dock_with(ui, c, sel);
+        });
+        assert!(c.clear_selection);
+        app.apply(c);
+        let t = dock_texts(&app, 1100.0);
+        assert!(!t.iter().any(|s| s == "Clear selection"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Reset to recommended"), "{t:?}");
+
+        // Ticking a leftover shows both Clear selection and Reset to recommended.
+        app.checked[leftover] = true;
+        let t = dock_texts(&app, 1100.0);
+        assert!(t.iter().any(|s| s == "Clear selection"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Reset to recommended"), "{t:?}");
+
+        // Narrow window drops dock links before clipping totals.
+        let narrow = dock_texts(&app, 360.0);
+        assert!(
+            !narrow.iter().any(|s| s == "Clear selection"),
+            "narrow dock must drop Clear selection: {narrow:?}"
+        );
+        assert!(
+            !narrow.iter().any(|s| s == "Reset to recommended"),
+            "narrow dock must drop Reset to recommended: {narrow:?}"
+        );
+        assert!(
+            narrow.iter().any(|s| s.contains("selected")),
+            "narrow dock must keep selected total visible: {narrow:?}"
+        );
+
+        // Clicking Reset to recommended sets reset_selection and restores defaults.
+        let sel = app.selection();
+        let c = click_text(1100.0, "Reset to recommended", |ui, c| {
+            ui.set_min_height(72.0);
+            app.dock_with(ui, c, sel);
+        });
+        assert!(c.reset_selection);
+        app.apply(c);
+        assert!(!app.checked[leftover]);
+
+        // Bulk links are hidden during CleanState::Confirm.
+        app.clean_state = CleanState::Confirm;
+        let confirm_t = dock_texts(&app, 1100.0);
+        assert!(!confirm_t.iter().any(|s| s == "Clear selection"));
+        assert!(!confirm_t.iter().any(|s| s == "Reset to recommended"));
+    }
+
+    #[test]
+    fn installed_apps_view_and_count_exclude_non_removable_store_packages() {
+        let dirs = KnownDirs {
+            windir: Some(PathBuf::from(r"C:\Windows")),
+            program_files: Some(PathBuf::from(r"C:\Program Files")),
+            ..Default::default()
+        };
+        let (mut app, _events) = bare_app(dirs);
+        app.apps = vec![
+            InstalledApp {
+                name: "Win32 App".into(),
+                publisher: "Contoso".into(),
+                location: Some(PathBuf::from(r"C:\Program Files\Contoso\Win32 App")),
+                source: AppSource::Programs,
+                entry: None,
+                removable: true,
+            },
+            InstalledApp {
+                name: "Calculator".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: true,
+            },
+            InstalledApp {
+                name: "VCLibs.140.00".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: false,
+            },
+            InstalledApp {
+                name: "StartMenuExperienceHost".into(),
+                publisher: "Microsoft".into(),
+                location: Some(PathBuf::from(
+                    r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy",
+                )),
+                source: AppSource::Store,
+                entry: None,
+                removable: false,
+            },
+        ];
+
+        assert_eq!(app.apps_count(), 2);
+        let rows = app.app_rows();
+        let names: Vec<&str> = rows.iter().map(|r| r.app.name.as_str()).collect();
+        assert_eq!(names, vec!["Calculator", "Win32 App"]);
+    }
+
+    #[test]
+    fn header_confirmation_pill_exposes_accesskit_label_and_description() {
+        let root = PathBuf::from("/c");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives = vec![DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        }];
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        let expected_label = if crate::rules::DECISION_25 {
+            "Cleans only when you confirm"
+        } else {
+            "Cleans the thumbnail cache only"
+        };
+        let expected_desc = if crate::rules::DECISION_25 {
+            "Mopper deletes for good only caches the app or Windows rebuilds. Everything else it cleans goes to the Recycle Bin, and your own files inside a leftover stay unless you include them. Nothing is cleaned until you confirm in the bar at the bottom."
+        } else {
+            "This build deletes only File Explorer's thumbnail and icon cache, and only after you confirm. Everything else is read-only."
+        };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let _ = step(&ctx, frame_input(), &mut app);
+
+        let mut focused_pill = false;
+        for _ in 0..10 {
+            let out = step(
+                &ctx,
+                key_input(egui::Key::Tab, egui::Modifiers::NONE),
+                &mut app,
+            );
+            let focused_id = ctx.memory(|m| m.focused());
+            if let (Some(fid), Some(update)) =
+                (focused_id, out.platform_output.accesskit_update.as_ref())
+            {
+                let ak_id = fid.accesskit_id();
+                if let Some((_, node)) = update.nodes.iter().find(|(id, _)| *id == ak_id) {
+                    if node.label() == Some(expected_label) {
+                        assert_eq!(node.role(), egui::accesskit::Role::Label);
+                        assert_eq!(node.description(), Some(expected_desc));
+                        assert!(
+                            has_shallows_focus_ring(&out.shapes),
+                            "header confirmation pill must show a 2 px SHALLOWS focus ring on focus"
+                        );
+                        focused_pill = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            focused_pill,
+            "Tab navigation must reach the header confirmation pill with label {expected_label:?}"
+        );
+    }
+
+    #[test]
+    fn accessible_tooltip_populates_trigger_accesskit_description() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let (_, r_trigger) =
+                ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::focusable_noninteractive());
+            a11y::static_text(&r_trigger, "Trigger label");
+            accessible_tooltip(&r_trigger, "Helpful explanation");
+
+            let (_, r_custom) = ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::hover());
+            a11y::button(
+                &r_custom,
+                "Disabled action",
+                false,
+                Some("Custom button description"),
+            );
+            accessible_tooltip(&r_custom, "Tooltip fallback");
+
+            let (_, r_same) =
+                ui.allocate_exact_size(Vec2::new(160.0, 28.0), Sense::focusable_noninteractive());
+            a11y::static_text(&r_same, "Full status text");
+            accessible_tooltip(&r_same, "Full status text");
+        });
+        out.textures_delta.clear();
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let find = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then_some(n))
+                .unwrap_or_else(|| panic!("missing AccessKit node {label:?}"))
+        };
+
+        assert_eq!(
+            find("Trigger label").description(),
+            Some("Helpful explanation")
+        );
+        assert_eq!(
+            find("Disabled action").description(),
+            Some("Custom button description")
+        );
+        assert_eq!(find("Full status text").description(), None);
+    }
+
+    #[test]
+    fn drive_search_row_exposes_button_role_and_label_variants() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let top_level = FolderMatch {
+            rel_path: vec!["Games".into()],
+            rel_display: "Games".into(),
+            name: "Games".into(),
+            bytes: 2_500_000_000,
+            unreadable: 0,
+        };
+        let nested = FolderMatch {
+            rel_path: vec!["Users".into(), "alex".into(), "Videos".into()],
+            rel_display: r"Users\alex\Videos".into(),
+            name: "Videos".into(),
+            bytes: 1_200_000_000,
+            unreadable: 0,
+        };
+        let unreadable = FolderMatch {
+            rel_path: vec!["ProgramData".into(), "Cache".into()],
+            rel_display: r"ProgramData\Cache".into(),
+            name: "Cache".into(),
+            bytes: 500_000_000,
+            unreadable: 3,
+        };
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.push_id(("drive_search_row", 0usize), |ui| {
+                drive_search_row(ui, &top_level);
+            });
+            ui.push_id(("drive_search_row", 1usize), |ui| {
+                drive_search_row(ui, &nested);
+            });
+            ui.push_id(("drive_search_row", 2usize), |ui| {
+                drive_search_row(ui, &unreadable);
+            });
+        });
+        out.textures_delta.clear();
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let find = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then_some(n))
+                .unwrap_or_else(|| panic!("missing AccessKit node {label:?}"))
+        };
+
+        let top_label = format!("Games, {}", amount(top_level.bytes));
+        let top_node = find(&top_label);
+        assert_eq!(top_node.role(), egui::accesskit::Role::Button);
+        assert!(!top_node.is_disabled());
+        assert_eq!(top_node.description(), None);
+
+        let nested_label = format!("Videos, {}, {}", nested.rel_display, amount(nested.bytes));
+        let nested_node = find(&nested_label);
+        assert_eq!(nested_node.role(), egui::accesskit::Role::Button);
+        assert!(!nested_node.is_disabled());
+        assert_eq!(nested_node.description(), None);
+
+        let unreadable_label = format!(
+            "Cache, {}, ≥\u{a0}{}",
+            unreadable.rel_display,
+            amount(unreadable.bytes)
+        );
+        let unreadable_node = find(&unreadable_label);
+        assert_eq!(unreadable_node.role(), egui::accesskit::Role::Button);
+        assert!(!unreadable_node.is_disabled());
+        assert_eq!(unreadable_node.description(), None);
+    }
+
+    #[test]
+    fn drive_search_row_elided_preserves_button_metadata_and_sets_description() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let nested_elided = FolderMatch {
+            rel_path: vec![
+                "Users".into(),
+                "alex".into(),
+                "VeryLongWorkspaceFolderNameForElisionCheck".into(),
+            ],
+            rel_display: r"Users\alex\VeryLongWorkspaceFolderNameForElisionCheck".into(),
+            name: "VeryLongWorkspaceFolderNameForElisionCheck".into(),
+            bytes: 3_400_000_000,
+            unreadable: 0,
+        };
+        let top_elided = FolderMatch {
+            rel_path: vec!["ExtremelyLongTopLevelFolderNameThatWillElide".into()],
+            rel_display: "ExtremelyLongTopLevelFolderNameThatWillElide".into(),
+            name: "ExtremelyLongTopLevelFolderNameThatWillElide".into(),
+            bytes: 900_000_000,
+            unreadable: 1,
+        };
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(140.0, 240.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.push_id(("drive_search_row", 0usize), |ui| {
+                drive_search_row(ui, &nested_elided);
+            });
+            ui.push_id(("drive_search_row", 1usize), |ui| {
+                drive_search_row(ui, &top_elided);
+            });
+        });
+        out.textures_delta.clear();
+
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update expected");
+        let find = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then_some(n))
+                .unwrap_or_else(|| panic!("missing AccessKit node {label:?}"))
+        };
+
+        let nested_label = format!(
+            "{}, {}, {}",
+            nested_elided.name,
+            nested_elided.rel_display,
+            amount(nested_elided.bytes)
+        );
+        let nested_node = find(&nested_label);
+        assert_eq!(nested_node.role(), egui::accesskit::Role::Button);
+        assert!(!nested_node.is_disabled());
+        assert_eq!(
+            nested_node.description(),
+            Some(nested_elided.rel_display.as_str())
+        );
+
+        let top_label = format!("{}, ≥\u{a0}{}", top_elided.name, amount(top_elided.bytes));
+        let top_node = find(&top_label);
+        assert_eq!(top_node.role(), egui::accesskit::Role::Button);
+        assert!(!top_node.is_disabled());
+        assert_eq!(
+            top_node.description(),
+            Some(top_elided.rel_display.as_str())
+        );
+    }
+
+    #[test]
+    fn folder_detail_consequence_label_paints_focus_ring_and_exposes_description() {
+        let root = PathBuf::from("/c");
+        let dirs = KnownDirs {
+            userprofile: Some(root.join("Users").join("a")),
+            local_appdata: Some(root.join("Users").join("a").join("AppData").join("Local")),
+            ..Default::default()
+        };
+        let (mut app, _tx) = bare_app(dirs);
+        app.apps_loaded = true;
+        let tree = DirNode {
+            children: vec![DirNode {
+                name: "Users".into(),
+                bytes: 2 << 30,
+                children: vec![DirNode {
+                    name: "a".into(),
+                    bytes: 2 << 30,
+                    children: vec![DirNode {
+                        name: "AppData".into(),
+                        bytes: 2 << 30,
+                        children: vec![DirNode {
+                            name: "Local".into(),
+                            bytes: 2 << 30,
+                            children: vec![DirNode {
+                                name: "D3DSCache".into(),
+                                bytes: 1 << 30,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let d = DriveState {
+            info: test_drive(&root),
+            tree,
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        };
+        let path: Vec<String> = ["Users", "a", "AppData", "Local", "D3DSCache"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let run_detail = |events: Vec<egui::Event>| -> egui::FullOutput {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            let mut last = None;
+            for pass in 0..4 {
+                if pass > 0 {
+                    input.events.clear();
+                }
+                let mut out = ctx.run_ui(input.clone(), |ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.folder_detail(ui, &d, &path, &mut Clicks::default(), 1);
+                    });
+                });
+                out.textures_delta.clear();
+                let repaint = out
+                    .viewport_output
+                    .values()
+                    .any(|v| v.repaint_delay.is_zero());
+                last = Some(out);
+                if !repaint {
+                    break;
+                }
+            }
+            last.expect("at least one pass")
+        };
+
+        // Frame 1: unfocused, no focus ring.
+        let out0 = run_detail(vec![]);
+        let shapes0 = flatten_shapes(&out0);
+        assert!(
+            !shapes_have_focus_ring(&shapes0),
+            "unfocused folder_detail should not paint a focus ring"
+        );
+
+        // Frame 2: Tab focuses the consequence label -> paints 2 px SHALLOWS focus ring
+        // and exposes AccessKit description with badge + evidence.
+        let out1 = run_detail(vec![tooltip_key_event(
+            egui::Key::Tab,
+            egui::Modifiers::NONE,
+        )]);
+        let shapes1 = flatten_shapes(&out1);
+        assert!(
+            shapes_have_focus_ring(&shapes1),
+            "focused folder_detail consequence label must paint a 2 px SHALLOWS focus ring"
+        );
+        let focused_id = ctx
+            .memory(|m| m.focused())
+            .expect("Tab should focus the consequence label");
+        let update = out1
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update expected");
+        let (_, node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == focused_id.accesskit_id())
+            .expect("focused consequence label must appear in AccessKit tree");
+        assert_eq!(node.role(), egui::accesskit::Role::Label);
+        assert!(
+            node.label()
+                .or_else(|| node.value())
+                .is_some_and(|l| l.contains("Games and apps rebuild shaders")),
+            "unexpected focused label={:?} value={:?}",
+            node.label(),
+            node.value()
+        );
+        assert!(
+            node.description().is_some_and(|desc| {
+                desc.contains("DirectX shader cache")
+                    && desc.contains("DirectX stores compiled shaders in D3DSCache")
+            }),
+            "consequence label AccessKit description should contain badge and evidence, got {:?}",
+            node.description()
+        );
+    }
+
+    #[test]
+    fn drive_search_matches_case_insensitively_past_depth_three_and_sorts_largest_first() {
+        let deep_target = DirNode {
+            name: "SteamLibrary".into(),
+            bytes: 12 * GB,
+            files: 100,
+            unreadable: 2,
+            ..Default::default()
+        };
+        let depth4 = DirNode {
+            name: "Local".into(),
+            bytes: 12 * GB,
+            children: vec![deep_target],
+            unreadable: 2,
+            ..Default::default()
+        };
+        let depth3 = DirNode {
+            name: "AppData".into(),
+            bytes: 12 * GB,
+            children: vec![depth4],
+            unreadable: 2,
+            ..Default::default()
+        };
+        let depth2 = DirNode {
+            name: "Alice".into(),
+            bytes: 12 * GB,
+            children: vec![depth3],
+            unreadable: 2,
+            ..Default::default()
+        };
+        let users = DirNode {
+            name: "Users".into(),
+            bytes: 12 * GB,
+            children: vec![depth2],
+            unreadable: 2,
+            ..Default::default()
+        };
+        let games = DirNode {
+            name: "Games".into(),
+            bytes: 30 * GB,
+            children: vec![DirNode {
+                name: "steamlibrary".into(),
+                bytes: 25 * GB,
+                files: 200,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let root = DirNode {
+            name: r"C:\".into(),
+            bytes: 42 * GB,
+            children: vec![games, users],
+            unreadable: 2,
+            ..Default::default()
+        };
+        let mut app = app_with_tree(root);
+        app.drives[0].status = DriveStatus::Done(1.0);
+
+        // Case-insensitive name match across depth 2 and depth 5, sorted largest-first.
+        app.apply(Clicks {
+            drive_query: Some("STEAMLIBRARY".into()),
+            ..Default::default()
+        });
+        let matches = app.drive_search_cached(&app.drives[0]);
+        assert!(matches!(matches, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].rel_path, vec!["Games", "steamlibrary"]);
+        assert_eq!(matches[0].bytes, 25 * GB);
+        assert_eq!(
+            matches[1].rel_path,
+            vec!["Users", "Alice", "AppData", "Local", "SteamLibrary"]
+        );
+        assert_eq!(matches[1].bytes, 12 * GB);
+        assert_eq!(matches[1].unreadable, 2);
+
+        // Painted output includes the 1 MB+ note, match count, and ≥ prefix for unreadable matches.
+        let text = painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default())).join("\n");
+        assert!(
+            text.contains("2 folders"),
+            "expected match count in: {text}"
+        );
+        assert!(
+            text.contains("Covers folders 1 MB or larger"),
+            "expected 1 MB+ note in: {text}"
+        );
+        assert!(text.contains("≥ 12.0 GB"), "expected ≥ prefix in: {text}");
+
+        // Relative path matching works with both / and \ separators.
+        let slash_matches = search_dir_tree(&app.drives[0].tree, "alice/appdata/local");
+        assert_eq!(slash_matches.len(), 2);
+        assert_eq!(
+            slash_matches[0].rel_path,
+            vec!["Users", "Alice", "AppData", "Local"]
+        );
+        let backslash_matches = search_dir_tree(&app.drives[0].tree, r"ALICE\APPDATA\LOCAL");
+        assert_eq!(backslash_matches, slash_matches);
+
+        // Clearing query restores default top-5 Largest view.
+        app.apply(Clicks {
+            drive_query: Some(String::new()),
+            ..Default::default()
+        });
+        assert!(app.drive_search_cache.is_none());
+        let restored =
+            painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default())).join("\n");
+        assert!(!restored.contains("Covers folders 1 MB or larger"));
+        assert!(restored.contains("Games"));
+        assert!(restored.contains("Users"));
+    }
+
+    #[test]
+    fn drive_search_cache_invalidates_on_drive_child_drive_switch_and_restart() {
+        let (mut app, events_tx) = bare_app(KnownDirs::default());
+        events_tx
+            .send(ScanEvent::Drives(vec![
+                Drive {
+                    root: PathBuf::from(r"C:\"),
+                    label: "OS".into(),
+                    kind: DriveKind::Internal,
+                    total: 500 * GB,
+                    free: 200 * GB,
+                    recycle_bin: 0,
+                    bus: None,
+                    hotplug: None,
+                },
+                Drive {
+                    root: PathBuf::from(r"D:\"),
+                    label: "Data".into(),
+                    kind: DriveKind::Internal,
+                    total: 500 * GB,
+                    free: 300 * GB,
+                    recycle_bin: 0,
+                    bus: None,
+                    hotplug: None,
+                },
+            ]))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveRootFiles {
+                drive: 0,
+                files: vec![],
+                bytes: 0,
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveChild {
+                drive: 0,
+                node: DirNode {
+                    name: "Alpha".into(),
+                    bytes: 2 * GB,
+                    children: vec![DirNode {
+                        name: "Node_Modules".into(),
+                        bytes: GB,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        app.drain_events();
+
+        // Initial query populates cache; steady lookup borrows from cache.
+        app.apply(Clicks {
+            drive_query: Some("node_modules".into()),
+            ..Default::default()
+        });
+        let rev_before = app.drive_tree_rev;
+        let first = app.drive_search_cached(&app.drives[0]);
+        assert!(matches!(first, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].bytes, GB);
+
+        // New DriveChild bumps revision and refreshes matches.
+        events_tx
+            .send(ScanEvent::DriveChild {
+                drive: 0,
+                node: DirNode {
+                    name: "Projects".into(),
+                    bytes: 8 * GB,
+                    children: vec![DirNode {
+                        name: "web".into(),
+                        bytes: 8 * GB,
+                        children: vec![DirNode {
+                            name: "node_modules".into(),
+                            bytes: 5 * GB,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        app.drain_events();
+        assert_ne!(app.drive_tree_rev, rev_before);
+        app.sync_drive_search();
+        let updated = app.drive_search_cached(&app.drives[0]);
+        assert!(matches!(updated, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0].rel_path, vec!["Projects", "web", "node_modules"]);
+        assert_eq!(updated[0].bytes, 5 * GB);
+
+        // Switching drives clears drive_query and cache.
+        app.apply(Clicks {
+            drive: Some(1),
+            ..Default::default()
+        });
+        assert!(app.drive_query.is_empty());
+        assert!(app.drive_search_cache.is_none());
+
+        // ScanEvent::Restarted clears drive_query and cache.
+        app.apply(Clicks {
+            drive_query: Some("node_modules".into()),
+            ..Default::default()
+        });
+        assert_eq!(app.drive_query, "node_modules");
+        events_tx.send(ScanEvent::Restarted).unwrap();
+        app.drain_events();
+        assert!(app.drive_query.is_empty());
+        assert!(app.drive_search_cache.is_none());
+    }
+
+    #[test]
+    fn drive_search_opens_inspected_folder_without_consent_on_scanned_drive() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mopper-drive-search-inspect-{}",
+            std::process::id()
+        ));
+        let nested = tmp.join("a").join("b").join("c").join("MysteryFolder");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: Drive {
+                root: tmp.clone(),
+                label: "Test".into(),
+                kind: DriveKind::Removable,
+                total: 100 * GB,
+                free: 50 * GB,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            },
+            tree: DirNode {
+                name: tmp.display().to_string(),
+                bytes: 4 * GB,
+                children: vec![DirNode {
+                    name: "a".into(),
+                    bytes: 4 * GB,
+                    children: vec![DirNode {
+                        name: "b".into(),
+                        bytes: 4 * GB,
+                        children: vec![DirNode {
+                            name: "c".into(),
+                            bytes: 4 * GB,
+                            children: vec![DirNode {
+                                name: "MysteryFolder".into(),
+                                bytes: 4 * GB,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+
+        app.apply(Clicks {
+            drive_query: Some("mystery".into()),
+            ..Default::default()
+        });
+        let matches = app.drive_search_cached(&app.drives[0]);
+        assert_eq!(matches.len(), 1);
+        let mut full = app.drives[0].info.root.clone();
+        for seg in &matches[0].rel_path {
+            full.push(seg);
+        }
+        assert_eq!(full, nested);
+
+        app.apply(Clicks {
+            inspect: Some(full),
+            ..Default::default()
+        });
+        let insp = app
+            .inspected
+            .as_ref()
+            .expect("inspected folder should open");
+        assert!(
+            !matches!(insp.stage, InspectStage::NeedConsent { .. }),
+            "already-scanned drive must not trigger consent prompt"
+        );
+        assert_eq!(
+            insp.current_path(),
+            platform::normalize_inspect_path(&nested)
+        );
+
+        app.close_inspect();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspected_folder_search_filters_descendants_navigates_and_clears() {
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+        let root_path = PathBuf::from(r"C:\Workspace");
+        let root_node = DirNode {
+            name: "Workspace".into(),
+            bytes: 20 * GB,
+            children: vec![
+                DirNode {
+                    name: "app-one".into(),
+                    bytes: 12 * GB,
+                    children: vec![DirNode {
+                        name: "build".into(),
+                        bytes: 9 * GB,
+                        children: vec![DirNode {
+                            name: "TargetCache".into(),
+                            bytes: 7 * GB,
+                            unreadable: 1,
+                            ..Default::default()
+                        }],
+                        unreadable: 1,
+                        ..Default::default()
+                    }],
+                    unreadable: 1,
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "app-two".into(),
+                    bytes: 8 * GB,
+                    children: vec![DirNode {
+                        name: "targetcache".into(),
+                        bytes: 3 * GB,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            unreadable: 1,
+            ..Default::default()
+        };
+
+        app.inspected = Some(InspectedFolder {
+            root_path: root_path.clone(),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        // Filtering matches nested descendants across unlimited depth, sorted largest-first.
+        app.apply(Clicks {
+            inspect_query: Some("targetcache".into()),
+            ..Default::default()
+        });
+        let insp = app.inspected.as_ref().unwrap();
+        let node = insp.current_node().unwrap();
+        let matches = app.inspect_search_cached(insp, node);
+        assert!(matches!(matches, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].rel_path, vec!["app-one", "build", "TargetCache"]);
+        assert_eq!(matches[0].unreadable, 1);
+        assert_eq!(matches[1].rel_path, vec!["app-two", "targetcache"]);
+        let target_rel = matches[0].rel_path.clone();
+
+        // Painted inspected card displays match summary and ≥ prefix.
+        let text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            text.contains("2 folders"),
+            "expected match count in: {text}"
+        );
+        assert!(text.contains("≥ 7.00 GB"), "expected ≥ prefix in: {text}");
+
+        // Clicking a match navigates insp.rel_path directly to that nested folder and clears query.
+        app.apply(Clicks {
+            inspect_descendant: Some(target_rel),
+            ..Default::default()
+        });
+        assert!(app.inspect_query.is_empty());
+        assert!(app.inspect_search_cache.is_none());
+        let insp = app.inspected.as_ref().unwrap();
+        assert_eq!(insp.rel_path, vec!["app-one", "build", "TargetCache"]);
+        let crumbs = platform::ancestor_paths(&insp.current_path());
+        assert_eq!(
+            crumbs.last().map(|(label, _)| label.as_str()),
+            Some("TargetCache")
+        );
+
+        // Closing inspected folder clears any active filter.
+        app.apply(Clicks {
+            inspect_query: Some("anything".into()),
+            ..Default::default()
+        });
+        assert_eq!(app.inspect_query, "anything");
+        app.close_inspect();
+        assert!(app.inspect_query.is_empty());
+        assert!(app.inspect_search_cache.is_none());
+    }
+
+    fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_shape_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn checklist_group_culling_preserves_order_wrapped_heights_and_totals() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let drive = test_drive(Path::new("/c"));
+        events.send(ScanEvent::Drives(vec![drive])).unwrap();
+
+        // 40 large findings (including a long wrapping consequence at index 1 and personal data at index 2)
+        // plus 3 small rows (< SMALL_ROW) that stay hidden behind "Show 3 more".
+        let mut findings = Vec::new();
+        for idx in 0..40usize {
+            let mut f = test_finding(
+                &format!("Finding {idx:02}"),
+                if idx == 1 {
+                    "This is a deliberately long consequence sentence that wraps onto multiple lines inside the checklist row so the measured row height exceeds the default forty pixel height."
+                } else {
+                    "Short consequence."
+                },
+                Some("thumbnails"),
+                200 * 1024 * 1024,
+                &format!("/c/cache/item_{idx:02}"),
+            );
+            if idx == 2 {
+                f.group = Group::Leftovers;
+                f.action = Action::Recycle;
+                f.preselect = false;
+                f.personal = vec![
+                    PersonalData {
+                        label: "Saved games".into(),
+                        path: PathBuf::from("/c/cache/item_02/saves"),
+                        bytes: 50 * 1024 * 1024,
+                    },
+                    PersonalData {
+                        label: "Documents".into(),
+                        path: PathBuf::from("/c/cache/item_02/docs"),
+                        bytes: 30 * 1024 * 1024,
+                    },
+                ];
+            }
+            findings.push(f);
+        }
+        // Add 3 small caches (< SMALL_ROW) to verify hidden aggregation in the single pass.
+        for idx in 0..3usize {
+            findings.push(test_finding(
+                &format!("SmallCache {idx:02}"),
+                "Tiny cache.",
+                Some("thumbnails"),
+                10 * 1024 * 1024,
+                &format!("/c/cache/small_{idx:02}"),
+            ));
+        }
+        for f in findings {
+            events.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        }
+        events.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Verify selection totals deduplication matches exact sum.
+        let sel_before = app.selection();
+        let expected_now: u64 = 39 * (200 * 1024 * 1024) + 3 * (10 * 1024 * 1024);
+        assert_eq!(sel_before.now, expected_now);
+        assert_eq!(sel_before.can_now, expected_now);
+
+        // Include one personal entry on the leftover finding and check selection & reclaimable.
+        app.checked[2] = true;
+        assert_eq!(app.reclaimable(2), 120 * 1024 * 1024);
+        assert_eq!(app.selection().rec, 120 * 1024 * 1024);
+        app.include_personal.insert((2, 0));
+        assert_eq!(app.reclaimable(2), 170 * 1024 * 1024);
+        assert_eq!(app.selection().rec, 170 * 1024 * 1024);
+
+        // Render CachesTemp group in a 320 px viewport: only top visible rows + overscan should render,
+        // in arrival order, and row 1's wrapped height should exceed ROW_H.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let run_group = |app: &MopperApp,
+                         width: f32,
+                         narrow: bool,
+                         scroll_y: f32|
+         -> (Vec<String>, f32, usize) {
+            let mut content_h = 0.0f32;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 360.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("cull_test_list")
+                        .auto_shrink([false, false])
+                        .max_height(320.0)
+                        .vertical_scroll_offset(scroll_y)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            let y0 = ui.cursor().min.y;
+                            app.group(ui, Group::CachesTemp, &mut Clicks::default(), narrow);
+                            content_h = ui.cursor().min.y - y0;
+                        });
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                collect_shape_texts(&s.shape, &mut texts);
+            }
+            let a11y_nodes = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .map_or(0, |u| u.nodes.len());
+            (texts, content_h, a11y_nodes)
+        };
+
+        // Settle ScrollArea scrollbar layout over initial frames at scroll_y = 0.
+        let _ = run_group(&app, 760.0, false, 0.0);
+        let (_, h_wide_1, a11y_top) = run_group(&app, 760.0, false, 0.0);
+        let (texts_top_2, h_wide_2, _) = run_group(&app, 760.0, false, 0.0);
+        assert!(
+            (h_wide_1 - h_wide_2).abs() < 0.5,
+            "content height should stabilize after measuring wrapped row: {h_wide_1} vs {h_wide_2}"
+        );
+        // Row 0 and Row 1 appear in exact arrival order; far off-screen row 35 is culled.
+        let pos_0 = texts_top_2
+            .iter()
+            .position(|t| t == "Finding 00")
+            .expect("Finding 00 visible");
+        let pos_1 = texts_top_2
+            .iter()
+            .position(|t| t == "Finding 01")
+            .expect("Finding 01 visible");
+        assert!(pos_0 < pos_1, "rows must stay in arrival order");
+        assert!(
+            !texts_top_2.iter().any(|t| t == "Finding 35"),
+            "off-screen row 35 must be culled"
+        );
+        assert!(
+            a11y_top < 80,
+            "AccessKit node count should be viewport-bounded, got {a11y_top}"
+        );
+        // Wrapped row 1 must push total height above 39 * (1 + ROW_H) + header + show-more.
+        let uniform_rows_h = 39.0 * (1.0 + ROW_H);
+        assert!(
+            h_wide_2 > uniform_rows_h + 56.0 + 36.0,
+            "wrapped consequence row must expand total height above uniform ROW_H: {h_wide_2}"
+        );
+
+        // Scrolling down past row 1 preserves its cached wrapped height so total height stays identical,
+        // and reveals "Show 3 more" with exact hidden totals.
+        let (texts_bottom, h_bottom, _) = run_group(&app, 760.0, false, 1500.0);
+        assert!(
+            (h_bottom - h_wide_2).abs() < 0.5,
+            "cached wrapped height must keep total height stable while scrolled: {h_bottom} vs {h_wide_2}"
+        );
+        assert!(
+            texts_bottom.iter().any(|t| t == "Finding 39"),
+            "bottom row should render when scrolled down"
+        );
+        assert!(
+            texts_bottom.iter().any(|t| t.contains("Show 3 more")),
+            "Show more link must show exact hidden count: {texts_bottom:?}"
+        );
+
+        // Changing width / narrow invalidates cached heights and re-measures wrapped row 1 cleanly.
+        let (_, h_narrow, _) = run_group(&app, 540.0, true, 0.0);
+        assert!(
+            h_narrow > h_wide_2,
+            "narrower width should wrap row 1 taller after cache invalidation: {h_narrow} vs {h_wide_2}"
+        );
+
+        // Changing outcome[1] invalidates row 1's cached height so cleaned single-line row shrinks back.
+        app.outcome[1] = Some(Ok(Receipt {
+            measured: 200 * 1024 * 1024,
+            deleted: clean::Tally {
+                files: 10,
+                bytes: 200 * 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let (_, h_after_clean, _) = run_group(&app, 760.0, false, 0.0);
+        assert!(
+            h_after_clean < h_wide_2,
+            "outcome change must invalidate cached wrapped height: {h_after_clean} vs {h_wide_2}"
+        );
+    }
+
+    #[test]
+    fn checklist_group_culling_force_renders_scroll_to_row_open_row_and_closing_reveal() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        app.reduced_motion = false;
+        let drive = test_drive(Path::new("/c"));
+        events.send(ScanEvent::Drives(vec![drive])).unwrap();
+        for idx in 0..60usize {
+            events
+                .send(ScanEvent::Finding(Box::new(test_finding(
+                    &format!("Item {idx:02}"),
+                    "Short consequence.",
+                    Some("explorer_thumbs"),
+                    200 * 1024 * 1024,
+                    &format!("/c/cache/item_{idx:02}"),
+                ))))
+                .unwrap();
+        }
+        events.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let run_at =
+            |app: &MopperApp, time: f64, non_positive_clip: bool| -> (Vec<String>, Vec<String>) {
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 360.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("force_render_list")
+                            .auto_shrink([false, false])
+                            .max_height(320.0)
+                            .vertical_scroll_offset(0.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.set_width(ui.available_width() - 6.0);
+                                if non_positive_clip {
+                                    ui.set_clip_rect(Rect::NOTHING);
+                                }
+                                app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+                            });
+                    });
+                });
+                out.textures_delta.clear();
+                let mut texts = Vec::new();
+                for s in &out.shapes {
+                    collect_shape_texts(&s.shape, &mut texts);
+                }
+                let a11y_labels: Vec<String> = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .map(|u| {
+                        u.nodes
+                            .iter()
+                            .filter_map(|(_, n)| n.label().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (texts, a11y_labels)
+            };
+
+        // 1. scroll_to_row renders even when off-screen and even when clip_rect is non-positive.
+        app.scroll_to_row = Some(45);
+        let (texts_scroll, _) = run_at(&app, 0.0, false);
+        assert!(
+            texts_scroll.iter().any(|t| t == "Item 45"),
+            "scroll_to_row target must render even when off-screen"
+        );
+        let (texts_empty_clip, _) = run_at(&app, 0.1, true);
+        assert!(
+            texts_empty_clip.iter().any(|t| t == "Item 45"),
+            "scroll_to_row target must render even with non-positive clip_rect"
+        );
+        assert!(
+            !texts_empty_clip.iter().any(|t| t == "Item 00"),
+            "non-target rows must be skipped when clip_rect is non-positive"
+        );
+        app.scroll_to_row = None;
+
+        // 2. open_row renders even when off-screen, and stays rendered while closing reveal animates.
+        app.open_row = Some(50);
+        let (texts_open, a11y_open) = run_at(&app, 1.0, false);
+        assert!(
+            texts_open.iter().any(|t| t == "Item 50"),
+            "open_row must render even when scrolled off-screen"
+        );
+        assert!(
+            a11y_open.iter().any(|t| t == "Why Mopper thinks this"),
+            "open_row body must render: {a11y_open:?}"
+        );
+
+        // Close open_row and advance slightly (< DISCLOSURE_S = 0.18s): closing animation must stay rendered.
+        app.open_row = None;
+        let (texts_closing, _) = run_at(&app, 1.05, false);
+        assert!(
+            texts_closing.iter().any(|t| t == "Item 50"),
+            "closing reveal animation must remain rendered while animating"
+        );
+
+        // Advance well past DISCLOSURE_S so closing reveal settles to 0.0, then verify culling resumes.
+        let _ = run_at(&app, 2.0, false);
+        let (texts_settled, _) = run_at(&app, 2.1, false);
+        assert!(
+            !texts_settled.iter().any(|t| t == "Item 50"),
+            "closed off-screen row must be culled once reveal settles"
+        );
+    }
+
+    #[test]
+    fn checklist_group_culling_tab_and_shift_tab_enter_offscreen_groups() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.scans_running = 0;
+        let drive = test_drive(Path::new("/c"));
+        events.send(ScanEvent::Drives(vec![drive])).unwrap();
+        for idx in 0..20usize {
+            let mut f = test_finding(
+                &format!("Cache {idx:02}"),
+                "Short consequence.",
+                Some("explorer_thumbs"),
+                200 * 1024 * 1024,
+                &format!("/c/cache/item_{idx:02}"),
+            );
+            f.group = Group::CachesTemp;
+            events.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        }
+        for idx in 0..20usize {
+            let mut f = test_finding(
+                &format!("Leftover {idx:02}"),
+                "Short consequence.",
+                Some("explorer_thumbs"),
+                200 * 1024 * 1024,
+                &format!("/c/leftover/item_{idx:02}"),
+            );
+            f.group = Group::Leftovers;
+            events.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        }
+        events.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.checked.fill(false);
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let mut list_scope = None;
+        let run_frame = |ctx: &egui::Context,
+                         events: Vec<egui::Event>,
+                         forced_scroll: Option<f32>,
+                         captured_scope: &mut Option<Id>|
+         -> (Vec<String>, f32) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 360.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut offset_y = 0.0f32;
+            let mut out = ctx.run_ui(input, |ui| {
+                update_keyboard_focus_mode(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt("offscreen_group_nav")
+                        .auto_shrink([false, false])
+                        .max_height(320.0);
+                    if let Some(y) = forced_scroll {
+                        sa = sa.vertical_scroll_offset(y);
+                    }
+                    let scroll_out = sa.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.set_width(ui.available_width() - 6.0);
+                        *captured_scope = Some(ui.scope_id());
+                        app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+                        ui.add_space(10.0);
+                        app.group(ui, Group::Leftovers, &mut Clicks::default(), false);
+                    });
+                    offset_y = scroll_out.state.clamped_offset().y;
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                collect_shape_texts(&s.shape, &mut texts);
+            }
+            (texts, offset_y)
+        };
+
+        // 1. At top (scroll_y == 0), Leftovers sits below the fold but mounts its first boundary row.
+        let (texts_top, _) = run_frame(&ctx, vec![], Some(0.0), &mut list_scope);
+        let scope = list_scope.expect("captured list scope");
+        assert!(
+            texts_top.iter().any(|t| t == "Leftover 00"),
+            "off-screen group below the fold must keep its first boundary row mounted"
+        );
+        assert!(
+            !texts_top.iter().any(|t| t == "Leftover 10"),
+            "interior rows of off-screen group below the fold must remain culled"
+        );
+
+        // Focus the last mounted CachesTemp row while Leftovers is still completely below the fold,
+        // then press Tab once to enter Leftover 00's checkbox.
+        let last_mounted_cache = (0..20usize)
+            .rev()
+            .find(|&idx| texts_top.iter().any(|t| t == &format!("Cache {idx:02}")))
+            .expect("at least one CachesTemp row visible at top");
+        let last_cache_row = scope
+            .with(egui::IdSalt::new(last_mounted_cache))
+            .with(("row", last_mounted_cache));
+        ctx.memory_mut(|m| m.request_focus(last_cache_row));
+        let (_, y_before_tab) = run_frame(&ctx, vec![], Some(0.0), &mut list_scope);
+
+        let leftover_first_cb = scope.with(egui::IdSalt::new(20usize)).with(("cb", 20usize));
+        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], None, &mut list_scope);
+        // Frame where Leftover 00 gains focus and queues scroll_to_rect_animation,
+        // followed by a settle frame where ScrollArea applies the scroll target.
+        let _ = run_frame(&ctx, vec![], None, &mut list_scope);
+        let (texts_after_tab, y_after_tab) = run_frame(&ctx, vec![], None, &mut list_scope);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(leftover_first_cb),
+            "Tab from the last mounted CachesTemp row must enter Leftovers' first boundary row"
+        );
+        assert!(
+            y_after_tab > y_before_tab + 400.0,
+            "focusing the below-the-fold boundary row must scroll Leftovers into view: {y_after_tab} vs {y_before_tab}"
+        );
+        assert!(
+            texts_after_tab.iter().any(|t| t == "Leftover 00"),
+            "Leftover 00 must remain mounted after scrolling into view"
+        );
+
+        // 2. Scroll deep into Leftovers so all CachesTemp rows sit above the fold.
+        let (texts_bottom, _) = run_frame(&ctx, vec![], Some(1600.0), &mut list_scope);
+        assert!(
+            texts_bottom.iter().any(|t| t == "Cache 19"),
+            "off-screen group above the fold must keep its last boundary row mounted"
+        );
+        assert!(
+            !texts_bottom.iter().any(|t| t == "Cache 00"),
+            "non-boundary rows of off-screen group above the fold must remain culled"
+        );
+
+        // Focus the first mounted row in Leftovers and Shift+Tab backward into CachesTemp's last row.
+        let first_mounted_leftover = (20..40usize)
+            .find(|&idx| {
+                texts_bottom
+                    .iter()
+                    .any(|t| t == &format!("Leftover {:02}", idx - 20))
+            })
+            .expect("at least one Leftover row visible at bottom");
+        let start_cb = scope
+            .with(egui::IdSalt::new(first_mounted_leftover))
+            .with(("cb", first_mounted_leftover));
+        ctx.memory_mut(|m| m.request_focus(start_cb));
+        let (_, y_before_shift_tab) = run_frame(&ctx, vec![], None, &mut list_scope);
+
+        let shift_tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        let cache_last_row = scope
+            .with(egui::IdSalt::new(19usize))
+            .with(("row", 19usize));
+        let _ = run_frame(&ctx, vec![shift_tab], None, &mut list_scope);
+        // Frame where Cache 19 gains focus and queues scroll_to_rect_animation,
+        // followed by a settle frame where ScrollArea applies the scroll target.
+        let _ = run_frame(&ctx, vec![], None, &mut list_scope);
+        let (texts_after_shift_tab, y_after_shift_tab) =
+            run_frame(&ctx, vec![], None, &mut list_scope);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(cache_last_row),
+            "Shift+Tab from the first visible Leftovers row must enter CachesTemp's last boundary row"
+        );
+        assert!(
+            y_after_shift_tab + 400.0 < y_before_shift_tab,
+            "focusing the above-the-fold boundary row must scroll CachesTemp into view: {y_after_shift_tab} vs {y_before_shift_tab}"
+        );
+        assert!(
+            texts_after_shift_tab.iter().any(|t| t == "Cache 19"),
+            "Cache 19 must remain mounted after scrolling into view"
+        );
+    }
+
+    #[test]
+    fn checklist_group_culling_retains_focused_row_when_scrolled_out_of_view() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let drive = test_drive(Path::new("/c"));
+        events.send(ScanEvent::Drives(vec![drive])).unwrap();
+        for idx in 0..60usize {
+            events
+                .send(ScanEvent::Finding(Box::new(test_finding(
+                    &format!("Item {idx:02}"),
+                    "Short consequence.",
+                    Some("explorer_thumbs"),
+                    200 * 1024 * 1024,
+                    &format!("/c/cache/item_{idx:02}"),
+                ))))
+                .unwrap();
+        }
+        events.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.show_more[Group::CachesTemp as usize] = true;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let mut list_scope = None;
+        let run_at = |scroll_y: f32, captured_scope: &mut Option<Id>| -> Vec<String> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 360.0))),
+                focused: true,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("focused_row_retention")
+                        .auto_shrink([false, false])
+                        .max_height(320.0)
+                        .vertical_scroll_offset(scroll_y)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            *captured_scope = Some(ui.scope_id());
+                            app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+                        });
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                collect_shape_texts(&s.shape, &mut texts);
+            }
+            texts
+        };
+
+        // Initial render at top to obtain list_scope and register Item 00.
+        let _ = run_at(0.0, &mut list_scope);
+        let scope = list_scope.expect("captured list scope");
+        let item0_cb = scope.with(egui::IdSalt::new(0usize)).with(("cb", 0usize));
+        let item0_row = scope.with(egui::IdSalt::new(0usize)).with(("row", 0usize));
+
+        // 1. Focus Item 00's checkbox, then scroll far past it: Item 00 must stay mounted and focused.
+        ctx.memory_mut(|m| m.request_focus(item0_cb));
+        let _ = run_at(0.0, &mut list_scope);
+        let texts_cb_scrolled = run_at(1500.0, &mut list_scope);
+        assert!(
+            texts_cb_scrolled.iter().any(|t| t == "Item 00"),
+            "row with focused checkbox must remain mounted when scrolled out of view"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(item0_cb),
+            "scrolling a row with a focused checkbox out of view must not drop focus"
+        );
+        assert!(
+            !texts_cb_scrolled.iter().any(|t| t == "Item 05"),
+            "unfocused off-screen rows must remain culled"
+        );
+
+        // 2. Focus Item 00's disclosure row, then scroll far past it: Item 00 must stay mounted and focused.
+        ctx.memory_mut(|m| m.request_focus(item0_row));
+        let _ = run_at(0.0, &mut list_scope);
+        let texts_row_scrolled = run_at(1500.0, &mut list_scope);
+        assert!(
+            texts_row_scrolled.iter().any(|t| t == "Item 00"),
+            "row with focused disclosure control must remain mounted when scrolled out of view"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(item0_row),
+            "scrolling a row with a focused disclosure control out of view must not drop focus"
+        );
+
+        // 3. Once focus is surrendered, Item 00 is culled again while scrolled away.
+        ctx.memory_mut(|m| m.surrender_focus(item0_row));
+        let texts_unfocused = run_at(1500.0, &mut list_scope);
+        assert!(
+            !texts_unfocused.iter().any(|t| t == "Item 00"),
+            "off-screen row must be culled again once it no longer holds focus"
+        );
+    }
+
+    #[test]
+    fn opened_personal_list_viewport_culling_bounds_widgets_and_preserves_totals() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let drive = test_drive(Path::new("/c"));
+        events.send(ScanEvent::Drives(vec![drive])).unwrap();
+
+        let mut f = test_finding(
+            "Old Game Leftover",
+            "Leftover folder.",
+            Some("thumbnails"),
+            100 * 1024 * 1024,
+            "/c/leftovers/old_game",
+        );
+        f.group = Group::Leftovers;
+        f.action = Action::Recycle;
+        f.personal = (0..80usize)
+            .map(|k| PersonalData {
+                label: format!("Save Slot {k:02}"),
+                path: PathBuf::from(format!("/c/leftovers/old_game/save_{k:02}")),
+                bytes: 1024 * 1024,
+            })
+            .collect();
+        events.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        events.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        app.open_row = Some(0);
+        app.open_kept = true;
+        app.include_personal.insert((0, 0));
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let run_opened = |scroll_y: f32| -> (Vec<String>, usize) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 360.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("opened_personal_cull")
+                        .auto_shrink([false, false])
+                        .max_height(320.0)
+                        .vertical_scroll_offset(scroll_y)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_width(ui.available_width() - 6.0);
+                            app.opened(ui, 0, &mut Clicks::default());
+                        });
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                collect_shape_texts(&s.shape, &mut texts);
+            }
+            let a11y_nodes = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .map_or(0, |u| u.nodes.len());
+            (texts, a11y_nodes)
+        };
+
+        let (texts_top, a11y_top) = run_opened(0.0);
+        assert!(
+            texts_top
+                .iter()
+                .any(|t| t.contains("79.0\u{a0}MB kept, 1.00\u{a0}MB included")),
+            "personal summary must reflect exact kept and included totals: {texts_top:?}"
+        );
+        assert!(
+            texts_top.iter().any(|t| t.contains("Save Slot 00")),
+            "first personal entry should be visible at top"
+        );
+        assert!(
+            !texts_top.iter().any(|t| t.contains("Save Slot 75")),
+            "off-screen personal entry 75 must be culled"
+        );
+        assert!(
+            a11y_top < 80,
+            "AccessKit node count for 80 personal rows must be viewport-bounded, got {a11y_top}"
+        );
+
+        let (texts_scrolled, _) = run_opened(2000.0);
+        assert!(
+            texts_scrolled.iter().any(|t| t.contains("Save Slot 70")),
+            "scrolled personal entries should render when brought into view: {texts_scrolled:?}"
+        );
+        assert!(
+            !texts_scrolled.iter().any(|t| t.contains("Save Slot 00")),
+            "top personal entries should be culled when scrolled down"
+        );
+    }
+
+    #[test]
+    fn checklist_group_culling_500_findings_viewport_bounded_benchmark() {
+        fn count_text_shapes(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Text(_) => 1,
+                egui::Shape::Vec(v) => v.iter().map(count_text_shapes).sum(),
+                _ => 0,
+            }
+        }
+
+        let measure = |total: usize| -> (usize, usize, std::time::Duration) {
+            let (mut app, events) = bare_app(KnownDirs::default());
+            app.auto_done = true;
+            app.scans_running = 0;
+            let drive = test_drive(Path::new("/c"));
+            events.send(ScanEvent::Drives(vec![drive])).unwrap();
+            for i in 0..total {
+                let mut f = test_finding(
+                    &format!("Bench Finding {i:04}"),
+                    "Rebuilt automatically when the app starts next.",
+                    Some("explorer_thumbs"),
+                    200 * 1024 * 1024,
+                    &format!("/c/cache/bench_{i:04}"),
+                );
+                f.personal = vec![PersonalData {
+                    label: "Profile".into(),
+                    path: PathBuf::from(format!("/c/cache/bench_{i:04}/profile")),
+                    bytes: 1024 * 1024,
+                }];
+                events.send(ScanEvent::Finding(Box::new(f))).unwrap();
+            }
+            events.send(ScanEvent::Done).unwrap();
+            app.drain_events();
+            app.show_more[Group::CachesTemp as usize] = true;
+
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 420.0))),
+                ..Default::default()
+            };
+
+            let run_frame = || -> (usize, usize) {
+                let mut out = ctx.run_ui(input.clone(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("bench_checklist_group")
+                            .auto_shrink([false, false])
+                            .max_height(380.0)
+                            .vertical_scroll_offset(0.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.set_width(ui.available_width() - 6.0);
+                                app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+                            });
+                    });
+                });
+                out.textures_delta.clear();
+                let texts: usize = out.shapes.iter().map(|s| count_text_shapes(&s.shape)).sum();
+                let a11y_nodes = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .map_or(0, |u| u.nodes.len());
+                (texts, a11y_nodes)
+            };
+
+            // Warmup
+            let _ = run_frame();
+            let (texts, a11y_nodes) = run_frame();
+
+            let mut samples = Vec::with_capacity(21);
+            for _ in 0..21 {
+                let t0 = Instant::now();
+                let _ = run_frame();
+                samples.push(t0.elapsed());
+            }
+            samples.sort();
+            (texts, a11y_nodes, samples[samples.len() / 2])
+        };
+
+        let (texts_100, a11y_100, med_100) = measure(100);
+        let (texts_500, a11y_500, med_500) = measure(500);
+        eprintln!(
+            "checklist group viewport-culled benchmark (AccessKit on): 100 findings -> texts={texts_100} a11y={a11y_100} median={med_100:?}; 500 findings -> texts={texts_500} a11y={a11y_500} median={med_500:?}"
+        );
+        assert_eq!(
+            texts_100, texts_500,
+            "emitted text shapes must be independent of total finding count"
+        );
+        assert_eq!(
+            a11y_100, a11y_500,
+            "AccessKit node count must be independent of total finding count"
+        );
+    }
+
+    #[test]
+    fn inspected_block_denied_folder_shows_unreadable_message_instead_of_empty() {
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\System Volume Information"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "System Volume Information".into(),
+                    denied: true,
+                    unreadable: 1,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !text.contains("Empty folder."),
+            "denied folder must not say Empty folder.: {text}"
+        );
+        assert!(
+            text.contains(
+                "Windows didn't let Mopper read inside this folder, so it can't tell what's inside."
+            ),
+            "expected denied folder explanation in: {text}"
+        );
+    }
+
+    #[test]
+    fn inspected_block_folded_unreadable_subfolders_shows_partial_unreadable_message() {
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\ProgramData\LockedParent"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "LockedParent".into(),
+                    denied: false,
+                    unreadable: 2,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !text.contains("Empty folder."),
+            "folder with unreadable subfolders must not say Empty folder.: {text}"
+        );
+        assert!(
+            text.contains(
+                "Part of this folder couldn't be read, so Mopper can't tell if it's empty."
+            ),
+            "expected partial-unreadable explanation in: {text}"
+        );
+    }
+
+    #[test]
+    fn inspected_block_readable_empty_folder_still_shows_empty_folder() {
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Users\Demo\EmptyDir"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "EmptyDir".into(),
+                    denied: false,
+                    unreadable: 0,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            text.contains("Empty folder."),
+            "readable empty folder should still say Empty folder.: {text}"
+        );
+    }
+
+    fn has_outline_search_frame(shapes: &[egui::epaint::ClippedShape]) -> bool {
+        fn check(s: &egui::Shape) -> bool {
+            match s {
+                egui::Shape::Rect(r) => {
+                    r.fill == ABYSS
+                        && r.stroke.color == OUTLINE
+                        && (r.stroke.width - 1.0).abs() < 0.01
+                }
+                egui::Shape::Vec(v) => v.iter().any(check),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|cs| check(&cs.shape))
+    }
+
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn drive_search_field_exposes_outline_border_persistent_label_accesskit_focus_ring_and_live_status(
+    ) {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode {
+                name: r"C:\".into(),
+                bytes: 10 * GB,
+                children: vec![
+                    DirNode {
+                        name: "Alpha".into(),
+                        bytes: 5 * GB,
+                        ..Default::default()
+                    },
+                    DirNode {
+                        name: "Alpine".into(),
+                        bytes: 3 * GB,
+                        ..Default::default()
+                    },
+                    DirNode {
+                        name: "Beta".into(),
+                        bytes: 2 * GB,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+
+        let run_frame = |app: &MopperApp, time: f64, press_tab: bool| -> egui::FullOutput {
+            let mut events = Vec::new();
+            if press_tab {
+                events.push(egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                update_keyboard_focus_mode(ui.ctx());
+                app.largest(ui, &app.drives[0], &mut Clicks::default());
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Empty state: OUTLINE border, persistent visible label, AccessKit TextInput name, no live status.
+        let out_empty = run_frame(&app, 0.0, false);
+        assert!(
+            has_outline_search_frame(&out_empty.shapes),
+            "drive_search must paint a 1 px OUTLINE border around an ABYSS fill"
+        );
+        let texts_empty = collect_texts(&out_empty.shapes);
+        assert!(
+            texts_empty.iter().any(|t| t == "Search folders"),
+            "persistent visible label must appear when empty: {texts_empty:?}"
+        );
+        let tree_empty = out_empty
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (input_ak_id, input_empty) = tree_empty
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == a11y::Role::TextInput && n.label() == Some("Search folders"))
+            .expect("drive_search TextInput node must exist");
+        let input_ak_id = *input_ak_id;
+        assert_eq!(input_empty.value().unwrap_or(""), "");
+        assert!(
+            !tree_empty
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == a11y::Role::Status),
+            "empty query should not emit a live match-count status"
+        );
+
+        // Keyboard Tab focus paints an unclipped 2 px SHALLOWS focus ring around the search frame.
+        let mut focused_out = None;
+        for step in 1..=12 {
+            let out = run_frame(&app, step as f64 * 0.02, true);
+            if out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|t| t.focus == input_ak_id)
+            {
+                // Settle one frame so the focused frame paints its ring.
+                focused_out = Some(run_frame(&app, step as f64 * 0.02 + 0.01, false));
+                break;
+            }
+        }
+        let out_focus = focused_out.expect("Tab navigation must reach drive_search");
+        let rings = focus_rings(&out_focus);
+        assert!(
+            !rings.is_empty(),
+            "keyboard-focused drive_search must paint a SHALLOWS focus ring"
+        );
+        let (clip, rect, _) = rings[0];
+        assert!(
+            clip.contains_rect(rect),
+            "focus ring {rect:?} must not be clipped by {clip:?}"
+        );
+
+        // Populated query (2 matches, phase 1) keeps visible label, AccessKit name & value, and polite live status.
+        app.apply(Clicks {
+            drive_query: Some("alp".into()),
+            ..Default::default()
+        });
+        let out_two = run_frame(&app, 1.0, false);
+        let texts_two = collect_texts(&out_two.shapes);
+        assert!(
+            texts_two.iter().any(|t| t == "Search folders"),
+            "persistent visible label must remain visible when populated: {texts_two:?}"
+        );
+        let tree_two = out_two.platform_output.accesskit_update.as_ref().unwrap();
+        let input_two = find_a11y(tree_two, |n| {
+            n.role() == a11y::Role::TextInput && n.label() == Some("Search folders")
+        });
+        assert_eq!(input_two.value(), Some("alp"));
+        let status_two = find_a11y(tree_two, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_two.live(), Some(a11y::Live::Polite));
+        assert!(status_two.is_live_atomic());
+        assert_eq!(status_two.label(), Some("2 folders"));
+
+        // Rapid same-phase update within throttle interval holds previous announcement.
+        app.apply(Clicks {
+            drive_query: Some("alpha".into()),
+            ..Default::default()
+        });
+        let out_throttled = run_frame(&app, 1.2, false);
+        let tree_throttled = out_throttled
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap();
+        let status_throttled = find_a11y(tree_throttled, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_throttled.label(), Some("2 folders"));
+
+        // After throttle interval elapses, same-phase count updates.
+        let out_one = run_frame(&app, 2.0, false);
+        let tree_one = out_one.platform_output.accesskit_update.as_ref().unwrap();
+        let status_one = find_a11y(tree_one, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_one.label(), Some("1 folder"));
+
+        // Transition to zero matches (phase 0) announces immediately even within throttle interval.
+        app.apply(Clicks {
+            drive_query: Some("zzz".into()),
+            ..Default::default()
+        });
+        let out_zero = run_frame(&app, 2.1, false);
+        let tree_zero = out_zero.platform_output.accesskit_update.as_ref().unwrap();
+        let status_zero = find_a11y(tree_zero, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_zero.live(), Some(a11y::Live::Polite));
+        assert!(status_zero.is_live_atomic());
+        assert_eq!(status_zero.label(), Some("No matching folders"));
+    }
+
+    #[test]
+    fn inspect_search_field_exposes_outline_border_persistent_label_accesskit_focus_ring_and_single_live_status(
+    ) {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let root_node = DirNode {
+            name: "Workspace".into(),
+            bytes: 10 * GB,
+            children: vec![
+                DirNode {
+                    name: "Alpha".into(),
+                    bytes: 5 * GB,
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "Alpine".into(),
+                    bytes: 3 * GB,
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "Beta".into(),
+                    bytes: 2 * GB,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Workspace"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+
+        let run_frame = |app: &MopperApp, time: f64, press_tab: bool| -> egui::FullOutput {
+            let mut events = Vec::new();
+            if press_tab {
+                events.push(egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                update_keyboard_focus_mode(ui.ctx());
+                app.inspected_block(ui, &mut Clicks::default());
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Empty state: OUTLINE border, persistent visible label, AccessKit TextInput name.
+        let out_empty = run_frame(&app, 0.0, false);
+        assert!(
+            has_outline_search_frame(&out_empty.shapes),
+            "inspect_search must paint a 1 px OUTLINE border around an ABYSS fill"
+        );
+        let texts_empty = collect_texts(&out_empty.shapes);
+        assert!(
+            texts_empty.iter().any(|t| t == "Filter subfolders"),
+            "persistent visible label must appear when empty: {texts_empty:?}"
+        );
+        let tree_empty = out_empty.platform_output.accesskit_update.as_ref().unwrap();
+        let (input_ak_id, input_empty) = tree_empty
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == a11y::Role::TextInput && n.label() == Some("Filter subfolders")
+            })
+            .expect("inspect_search TextInput node must exist");
+        let input_ak_id = *input_ak_id;
+        assert_eq!(input_empty.value().unwrap_or(""), "");
+
+        // Focus the inspect_search input via Tab navigation and verify unclipped focus ring.
+        let mut focused_out = None;
+        for step in 1..=20 {
+            let out = run_frame(&app, step as f64 * 0.02, true);
+            if out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|t| t.focus == input_ak_id)
+            {
+                focused_out = Some(run_frame(&app, step as f64 * 0.02 + 0.01, false));
+                break;
+            }
+        }
+        let out_focus = focused_out.expect("Tab navigation must reach inspect_search");
+        let rings = focus_rings(&out_focus);
+        assert!(
+            !rings.is_empty(),
+            "keyboard-focused inspect_search must paint a SHALLOWS focus ring"
+        );
+        let (clip, rect, _) = rings[0];
+        assert!(
+            clip.contains_rect(rect),
+            "focus ring {rect:?} must not be clipped by {clip:?}"
+        );
+
+        // Populated query (2 matches, phase 1) keeps visible label, AccessKit name & value, and polite live status.
+        app.apply(Clicks {
+            inspect_query: Some("alp".into()),
+            ..Default::default()
+        });
+        let out_two = run_frame(&app, 1.0, false);
+        let texts_two = collect_texts(&out_two.shapes);
+        assert!(
+            texts_two.iter().any(|t| t == "Filter subfolders"),
+            "persistent visible label must remain visible when populated: {texts_two:?}"
+        );
+        let tree_two = out_two.platform_output.accesskit_update.as_ref().unwrap();
+        let input_two = find_a11y(tree_two, |n| {
+            n.role() == a11y::Role::TextInput && n.label() == Some("Filter subfolders")
+        });
+        assert_eq!(input_two.value(), Some("alp"));
+        let status_two = find_a11y(tree_two, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_two.live(), Some(a11y::Live::Polite));
+        assert!(status_two.is_live_atomic());
+        assert_eq!(status_two.label(), Some("2 folders"));
+
+        // Rapid same-phase update within throttle interval holds previous announcement.
+        app.apply(Clicks {
+            inspect_query: Some("alpha".into()),
+            ..Default::default()
+        });
+        let out_throttled = run_frame(&app, 1.2, false);
+        let tree_throttled = out_throttled
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap();
+        let status_throttled = find_a11y(tree_throttled, |n| n.role() == a11y::Role::Status);
+        assert_eq!(status_throttled.label(), Some("2 folders"));
+
+        // Transition to zero matches (phase 0) announces immediately with exactly ONE Role::Status node
+        // (no duplicate live announcement for the empty-state body label "No matching subfolders.").
+        app.apply(Clicks {
+            inspect_query: Some("zzz".into()),
+            ..Default::default()
+        });
+        let out_zero = run_frame(&app, 1.3, false);
+        let texts_zero = collect_texts(&out_zero.shapes);
+        assert!(
+            texts_zero.iter().any(|t| t == "No matching subfolders."),
+            "empty-state text must remain visible: {texts_zero:?}"
+        );
+        let tree_zero = out_zero.platform_output.accesskit_update.as_ref().unwrap();
+        let status_nodes: Vec<_> = tree_zero
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == a11y::Role::Status)
+            .collect();
+        assert_eq!(
+            status_nodes.len(),
+            1,
+            "inspected_block must emit exactly one live status node on empty results, got {status_nodes:?}"
+        );
+        let (_, status_zero) = status_nodes[0];
+        assert_eq!(status_zero.live(), Some(a11y::Live::Polite));
+        assert!(status_zero.is_live_atomic());
+        assert_eq!(status_zero.label(), Some("No matching folders"));
     }
 }
