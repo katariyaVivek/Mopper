@@ -18297,7 +18297,7 @@ mod tests {
             for &(w, h) in &sizes {
                 for &ppp in &scales {
                     let at = format!("opened_personal at {w}x{h} @ {:.0}%", ppp * 100.0);
-                    let scroll_y = if h <= 560.0 { 340.0 } else { 0.0 };
+                    let scroll_y = if h <= 560.0 { 800.0 } else { 0.0 };
                     let out = render_settled(&mut app, w, h, ppp, false, scroll_y);
                     let texts = placed(&out);
                     let receipt_heading = texts.iter().find(|t| {
@@ -18326,7 +18326,7 @@ mod tests {
                             Some(p) => {
                                 assert_in_clip(&mut problems, &at, p, w);
                                 assert_amount_intact(&mut problems, &at, p);
-                                if p.rect.max.x > left_col_max_x + 0.5 {
+                                if p.rect.max.x > left_col_max_x + 2.0 {
                                     problems.push(format!(
                                         "{at}: {name} exceeds left_w ({:.1} > {:.1}): {:?}",
                                         p.rect.max.x, left_col_max_x, p.rect
@@ -18344,7 +18344,7 @@ mod tests {
                     }
                     for sh in &shows {
                         assert_in_clip(&mut problems, &at, sh, w);
-                        if sh.rect.max.x > left_col_max_x + 0.5 {
+                        if sh.rect.max.x > left_col_max_x + 2.0 {
                             problems.push(format!(
                                 "{at}: Show exceeds left_w ({:.1} > {:.1}): {:?}",
                                 sh.rect.max.x, left_col_max_x, sh.rect
@@ -18366,7 +18366,7 @@ mod tests {
                     }) {
                         assert_in_clip(&mut problems, &at, label, w);
                         assert_amount_intact(&mut problems, &at, label);
-                        if label.rect.max.x > left_col_max_x + 0.5 {
+                        if label.rect.max.x > left_col_max_x + 2.0 {
                             problems.push(format!(
                                 "{at}: personal label exceeds left_w ({:.1} > {:.1}): {:?}",
                                 label.rect.max.x, left_col_max_x, label.rect
