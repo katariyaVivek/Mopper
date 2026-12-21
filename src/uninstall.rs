@@ -40,7 +40,7 @@ fn start_on_windows(app: &InstalledApp) -> Result<Option<platform::UninstallProc
         .entry
         .as_ref()
         .ok_or_else(|| NotStarted::Failed("Windows has no uninstaller for it".into()))?;
-    let cmd = platform::uninstall_command(entry).map_err(NotStarted::Failed)?;
+    let cmd = platform::uninstall_command(entry)?;
     platform::start_uninstaller(&cmd)
 }
 
