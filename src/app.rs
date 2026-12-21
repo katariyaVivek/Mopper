@@ -334,6 +334,7 @@ struct Clicks {
     inspect_query: Option<String>,
     inspect_search_all: bool,
     close_guard: Option<CloseGuardClick>,
+    focus_after: Option<egui::Id>,
 }
 
 enum InspectOutcome {
@@ -4183,6 +4184,8 @@ impl MopperApp {
                         focus_after = Some(uninstall_link_id(k));
                     }
                 }
+            } else if let Some(id) = c.focus_after {
+                focus_after = Some(id);
             }
         }
         self.apply_with_ctx(c, Some(ui.ctx()));
@@ -6929,12 +6932,17 @@ impl MopperApp {
                     } else {
                         total_findings
                     };
-                    if total_findings > 0 || !self.checklist_query.is_empty() {
-                        self.checklist_search_bar(ui, total_matches, total_findings, c);
+                    let checklist_search_id = if total_findings > 0
+                        || !self.checklist_query.is_empty()
+                    {
+                        let id = self.checklist_search_bar(ui, total_matches, total_findings, c);
                         ui.add_space(10.0);
-                    }
+                        Some(id)
+                    } else {
+                        None
+                    };
                     if filtering && total_matches == 0 {
-                        self.checklist_empty_search(ui, c);
+                        self.checklist_empty_search(ui, checklist_search_id, c);
                         ui.add_space(10.0);
                     } else {
                         self.group(ui, Group::CachesTemp, c, narrow);
@@ -6961,7 +6969,7 @@ impl MopperApp {
         total_matches: usize,
         total_findings: usize,
         c: &mut Clicks,
-    ) {
+    ) -> egui::Id {
         let filtering = self.checklist_filtering();
         let summary = filtering.then(|| {
             if total_matches == 0 {
@@ -6987,7 +6995,7 @@ impl MopperApp {
                 let mut query = self.checklist_query.clone();
                 let avail = ui.available_width();
                 let input_w = 280.0f32.min((avail - 24.0).max(120.0));
-                search_field(
+                let edit_resp = search_field(
                     ui,
                     &mut query,
                     &SearchFieldConfig {
@@ -7005,10 +7013,12 @@ impl MopperApp {
                 if query != self.checklist_query {
                     c.checklist_query = Some(query);
                 }
-            });
+                edit_resp.id
+            })
+            .inner
     }
 
-    fn checklist_empty_search(&self, ui: &mut Ui, c: &mut Clicks) {
+    fn checklist_empty_search(&self, ui: &mut Ui, search_id: Option<egui::Id>, c: &mut Clicks) {
         Frame::new()
             .fill(DEEP)
             .stroke(Stroke::new(1.0, SHORE))
@@ -7027,6 +7037,7 @@ impl MopperApp {
                     );
                     if link(ui, "Clear search", 13.0) {
                         c.checklist_query = Some(String::new());
+                        c.focus_after = search_id;
                     }
                 });
             });
@@ -11709,8 +11720,8 @@ fn last_pointer_pass_id() -> egui::Id {
 /// Tracks whether the user is currently navigating with the keyboard (or an
 /// assistive tool that moves focus programmatically) versus a pointer.
 fn update_keyboard_focus_mode(ctx: &egui::Context) {
-    let (pointer_pressed, nav_key_pressed) = ctx.input(|i| {
-        let pointer = i.pointer.primary_pressed();
+    let (pointer_event, nav_key_pressed) = ctx.input(|i| {
+        let pointer = i.pointer.primary_pressed() || i.pointer.primary_released();
         let nav = i.key_pressed(egui::Key::Tab)
             || i.key_pressed(egui::Key::ArrowUp)
             || i.key_pressed(egui::Key::ArrowDown)
@@ -11726,19 +11737,19 @@ fn update_keyboard_focus_mode(ctx: &egui::Context) {
         let prev = d.get_temp::<Option<egui::Id>>(last_focused_id()).flatten();
         d.insert_temp(last_focused_id(), focused);
         let lp = d.get_temp::<u64>(last_pointer_pass_id());
-        if pointer_pressed {
+        if pointer_event {
             d.insert_temp(last_pointer_pass_id(), pass);
         }
         (prev, lp)
     });
     let recent_pointer =
-        pointer_pressed || last_pointer_pass.is_some_and(|lp| pass <= lp.saturating_add(1));
+        pointer_event || last_pointer_pass.is_some_and(|lp| pass <= lp.saturating_add(1));
     let focus_changed_without_pointer =
         !recent_pointer && focused.is_some() && focused != prev_focused;
 
     if nav_key_pressed || focus_changed_without_pointer {
         ctx.data_mut(|d| d.insert_temp(keyboard_focus_id(), true));
-    } else if pointer_pressed {
+    } else if pointer_event {
         ctx.data_mut(|d| d.insert_temp(keyboard_focus_id(), false));
     }
 }
@@ -11840,6 +11851,8 @@ fn search_field(ui: &mut Ui, query: &mut String, cfg: &SearchFieldConfig<'_>) ->
                     a11y::text_input(&edit_resp, cfg.label);
                     if has_text && link(ui, "Clear", 12.0) {
                         query.clear();
+                        edit_resp.request_focus();
+                        ui.ctx().request_repaint();
                     }
                     edit_resp
                 })
@@ -37801,6 +37814,529 @@ mod tests {
             })
             .expect("polite live status must announce 'No matching items'");
         assert!(status_none.1.is_live_atomic());
+    }
+
+    #[test]
+    fn inline_clear_restores_focus_to_search_input_across_all_search_surfaces() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode {
+                name: r"C:\".into(),
+                bytes: 10 * GB,
+                children: vec![
+                    DirNode {
+                        name: "Alpha".into(),
+                        bytes: 6 * GB,
+                        ..Default::default()
+                    },
+                    DirNode {
+                        name: "Beta".into(),
+                        bytes: 4 * GB,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Workspace"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Workspace".into(),
+                    bytes: 10 * GB,
+                    children: vec![
+                        DirNode {
+                            name: "Alpha".into(),
+                            bytes: 6 * GB,
+                            ..Default::default()
+                        },
+                        DirNode {
+                            name: "Beta".into(),
+                            bytes: 4 * GB,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        for (title, path) in [("Chrome cache", r"C:\chrome"), ("Edge cache", r"C:\edge")] {
+            let f = test_finding(title, "Rebuilt.", Some("thumbnails"), 200 << 20, path);
+            let i = app.findings.len();
+            let d = app.drive_of(&f);
+            app.order[f.group as usize].push(i);
+            app.checked.push(false);
+            app.outcome.push(None);
+            app.finding_drive.push(d);
+            app.findings.push(f);
+        }
+
+        app.drive_query = "alp".into();
+        app.inspect_query = "alp".into();
+        app.checklist_query = "chrome".into();
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1180.0, 900.0);
+
+        let run_app_frame =
+            |app: &mut MopperApp, time: f64, events: Vec<egui::Event>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out
+            };
+
+        let mut time = 0.0;
+        let initial = run_app_frame(&mut app, time, vec![]);
+        let initial_tree = initial
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+
+        let surfaces = [
+            ("Search folders", egui::Key::Space),
+            ("Filter subfolders", egui::Key::Enter),
+            ("Filter checklist", egui::Key::Enter),
+        ];
+
+        for (label, activate_key) in surfaces {
+            let (input_ak_id, _) = initial_tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == a11y::Role::TextInput && n.label() == Some(label))
+                .unwrap_or_else(|| panic!("{label} TextInput node must exist"));
+            let input_ak_id = *input_ak_id;
+
+            // Tab until the target search TextInput has focus.
+            let mut reached_input = false;
+            for _ in 0..80 {
+                time += 0.02;
+                let out = run_app_frame(&mut app, time, vec![key_event(egui::Key::Tab)]);
+                if out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .is_some_and(|t| t.focus == input_ak_id)
+                {
+                    reached_input = true;
+                    break;
+                }
+            }
+            assert!(reached_input, "Tab navigation must reach {label}");
+
+            // Tab once more to reach the inline Clear link for this search field.
+            time += 0.02;
+            let clear_focus_out = run_app_frame(&mut app, time, vec![key_event(egui::Key::Tab)]);
+            let clear_tree = clear_focus_out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            let focused_clear = clear_tree
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == clear_tree.focus)
+                .map(|(_, n)| (n.role(), n.label()));
+            assert_eq!(
+                focused_clear,
+                Some((a11y::Role::Link, Some("Clear"))),
+                "Tab from {label} must focus its inline Clear link"
+            );
+
+            // Activate Clear with keyboard and settle one frame.
+            time += 0.02;
+            let _ = run_app_frame(&mut app, time, vec![key_event(activate_key)]);
+            time += 0.02;
+            let settled = run_app_frame(&mut app, time, vec![]);
+
+            let query_after = match label {
+                "Search folders" => app.drive_query.as_str(),
+                "Filter subfolders" => app.inspect_query.as_str(),
+                "Filter checklist" => app.checklist_query.as_str(),
+                _ => unreachable!(),
+            };
+            assert!(
+                query_after.is_empty(),
+                "activating Clear on {label} must clear its query"
+            );
+            assert!(
+                ctx.memory(|m| m.focused()).is_some(),
+                "egui focus must remain set after clearing {label}"
+            );
+            let settled_tree = settled
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            assert_eq!(
+                settled_tree.focus, input_ak_id,
+                "AccessKit focus must return to {label} TextInput after Clear"
+            );
+            let input_node = settled_tree
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == input_ak_id)
+                .map(|(_, n)| n)
+                .expect("TextInput node must remain present");
+            assert_eq!(input_node.value().unwrap_or(""), "");
+            assert!(
+                keyboard_focus_active(&ctx),
+                "keyboard focus mode must remain active after clearing {label}"
+            );
+            assert!(
+                !focus_rings(&settled).is_empty(),
+                "restored focus on {label} must paint the 2 px SHALLOWS focus ring"
+            );
+        }
+    }
+
+    #[test]
+    fn checklist_empty_search_clear_restores_focus_to_checklist_search() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.apps_loaded = true;
+        let f = test_finding(
+            "Chrome cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\chrome",
+        );
+        let d = app.drive_of(&f);
+        app.order[f.group as usize].push(0);
+        app.checked.push(false);
+        app.outcome.push(None);
+        app.finding_drive.push(d);
+        app.findings.push(f);
+        app.checklist_query = "zzzz".into();
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1180.0, 800.0);
+
+        let run_app_frame =
+            |app: &mut MopperApp, time: f64, events: Vec<egui::Event>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out
+            };
+
+        let mut time = 0.0;
+        let initial = run_app_frame(&mut app, time, vec![]);
+        let initial_tree = initial
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let input_ak_id = initial_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == a11y::Role::TextInput && n.label() == Some("Filter checklist")
+            })
+            .map(|(id, _)| *id)
+            .expect("checklist_search TextInput node must exist");
+        let clear_search_ak_id = initial_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == a11y::Role::Link && n.label() == Some("Clear search"))
+            .map(|(id, _)| *id)
+            .expect("Clear search link node must exist");
+
+        // Tab until Clear search in checklist_empty_search has focus.
+        let mut reached_clear = false;
+        for _ in 0..60 {
+            time += 0.02;
+            let out = run_app_frame(&mut app, time, vec![key_event(egui::Key::Tab)]);
+            if out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|t| t.focus == clear_search_ak_id)
+            {
+                reached_clear = true;
+                break;
+            }
+        }
+        assert!(reached_clear, "Tab navigation must reach Clear search");
+
+        // Activate Clear search with Space and settle one frame.
+        time += 0.02;
+        let _ = run_app_frame(&mut app, time, vec![key_event(egui::Key::Space)]);
+        time += 0.02;
+        let settled = run_app_frame(&mut app, time, vec![]);
+
+        assert!(
+            app.checklist_query.is_empty(),
+            "Clear search must clear checklist_query"
+        );
+        let texts = collect_texts(&settled.shapes);
+        assert!(
+            !texts.iter().any(|t| t == "Clear search"),
+            "empty-state card must unmount after clearing search"
+        );
+        let settled_tree = settled
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        assert_eq!(
+            settled_tree.focus, input_ak_id,
+            "AccessKit focus must return to checklist_search TextInput"
+        );
+        assert!(
+            keyboard_focus_active(&ctx),
+            "keyboard focus mode must remain active"
+        );
+        assert!(
+            !focus_rings(&settled).is_empty(),
+            "restored focus on checklist_search must paint the 2 px SHALLOWS focus ring"
+        );
+    }
+
+    #[test]
+    fn pointer_click_on_search_clear_focuses_input_without_keyboard_ring() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.apps_loaded = true;
+        let f = test_finding(
+            "Chrome cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\chrome",
+        );
+        let d = app.drive_of(&f);
+        app.order[f.group as usize].push(0);
+        app.checked.push(false);
+        app.outcome.push(None);
+        app.finding_drive.push(d);
+        app.findings.push(f);
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1180.0, 800.0);
+
+        let run_app_frame =
+            |app: &mut MopperApp, time: f64, events: Vec<egui::Event>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out
+            };
+
+        let mut time = 0.0;
+        for target_button in ["Clear", "Clear search"] {
+            app.checklist_query = "zzzz".into();
+            time += 0.02;
+            let out = run_app_frame(&mut app, time, vec![]);
+            let tree = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            let input_ak_id = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == a11y::Role::TextInput && n.label() == Some("Filter checklist")
+                })
+                .map(|(id, _)| *id)
+                .expect("checklist_search TextInput must exist");
+            let btn_bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == a11y::Role::Link && n.label() == Some(target_button))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("{target_button} link bounds must exist"));
+            let center = Pos2::new(
+                ((btn_bounds.x0 + btn_bounds.x1) * 0.5) as f32,
+                ((btn_bounds.y0 + btn_bounds.y1) * 0.5) as f32,
+            );
+
+            // Press in one frame and release in the next frame (realistic pointer click).
+            time += 0.02;
+            let _ = run_app_frame(
+                &mut app,
+                time,
+                vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            time += 0.02;
+            let _ = run_app_frame(
+                &mut app,
+                time,
+                vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            time += 0.02;
+            let settled = run_app_frame(&mut app, time, vec![]);
+
+            assert!(
+                app.checklist_query.is_empty(),
+                "pointer click on {target_button} must clear checklist_query"
+            );
+            let settled_tree = settled
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            assert_eq!(
+                settled_tree.focus, input_ak_id,
+                "pointer click on {target_button} must focus checklist_search TextInput"
+            );
+            assert!(
+                !keyboard_focus_active(&ctx),
+                "pointer click on {target_button} must not activate keyboard focus mode"
+            );
+            assert!(
+                focus_rings(&settled).is_empty(),
+                "pointer click on {target_button} must not paint a keyboard-only focus ring"
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_checklist_search_with_zero_findings_unmounts_safely() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.checklist_query = "zzzz".into();
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1180.0, 800.0);
+
+        let run_app_frame =
+            |app: &mut MopperApp, time: f64, events: Vec<egui::Event>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out
+            };
+
+        let mut time = 0.0;
+        let initial = run_app_frame(&mut app, time, vec![]);
+        let initial_tree = initial
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let clear_search_ak_id = initial_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == a11y::Role::Link && n.label() == Some("Clear search"))
+            .map(|(id, _)| *id)
+            .expect("Clear search link node must exist");
+
+        let mut reached_clear = false;
+        for _ in 0..60 {
+            time += 0.02;
+            let out = run_app_frame(&mut app, time, vec![key_event(egui::Key::Tab)]);
+            if out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|t| t.focus == clear_search_ak_id)
+            {
+                reached_clear = true;
+                break;
+            }
+        }
+        assert!(reached_clear, "Tab navigation must reach Clear search");
+
+        time += 0.02;
+        let _ = run_app_frame(&mut app, time, vec![key_event(egui::Key::Enter)]);
+        time += 0.02;
+        let _ = run_app_frame(&mut app, time, vec![]);
+        time += 0.02;
+        let settled = run_app_frame(&mut app, time, vec![]);
+
+        assert!(app.checklist_query.is_empty());
+        let texts = collect_texts(&settled.shapes);
+        assert!(
+            !texts.iter().any(|t| t == "Filter checklist"),
+            "search bar must unmount when total_findings == 0 and query is cleared"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            None,
+            "focus must safely clear when checklist_search_bar unmounts"
+        );
     }
 
     fn two_drive_receipt_app() -> MopperApp {
