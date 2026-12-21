@@ -2513,6 +2513,20 @@ impl MopperApp {
     /// Cleans these findings (the dock's selection, or what an uninstalled
     /// app left) on the cleaner thread.
     fn start_cleaning_these(&mut self, which: Vec<usize>) {
+        self.start_cleaning_these_with(which, |f| {
+            std::thread::Builder::new()
+                .name("mopper-clean".into())
+                .spawn(f)
+        });
+    }
+
+    fn start_cleaning_these_with(
+        &mut self,
+        which: Vec<usize>,
+        spawn: impl FnOnce(
+            Box<dyn FnOnce() -> CleanResult + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<CleanResult>>,
+    ) {
         struct CleanJob {
             index: usize,
             finding: Finding,
@@ -2554,63 +2568,62 @@ impl MopperApp {
         let theirs: Vec<CleanLog> = logs.iter().map(|l| l.1.clone()).collect();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = cancel.clone();
-        let spawned = std::thread::Builder::new()
-            .name("mopper-clean".into())
-            .spawn(move || {
-                let mut batch = clean::CleanBatch::new();
-                let mut outcomes: Vec<(usize, Result<Receipt, CleanError>)> =
-                    Vec::with_capacity(jobs.len());
-                let mut removed_personal: std::collections::HashMap<usize, Vec<usize>> =
-                    std::collections::HashMap::new();
-                for (job, log) in jobs.into_iter().zip(theirs) {
-                    if cancel_worker.load(Relaxed) {
-                        break;
+        let spawned = spawn(Box::new(move || {
+            let mut batch = clean::CleanBatch::new();
+            let mut outcomes: Vec<(usize, Result<Receipt, CleanError>)> =
+                Vec::with_capacity(jobs.len());
+            let mut removed_personal: std::collections::HashMap<usize, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (job, log) in jobs.into_iter().zip(theirs) {
+                if cancel_worker.load(Relaxed) {
+                    break;
+                }
+                let res = batch
+                    .clean_logged(&job.finding, &dirs, &root, &log, &cancel_worker)
+                    .map_err(CleanError::Refused);
+                if res.is_ok() && !job.included_personal.is_empty() {
+                    let removed: Vec<usize> = job
+                        .included_personal
+                        .into_iter()
+                        .filter_map(|(k, path)| {
+                            std::fs::symlink_metadata(&path).is_err().then_some(k)
+                        })
+                        .collect();
+                    if !removed.is_empty() {
+                        removed_personal.insert(job.index, removed);
                     }
-                    let res = batch
-                        .clean_logged(&job.finding, &dirs, &root, &log, &cancel_worker)
-                        .map_err(CleanError::Refused);
-                    if res.is_ok() && !job.included_personal.is_empty() {
-                        let removed: Vec<usize> = job
-                            .included_personal
-                            .into_iter()
-                            .filter_map(|(k, path)| {
-                                std::fs::symlink_metadata(&path).is_err().then_some(k)
-                            })
-                            .collect();
-                        if !removed.is_empty() {
-                            removed_personal.insert(job.index, removed);
-                        }
-                    }
-                    outcomes.push((job.index, res));
                 }
-                let recycled = outcomes
-                    .iter()
-                    .any(|(_, r)| r.as_ref().is_ok_and(|r| !r.recycled.is_empty()));
-                let bin = recycled.then(|| platform::recycle_bin(&root));
-                if let Some(c) = ctx {
-                    c.request_repaint();
-                }
-                CleanResult {
-                    outcomes,
-                    removed_personal,
-                    bin,
-                    stopped: cancel_worker.load(Relaxed),
-                }
-            });
+                outcomes.push((job.index, res));
+            }
+            let recycled = outcomes
+                .iter()
+                .any(|(_, r)| r.as_ref().is_ok_and(|r| !r.recycled.is_empty()));
+            let bin = recycled.then(|| platform::recycle_bin(&root));
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+            CleanResult {
+                outcomes,
+                removed_personal,
+                bin,
+                stopped: cancel_worker.load(Relaxed),
+            }
+        }));
         match spawned {
             Ok(handle) => {
+                self.last_clean = None;
                 self.clean_state = CleanState::Running {
                     handle: Some(handle),
                     logs,
                     cancel,
                     stopping: false,
-                }
+                };
             }
             Err(e) => {
                 self.clean_state = CleanState::Idle;
                 let first_issue = logs.first().map(|&(i, _)| i);
                 self.last_clean = Some(Cleaned {
-                    drive: self.drive_sel,
+                    drive,
                     refused: 1,
                     first_issue,
                     ..Default::default()
@@ -2636,7 +2649,7 @@ impl MopperApp {
             return;
         };
         let mut sum = Cleaned {
-            drive: self.drive_sel,
+            drive: self.clean_drive(&logs),
             stopped: result.stopped,
             ..Default::default()
         };
@@ -2765,7 +2778,7 @@ impl MopperApp {
     /// stopped. The dock says the same. Nothing else is assumed.
     fn after_stop(&mut self, logs: &[(usize, CleanLog)]) {
         let mut sum = Cleaned {
-            drive: self.drive_sel,
+            drive: self.clean_drive(logs),
             stopped: true,
             ..Default::default()
         };
@@ -2803,16 +2816,23 @@ impl MopperApp {
         }
     }
 
+    /// Drive of the rows in a clean run, falling back to the selected drive
+    /// when no rows were logged.
+    fn clean_drive(&self, logs: &[(usize, CleanLog)]) -> usize {
+        logs.first()
+            .map_or(self.drive_sel, |(i, _)| self.finding_drive_of(*i))
+    }
+
     /// What the cleaner was given, and its drive: the dock's selection, or
     /// what an uninstalled app left.
     fn cleaning(&self) -> Option<(u64, usize)> {
         let CleanState::Running { logs, .. } = &self.clean_state else {
             return None;
         };
-        let first = logs
-            .first()
-            .map_or(self.drive_sel, |(i, _)| self.finding_drive_of(*i));
-        Some((logs.iter().map(|(i, _)| self.reclaimable(*i)).sum(), first))
+        Some((
+            logs.iter().map(|(i, _)| self.reclaimable(*i)).sum(),
+            self.clean_drive(logs),
+        ))
     }
 
     /// What the cleaner has logged so far, for the dock while it runs.
@@ -4496,17 +4516,23 @@ impl MopperApp {
             }
         }
         // The question names an amount; any change to what it covers withdraws it.
-        let selection_changed = c.toggle_check.is_some()
+        let selection_edited = c.toggle_check.is_some()
             || c.group_box.is_some()
             || c.clear_group.is_some()
             || c.clear_selection
             || c.reset_selection
-            || c.personal.is_some()
-            || c.drive.is_some_and(|d| d != self.drive_sel);
+            || c.personal.is_some();
+        let drive_switched = c.drive.is_some_and(|d| d != self.drive_sel);
+        let selection_changed = selection_edited || drive_switched;
         if selection_changed && matches!(self.clean_state, CleanState::Confirm) {
             self.clean_state = CleanState::Idle;
         }
-        if selection_changed {
+        if selection_edited
+            && self
+                .last_clean
+                .as_ref()
+                .is_some_and(|l| l.drive == self.drive_sel)
+        {
             self.last_clean = None;
         }
         if !matches!(self.clean_state, CleanState::Confirm) {
@@ -37775,5 +37801,327 @@ mod tests {
             })
             .expect("polite live status must announce 'No matching items'");
         assert!(status_none.1.is_live_atomic());
+    }
+
+    fn two_drive_receipt_app() -> MopperApp {
+        let root_c = PathBuf::from("/c");
+        let root_d = PathBuf::from("/d");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.auto_done = true;
+        for root in [&root_c, &root_d] {
+            app.drives.push(DriveState {
+                info: test_drive(root),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(1.0),
+                denied: vec![],
+            });
+        }
+        let mut f_c = sample_cache_finding("Thumbnail cache", 300 * 1024 * 1024, &root_c);
+        f_c.rule = Some("thumbnails");
+        f_c.personal.push(crate::model::PersonalData {
+            label: "Saved items".into(),
+            path: root_c.join("personal"),
+            bytes: 1024,
+        });
+        let mut f_d = sample_cache_finding("Browser cache", 200 * 1024 * 1024, &root_d);
+        f_d.rule = Some("thumbnails");
+        f_d.personal.push(crate::model::PersonalData {
+            label: "Saved items D".into(),
+            path: root_d.join("personal_d"),
+            bytes: 2048,
+        });
+        let idx_c = push_test_finding(&mut app, f_c, true);
+        let idx_d = push_test_finding(&mut app, f_d, true);
+        assert_eq!(app.finding_drive_of(idx_c), 0);
+        assert_eq!(app.finding_drive_of(idx_d), 1);
+        app
+    }
+
+    #[test]
+    fn switching_drives_during_and_after_clean_keeps_receipt_and_recovery_links() {
+        let mut app = two_drive_receipt_app();
+        // Start a run on drive 0, switch to drive 1 while it runs, then finish.
+        let mut receipt = Receipt {
+            measured: 300 * 1024 * 1024,
+            ..Default::default()
+        };
+        receipt.recycled.bytes = 200 * 1024 * 1024;
+        receipt.recycled.files = 2;
+        receipt.recycled.count = 2;
+        receipt.in_use.bytes = 100 * 1024 * 1024;
+        receipt.in_use.files = 1;
+        receipt.in_use.count = 1;
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(0, Ok(receipt))],
+                removed_personal: std::collections::HashMap::new(),
+                bin: None,
+                stopped: false,
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+
+        // Switch to drive 1 while cleaning drive 0.
+        app.apply(Clicks {
+            drive: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(app.drive_sel, 1);
+
+        // Finish while viewing drive 1: receipt must be tagged to drive 0.
+        app.finish_cleaning();
+        let last = app.last_clean.as_ref().expect("receipt present");
+        assert_eq!(last.drive, 0);
+        assert_eq!(last.first_issue, Some(0));
+
+        // While viewing drive 1, dock hides drive 0's receipt and shows drive 1's controls.
+        let dock_d = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        assert!(
+            !dock_d
+                .iter()
+                .any(|t| t == "Open details" || t == "Open Recycle Bin" || t == "Scan again"),
+            "drive 1 dock must hide drive 0 receipt links: {dock_d:?}"
+        );
+
+        // Switching back to drive 0 preserves the receipt and restores recovery links.
+        app.apply(Clicks {
+            drive: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(app.drive_sel, 0);
+        assert!(app.last_clean.as_ref().is_some_and(|l| l.drive == 0));
+        let dock_c = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        assert!(dock_c.iter().any(|t| t == "Open details"), "{dock_c:?}");
+        assert!(dock_c.iter().any(|t| t == "Open Recycle Bin"), "{dock_c:?}");
+        assert!(dock_c.iter().any(|t| t == "Scan again"), "{dock_c:?}");
+
+        // Switching away and back again after completion still preserves the receipt.
+        app.apply(Clicks {
+            drive: Some(1),
+            ..Default::default()
+        });
+        assert!(app.last_clean.as_ref().is_some_and(|l| l.drive == 0));
+        app.apply(Clicks {
+            drive: Some(0),
+            ..Default::default()
+        });
+        let dock_c_again = painted(|ui| app.dock(ui, &mut Clicks::default()));
+        assert!(
+            dock_c_again.iter().any(|t| t == "Open details")
+                && dock_c_again.iter().any(|t| t == "Open Recycle Bin")
+                && dock_c_again.iter().any(|t| t == "Scan again"),
+            "returning to cleaned drive must keep recovery links: {dock_c_again:?}"
+        );
+    }
+
+    #[test]
+    fn non_ok_cleanup_outcomes_tag_cleaned_drive_while_viewing_other_drive() {
+        // 1. Refused-only run finishing while viewing drive 1.
+        let mut app = two_drive_receipt_app();
+        app.drive_sel = 1;
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(|| CleanResult {
+                outcomes: vec![(0, Err(CleanError::Refused(clean::Refused::NotCleanable)))],
+                removed_personal: std::collections::HashMap::new(),
+                bin: None,
+                stopped: false,
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.finish_cleaning();
+        let refused = app.last_clean.as_ref().expect("refused receipt");
+        assert_eq!(refused.drive, 0);
+        assert_eq!(refused.refused, 1);
+        assert_eq!(refused.first_issue, Some(0));
+
+        // 2. Early-stopped run (empty outcomes) finishing while viewing drive 1.
+        let mut app = two_drive_receipt_app();
+        app.drive_sel = 1;
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(|| CleanResult {
+                outcomes: vec![],
+                removed_personal: std::collections::HashMap::new(),
+                bin: None,
+                stopped: true,
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+        let stopped = app.last_clean.as_ref().expect("early-stopped receipt");
+        assert_eq!(stopped.drive, 0);
+        assert!(stopped.stopped);
+
+        // 3. Spawn failure while viewing drive 1 tags cleaned row's drive 0.
+        let mut app = two_drive_receipt_app();
+        app.drive_sel = 1;
+        app.start_cleaning_these_with(vec![0], |_| {
+            Err(std::io::Error::other("simulated spawn failure"))
+        });
+        let spawn_failed = app.last_clean.as_ref().expect("spawn-failed receipt");
+        assert_eq!(spawn_failed.drive, 0);
+        assert_eq!(spawn_failed.refused, 1);
+        assert_eq!(spawn_failed.first_issue, Some(0));
+        assert!(matches!(
+            app.outcome[0],
+            Some(Err(CleanError::SpawnFailed(_)))
+        ));
+
+        // 4. Panicked cleaner thread (after_stop) while viewing drive 1 tags drive 0.
+        let mut app = two_drive_receipt_app();
+        app.drive_sel = 1;
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(|| -> CleanResult {
+                panic!("simulated cleaner panic");
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.finish_cleaning();
+        let panicked = app.last_clean.as_ref().expect("panicked receipt");
+        assert_eq!(panicked.drive, 0);
+        assert!(panicked.stopped);
+    }
+
+    #[test]
+    fn selection_edits_clear_only_same_drive_receipt_and_new_run_clears_prior() {
+        let make_receipt = || Cleaned {
+            drive: 0,
+            deleted: 100,
+            ..Default::default()
+        };
+
+        // 1. Editing selection on drive 1 preserves drive 0's receipt.
+        for clicks in [
+            Clicks {
+                toggle_check: Some(1),
+                ..Default::default()
+            },
+            Clicks {
+                group_box: Some(Group::CachesTemp),
+                ..Default::default()
+            },
+            Clicks {
+                clear_group: Some(Group::CachesTemp),
+                ..Default::default()
+            },
+            Clicks {
+                clear_selection: true,
+                ..Default::default()
+            },
+            Clicks {
+                reset_selection: true,
+                ..Default::default()
+            },
+            Clicks {
+                personal: Some((1, 0)),
+                ..Default::default()
+            },
+        ] {
+            let mut app = two_drive_receipt_app();
+            app.drive_sel = 1;
+            app.last_clean = Some(make_receipt());
+            app.apply(clicks);
+            assert!(
+                app.last_clean.as_ref().is_some_and(|l| l.drive == 0),
+                "selection edit on drive 1 must preserve drive 0 receipt"
+            );
+        }
+
+        // 2. Editing selection on drive 0 clears drive 0's receipt.
+        for clicks in [
+            Clicks {
+                toggle_check: Some(0),
+                ..Default::default()
+            },
+            Clicks {
+                group_box: Some(Group::CachesTemp),
+                ..Default::default()
+            },
+            Clicks {
+                clear_group: Some(Group::CachesTemp),
+                ..Default::default()
+            },
+            Clicks {
+                clear_selection: true,
+                ..Default::default()
+            },
+            Clicks {
+                reset_selection: true,
+                ..Default::default()
+            },
+            Clicks {
+                personal: Some((0, 0)),
+                ..Default::default()
+            },
+        ] {
+            let mut app = two_drive_receipt_app();
+            app.drive_sel = 0;
+            app.last_clean = Some(make_receipt());
+            app.apply(clicks);
+            assert!(
+                app.last_clean.is_none(),
+                "selection edit on cleaned drive must clear receipt"
+            );
+        }
+
+        // 3. Drive switch still withdraws Confirm and blocks same-frame Confirm / retry_clean.
+        let mut app = two_drive_receipt_app();
+        app.drive_sel = 0;
+        app.clean_state = CleanState::Confirm;
+        app.last_clean = Some(make_receipt());
+        app.apply(Clicks {
+            drive: Some(1),
+            clean: Some(CleanClick::Confirm),
+            ..Default::default()
+        });
+        assert!(matches!(app.clean_state, CleanState::Idle));
+        assert_eq!(app.drive_sel, 1);
+        assert!(app.last_clean.as_ref().is_some_and(|l| l.drive == 0));
+
+        app.drive_sel = 0;
+        app.outcome[0] = Some(Err(CleanError::SpawnFailed("boom".into())));
+        app.apply(Clicks {
+            drive: Some(1),
+            retry_clean: Some(0),
+            ..Default::default()
+        });
+        assert!(matches!(app.clean_state, CleanState::Idle));
+        assert_eq!(app.drive_sel, 1);
+        assert!(app.last_clean.as_ref().is_some_and(|l| l.drive == 0));
+
+        // 4. Starting a new cleaner run clears a prior receipt on Ok(handle).
+        let mut app = two_drive_receipt_app();
+        app.drive_sel = 1;
+        app.last_clean = Some(make_receipt());
+        app.start_cleaning_these_with(vec![1], |_| {
+            Ok(std::thread::spawn(|| CleanResult {
+                outcomes: vec![],
+                removed_personal: std::collections::HashMap::new(),
+                bin: None,
+                stopped: false,
+            }))
+        });
+        assert!(app.last_clean.is_none());
+        assert!(matches!(app.clean_state, CleanState::Running { .. }));
+        app.finish_cleaning();
+
+        // 5. scan_again clears last_clean even while viewing another drive.
+        let mut app = two_drive_receipt_app();
+        app.drive_sel = 1;
+        app.last_clean = Some(make_receipt());
+        app.apply(Clicks {
+            scan_again: true,
+            ..Default::default()
+        });
+        assert!(app.last_clean.is_none());
     }
 }
