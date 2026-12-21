@@ -1,9 +1,15 @@
 name: Publish to WinGet
 
+# release.yml publishes the GitHub Release with GITHUB_TOKEN, and GitHub never
+# starts another workflow from an event caused by GITHUB_TOKEN, so a
+# `release: published` trigger would never fire. Follow the Release workflow
+# run instead; for a tag push its head_branch is the tag name.
 on:
-  release:
+  workflow_run:
+    workflows:
+      - Release
     types:
-      - published
+      - completed
   workflow_dispatch:
     inputs:
       release_tag:
@@ -15,14 +21,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: winget-${{ github.event.inputs.release_tag || github.event.release.tag_name || github.ref }}
+  group: winget-${{ github.event.inputs.release_tag || github.event.workflow_run.head_branch || github.ref }}
   cancel-in-progress: false
 
 jobs:
   publish:
-    # Skip prereleases on automatic release triggers; manual workflow_dispatch
-    # always runs for the explicitly requested release_tag.
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    # Automatic runs follow only a successful Release run (prereleases are
+    # skipped in pre-flight); manual workflow_dispatch always runs for the
+    # explicitly requested release_tag.
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -30,14 +37,15 @@ jobs:
         id: preflight
         env:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
-          RELEASE_TAG: ${{ github.event.inputs.release_tag || github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || github.event.workflow_run.head_branch }}
+          GH_TOKEN: ${{ github.token }}
           PACKAGE_IDENTIFIER: katariyaVivek.Mopper
         run: |
           # A published release must not turn red while WinGet publishing is
           # still switched off (no owner decision, token or baseline yet):
           # skip with a notice there, and fail only on a manual run.
           not_ready() {
-            if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
               echo "::notice::Skipping WinGet submission: $1"
               echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
@@ -58,6 +66,15 @@ jobs:
           if [[ "$RELEASE_TAG" != v* ]]; then
             echo "::error::Release tag '$RELEASE_TAG' must start with 'v' (for example, v0.1.0)." >&2
             exit 1
+          fi
+
+          if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
+            prerelease=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .prerelease)
+            if [ "$prerelease" != "false" ]; then
+              echo "::notice::Skipping WinGet submission: '$RELEASE_TAG' is a prerelease or has no GitHub Release."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
 
           http_status=$(curl -sS -o /dev/null -w '%{http_code}' \

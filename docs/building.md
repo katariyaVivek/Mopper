@@ -330,8 +330,9 @@ Before enabling WinGet publishing, complete these prerequisites:
 
 Once the baseline manifest is merged and `WINGET_TOKEN` is configured:
 
-- Publishing a non-prerelease GitHub Release automatically triggers
-  `.github/workflows/winget.yml`, which downloads the release metadata, computes
+- A successful **Release** workflow run for a non-prerelease tag automatically
+  triggers `.github/workflows/winget.yml` (through `workflow_run`, because a
+  release published with `GITHUB_TOKEN` cannot start other workflows), which downloads the release metadata, computes
   the `mopper.exe` SHA-256 hash, and opens a pull request to
   `microsoft/winget-pkgs`.
 - To retry or submit a specific release manually, run **Publish to WinGet** via
