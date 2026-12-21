@@ -5730,6 +5730,8 @@ impl MopperApp {
         };
         let now = sel.can_now;
         ui.spacing_mut().item_spacing.y = 0.0;
+        let col_w = (ui.available_width() - 6.0).max(0.0);
+        ui.set_width(col_w);
         let headline = if d.info.total > 0 {
             format!("{} free", amount(d.info.free))
         } else {
@@ -5756,11 +5758,12 @@ impl MopperApp {
         );
         ui.add_space(14.0);
 
+        let largest_w = (col_w - 88.0 - 14.0).max(120.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             let drawn = self.tank(ui, d, now, Vec2::new(88.0, 320.0));
             ui.vertical(|ui| {
-                ui.set_width(198.0);
+                ui.set_width(largest_w);
                 self.largest(ui, d, c);
             });
             let _ = drawn;
@@ -9518,7 +9521,11 @@ impl MopperApp {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let left_w = ui.available_width() - 220.0;
+                let avail = ui.available_width();
+                let receipt_w = (avail - 20.0 - 260.0)
+                    .clamp(240.0, 264.0)
+                    .min((avail - 20.0).max(0.0));
+                let left_w = (avail - 20.0 - receipt_w).max(0.0);
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
                     ui.spacing_mut().item_spacing.y = 4.0;
@@ -9648,7 +9655,7 @@ impl MopperApp {
                 });
                 ui.add_space(20.0);
                 ui.vertical(|ui| {
-                    ui.set_width(200.0);
+                    ui.set_width(receipt_w);
                     match &self.outcome[i] {
                         Some(o) => {
                             let can_retry = matches!(self.clean_state, CleanState::Idle)
@@ -10167,28 +10174,59 @@ fn receipt_rule(ui: &mut Ui) {
 }
 
 fn receipt_line(ui: &mut Ui, k: &str, v: &str, strong: bool) {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
-    let p = ui.painter();
-    p.text(
-        Pos2::new(r.min.x, r.center().y),
-        Align2::LEFT_CENTER,
-        k,
-        FontId::proportional(13.0),
-        MIST,
-    );
-    let font = if strong {
+    let width = ui.available_width().max(0.0);
+    let amount_font = if strong {
         FontId::new(13.0, semi())
     } else {
         FontId::proportional(13.0)
     };
-    paint_tabular(
-        p,
-        Pos2::new(r.max.x, r.center().y),
-        Align2::RIGHT_CENTER,
-        v,
-        font,
-        FOAM,
+    let vg = layout_tabular(ui.painter(), v, amount_font, FOAM);
+    let label_budget = width - vg.size().x - 8.0;
+    let stacked = label_budget < 80.0;
+    let kg = trunc(
+        ui.painter(),
+        k,
+        13.0,
+        MIST,
+        if stacked {
+            width.max(1.0)
+        } else {
+            label_budget
+        },
+        false,
     );
+    let cut = kg.elided;
+    let sense = if cut {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::hover()
+    };
+    let row_h = if stacked {
+        (kg.size().y + vg.size().y + 4.0).max(38.0)
+    } else {
+        22.0
+    };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), sense);
+    let p = ui.painter();
+    if stacked {
+        let label_y = r.min.y + 2.0;
+        let amount_y = label_y + kg.size().y + 2.0;
+        p.galley(Pos2::new(r.min.x, label_y), kg, MIST);
+        let v_rect = Align2::RIGHT_TOP.anchor_size(Pos2::new(r.max.x, amount_y), vg.size());
+        p.galley(v_rect.min, vg, FOAM);
+    } else {
+        p.galley(
+            Pos2::new(r.min.x, r.center().y - kg.size().y / 2.0),
+            kg,
+            MIST,
+        );
+        let v_rect = Align2::RIGHT_CENTER.anchor_size(Pos2::new(r.max.x, r.center().y), vg.size());
+        p.galley(v_rect.min, vg, FOAM);
+    }
+    if cut {
+        paint_focus_ring(ui, r, 4.0, &resp);
+        accessible_tooltip(&resp, k);
+    }
     a11y::static_text(&resp, &format!("{k}: {v}"));
 }
 
@@ -10671,17 +10709,17 @@ fn disclosure_header(ui: &mut Ui, m: Motion, open: bool, h: &CardHeader<'_>) -> 
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
     let p = ui.painter();
     paint_card_header(ui, rect, open, &resp, ControlState::of(ui, &resp, true));
+    let w = (rect.width() - 16.0 - SIZE_COL - 40.0).max(1.0);
+    let title_g = two_tone_trunc(p, h.title, h.muted, 15.0, 13.0, w);
+    let title_cut = title_g.elided;
     p.galley(
         Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0),
-        p.layout_job(two_tone(h.title, h.muted, 15.0, 13.0)),
+        title_g,
         FOAM,
     );
-    let w = rect.width() - 16.0 - SIZE_COL - 40.0;
-    p.galley(
-        Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0),
-        trunc(p, h.sub, 13.0, MIST, w, false),
-        MIST,
-    );
+    let sub_g = trunc(p, h.sub, 13.0, MIST, w, false);
+    let sub_cut = sub_g.elided;
+    p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), sub_g, MIST);
     if let Some(s) = h.size {
         size_text(p, rect, s, FOAM);
     }
@@ -10691,6 +10729,17 @@ fn disclosure_header(ui: &mut Ui, m: Motion, open: bool, h: &CardHeader<'_>) -> 
         motion::animate_bool(ui.ctx(), resp.id.with("chev"), open, m.chevron()),
     );
     a11y::disclosure(&resp, h.a11y_label, open);
+    if title_cut || sub_cut {
+        let tip = match (title_cut, sub_cut && !h.sub.is_empty()) {
+            (true, true) => format!("{}{}\n{}", h.title, h.muted, h.sub),
+            (true, false) => format!("{}{}", h.title, h.muted),
+            (false, true) => h.sub.to_string(),
+            (false, false) => String::new(),
+        };
+        if !tip.is_empty() {
+            accessible_tooltip(&resp, &tip);
+        }
+    }
     resp
 }
 
@@ -10973,8 +11022,10 @@ fn drive_row(
         d.info.label.clone()
     };
     let letter = d.letter();
-    let job = two_tone(&letter, &format!("  {label}"), 15.0, 13.0);
-    p.galley(Pos2::new(x, rect.min.y + 4.0), p.layout_job(job), FOAM);
+    let text_w = (row_rect.max.x - x - 6.0).max(1.0);
+    let title_g = two_tone_trunc(p, &letter, &format!("  {label}"), 15.0, 13.0, text_w);
+    let title_cut = title_g.elided;
+    p.galley(Pos2::new(x, rect.min.y + 4.0), title_g, FOAM);
     let sub = if d.info.total == 0 {
         match &d.status {
             DriveStatus::Failed(_) => "Couldn't be read".into(),
@@ -10984,16 +11035,23 @@ fn drive_row(
     } else {
         format!("{} free of {}", amount(d.info.free), amount(d.info.total))
     };
-    paint_tabular(
-        p,
-        Pos2::new(x, rect.min.y + 32.0),
-        Align2::LEFT_CENTER,
-        &sub,
-        role_font(TypeRole::Body),
-        MIST,
-    );
+    let sub_g = trunc_tabular(p, &sub, role_font(TypeRole::Body), MIST, text_w);
+    let sub_cut = sub_g.elided;
+    let sub_rect = Align2::LEFT_CENTER.anchor_size(Pos2::new(x, rect.min.y + 32.0), sub_g.size());
+    p.galley(sub_rect.min, sub_g, MIST);
     let acc_label = format!("{letter} {label}, {sub}");
     a11y::toggle_button(&resp, &acc_label, false);
+    if title_cut || sub_cut {
+        let tip = match (title_cut, sub_cut) {
+            (true, true) => format!("{letter} {label}\n{sub}"),
+            (true, false) => format!("{letter} {label}"),
+            (false, true) => sub,
+            (false, false) => String::new(),
+        };
+        if !tip.is_empty() {
+            accessible_tooltip(&resp, &tip);
+        }
+    }
 
     if let Some(sr) = scan_rect {
         let lbl = if matches!(d.status, DriveStatus::Failed(_)) {
@@ -12525,6 +12583,38 @@ fn two_tone(a: &str, b: &str, size_a: f32, size_b: f32) -> LayoutJob {
         },
     );
     job
+}
+
+/// Single-line two-tone text, cut with "…" to fit `max_w`.
+fn two_tone_trunc(
+    p: &egui::Painter,
+    a: &str,
+    b: &str,
+    size_a: f32,
+    size_b: f32,
+    max_w: f32,
+) -> Arc<egui::Galley> {
+    let mut job = two_tone(a, b, size_a, size_b);
+    job.wrap.max_width = max_w.max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job)
+}
+
+/// Single-line tabular text, cut with "…" to fit `max_w`.
+fn trunc_tabular(
+    p: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> Arc<egui::Galley> {
+    let mut job = tabular_layout_job(p, text, font, color, max_w.max(1.0));
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job)
 }
 
 /// Single-line text, cut with "…" to fit `max_w`.
@@ -38123,5 +38213,388 @@ mod tests {
             ..Default::default()
         });
         assert!(app.last_clean.is_none());
+    }
+
+    #[test]
+    fn opened_what_happened_receipt_lines_do_not_overlap_at_860_and_1100() {
+        fn collect(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| collect(c, out)),
+                _ => {}
+            }
+        }
+
+        for width in [860.0f32, 1100.0f32] {
+            let mut app = showcase();
+            app.open_row = Some(0);
+            app.outcome[0] = Some(Ok(busy_receipt()));
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let viewport = Vec2::new(width, 960.0);
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, viewport)),
+                        ..Default::default()
+                    },
+                    |ui| app.draw(ui),
+                );
+                out.textures_delta.clear();
+                texts.clear();
+                out.shapes
+                    .iter()
+                    .for_each(|c| collect(&c.shape, &mut texts));
+            }
+
+            let heading = texts
+                .iter()
+                .find(|(t, _)| t == "What happened")
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("missing 'What happened' heading at width {width}"));
+            let measured = texts
+                .iter()
+                .find(|(t, _)| t == "The scan measured")
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("missing 'The scan measured' at width {width}"));
+
+            // Collect all text shapes in the receipt column from the heading through the footer.
+            let receipt_items: Vec<&(String, Rect)> = texts
+                .iter()
+                .filter(|(_, r)| {
+                    r.min.x >= heading.min.x - 4.0
+                        && r.min.y >= heading.max.y
+                        && r.max.y <= measured.max.y + 30.0
+                })
+                .collect();
+
+            for prefix in [
+                "Left, Windows",
+                "Left, changed",
+                "Left, the Bin",
+                "The scan measured",
+            ] {
+                assert!(
+                    receipt_items.iter().any(|(t, _)| t.starts_with(prefix)),
+                    "expected receipt label starting with {prefix:?} at width {width}, got: {receipt_items:?}"
+                );
+            }
+
+            // No two text shapes on the same row in the receipt column may overlap horizontally.
+            for (i, (ta, ra)) in receipt_items.iter().enumerate() {
+                for (tb, rb) in receipt_items.iter().skip(i + 1) {
+                    let y_overlap = ra.min.y < rb.max.y - 1.0 && rb.min.y < ra.max.y - 1.0;
+                    if y_overlap {
+                        let (left, right) = if ra.min.x <= rb.min.x {
+                            ((ta, ra), (tb, rb))
+                        } else {
+                            ((tb, rb), (ta, ra))
+                        };
+                        assert!(
+                            left.1.max.x + 7.5 <= right.1.min.x,
+                            "receipt overlap at width {width}: {:?} ({:?}) overlaps {:?} ({:?})",
+                            left.0,
+                            left.1,
+                            right.0,
+                            right.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_line_stacks_below_80px_budget_and_exposes_focusable_tooltip() {
+        fn collect(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| collect(c, out)),
+                _ => {}
+            }
+        }
+
+        let label = "Left, changed since the scan · 12";
+        let amount_str = "112.4 MB";
+
+        // Very narrow container where available_width - amount_w - 8.0 < 80.0 stacks vertically.
+        let stacked_texts = painted_text_rects(Vec2::new(120.0, 100.0), |ui| {
+            ui.set_width(120.0);
+            receipt_line(ui, label, amount_str, false);
+        });
+        let lbl_rect = stacked_texts
+            .iter()
+            .find(|(t, _)| t.starts_with("Left,"))
+            .map(|(_, r)| *r)
+            .expect("stacked label");
+        let amt_rect = stacked_texts
+            .iter()
+            .find(|(t, _)| t == amount_str)
+            .map(|(_, r)| *r)
+            .expect("stacked amount");
+        assert!(
+            lbl_rect.max.y <= amt_rect.min.y,
+            "narrow receipt_line must stack amount below label: label={lbl_rect:?}, amount={amt_rect:?}"
+        );
+
+        // Elided single-line receipt_line is focusable and reveals the full label via accessible_tooltip.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 120.0)));
+        let mut focus_id = None;
+        for frame in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: screen,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(200.0);
+                    receipt_line(ui, label, amount_str, false);
+                    if frame == 0 {
+                        // Find the focusable receipt_line widget by pressing Tab next frame.
+                    }
+                },
+            );
+            if frame == 0 {
+                // Focus via Tab on next frame.
+                out.textures_delta.clear();
+                let mut tab_out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: screen,
+                        events: vec![egui::Event::Key {
+                            key: egui::Key::Tab,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_width(200.0);
+                        receipt_line(ui, label, amount_str, false);
+                    },
+                );
+                tab_out.textures_delta.clear();
+                focus_id = ctx.memory(|m| m.focused());
+            } else {
+                let mut texts = Vec::new();
+                out.shapes
+                    .iter()
+                    .for_each(|c| collect(&c.shape, &mut texts));
+                out.textures_delta.clear();
+                if frame == 2 {
+                    assert!(
+                        focus_id.is_some(),
+                        "elided receipt_line must be keyboard focusable"
+                    );
+                    assert!(
+                        texts.iter().any(|(t, _)| t == label),
+                        "focused elided receipt_line must show full label in accessible_tooltip, got: {texts:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn left_column_folder_sizes_stay_inset_inside_solid_scroll_area() {
+        fn collect(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| collect(c, out)),
+                _ => {}
+            }
+        }
+
+        let app = showcase();
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 360.0)));
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: screen,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(300.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("left_test")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let mut clicks = Clicks::default();
+                            app.left_column(ui, &mut clicks);
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            texts.clear();
+            out.shapes
+                .iter()
+                .for_each(|c| collect(&c.shape, &mut texts));
+        }
+
+        // Folder sizes in showcase() (e.g. "Users", "Windows") must stay inset from the solid scrollbar.
+        let mut checked_sizes = 0usize;
+        for child in app.drives[0].tree.children.iter().take(5) {
+            let size_str = amount(child.bytes);
+            if let Some((_, rect)) = texts.iter().find(|(t, _)| t == &size_str) {
+                checked_sizes += 1;
+                assert!(
+                    rect.max.x <= 288.0,
+                    "folder size {size_str:?} clipped near solid scrollbar edge: max.x = {} (viewport 300px)",
+                    rect.max.x
+                );
+            }
+        }
+        assert!(
+            checked_sizes > 0,
+            "expected at least one folder size to be rendered in left_column_with"
+        );
+    }
+
+    #[test]
+    fn drive_row_and_disclosure_header_truncate_long_two_tone_titles() {
+        fn collect_elided(s: &egui::Shape, out: &mut Vec<(String, Rect, bool)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    t.galley.elided,
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| collect_elided(c, out)),
+                _ => {}
+            }
+        }
+
+        // 1. drive_row truncates long volume label clear of the right-aligned Scan link.
+        let d = DriveState {
+            info: Drive {
+                root: PathBuf::from(r"D:\"),
+                label: "Media Archive Backup External Storage Volume 2026".into(),
+                kind: DriveKind::Removable,
+                total: 2_000_000_000_000,
+                free: 812_400_000_000,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            },
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::NotScanned,
+            denied: vec![],
+        };
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 80.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(280.0);
+                let _ = drive_row(ui, 1, &d, None);
+            },
+        );
+        out.textures_delta.clear();
+        let mut drive_texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| collect_elided(&c.shape, &mut drive_texts));
+
+        let (title_text, title_rect, title_elided) = drive_texts
+            .iter()
+            .find(|(t, _, _)| t.starts_with("D:"))
+            .expect("drive_row title");
+        let (_, scan_rect, _) = drive_texts
+            .iter()
+            .find(|(t, _, _)| t == "Scan")
+            .expect("drive_row Scan link");
+        assert!(
+            *title_elided,
+            "long drive_row title must elide, got: {title_text:?} ({title_rect:?})"
+        );
+        assert!(
+            title_rect.max.x <= scan_rect.min.x - 4.0,
+            "drive_row title ({title_rect:?}) must stay clear of Scan link ({scan_rect:?})"
+        );
+
+        // 2. disclosure_header truncates long two-tone title clear of size_text and exposes tooltip.
+        let long_title = "What grew across this unusually verbose drive summary header";
+        let long_muted = " · since November 27, 2026";
+        let full_title = format!("{long_title}{long_muted}");
+        for card_w in [420.0f32, 520.0f32] {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(card_w, 120.0)));
+            let mut header_rect = Rect::NOTHING;
+            let mut texts = Vec::new();
+            for frame in 0..3 {
+                let mut input = egui::RawInput {
+                    screen_rect: screen,
+                    ..Default::default()
+                };
+                if frame >= 1 {
+                    input
+                        .events
+                        .push(egui::Event::PointerMoved(header_rect.center()));
+                }
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.set_width(card_w);
+                    let resp = disclosure_header(
+                        ui,
+                        Motion::new(true),
+                        false,
+                        &CardHeader {
+                            title: long_title,
+                            muted: long_muted,
+                            sub: "Subtitle text",
+                            size: Some("12.4 GB"),
+                            a11y_label: "What grew, 12.4 GB",
+                        },
+                    );
+                    header_rect = resp.rect;
+                });
+                out.textures_delta.clear();
+                texts.clear();
+                out.shapes
+                    .iter()
+                    .for_each(|c| collect_elided(&c.shape, &mut texts));
+            }
+            let (hdr_title, hdr_rect, _) = texts
+                .iter()
+                .find(|(t, _, elided)| t.starts_with("What grew") && *elided)
+                .unwrap_or_else(|| {
+                    panic!("long disclosure_header title must elide at width {card_w}: {texts:?}")
+                });
+            let (_, size_rect, _) = texts
+                .iter()
+                .find(|(t, _, _)| t == "12.4 GB")
+                .expect("disclosure_header size_text");
+            assert!(
+                hdr_rect.max.x <= size_rect.min.x - 4.0,
+                "disclosure_header title {hdr_title:?} ({hdr_rect:?}) overlapped size_text ({size_rect:?}) at width {card_w}"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _, elided)| t == &full_title && !*elided),
+                "hovered elided disclosure_header must show full title in accessible_tooltip at width {card_w}: {texts:?}"
+            );
+        }
     }
 }
