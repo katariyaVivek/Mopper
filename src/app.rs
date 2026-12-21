@@ -6399,7 +6399,8 @@ impl MopperApp {
     }
 
     /// Animates the displayed free-space byte count in sync with `MopperApp::tank`
-    /// (`m.tank_level()` = 320 ms), snapping in one frame on drive switch or reduced motion.
+    /// (`m.tank_level()` = 320 ms). Snaps in one frame under reduced motion, and on a drive
+    /// switch (where only the tank eases), so it never shows an amount true of neither drive.
     fn animated_free_bytes(&self, ctx: &egui::Context, free: u64) -> u64 {
         let last_drive_id = Id::unique("mopper_free_headline_last_drive");
         let switched = ctx.data_mut(|d| {
@@ -46539,11 +46540,26 @@ mod tests {
                 .any(|s| s == "400 GB free"),
             "drive switch must snap immediately to D: free space"
         );
-        assert_eq!(
-            out_sw.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
-            Duration::MAX,
-            "drive switch must not trigger animation repaints"
-        );
+        // The tank's water still eases to the new drive's level; the number
+        // must not pass through amounts that are true of neither drive.
+        for dt in [0.5, 1.05, 1.2] {
+            let mut inp = idle_input(size);
+            inp.time = Some(2.0 + motion::TANK_LEVEL_S as f64 * dt);
+            let out = run_frame(&ctx, inp, |ui| {
+                app.left_column_with(ui, &mut Clicks::default(), Sel::default());
+            });
+            assert!(
+                shape_texts(&out.shapes).iter().any(|s| s == "400 GB free"),
+                "headline must stay exact while the tank eases"
+            );
+            if dt > 1.1 {
+                assert_eq!(
+                    out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                    Duration::MAX,
+                    "drive switch must settle with zero idle repaints"
+                );
+            }
+        }
 
         // Reduced motion snaps in one frame with zero repaints.
         app.reduced_motion = true;
