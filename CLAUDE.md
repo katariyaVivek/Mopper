@@ -61,8 +61,9 @@ mopper --report out.txt                                                         
 ```
 
 CI's `size` job in `.github/workflows/windows.yml` runs only on manual
-`workflow_dispatch` (pushes and pull requests run `lint` and `build`) and pairs
-*Mopper-windows* with *Mopper-windows-wgpu-experiment* in the same run.
+`workflow_dispatch` (default-branch pushes and pull requests run `lint` and
+`build`) and pairs *Mopper-windows* with *Mopper-windows-wgpu-experiment* in
+the same run.
 
 ## Conventions
 
