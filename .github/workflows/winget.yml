@@ -1,0 +1,116 @@
+name: Publish to WinGet
+
+# release.yml publishes the GitHub Release with GITHUB_TOKEN, and GitHub never
+# starts another workflow from an event caused by GITHUB_TOKEN, so a
+# `release: published` trigger would never fire. Follow the Release workflow
+# run instead; for a tag push its head_branch is the tag name.
+on:
+  workflow_run:
+    workflows:
+      - Release
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to submit to WinGet (for example, v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winget-${{ github.event.inputs.release_tag || github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # Automatic runs follow only a successful Release run (prereleases are
+    # skipped in pre-flight); manual workflow_dispatch always runs for the
+    # explicitly requested release_tag.
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Pre-flight checks
+        id: preflight
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || github.event.workflow_run.head_branch }}
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_IDENTIFIER: katariyaVivek.Mopper
+        run: |
+          # A published release must not turn red while WinGet publishing is
+          # still switched off (no owner decision, token or baseline yet):
+          # skip with a notice there, and fail only on a manual run.
+          not_ready() {
+            if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
+              echo "::notice::Skipping WinGet submission: $1"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::$1" >&2
+            exit 1
+          }
+
+          if [ -z "$WINGET_TOKEN" ]; then
+            not_ready "WINGET_TOKEN secret is not configured. Publishing to microsoft/winget-pkgs requires an explicit owner decision (superseding Decision 21 / separate from Decision 29), a fork of microsoft/winget-pkgs, and a classic PAT with 'public_repo' and 'workflow' scopes stored as the WINGET_TOKEN repository secret. See docs/building.md."
+          fi
+
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "::error::Could not determine release tag. Provide release_tag when triggering via workflow_dispatch." >&2
+            exit 1
+          fi
+
+          if [[ "$RELEASE_TAG" != v* ]]; then
+            echo "::error::Release tag '$RELEASE_TAG' must start with 'v' (for example, v0.1.0)." >&2
+            exit 1
+          fi
+
+          if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
+            prerelease=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .prerelease)
+            if [ "$prerelease" != "false" ]; then
+              echo "::notice::Skipping WinGet submission: '$RELEASE_TAG' is a prerelease or has no GitHub Release."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          http_status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $WINGET_TOKEN" \
+            "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/k/katariyaVivek/Mopper")
+
+          if [ "$http_status" = "404" ]; then
+            not_ready "Initial baseline manifest for '$PACKAGE_IDENTIFIER' has not yet been merged into microsoft/winget-pkgs (HTTP 404). vedantmgoyal9/winget-releaser only updates existing packages. Submit the one-time initial baseline PR using the templates under packaging/winget/ first (see docs/building.md)."
+          elif [ "$http_status" != "200" ]; then
+            echo "::error::Failed to verify baseline manifest in microsoft/winget-pkgs (HTTP $http_status). Check WINGET_TOKEN permissions or retry." >&2
+            exit 1
+          fi
+
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Submit package update to microsoft/winget-pkgs
+        id: winget
+        if: steps.preflight.outputs.skip != 'true'
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
+        with:
+          identifier: katariyaVivek.Mopper
+          installers-regex: '^mopper\.exe$'
+          release-tag: ${{ steps.preflight.outputs.release_tag }}
+          release-notes-url: https://github.com/${{ github.repository }}/releases/tag/${{ steps.preflight.outputs.release_tag }}
+          token: ${{ secrets.WINGET_TOKEN }}
+
+      - name: Write job summary
+        if: steps.winget.outputs.pr-url != ''
+        env:
+          PR_URL: ${{ steps.winget.outputs.pr-url }}
+          RELEASE_TAG: ${{ steps.preflight.outputs.release_tag }}
+        run: |
+          {
+            echo "### WinGet submission (\`$RELEASE_TAG\`)"
+            echo ""
+            echo "- Package identifier: \`katariyaVivek.Mopper\`"
+            echo "- Pull request: $PR_URL"
+          } >> "$GITHUB_STEP_SUMMARY"
