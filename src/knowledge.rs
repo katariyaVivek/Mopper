@@ -1,7 +1,7 @@
 //! Explains any folder or file you click: what it is, what removing it would
 //! do, and how Mopper knows. Consequence first, evidence second (decision 8).
 
-use crate::leftovers::{owner, protected_kind, ProtectedKind};
+use crate::leftovers::{owner_with_dirs, protected_kind, ProtectedKind};
 use crate::platform::{comps, is_within, norm, rel_comps, InstalledApp, KnownDirs};
 use crate::rules;
 use std::path::Path;
@@ -136,7 +136,7 @@ fn explain_app_root(
         return Some(explain_protected(protected, top, place));
     }
     let top_path = root.join(top);
-    if let Some(app) = owner(&top_path, top, cx.apps) {
+    if let Some(app) = owner_with_dirs(&top_path, top, cx.apps, cx.dirs) {
         return Some(match kind {
             AppRootKind::ProgramFiles => ex(
                 Verdict::AppData,
@@ -158,7 +158,7 @@ fn explain_app_root(
             ),
         });
     }
-    if cx.apps_loaded {
+    if cx.apps_loaded && !top.starts_with('.') && !top.starts_with('{') {
         let (other_example, location_evidence) = match kind {
             AppRootKind::ProgramFiles => (
                 "a driver",
@@ -302,15 +302,26 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
         }
     }
 
-    // Installed apps (exact install location match).
-    if let Some(app) = cx
+    // Installed apps (exact install location match, ignoring overly broad shared roots).
+    if let Some((app, loc)) = cx
         .apps
         .iter()
-        .find(|a| a.location.as_deref().is_some_and(|l| is_within(path, l)))
+        .filter_map(|a| crate::uninstall::own_folder(a, d).map(|l| (a, l)))
+        .find(|(_, l)| is_within(path, l))
     {
-        return ex(Verdict::AppData, &format!("Part of {}", app.name),
-            format!("This is part of {}. Deleting files here can break it. To remove it, uninstall {} — Mopper will look for its leftovers afterwards.", app.name, app.name),
-            &[&format!("Windows lists {} as installed at {}.", app.name, app.location.as_deref().unwrap().display())]);
+        return ex(
+            Verdict::AppData,
+            &format!("Part of {}", app.name),
+            format!(
+                "This is part of {}. Deleting files here can break it. To remove it, uninstall {} — Mopper will look for its leftovers afterwards.",
+                app.name, app.name
+            ),
+            &[&format!(
+                "Windows lists {} as installed at {}.",
+                app.name,
+                loc.display()
+            )],
+        );
     }
 
     // Subfolders inside Program Files / Program Files (x86).
@@ -877,5 +888,84 @@ mod tests {
         assert!(per_user_loading.evidence.iter().any(
             |e| e == "“Programs” in Local AppData holds apps installed for your account only."
         ));
+    }
+
+    #[test]
+    fn broad_install_location_does_not_claim_personal_or_other_app_folders() {
+        let dirs = sample_dirs();
+        let apps = vec![
+            InstalledApp {
+                name: "BroadPF".into(),
+                publisher: "Broad".into(),
+                location: Some(r"C:\Program Files".into()),
+                ..Default::default()
+            },
+            InstalledApp {
+                name: "BroadHome".into(),
+                publisher: "Broad".into(),
+                location: Some(r"C:\Users\a".into()),
+                ..Default::default()
+            },
+            InstalledApp {
+                name: "Blender".into(),
+                publisher: "Blender Foundation".into(),
+                location: Some(r"C:\Program Files\Blender Foundation".into()),
+                ..Default::default()
+            },
+        ];
+        let cx = Context {
+            dirs: &dirs,
+            apps: &apps,
+            apps_loaded: true,
+        };
+
+        let docs = explain(Path::new(r"C:\Users\a\Documents"), false, &cx);
+        assert_eq!(docs.verdict, Verdict::Personal);
+        assert_eq!(docs.badge, "Your files");
+
+        let ssh = explain(Path::new(r"C:\Users\a\.ssh"), false, &cx);
+        assert_eq!(ssh.verdict, Verdict::Personal);
+        assert_eq!(ssh.badge, "SSH keys & config");
+
+        let blender = explain(
+            Path::new(r"C:\Program Files\Blender Foundation\Blender 4.2"),
+            false,
+            &cx,
+        );
+        assert_eq!(blender.verdict, Verdict::AppData);
+        assert_eq!(blender.badge, "Part of Blender");
+
+        let other = explain(Path::new(r"C:\Program Files\SomeOtherApp"), false, &cx);
+        assert_ne!(other.badge, "Part of BroadPF");
+    }
+
+    #[test]
+    fn dot_and_brace_folders_in_app_roots_never_return_possibly_left_behind() {
+        let dirs = sample_dirs();
+        let cx = Context {
+            dirs: &dirs,
+            apps: &[],
+            apps_loaded: true,
+        };
+        for path in [
+            r"C:\Program Files\.cache",
+            r"C:\Program Files\{12345678-1234-1234-1234-1234567890AB}",
+            r"C:\Program Files (x86)\.hidden",
+            r"C:\Program Files (x86)\{ABCDEF01-2345-6789-ABCD-EF0123456789}",
+            r"C:\Users\a\AppData\Local\.cache",
+            r"C:\Users\a\AppData\Local\{12345678-1234-1234-1234-1234567890AB}",
+            r"C:\Users\a\AppData\Roaming\.config",
+            r"C:\Users\a\AppData\Roaming\{GUID-FOLDER}",
+            r"C:\ProgramData\.telemetry",
+            r"C:\ProgramData\{GUID-FOLDER}",
+        ] {
+            let res = explain(Path::new(path), false, &cx);
+            assert_eq!(res.verdict, Verdict::Review, "{path}: {res:?}");
+            assert_ne!(
+                res.badge, "Possibly left behind",
+                "{path} must not be labeled Possibly left behind: {res:?}"
+            );
+            assert_eq!(res.badge, "Not identified", "{path}: {res:?}");
+        }
     }
 }

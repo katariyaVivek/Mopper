@@ -374,6 +374,52 @@ pub fn owner<'a>(folder: &Path, name: &str, apps: &'a [InstalledApp]) -> Option<
     find_owner(folder, name, apps.iter())
 }
 
+struct OwnLocationApp<'a> {
+    app: &'a InstalledApp,
+    dirs: &'a KnownDirs,
+}
+
+impl<'a> MatchableApp<'a> for OwnLocationApp<'a> {
+    fn app(&self) -> &'a InstalledApp {
+        self.app
+    }
+
+    fn location_norm(&self) -> Option<Cow<'_, str>> {
+        crate::uninstall::own_folder(self.app, self.dirs).map(|l| Cow::Owned(norm(&l)))
+    }
+
+    fn name_sq(&self) -> Cow<'_, str> {
+        Cow::Owned(squash(&self.app.name))
+    }
+
+    fn publisher_sq(&self) -> Cow<'_, str> {
+        Cow::Owned(squash(&self.app.publisher))
+    }
+
+    fn name_first(&self) -> Option<Cow<'_, str>> {
+        first_word(&self.app.name).map(Cow::Owned)
+    }
+
+    fn publisher_first(&self) -> Option<Cow<'_, str>> {
+        first_word(&self.app.publisher).map(Cow::Owned)
+    }
+}
+
+/// Like [`owner`], but ignores overly broad `InstallLocation` entries (such as
+/// `C:\Program Files` or `C:\Users\<user>`) via [`crate::uninstall::own_folder`].
+pub fn owner_with_dirs<'a>(
+    folder: &Path,
+    name: &str,
+    apps: &'a [InstalledApp],
+    dirs: &'a KnownDirs,
+) -> Option<&'a InstalledApp> {
+    find_owner(
+        folder,
+        name,
+        apps.iter().map(|app| OwnLocationApp { app, dirs }),
+    )
+}
+
 fn first_word(s: &str) -> Option<String> {
     s.split(|c: char| !c.is_alphanumeric())
         .find(|w| !w.is_empty())
