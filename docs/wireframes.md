@@ -54,7 +54,12 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 - **Largest on C:** independent folder figures by file size (not
   occupancy), expanding in place one level at a time up to 3 levels deep
   (Users → profiles → subfolders; depth-3 rows are plain non-clickable
-  rows without disclosure triangles). Root lists past 5 entries and
+  rows without disclosure triangles). Each folder row paints a slim
+  proportional Water storage bar along its bottom edge without widening the
+  198 px column, and hovering a row shows a tooltip with parent share
+  percentage, file count, and last-modified age (omitted when unknown or on
+  non-folder rows). Expanding a folder also prints its share percentage,
+  file count, and last-modified age in `folder_detail`. Root lists past 5 entries and
   subfolder lists past 6 entries end with inline *Show N more · <size>*
   / *Show fewer* links. Lower bounds show "≥" with the number of
   unreadable folders. When Windows
@@ -122,8 +127,14 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   Built as an information-only card on Deep with a Shoreline border and *Close*
   link: clickable ancestor breadcrumbs, folder name + verdict badge with a
   fixed 112 px size column, consequence first, a *Why Mopper thinks this*
-  evidence box on Abyss, sorted child folders (clickable to any depth, paged
-  with *Show all*), top `big_files`, *Files and small folders*, and an action
+  evidence box on Abyss (including the inspected folder's file count and
+  newest modification age when available), an inline sort toolbar (*Largest*,
+  *Most files*, *Newest*, *Name A-Z*) when there are multiple child folders,
+  child folders (clickable to any depth, paged with *Show all*, each painted
+  with a subtle Water storage bar and muted parent share percentage, file
+  count, and last-modified age alongside the fixed 112 px size column), top
+  `big_files` and *Files and small folders* (with proportional share bars and
+  parent percentage, omitting file count and age), and an action
   row with *Show in Explorer* alongside inline *Copy summary* and *Copy CSV*
   links (briefly *Copied*, hidden during `NeedConsent`, `Link`, `Error`, or
   preview-less `Measuring`). A *Filter subfolders…* input (with *Clear* and a match count)
