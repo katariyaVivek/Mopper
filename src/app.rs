@@ -280,6 +280,7 @@ struct Clicks {
     clear_selection: bool,
     reset_selection: bool,
     show_more: Option<Group>,
+    checklist_query: Option<String>,
     managed: bool,
     directions: Option<&'static str>,
     dismiss_directions: bool,
@@ -1021,6 +1022,8 @@ pub struct MopperApp {
     managed_open: bool,
     directions: Option<&'static str>,
     show_more: [bool; 2],
+    /// Live search query filtering the cleanup checklist in memory.
+    checklist_query: String,
     details_open: bool,
     /// What cleaning did, per finding (same index as `findings`).
     outcome: Vec<Option<Result<Receipt, CleanError>>>,
@@ -1152,6 +1155,7 @@ impl MopperApp {
             managed_open: false,
             directions: None,
             show_more: [false, false],
+            checklist_query: String::new(),
             details_open: false,
             outcome: vec![],
             clean_state: CleanState::Idle,
@@ -2001,6 +2005,7 @@ impl MopperApp {
         self.drive_search_cache = None;
         self.folder_children_all.clear();
         self.show_more = [false, false];
+        self.checklist_query.clear();
         self.outcome.clear();
         self.last_clean = None;
         self.unlisted.clear();
@@ -2048,6 +2053,7 @@ impl MopperApp {
                     self.drive_search_all = false;
                     self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                     self.drive_search_cache = None;
+                    self.checklist_query.clear();
                 }
                 continue;
             }
@@ -2238,6 +2244,7 @@ impl MopperApp {
                     self.drive_search_all = false;
                     self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                     self.drive_search_cache = None;
+                    self.checklist_query.clear();
                 }
             }
         }
@@ -2269,8 +2276,15 @@ impl MopperApp {
             .filter(|&i| self.finding_drive_of(i) == self.drive_sel)
     }
 
-    fn on_drive(&self, g: Group) -> Vec<usize> {
-        self.on_drive_iter(g).collect()
+    fn checklist_filtering(&self) -> bool {
+        !self.checklist_query.trim().is_empty()
+    }
+
+    fn matching_on_drive_iter(&self, g: Group) -> impl Iterator<Item = usize> + '_ {
+        let needle = self.checklist_query.trim().to_lowercase();
+        self.on_drive_iter(g).filter(move |&i| {
+            needle.is_empty() || finding_matches_needle(&self.findings[i], &needle)
+        })
     }
 
     /// Whether finding `i` can currently be ticked: its rule allows selection
@@ -4432,16 +4446,21 @@ impl MopperApp {
             if c.scroll_to_open {
                 if let Some(f) = self.findings.get(i) {
                     let d = self.finding_drive_of(i);
-                    if d != self.drive_sel {
-                        self.drive_sel = d;
-                        self.open_folder.clear();
-                    }
+                    let matches_filter = finding_matches_query(f, &self.checklist_query);
                     let first_size = match &self.outcome[i] {
                         Some(Ok(r)) => r.measured,
                         _ => f.reclaimable(),
                     };
+                    let group_idx = f.group as usize;
+                    if d != self.drive_sel {
+                        self.drive_sel = d;
+                        self.open_folder.clear();
+                        self.checklist_query.clear();
+                    } else if !self.checklist_query.trim().is_empty() && !matches_filter {
+                        self.checklist_query.clear();
+                    }
                     if first_size < SMALL_ROW {
-                        self.show_more[f.group as usize] = true;
+                        self.show_more[group_idx] = true;
                     }
                 }
                 self.open_row = Some(i);
@@ -4465,10 +4484,9 @@ impl MopperApp {
             }
         }
         if let Some(g) = c.group_box {
-            // The group box ticks verified, recommended, uncleaned items only.
+            // The group box ticks verified, recommended, uncleaned visible items only.
             let idx: Vec<usize> = self
-                .on_drive(g)
-                .into_iter()
+                .matching_on_drive_iter(g)
                 .filter(|&i| self.findings[i].default_selected() && self.is_row_selectable(i))
                 .collect();
             let all = idx.iter().all(|&i| self.checked[i]);
@@ -4478,13 +4496,12 @@ impl MopperApp {
         }
         if !matches!(self.clean_state, CleanState::Running { .. }) {
             if let Some(g) = c.clear_group {
-                for i in self.on_drive(g) {
+                let visible: Vec<usize> = self.matching_on_drive_iter(g).collect();
+                for &i in &visible {
                     self.checked[i] = false;
                 }
                 let mut personal = std::mem::take(&mut self.include_personal);
-                personal.retain(|&(i, _)| {
-                    self.finding_drive_of(i) != self.drive_sel || self.findings[i].group != g
-                });
+                personal.retain(|&(i, _)| !visible.contains(&i));
                 self.include_personal = personal;
             }
             if c.clear_selection {
@@ -4510,6 +4527,9 @@ impl MopperApp {
         }
         if let Some(g) = c.show_more {
             self.show_more[g as usize] = !self.show_more[g as usize];
+        }
+        if let Some(q) = c.checklist_query {
+            self.checklist_query = q;
         }
         if c.managed {
             self.managed_open = !self.managed_open;
@@ -4564,6 +4584,7 @@ impl MopperApp {
                 self.drive_query.clear();
                 self.drive_search_all = false;
                 self.drive_search_cache = None;
+                self.checklist_query.clear();
                 self.folder_children_all.clear();
                 self.open_row = None;
                 self.scroll_to_row = None;
@@ -6684,10 +6705,28 @@ impl MopperApp {
                         self.managed_block(ui, &managed, c);
                         ui.add_space(10.0);
                     }
-                    self.group(ui, Group::CachesTemp, c, narrow);
-                    ui.add_space(10.0);
-                    self.group(ui, Group::Leftovers, c, narrow);
-                    ui.add_space(10.0);
+                    let total_findings = self.on_drive_iter(Group::CachesTemp).count()
+                        + self.on_drive_iter(Group::Leftovers).count();
+                    let filtering = self.checklist_filtering();
+                    let total_matches = if filtering {
+                        self.matching_on_drive_iter(Group::CachesTemp).count()
+                            + self.matching_on_drive_iter(Group::Leftovers).count()
+                    } else {
+                        total_findings
+                    };
+                    if total_findings > 0 || !self.checklist_query.is_empty() {
+                        self.checklist_search_bar(ui, total_matches, total_findings, c);
+                        ui.add_space(10.0);
+                    }
+                    if filtering && total_matches == 0 {
+                        self.checklist_empty_search(ui, c);
+                        ui.add_space(10.0);
+                    } else {
+                        self.group(ui, Group::CachesTemp, c, narrow);
+                        ui.add_space(10.0);
+                        self.group(ui, Group::Leftovers, c, narrow);
+                        ui.add_space(10.0);
+                    }
                     // Stays while open, so what an uninstalled last app left is shown.
                     if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
                         self.apps_block(ui, c);
@@ -6699,6 +6738,83 @@ impl MopperApp {
                 });
         });
         a11y::landmark(&main_resp.response, a11y::Role::Main, "Cleanup checklist");
+    }
+
+    fn checklist_search_bar(
+        &self,
+        ui: &mut Ui,
+        total_matches: usize,
+        total_findings: usize,
+        c: &mut Clicks,
+    ) {
+        let filtering = self.checklist_filtering();
+        let summary = filtering.then(|| {
+            if total_matches == 0 {
+                (0u8, "No matching items".to_string())
+            } else {
+                (
+                    1u8,
+                    format!(
+                        "{} of {}",
+                        fmt_count(total_matches as u64),
+                        plural(total_findings as u64, "item", "items")
+                    ),
+                )
+            }
+        });
+        Frame::new()
+            .fill(DEEP)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(6.0)
+            .inner_margin(Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let mut query = self.checklist_query.clone();
+                let avail = ui.available_width();
+                let input_w = 280.0f32.min((avail - 24.0).max(120.0));
+                search_field(
+                    ui,
+                    &mut query,
+                    &SearchFieldConfig {
+                        id_salt: "checklist_search",
+                        label: "Filter checklist",
+                        hint: "Filter by name, app, or path…",
+                        desired_width: input_w,
+                        live_status: summary.as_ref().map(|(phase, text)| SearchLiveStatus {
+                            phase: *phase,
+                            text,
+                        }),
+                        inline_status: true,
+                    },
+                );
+                if query != self.checklist_query {
+                    c.checklist_query = Some(query);
+                }
+            });
+    }
+
+    fn checklist_empty_search(&self, ui: &mut Ui, c: &mut Clicks) {
+        Frame::new()
+            .fill(DEEP)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(6.0)
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.set_min_height(MIN_TARGET);
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let q = self.checklist_query.trim();
+                    ui.label(
+                        RichText::new(format!("No items match \"{q}\""))
+                            .size(13.0)
+                            .color(MIST),
+                    );
+                    if link(ui, "Clear search", 13.0) {
+                        c.checklist_query = Some(String::new());
+                    }
+                });
+            });
     }
 
     /// *Inspected folder*: read-only, unlimited-depth inspection card at the
@@ -8737,6 +8853,7 @@ impl MopperApp {
     }
 
     fn group(&self, ui: &mut Ui, g: Group, c: &mut Clicks, narrow: bool) {
+        let filtering = self.checklist_filtering();
         let more = self.show_more[g as usize];
         let mut has_items = false;
         let mut total = 0u64;
@@ -8746,7 +8863,7 @@ impl MopperApp {
         let mut hidden = (0usize, 0u64, 0u64);
         let mut visible_rows: Vec<(usize, u64, u64)> =
             Vec::with_capacity(self.order[g as usize].len());
-        for i in self.on_drive_iter(g) {
+        for i in self.matching_on_drive_iter(g) {
             has_items = true;
             let f = &self.findings[i];
             let (all_personal, kept, personal_hash) = if f.personal.is_empty() {
@@ -8782,7 +8899,7 @@ impl MopperApp {
                 Some(Ok(r)) => r.measured,
                 _ => f.bytes.saturating_sub(all_personal),
             };
-            if !more && first_size < SMALL_ROW {
+            if !filtering && !more && first_size < SMALL_ROW {
                 hidden.0 += 1;
                 hidden.1 += reclaimable;
                 if self.checked[i] && selectable {
@@ -8907,6 +9024,10 @@ impl MopperApp {
 
         if !has_items {
             hline(ui);
+            if filtering {
+                note_row(ui, "No matching items.");
+                return;
+            }
             let msg: String = match self
                 .drives
                 .get(self.drive_sel)
@@ -9042,7 +9163,7 @@ impl MopperApp {
 
             ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
         }
-        if hidden.0 > 0 || more {
+        if !filtering && (hidden.0 > 0 || more) {
             hline(ui);
             let text = if more {
                 "Show fewer".to_string()
@@ -11327,6 +11448,23 @@ const SEARCH_LIVE_THROTTLE_SECS: f64 = 0.75;
 struct SearchLiveStatus<'a> {
     phase: u8,
     text: &'a str,
+}
+
+fn finding_matches_needle(f: &Finding, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    f.title.to_lowercase().contains(needle_lower)
+        || f.app.to_lowercase().contains(needle_lower)
+        || f.consequence.to_lowercase().contains(needle_lower)
+        || f.paths
+            .iter()
+            .any(|p| p.to_string_lossy().to_lowercase().contains(needle_lower))
+}
+
+fn finding_matches_query(f: &Finding, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    finding_matches_needle(f, &needle)
 }
 
 /// Configuration for [`search_field`], shared across folder search surfaces
@@ -35693,5 +35831,501 @@ mod tests {
             .role(),
             a11y::Role::Link
         );
+    }
+
+    #[test]
+    fn checklist_search_matches_title_app_consequence_and_paths_case_insensitively() {
+        let mut f = test_finding(
+            "Shader Cache",
+            "Rebuilt automatically when launching games.",
+            Some("thumbnails"),
+            50 << 20,
+            r"C:\Users\me\AppData\Local\NVIDIA\DXCache",
+        );
+        f.app = "GeForce Driver".into();
+        f.paths
+            .push(PathBuf::from(r"C:\ProgramData\Vendor\GLCache"));
+
+        assert!(finding_matches_query(&f, ""));
+        assert!(finding_matches_query(&f, "   "));
+        assert!(finding_matches_query(&f, "shader"));
+        assert!(finding_matches_query(&f, "  GEFORCE "));
+        assert!(finding_matches_query(&f, "LAUNCHING GAMES"));
+        assert!(finding_matches_query(&f, "dxcache"));
+        assert!(finding_matches_query(&f, "glcache"));
+        assert!(!finding_matches_query(&f, "nonexistent"));
+    }
+
+    #[test]
+    fn checklist_search_bypasses_small_row_and_preserves_arrival_order() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.apps_loaded = true;
+
+        let big_cache = test_finding(
+            "Chrome cache",
+            "Rebuilt when you browse.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\cache\chrome",
+        );
+        let small_cache = test_finding(
+            "Tiny Chrome cache",
+            "Rebuilt when you browse.",
+            Some("thumbnails"),
+            10 << 20,
+            r"C:\cache\chrome_tiny",
+        );
+        let other_cache = test_finding(
+            "Firefox cache",
+            "Rebuilt when you browse.",
+            Some("thumbnails"),
+            250 << 20,
+            r"C:\cache\firefox",
+        );
+        let mut small_leftover = test_finding(
+            "OldApp leftover",
+            "Uninstalled app files.",
+            Some("leftover"),
+            15 << 20,
+            r"C:\leftover\oldapp",
+        );
+        small_leftover.group = Group::Leftovers;
+
+        for f in [big_cache, small_cache, other_cache, small_leftover] {
+            let i = app.findings.len();
+            let d = app.drive_of(&f);
+            app.order[f.group as usize].push(i);
+            app.checked.push(false);
+            app.outcome.push(None);
+            app.finding_drive.push(d);
+            app.findings.push(f);
+        }
+
+        // Without a query, rows under SMALL_ROW are folded behind "Show N more".
+        let unfiltered = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        assert!(
+            unfiltered.iter().any(|t| t == "Chrome cache"),
+            "{unfiltered:?}"
+        );
+        assert!(
+            !unfiltered.iter().any(|t| t == "Tiny Chrome cache"),
+            "small row should be folded when not filtering: {unfiltered:?}"
+        );
+        assert!(
+            unfiltered.iter().any(|t| t.starts_with("Show 1 more")),
+            "expected Show 1 more link when unfiltered: {unfiltered:?}"
+        );
+
+        // Filtering reveals matching small rows, hides Show N more / Show fewer,
+        // preserves arrival order, and shows "No matching items." in the other group.
+        let order_before = app.order.clone();
+        app.show_more = [true, true];
+        app.apply(Clicks {
+            checklist_query: Some("chrome".into()),
+            ..Default::default()
+        });
+        let filtered = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        assert_eq!(app.order, order_before, "order must never mutate");
+
+        let big_pos = filtered
+            .iter()
+            .position(|t| t == "Chrome cache")
+            .expect("big match visible");
+        let small_pos = filtered
+            .iter()
+            .position(|t| t == "Tiny Chrome cache")
+            .expect("small match revealed while filtering");
+        assert!(
+            big_pos < small_pos,
+            "arrival order must be preserved: {filtered:?}"
+        );
+        assert!(
+            !filtered.iter().any(|t| t == "Firefox cache"),
+            "non-matching cache must be hidden: {filtered:?}"
+        );
+        assert!(
+            !filtered
+                .iter()
+                .any(|t| t.starts_with("Show ") && (t.contains("more") || t == "Show fewer")),
+            "Show more/fewer links must be hidden while filtering: {filtered:?}"
+        );
+        assert!(
+            filtered.iter().any(|t| t == "No matching items."),
+            "empty group while filtering should say 'No matching items.': {filtered:?}"
+        );
+        assert!(
+            !filtered.iter().any(|t| t == "Nothing found here."),
+            "must not show misleading 'Nothing found here.' while filtering: {filtered:?}"
+        );
+    }
+
+    #[test]
+    fn checklist_search_scopes_group_box_and_clear_group_without_touching_hidden_rows() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+
+        let c_match = test_finding(
+            "Alpha cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\alpha",
+        );
+        let c_hidden = test_finding(
+            "Beta cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\beta",
+        );
+        let mut l_match = test_finding(
+            "Alpha leftover",
+            "Old files.",
+            Some("leftover"),
+            200 << 20,
+            r"C:\l_alpha",
+        );
+        l_match.group = Group::Leftovers;
+        l_match.personal.push(PersonalData {
+            label: "Saves".into(),
+            path: PathBuf::from(r"C:\l_alpha\saves"),
+            bytes: 10 << 20,
+        });
+        let mut l_hidden = test_finding(
+            "Beta leftover",
+            "Old files.",
+            Some("leftover"),
+            200 << 20,
+            r"C:\l_beta",
+        );
+        l_hidden.group = Group::Leftovers;
+        l_hidden.personal.push(PersonalData {
+            label: "Saves".into(),
+            path: PathBuf::from(r"C:\l_beta\saves"),
+            bytes: 10 << 20,
+        });
+
+        for f in [c_match, c_hidden, l_match, l_hidden] {
+            let i = app.findings.len();
+            let d = app.drive_of(&f);
+            app.order[f.group as usize].push(i);
+            app.checked.push(true);
+            app.outcome.push(None);
+            app.finding_drive.push(d);
+            app.findings.push(f);
+        }
+        app.include_personal.insert((2, 0));
+        app.include_personal.insert((3, 0));
+
+        // Filter to "alpha": indices 0 (cache) and 2 (leftover) match; 1 and 3 are hidden.
+        app.checklist_query = "alpha".into();
+
+        // group_box toggles only visible matching verified cache (0), leaving hidden (1) checked.
+        app.apply(Clicks {
+            group_box: Some(Group::CachesTemp),
+            ..Default::default()
+        });
+        assert!(!app.checked[0], "visible matching cache should uncheck");
+        assert!(app.checked[1], "hidden cache must stay checked");
+
+        // Toggling group_box again re-checks only visible matching cache (0).
+        app.apply(Clicks {
+            group_box: Some(Group::CachesTemp),
+            ..Default::default()
+        });
+        assert!(app.checked[0]);
+        assert!(app.checked[1]);
+
+        // clear_group on Leftovers clears only visible matching leftover (2) and its personal data.
+        app.apply(Clicks {
+            clear_group: Some(Group::Leftovers),
+            ..Default::default()
+        });
+        assert!(!app.checked[2], "visible matching leftover should clear");
+        assert!(app.checked[3], "hidden leftover must stay checked");
+        assert!(!app.include_personal.contains(&(2, 0)));
+        assert!(
+            app.include_personal.contains(&(3, 0)),
+            "hidden leftover personal data must stay included"
+        );
+
+        // Dock Clear remains authoritative for the whole drive even while filtering.
+        app.apply(Clicks {
+            clear_selection: true,
+            ..Default::default()
+        });
+        assert!(app.checked.iter().all(|&c| !c));
+        assert!(app.include_personal.is_empty());
+
+        // Dock Reset remains authoritative for the whole drive even while filtering.
+        app.apply(Clicks {
+            reset_selection: true,
+            ..Default::default()
+        });
+        assert!(app.checked[0]);
+        assert!(app.checked[1]);
+        assert!(!app.checked[2]);
+        assert!(!app.checked[3]);
+    }
+
+    #[test]
+    fn checklist_search_resets_on_drive_switch_rescan_restarted_and_non_matching_scroll_to_open() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"D:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.scans_running = 0;
+        app.auto_done = true;
+
+        let f_c0 = test_finding(
+            "Alpha cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\alpha",
+        );
+        let f_c1 = test_finding(
+            "Beta cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\beta",
+        );
+        let f_d0 = test_finding(
+            "Alpha on D",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"D:\alpha",
+        );
+        for f in [f_c0, f_c1, f_d0] {
+            let i = app.findings.len();
+            let d = app.drive_of(&f);
+            app.order[f.group as usize].push(i);
+            app.checked.push(false);
+            app.outcome.push(None);
+            app.finding_drive.push(d);
+            app.findings.push(f);
+        }
+
+        // scroll_to_open to a matching finding on the same drive preserves the query.
+        app.checklist_query = "alpha".into();
+        app.apply(Clicks {
+            toggle_open: Some(0),
+            scroll_to_open: true,
+            ..Default::default()
+        });
+        assert_eq!(app.checklist_query, "alpha");
+
+        // scroll_to_open to a non-matching finding on the same drive clears the query.
+        app.apply(Clicks {
+            toggle_open: Some(1),
+            scroll_to_open: true,
+            ..Default::default()
+        });
+        assert!(app.checklist_query.is_empty());
+
+        // scroll_to_open to a finding on another drive switches drive and clears the query.
+        app.checklist_query = "alpha".into();
+        app.apply(Clicks {
+            toggle_open: Some(2),
+            scroll_to_open: true,
+            ..Default::default()
+        });
+        assert_eq!(app.drive_sel, 1);
+        assert!(app.checklist_query.is_empty());
+
+        // Switching drives via c.drive clears the query.
+        app.checklist_query = "beta".into();
+        app.apply(Clicks {
+            drive: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(app.drive_sel, 0);
+        assert!(app.checklist_query.is_empty());
+
+        // ScanEvent::Restarted clears the query both while restarting and outside restarting.
+        app.restarting = true;
+        app.checklist_query = "alpha".into();
+        tx.send(ScanEvent::Restarted).unwrap();
+        app.drain_events();
+        assert!(!app.restarting);
+        assert!(app.checklist_query.is_empty());
+
+        app.checklist_query = "alpha".into();
+        tx.send(ScanEvent::Restarted).unwrap();
+        app.drain_events();
+        assert!(app.checklist_query.is_empty());
+
+        // scan_again() clears the query.
+        app.checklist_query = "alpha".into();
+        app.scan_again();
+        assert!(app.checklist_query.is_empty());
+    }
+
+    #[test]
+    fn checklist_search_empty_state_and_accesskit_live_status() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.apps_loaded = true;
+
+        // No findings and empty query: search bar stays hidden.
+        let no_findings_texts = painted(|ui| app.checklist(ui, &mut Clicks::default(), false));
+        assert!(
+            !no_findings_texts.iter().any(|t| t == "Filter checklist"),
+            "search bar should not render before findings exist: {no_findings_texts:?}"
+        );
+
+        let f0 = test_finding(
+            "Chrome cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\chrome",
+        );
+        let f1 = test_finding(
+            "Edge cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\edge",
+        );
+        let mut f2 = test_finding(
+            "Chrome leftover",
+            "Old files.",
+            Some("leftover"),
+            50 << 20,
+            r"C:\old_chrome",
+        );
+        f2.group = Group::Leftovers;
+        for f in [f0, f1, f2] {
+            let i = app.findings.len();
+            let d = app.drive_of(&f);
+            app.order[f.group as usize].push(i);
+            app.checked.push(false);
+            app.outcome.push(None);
+            app.finding_drive.push(d);
+            app.findings.push(f);
+        }
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+
+        let run_frame = |app: &MopperApp, time: f64| -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 700.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Empty query with findings: OUTLINE search frame + persistent label + TextInput name.
+        let out_empty = run_frame(&app, 0.0);
+        assert!(
+            has_outline_search_frame(&out_empty.shapes),
+            "checklist_search must paint a 1 px OUTLINE border around an ABYSS fill"
+        );
+        let tree_empty = out_empty
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (_, input_node) = tree_empty
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == a11y::Role::TextInput && n.label() == Some("Filter checklist")
+            })
+            .expect("checklist_search TextInput node must exist");
+        assert_eq!(input_node.value().unwrap_or(""), "");
+
+        // Active query with 2 of 3 matches: polite live status announces "2 of 3 items".
+        app.checklist_query = "chrome".into();
+        let out_match = run_frame(&app, 1.0);
+        let tree_match = out_match
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let status_match = tree_match
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == a11y::Role::Status
+                    && n.live() == Some(a11y::Live::Polite)
+                    && n.label() == Some("2 of 3 items")
+            })
+            .expect("polite live status must announce '2 of 3 items'");
+        assert!(status_match.1.is_live_atomic());
+
+        // Zero matches across both groups: empty state with Clear search link and polite live status.
+        app.checklist_query = "zzzz".into();
+        let out_none = run_frame(&app, 2.0);
+        let texts_none = collect_texts(&out_none.shapes);
+        assert!(
+            texts_none.iter().any(|t| t == "No items match \"zzzz\""),
+            "expected empty-state message: {texts_none:?}"
+        );
+        assert!(
+            texts_none.iter().any(|t| t == "Clear search"),
+            "expected inline Clear search link: {texts_none:?}"
+        );
+        assert!(
+            !texts_none.iter().any(|t| t == "Nothing found here."),
+            "must not show misleading 'Nothing found here.' when search has zero matches: {texts_none:?}"
+        );
+        let tree_none = out_none
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let status_none = tree_none
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == a11y::Role::Status
+                    && n.live() == Some(a11y::Live::Polite)
+                    && n.label() == Some("No matching items")
+            })
+            .expect("polite live status must announce 'No matching items'");
+        assert!(status_none.1.is_live_atomic());
     }
 }

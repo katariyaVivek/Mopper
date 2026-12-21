@@ -25,7 +25,7 @@ cannot recur.
 |---|---|---|
 | Header | 48 | Mopper, *Scan again* (a link, once nothing is being scanned or cleaned), per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans only when you confirm* (*Cleans the thumbnail cache only* with decision 25 off) |
 | Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks, then *Not counted* (Caution) naming any known folder that is on no listed drive, e.g. AppData on a `\\server\share` path |
-| Checklist | 830 wide | *What grew* (with history), *Windows-managed storage* line, the two fixed groups, then *Installed apps* and *History* |
+| Checklist | 830 wide | *What grew* (with history), *Windows-managed storage* line, live *Filter checklist* search bar (when the drive has findings or an active query), the two fixed groups, then *Installed apps* and *History* |
 | Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". It is enabled for what this build cleans (decisions 24 and 25): *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:" with *Scan again* beside the button. With recycling (decision 25): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest", with *Open Recycle Bin* (decision 18) beside *Scan again* when anything was recycled (omitted on narrow windows so amounts are never cut). Parts that don't fit are dropped whole; amounts are never cut. |
 
 Below about 1100 px wide the left column collapses into a strip above the
@@ -74,6 +74,18 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   relative path below when nested) with *Show N more* / *Show fewer*;
   clicking a match opens it in *Inspected folder*. The query clears when
   the drive changes or a scan restarts.
+- **Checklist search.** When the selected drive has findings (or an active
+  query), a single-line *Filter checklist* input ("Filter by name, app, or
+  path…", with an inline *Clear* link and a polite live `N of M items` match
+  summary) sits above *Caches & temporary files*. It filters both groups in
+  memory case-insensitively across title, app, consequence, and paths without
+  reordering rows (decision 12). While filtering, rows under 100 MB are shown
+  directly (hiding *Show N more* / *Show fewer*), group header totals, the
+  group checkbox, and group *Clear* apply only to visible matches so hidden
+  rows never toggle silently, while the dock stays authoritative for the whole
+  drive. If nothing matches in either group, a plain `No items match "…"` card
+  with *Clear search* replaces the two groups. The query clears when switching
+  drives, restarting a scan, or jumping to a hidden row via *Open details*.
 - **Rows.** 40 px minimum: checkbox, title (15 px), consequence (13 px,
   never truncated: the row grows to two lines instead), size in a fixed 112 px right-aligned column,
   disclosure arrow. Checkmarks are neutral; confidence is shown by the group
