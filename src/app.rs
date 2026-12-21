@@ -333,6 +333,11 @@ struct Clicks {
     inspect_show_all: bool,
     inspect_query: Option<String>,
     inspect_search_all: bool,
+    largest_files_toggle: bool,
+    largest_files_scan: bool,
+    largest_files_confirm: bool,
+    largest_files_cancel: bool,
+    largest_files_show_all: bool,
     close_guard: Option<CloseGuardClick>,
     focus_after: Option<egui::Id>,
 }
@@ -359,6 +364,56 @@ struct InspectWalk {
 impl Drop for InspectWalk {
     fn drop(&mut self) {
         self.cancel.store(true, Relaxed);
+    }
+}
+
+/// A running `mopper-largest-files` thread. Dropping it cancels the walk.
+struct LargestFilesWalk {
+    handle: Option<std::thread::JoinHandle<walk::LargestFilesScan>>,
+    cancel: Arc<AtomicBool>,
+    counters: Arc<walk::Counters>,
+}
+
+impl Drop for LargestFilesWalk {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+enum LargestFilesStage {
+    Idle,
+    /// Unscanned removable or network drive: wait for explicit consent before
+    /// listing any directories (decision 7).
+    NeedConsent {
+        drive_label: Option<String>,
+        drive_kind: Option<DriveKind>,
+    },
+    Scanning(LargestFilesWalk),
+    Ready(walk::LargestFilesScan),
+    Error(String),
+}
+
+struct LargestFilesState {
+    open: bool,
+    show_all: bool,
+    drive_root: Option<PathBuf>,
+    stage: LargestFilesStage,
+}
+
+impl Default for LargestFilesState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            show_all: false,
+            drive_root: None,
+            stage: LargestFilesStage::Idle,
+        }
+    }
+}
+
+impl LargestFilesState {
+    fn is_scanning(&self) -> bool {
+        matches!(self.stage, LargestFilesStage::Scanning(_))
     }
 }
 
@@ -1187,6 +1242,8 @@ pub struct MopperApp {
     reduced_motion: bool,
     /// On-demand folder inspector card (read-only, unlimited depth).
     inspected: Option<InspectedFolder>,
+    /// On-demand drive-wide largest files & file-type scan card (read-only).
+    largest_files: LargestFilesState,
     /// Live filter query inside *Inspected folder* (in-memory subtree search).
     inspect_query: String,
     inspect_search_all: bool,
@@ -1300,6 +1357,7 @@ impl MopperApp {
             reduced_motion: platform::reduced_motion(),
             copied: None,
             inspected: None,
+            largest_files: LargestFilesState::default(),
             inspect_query: String::new(),
             inspect_search_all: false,
             inspect_search_cache: None,
@@ -1617,11 +1675,127 @@ impl MopperApp {
         }
     }
 
+    fn largest_files_running(&self) -> bool {
+        self.largest_files.is_scanning()
+    }
+
+    /// Why an on-demand largest-files scan is currently unavailable.
+    fn largest_files_blocker(&self) -> Option<&'static str> {
+        if self.restarting || self.scans_running > 0 {
+            Some("Available once the scan that's running finishes.")
+        } else if matches!(self.clean_state, CleanState::Running { .. }) {
+            Some("Available once the cleaning that's running finishes.")
+        } else if self.retry.is_some() {
+            Some("Available once measuring as administrator finishes.")
+        } else if self.uninstall_busy() {
+            Some("Available once the app being uninstalled is done.")
+        } else {
+            None
+        }
+    }
+
+    fn start_largest_files_scan(&mut self, confirmed: bool) {
+        if self.largest_files_running() || self.largest_files_blocker().is_some() {
+            return;
+        }
+        let Some(d) = self.drives.get(self.drive_sel) else {
+            return;
+        };
+        let root = d.info.root.clone();
+        self.largest_files.open = true;
+        self.largest_files.show_all = false;
+        self.largest_files.drive_root = Some(root.clone());
+
+        if !confirmed {
+            if let Some((drive_label, drive_kind)) = self.drive_needs_consent(&root) {
+                self.largest_files.stage = LargestFilesStage::NeedConsent {
+                    drive_label,
+                    drive_kind,
+                };
+                return;
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(walk::Counters::default());
+        let c_flag = cancel.clone();
+        let c_cnt = counters.clone();
+        let walk_root = root;
+        let repaint = repaint_window();
+        match std::thread::Builder::new()
+            .name("mopper-largest-files".into())
+            .spawn(move || {
+                crate::pace::init_thread();
+                let _pace_guard = crate::pace::enter_active();
+                let res = walk::scan_largest_files_and_types(
+                    &walk_root,
+                    walk::LARGEST_FILES_MIN_BYTES,
+                    walk::LARGEST_FILES_LIMIT,
+                    &c_flag,
+                    &c_cnt,
+                );
+                repaint();
+                res
+            }) {
+            Ok(handle) => {
+                self.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+                    handle: Some(handle),
+                    cancel,
+                    counters,
+                });
+            }
+            Err(e) => {
+                self.largest_files.stage =
+                    LargestFilesStage::Error(format!("Couldn't start scanning this drive: {e}"));
+            }
+        }
+    }
+
+    fn cancel_largest_files(&mut self) {
+        // Dropping `LargestFilesWalk` signals `cancel` immediately and frees temporary state.
+        self.largest_files.stage = LargestFilesStage::Idle;
+        self.largest_files.show_all = false;
+    }
+
+    fn reset_largest_files(&mut self) {
+        self.largest_files.open = false;
+        self.largest_files.show_all = false;
+        self.largest_files.drive_root = None;
+        self.largest_files.stage = LargestFilesStage::Idle;
+    }
+
+    /// Poll the `mopper-largest-files` worker thread. Returns `Some(Duration)`
+    /// only while scanning so idle repaints stay at zero.
+    fn poll_largest_files(&mut self) -> Option<Duration> {
+        let finished = matches!(
+            &self.largest_files.stage,
+            LargestFilesStage::Scanning(walk)
+                if walk.handle.as_ref().is_some_and(|h| h.is_finished())
+        );
+        if finished {
+            let old = std::mem::replace(&mut self.largest_files.stage, LargestFilesStage::Idle);
+            if let LargestFilesStage::Scanning(mut walk) = old {
+                self.largest_files.stage = match walk.handle.take().map(|h| h.join()) {
+                    Some(Ok(res)) if res.cancelled => LargestFilesStage::Idle,
+                    Some(Ok(res)) => LargestFilesStage::Ready(res),
+                    _ => LargestFilesStage::Error(
+                        "Scanning largest files stopped unexpectedly.".into(),
+                    ),
+                };
+            }
+        }
+        if self.largest_files_running() {
+            Some(Duration::from_millis(250))
+        } else {
+            None
+        }
+    }
+
     fn motion(&self) -> Motion {
         Motion::new(self.reduced_motion)
     }
 
-    /// True while a scan, clean, administrator retry, folder inspection, or uninstall wait is active.
+    /// True while a scan, clean, administrator retry, folder inspection, largest-files scan, or uninstall wait is active.
     fn is_active(&self) -> bool {
         self.scans_running > 0
             || self.restarting
@@ -1632,6 +1806,7 @@ impl MopperApp {
                 .inspected
                 .as_ref()
                 .is_some_and(InspectedFolder::is_measuring)
+            || self.largest_files_running()
             || self.uninstall_busy()
     }
 
@@ -1647,6 +1822,7 @@ impl MopperApp {
                 .inspected
                 .as_ref()
                 .is_some_and(InspectedFolder::is_measuring)
+            || self.largest_files_running()
             || matches!(
                 self.uninstall.as_ref().map(|j| &j.stage),
                 Some(Stage::Starting(_) | Stage::Looking { .. })
@@ -1700,6 +1876,8 @@ impl MopperApp {
             Some("Cancel or confirm the pending cleanup first.")
         } else if self.retry.is_some() {
             Some("Available once measuring as administrator finishes.")
+        } else if self.largest_files_running() {
+            Some("Available once the largest-files scan finishes.")
         } else if self.uninstall_busy() {
             Some("Available once the app being uninstalled is done.")
         } else {
@@ -1721,6 +1899,8 @@ impl MopperApp {
             Some("Cancel or confirm the pending cleanup first.")
         } else if self.retry.is_some() {
             Some("Available once measuring as administrator finishes.")
+        } else if self.largest_files_running() {
+            Some("Available once the largest-files scan finishes.")
         } else if self.uninstall_busy() {
             Some("Available once the app being uninstalled is done.")
         } else {
@@ -1838,6 +2018,7 @@ impl MopperApp {
     fn can_retry(&self) -> bool {
         self.can_elevate
             && self.retry.is_none()
+            && !self.largest_files_running()
             && self.scans_running == 0
             && !self.restarting
             && matches!(self.clean_state, CleanState::Idle)
@@ -2121,6 +2302,7 @@ impl MopperApp {
         self.include_personal.clear();
         self.open_folder.clear();
         self.largest_all = false;
+        self.reset_largest_files();
         self.drive_query.clear();
         self.drive_search_all = false;
         self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
@@ -4074,6 +4256,9 @@ impl MopperApp {
         if let Some(after) = self.poll_inspect() {
             ui.ctx().request_repaint_after(after);
         }
+        if let Some(after) = self.poll_largest_files() {
+            ui.ctx().request_repaint_after(after);
+        }
         if let Some((_, at)) = &self.copied {
             let elapsed = at.elapsed();
             if elapsed >= COPIED_FOR {
@@ -4832,6 +5017,7 @@ impl MopperApp {
                 self.drive_sel = d;
                 self.open_folder.clear();
                 self.largest_all = false;
+                self.reset_largest_files();
                 self.drive_query.clear();
                 self.drive_search_all = false;
                 self.drive_search_cache = None;
@@ -4859,6 +5045,9 @@ impl MopperApp {
                         self.scans_running += 1;
                         self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                         self.drive_search_cache = None;
+                        if self.largest_files.drive_root.as_ref() == Some(&s.info.root) {
+                            self.reset_largest_files();
+                        }
                         self.clear_drive_findings(d);
                     }
                 }
@@ -5034,6 +5223,33 @@ impl MopperApp {
         }
         if c.inspect_search_all {
             self.inspect_search_all = !self.inspect_search_all;
+        }
+        if c.largest_files_toggle {
+            if self.largest_files.open {
+                self.largest_files.open = false;
+                if self.largest_files_running()
+                    || matches!(
+                        self.largest_files.stage,
+                        LargestFilesStage::NeedConsent { .. }
+                    )
+                {
+                    self.cancel_largest_files();
+                }
+            } else {
+                self.largest_files.open = true;
+            }
+        }
+        if c.largest_files_scan {
+            self.start_largest_files_scan(false);
+        }
+        if c.largest_files_confirm {
+            self.start_largest_files_scan(true);
+        }
+        if c.largest_files_cancel {
+            self.cancel_largest_files();
+        }
+        if c.largest_files_show_all {
+            self.largest_files.show_all = !self.largest_files.show_all;
         }
     }
 
@@ -5892,6 +6108,8 @@ impl MopperApp {
         };
         ui.add_space(2.0);
         tabular_label(ui, &cap, TypeRole::Caption, MIST);
+        ui.add_space(12.0);
+        self.largest_files_card(ui, d, c);
         ui.add_space(16.0);
         self.other_drives(ui, c);
         self.unlisted_note(ui);
@@ -6376,6 +6594,366 @@ impl MopperApp {
             let r = small_wrapped(ui, n, 0.0);
             a11y::live_status(&r, n);
         }
+    }
+
+    /// Collapsed, read-only *Largest files & types* card under *Largest on C:*.
+    /// Runs an on-demand, cancellable background walk only when requested by
+    /// the user, leaving default startup scans untouched.
+    fn largest_files_card(&self, ui: &mut Ui, d: &DriveState, c: &mut Clicks) {
+        const INITIAL_FILES_SHOWN: usize = 10;
+        let letter = d.letter();
+        let open = self.largest_files.open;
+        let m = self.motion();
+        let sub = match &self.largest_files.stage {
+            LargestFilesStage::Scanning(w) => {
+                let files = w.counters.files.load(Relaxed);
+                format!("Scanning {}…", files_text(files))
+            }
+            LargestFilesStage::Ready(res)
+                if self.largest_files.drive_root.as_ref() == Some(&d.info.root) =>
+            {
+                let prefix = if res.unreadable_dirs > 0 {
+                    "≥\u{a0}"
+                } else {
+                    ""
+                };
+                format!(
+                    "{} ≥ 50 MiB · {prefix}{}",
+                    plural(res.files.len() as u64, "file", "files"),
+                    amount(res.total_bytes)
+                )
+            }
+            _ => format!("On-demand scan of {letter}"),
+        };
+
+        Frame::new()
+            .fill(if open { CURRENT } else { DEEP })
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(8.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let header_w = ui.available_width();
+                let header_h = 42.0;
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(header_w, header_h), Sense::click());
+                let state = ControlState::of(ui, &resp, true);
+                paint_card_header(ui, rect, open, &resp, state);
+                let openness =
+                    motion::animate_bool(ui.ctx(), resp.id.with("chev"), open, m.chevron());
+                let p = ui.painter();
+                disclosure_rotated(
+                    p,
+                    Pos2::new(rect.min.x + 14.0, rect.min.y + 16.0),
+                    openness,
+                    0.9,
+                );
+                let title = "Largest files & types";
+                p.text(
+                    Pos2::new(rect.min.x + 26.0, rect.min.y + 16.0),
+                    Align2::LEFT_CENTER,
+                    title,
+                    FontId::new(13.0, semi()),
+                    FOAM,
+                );
+                let sub_w = (header_w - 34.0).max(40.0);
+                let sub_g = trunc(p, &sub, 11.5, MIST, sub_w, false);
+                p.galley(
+                    Pos2::new(rect.min.x + 26.0, rect.min.y + 24.0),
+                    sub_g,
+                    MIST,
+                );
+                let a11y_label = format!("{title} on {letter}, {sub}");
+                a11y::disclosure(&resp, &a11y_label, open);
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    c.largest_files_toggle = true;
+                }
+
+                reveal(ui, resp.id, open, m.disclosure(), |ui| {
+                    hline(ui);
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            let blocker = self.largest_files_blocker();
+                            match &self.largest_files.stage {
+                                LargestFilesStage::Idle => {
+                                    small_wrapped(
+                                        ui,
+                                        &format!(
+                                            "Find up to 50 files of 50 MiB or more and see space by file type on {letter}. Read-only; cloud-only files and unreadable folders are excluded."
+                                        ),
+                                        0.0,
+                                    );
+                                    if link_with_blocker(
+                                        ui,
+                                        ui.scope_id().with("largest-files-scan"),
+                                        "Scan largest files & types",
+                                        13.0,
+                                        blocker,
+                                    ) {
+                                        c.largest_files_scan = true;
+                                    }
+                                }
+                                LargestFilesStage::NeedConsent {
+                                    drive_label,
+                                    drive_kind,
+                                } => {
+                                    let where_text = match (drive_label, drive_kind) {
+                                        (Some(lbl), Some(DriveKind::Network)) => {
+                                            format!("network drive {lbl}")
+                                        }
+                                        (Some(lbl), Some(DriveKind::Removable)) => {
+                                            format!("removable drive {lbl}")
+                                        }
+                                        (Some(lbl), _) => format!("drive {lbl}"),
+                                        (None, _) => format!("drive {letter}"),
+                                    };
+                                    small_wrapped(
+                                        ui,
+                                        &format!(
+                                            "Mopper hasn't read any folders on {where_text} yet. Confirm to scan its largest files and file types (read-only)."
+                                        ),
+                                        0.0,
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        if button(ui, "Measure this drive", true, blocker.is_none())
+                                        {
+                                            c.largest_files_confirm = true;
+                                        }
+                                        if link(ui, "Cancel", 12.0) {
+                                            c.largest_files_cancel = true;
+                                        }
+                                    });
+                                }
+                                LargestFilesStage::Scanning(walk) => {
+                                    let files = walk.counters.files.load(Relaxed);
+                                    let bytes = walk.counters.bytes.load(Relaxed);
+                                    let status = format!(
+                                        "Scanning {letter}… {} ({})",
+                                        files_text(files),
+                                        amount(bytes)
+                                    );
+                                    let r = tabular_label_wrapped(ui, &status, TypeRole::Caption, FOAM);
+                                    a11y::live_status(&r, &status);
+                                    match (self.pace_reason)() {
+                                        crate::pace::INPUT => {
+                                            small_wrapped(
+                                                ui,
+                                                "Going slower while you use the PC.",
+                                                0.0,
+                                            );
+                                        }
+                                        crate::pace::DISK => {
+                                            small_wrapped(
+                                                ui,
+                                                "Going slower while another app writes to disk.",
+                                                0.0,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                    if link(ui, "Cancel", 12.0) {
+                                        c.largest_files_cancel = true;
+                                    }
+                                }
+                                LargestFilesStage::Error(msg) => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(msg).size(12.0).color(CAUTION),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if link_with_blocker(
+                                        ui,
+                                        ui.scope_id().with("largest-files-retry"),
+                                        "Scan largest files & types",
+                                        12.0,
+                                        blocker,
+                                    ) {
+                                        c.largest_files_scan = true;
+                                    }
+                                }
+                                LargestFilesStage::Ready(res) => {
+                                    let partial = res.unreadable_dirs > 0;
+                                    let prefix = if partial { "≥\u{a0}" } else { "" };
+                                    let summary = if partial {
+                                        format!(
+                                            "{prefix}{} across {} ({} unreadable). Cloud-only files and unreadable folders are excluded.",
+                                            amount(res.total_bytes),
+                                            files_text(res.total_files),
+                                            plural(res.unreadable_dirs, "folder", "folders"),
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} across {}. Cloud-only files and unreadable folders are excluded.",
+                                            amount(res.total_bytes),
+                                            files_text(res.total_files),
+                                        )
+                                    };
+                                    tabular_label_wrapped(ui, &summary, TypeRole::Caption, MIST);
+
+                                    // Largest files (>= 50 MiB)
+                                    let files_heading = format!("Largest files on {letter} (≥ 50 MiB)");
+                                    let fh = ui.label(
+                                        RichText::new(&files_heading)
+                                            .font(FontId::new(12.0, semi()))
+                                            .color(FOAM),
+                                    );
+                                    a11y::heading(&fh, &files_heading, 4);
+                                    if res.files.is_empty() {
+                                        small_wrapped(
+                                            ui,
+                                            "No local files of 50 MiB or more were found.",
+                                            0.0,
+                                        );
+                                    } else {
+                                        let shown = if self.largest_files.show_all {
+                                            res.files.len()
+                                        } else {
+                                            res.files.len().min(INITIAL_FILES_SHOWN)
+                                        };
+                                        for f in &res.files[..shown] {
+                                            let fname = f
+                                                .path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| f.path.display().to_string());
+                                            let size_txt = amount(f.size);
+                                            let row_w = ui.available_width();
+                                            let (sg, ng) = {
+                                                let p = ui.painter();
+                                                let sg = layout_tabular(
+                                                    p,
+                                                    &size_txt,
+                                                    FontId::proportional(12.0),
+                                                    MIST,
+                                                );
+                                                let name_w =
+                                                    (row_w - sg.size().x - 8.0).max(40.0);
+                                                let ng = trunc(p, &fname, 12.0, FOAM, name_w, false);
+                                                (sg, ng)
+                                            };
+                                            let row_h = ng.size().y.max(sg.size().y).max(16.0);
+                                            let (r_rect, r_resp) = ui.allocate_exact_size(
+                                                Vec2::new(row_w, row_h),
+                                                Sense::hover(),
+                                            );
+                                            let p = ui.painter();
+                                            p.galley(
+                                                Pos2::new(
+                                                    r_rect.min.x,
+                                                    r_rect.center().y - ng.size().y / 2.0,
+                                                ),
+                                                ng,
+                                                FOAM,
+                                            );
+                                            let s_rect = Align2::RIGHT_CENTER.anchor_size(
+                                                Pos2::new(r_rect.max.x, r_rect.center().y),
+                                                sg.size(),
+                                            );
+                                            p.galley(s_rect.min, sg, MIST);
+                                            r_resp.on_hover_text(f.path.display().to_string());
+
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing =
+                                                    Vec2::new(8.0, 2.0);
+                                                if link_labeled(
+                                                    ui,
+                                                    "Show in Explorer",
+                                                    &format!("Show in Explorer: {fname}"),
+                                                    11.5,
+                                                ) {
+                                                    c.explorer = Some(f.path.clone());
+                                                }
+                                                if let Some(parent) = f.path.parent() {
+                                                    if link_labeled(
+                                                        ui,
+                                                        "Inspect folder",
+                                                        &format!("Inspect folder: {fname}"),
+                                                        11.5,
+                                                    ) {
+                                                        c.inspect = Some(parent.to_path_buf());
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        if res.files.len() > INITIAL_FILES_SHOWN {
+                                            let toggle_txt = if self.largest_files.show_all {
+                                                "Show fewer".to_string()
+                                            } else {
+                                                format!("Show all {}", res.files.len())
+                                            };
+                                            if link_labeled(
+                                                ui,
+                                                &toggle_txt,
+                                                &format!("{toggle_txt}: Largest files on {letter}"),
+                                                12.0,
+                                            ) {
+                                                c.largest_files_show_all = true;
+                                            }
+                                        }
+                                    }
+
+                                    // File-type breakdown (coarse categories + top extensions)
+                                    if !res.categories.is_empty() {
+                                        ui.add_space(4.0);
+                                        let types_heading = "File types";
+                                        let th = ui.label(
+                                            RichText::new(types_heading)
+                                                .font(FontId::new(12.0, semi()))
+                                                .color(FOAM),
+                                        );
+                                        a11y::heading(&th, types_heading, 4);
+                                        for cat in &res.categories {
+                                            let size_txt = format!("{prefix}{}", amount(cat.bytes));
+                                            paint_compact_size_row(
+                                                ui,
+                                                cat.category.label(),
+                                                &size_txt,
+                                            );
+                                        }
+                                    }
+
+                                    if !res.extensions.is_empty() {
+                                        ui.add_space(4.0);
+                                        let ext_heading = "Top extensions";
+                                        let eh = ui.label(
+                                            RichText::new(ext_heading)
+                                                .font(FontId::new(12.0, semi()))
+                                                .color(FOAM),
+                                        );
+                                        a11y::heading(&eh, ext_heading, 4);
+                                        for ext in &res.extensions {
+                                            let label = if ext.ext.is_empty() {
+                                                "(no extension)".to_string()
+                                            } else {
+                                                format!(".{}", ext.ext)
+                                            };
+                                            let size_txt = format!("{prefix}{}", amount(ext.bytes));
+                                            paint_compact_size_row(ui, &label, &size_txt);
+                                        }
+                                    }
+
+                                    ui.add_space(2.0);
+                                    if link_with_blocker(
+                                        ui,
+                                        ui.scope_id().with("largest-files-rescan"),
+                                        "Scan largest files & types",
+                                        12.0,
+                                        blocker,
+                                    ) {
+                                        c.largest_files_scan = true;
+                                    }
+                                }
+                            }
+                        });
+                });
+            });
     }
 
     /// Populates missing folder explanations for the active `open_folder`
@@ -6939,6 +7517,8 @@ impl MopperApp {
                         ui.vertical(|ui| {
                             ui.set_width(col_w);
                             self.largest(ui, d, c);
+                            ui.add_space(10.0);
+                            self.largest_files_card(ui, d, c);
                         });
                         ui.vertical(|ui| {
                             ui.set_width(col_w);
@@ -11823,6 +12403,29 @@ fn add_measured(
     if add_measured_unsorted(tree, root, path, m) {
         sort_dir_tree(tree);
     }
+}
+
+/// Compact label + right-aligned non-truncating size row for the *Largest files & types* card.
+fn paint_compact_size_row(ui: &mut Ui, label: &str, size_txt: &str) {
+    let row_w = ui.available_width();
+    let (sg, lg) = {
+        let p = ui.painter();
+        let sg = layout_tabular(p, size_txt, FontId::proportional(12.0), MIST);
+        let label_w = (row_w - sg.size().x - 8.0).max(40.0);
+        let lg = trunc(p, label, 12.0, FOAM, label_w, false);
+        (sg, lg)
+    };
+    let row_h = lg.size().y.max(sg.size().y).max(16.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+    let p = ui.painter();
+    p.galley(
+        Pos2::new(rect.min.x, rect.center().y - lg.size().y / 2.0),
+        lg,
+        FOAM,
+    );
+    let s_rect =
+        Align2::RIGHT_CENTER.anchor_size(Pos2::new(rect.max.x, rect.center().y), sg.size());
+    p.galley(s_rect.min, sg, MIST);
 }
 
 fn small_note(ui: &mut Ui, text: &str, indent: f32) {
@@ -40132,6 +40735,272 @@ mod tests {
                 .iter()
                 .any(|l| l == "Show: Save Slot 00 in Explorer"),
             "off-screen personal row must be culled again once focus is surrendered"
+        );
+    }
+
+    #[test]
+    fn largest_files_enforces_drive_consent_before_listing_external_drive() {
+        let root = std::env::temp_dir().join(format!("mopper-lf-consent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("sample.mp4"), vec![0u8; 1024]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut ext_drive = test_drive(&root);
+        ext_drive.kind = DriveKind::Removable;
+        ext_drive.label = "Backup USB".into();
+        tx.send(ScanEvent::Drives(vec![ext_drive])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert_eq!(app.drives[0].status, DriveStatus::NotScanned);
+
+        crate::walk::LISTED.lock().unwrap().clear();
+        app.apply(Clicks {
+            largest_files_scan: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(
+                app.largest_files.stage,
+                LargestFilesStage::NeedConsent { .. }
+            ),
+            "unscanned removable drive must require explicit consent"
+        );
+        assert!(
+            crate::walk::LISTED.lock().unwrap().is_empty(),
+            "no directory listing may run before consent"
+        );
+        assert!(app.poll_largest_files().is_none());
+
+        // Explicit confirmation starts the background worker and completes cleanly.
+        app.apply(Clicks {
+            largest_files_confirm: true,
+            ..Default::default()
+        });
+        assert!(app.largest_files_running());
+        for _ in 0..200 {
+            if app.poll_largest_files().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.largest_files_running());
+        match &app.largest_files.stage {
+            LargestFilesStage::Ready(res) => {
+                assert_eq!(res.total_files, 1);
+                assert_eq!(res.total_bytes, 1024);
+            }
+            other => panic!(
+                "expected Ready after consent, got {:?}",
+                std::mem::discriminant(other)
+            ),
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn largest_files_cancels_on_card_close_cancel_click_and_drive_switch() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let d0 = test_drive(Path::new("/c"));
+        let d1 = test_drive(Path::new("/d"));
+        tx.send(ScanEvent::Drives(vec![d0, d1])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let make_running = || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let c_worker = cancel.clone();
+            let handle = std::thread::spawn(move || {
+                while !c_worker.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                walk::LargestFilesScan {
+                    cancelled: true,
+                    ..Default::default()
+                }
+            });
+            (
+                cancel.clone(),
+                LargestFilesWalk {
+                    handle: Some(handle),
+                    cancel,
+                    counters: Arc::new(walk::Counters::default()),
+                },
+            )
+        };
+
+        // 1) Closing the card cancels the worker and stops idle repaints.
+        let (cancel1, walk1) = make_running();
+        app.largest_files.open = true;
+        app.largest_files.stage = LargestFilesStage::Scanning(walk1);
+        assert!(app.poll_largest_files().is_some());
+        app.apply(Clicks {
+            largest_files_toggle: true,
+            ..Default::default()
+        });
+        assert!(!app.largest_files.open);
+        assert!(cancel1.load(Relaxed));
+        assert!(!app.largest_files_running());
+        assert!(app.poll_largest_files().is_none());
+
+        // 2) Clicking Cancel cancels the worker and leaves UI idle.
+        let (cancel2, walk2) = make_running();
+        app.largest_files.open = true;
+        app.largest_files.stage = LargestFilesStage::Scanning(walk2);
+        app.apply(Clicks {
+            largest_files_cancel: true,
+            ..Default::default()
+        });
+        assert!(cancel2.load(Relaxed));
+        assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+        assert!(app.poll_largest_files().is_none());
+
+        // 3) Switching drives cancels the worker and clears results.
+        let (cancel3, walk3) = make_running();
+        app.largest_files.open = true;
+        app.largest_files.drive_root = Some(PathBuf::from("/c"));
+        app.largest_files.stage = LargestFilesStage::Scanning(walk3);
+        app.apply(Clicks {
+            drive: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(app.drive_sel, 1);
+        assert!(cancel3.load(Relaxed));
+        assert!(!app.largest_files.open);
+        assert!(app.largest_files.drive_root.is_none());
+        assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+    }
+
+    #[test]
+    fn largest_files_clears_on_scan_again_and_coordinates_with_retry() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.can_elevate = true;
+        app.drives[0].denied.push(PathBuf::from("/c/System"));
+
+        // While running, Scan again and Retry as administrator are blocked.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_worker = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            while !c_worker.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            walk::LargestFilesScan {
+                cancelled: true,
+                ..Default::default()
+            }
+        });
+        app.largest_files.open = true;
+        app.largest_files.drive_root = Some(PathBuf::from("/c"));
+        app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+            handle: Some(handle),
+            cancel: cancel.clone(),
+            counters: Arc::new(walk::Counters::default()),
+        });
+        assert!(!app.can_scan_again());
+        assert!(!app.can_retry());
+        assert!(app.scan_drive_blocker().is_some());
+
+        // Once finished, cached results are cleared by Scan again.
+        app.largest_files.stage = LargestFilesStage::Ready(walk::LargestFilesScan {
+            total_files: 3,
+            total_bytes: 200 << 20,
+            ..Default::default()
+        });
+        assert!(cancel.load(Relaxed));
+        assert!(app.can_scan_again());
+        assert!(app.can_retry());
+
+        app.scan_again();
+        assert!(!app.largest_files.open);
+        assert!(app.largest_files.drive_root.is_none());
+        assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+    }
+
+    #[test]
+    fn largest_files_card_renders_results_actions_and_unreadable_prefix_read_only() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let files: Vec<walk::LargeFile> = (0..12)
+            .map(|i| walk::LargeFile {
+                path: PathBuf::from(format!("/c/Videos/clip_{i:02}.mp4")),
+                size: (120 - i as u64) << 20,
+            })
+            .collect();
+        app.largest_files.open = true;
+        app.largest_files.drive_root = Some(PathBuf::from("/c"));
+        app.largest_files.stage = LargestFilesStage::Ready(walk::LargestFilesScan {
+            files,
+            categories: vec![walk::CategoryTotal {
+                category: walk::FileCategory::Videos,
+                bytes: 2 << 30,
+                files: 12,
+            }],
+            extensions: vec![walk::ExtensionTotal {
+                ext: "mp4".into(),
+                bytes: 2 << 30,
+                files: 12,
+            }],
+            total_bytes: 2 << 30,
+            total_files: 12,
+            unreadable_dirs: 2,
+            cloud_files_skipped: 1,
+            cancelled: false,
+        });
+
+        let texts = painted(|ui| {
+            ui.set_width(300.0);
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        let joined = texts.join("\n");
+        assert!(joined.contains("Largest files & types"), "{joined}");
+        assert!(
+            joined.contains("≥ 2.00 GB"),
+            "unreadable prefix missing: {joined}"
+        );
+        assert!(
+            joined.contains("Cloud-only files and unreadable folders are excluded."),
+            "{joined}"
+        );
+        assert!(joined.contains("clip_00.mp4"), "{joined}");
+        assert!(joined.contains("Show all 12"), "{joined}");
+        assert!(
+            !joined.contains("clip_11.mp4"),
+            "top 10 shown initially: {joined}"
+        );
+        assert!(joined.contains("Videos"), "{joined}");
+        assert!(joined.contains(".mp4"), "{joined}");
+
+        // Strictly read-only: no checkboxes in the a11y tree.
+        let tree = a11y_tree(|ui| {
+            ui.set_width(300.0);
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == a11y::Role::CheckBox),
+            "Largest files & types card must never contain checkboxes"
+        );
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Link && n.label() == Some("Show in Explorer: clip_00.mp4")
+            }),
+            "missing Show in Explorer link"
+        );
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Link && n.label() == Some("Inspect folder: clip_00.mp4")
+            }),
+            "missing Inspect folder link"
         );
     }
 }
