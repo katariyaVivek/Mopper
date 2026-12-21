@@ -665,7 +665,6 @@ struct VisibleApps {
     matches: usize,
     total: usize,
     filtering: bool,
-    job_row: Option<usize>,
     active_count: usize,
     measured_bytes: u64,
     has_unmeasured_settled: bool,
@@ -680,7 +679,6 @@ struct VisibleAppsKey {
     apps_query: String,
     apps_sort: AppSort,
     apps_all: bool,
-    uninstall_app: Option<InstalledApp>,
     drives_pending_mask: u64,
 }
 
@@ -3906,7 +3904,6 @@ impl MopperApp {
             app: r.app.clone(),
             stage: Stage::Ask,
         });
-        self.visible_apps_cache = None;
     }
 
     /// *Uninstall {app}* confirmed: starts its own uninstaller.
@@ -4626,13 +4623,15 @@ impl MopperApp {
                 c.clean = Some(CleanClick::Cancel);
                 focus_after = Some(dock_clean_id());
             } else if self.uninstall.is_some() && !self.uninstall_busy() {
-                if let Some(job) = self
-                    .uninstall
-                    .as_ref()
-                    .filter(|j| matches!(j.stage, Stage::Ask))
-                {
-                    if let Some(k) = self.apps_view.iter().position(|r| r.app == job.app) {
-                        focus_after = Some(uninstall_link_id(k));
+                if self.apps_open {
+                    if let Some(job) = self
+                        .uninstall
+                        .as_ref()
+                        .filter(|j| matches!(j.stage, Stage::Ask))
+                    {
+                        if let Some(k) = self.apps_view.iter().position(|r| r.app == job.app) {
+                            focus_after = Some(uninstall_link_id(k));
+                        }
                     }
                 }
                 c.uninstall_close = true;
@@ -4658,13 +4657,15 @@ impl MopperApp {
             {
                 focus_after = Some(dock_clean_id());
             } else if c.uninstall_close {
-                if let Some(job) = self
-                    .uninstall
-                    .as_ref()
-                    .filter(|j| matches!(j.stage, Stage::Ask))
-                {
-                    if let Some(k) = self.apps_view.iter().position(|r| r.app == job.app) {
-                        focus_after = Some(uninstall_link_id(k));
+                if self.apps_open {
+                    if let Some(job) = self
+                        .uninstall
+                        .as_ref()
+                        .filter(|j| matches!(j.stage, Stage::Ask))
+                    {
+                        if let Some(k) = self.apps_view.iter().position(|r| r.app == job.app) {
+                            focus_after = Some(uninstall_link_id(k));
+                        }
                     }
                 }
             } else if let Some(id) = c.focus_after {
@@ -5331,7 +5332,6 @@ impl MopperApp {
         }
         if let Some(r) = c.uninstall_ask {
             self.ask_uninstall(r);
-            visible_apps_dirty = true;
         }
         if c.uninstall_go {
             self.go_uninstall();
@@ -5360,7 +5360,6 @@ impl MopperApp {
         }
         if c.uninstall_close && !self.uninstall_busy() {
             self.uninstall = None;
-            visible_apps_dirty = true;
         }
         if visible_apps_dirty {
             self.sync_visible_apps();
@@ -7852,8 +7851,11 @@ impl MopperApp {
                         self.group(ui, Group::Leftovers, c, narrow);
                         ui.add_space(10.0);
                     }
-                    // Stays while open, so what an uninstalled last app left is shown.
-                    if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
+                    // Stays while open or while an uninstall job is active, so progress and
+                    // leftovers remain visible even if the last app is removed or the card collapses.
+                    if self.apps_loaded
+                        && (self.apps_open || self.apps_count() > 0 || self.uninstall.is_some())
+                    {
                         self.apps_block(ui, c);
                         ui.add_space(10.0);
                     }
@@ -8898,7 +8900,6 @@ impl MopperApp {
             && cache.key.apps_sort == self.apps_sort
             && cache.key.apps_all == self.apps_all
             && cache.key.apps_query == self.apps_query
-            && cache.key.uninstall_app.as_ref() == self.uninstall.as_ref().map(|j| &j.app)
             && cache.key.drives_pending_mask == self.drives_pending_mask()
     }
 
@@ -8910,21 +8911,16 @@ impl MopperApp {
             apps_query: self.apps_query.clone(),
             apps_sort: self.apps_sort,
             apps_all: self.apps_all,
-            uninstall_app: self.uninstall.as_ref().map(|j| j.app.clone()),
             drives_pending_mask: self.drives_pending_mask(),
         }
     }
 
     /// Computes filtered and sorted indices into `apps_view` using precomputed
-    /// lowercase row keys, keeping any active uninstall job visible.
+    /// lowercase row keys.
     fn compute_visible_apps(&self) -> VisibleApps {
         let total = self.apps_view.len();
         let needle = self.apps_query.trim().to_lowercase();
         let filtering = !needle.is_empty();
-        let job_row = self
-            .uninstall
-            .as_ref()
-            .and_then(|j| self.apps_view.iter().position(|r| r.app == j.app));
 
         let mut active_count = 0usize;
         let mut measured_bytes = 0u64;
@@ -8971,23 +8967,17 @@ impl MopperApp {
         }
 
         let matches = indices.len();
-        let mut rows = if filtering || self.apps_all {
+        let rows = if filtering || self.apps_all {
             indices
         } else {
             indices.into_iter().take(APPS_SHOWN).collect()
         };
-        if let Some(jr) = job_row {
-            if !rows.contains(&jr) {
-                rows.push(jr);
-            }
-        }
 
         VisibleApps {
             rows,
             matches,
             total,
             filtering,
-            job_row,
             active_count,
             measured_bytes,
             has_unmeasured_settled,
@@ -9190,149 +9180,156 @@ impl MopperApp {
             size: size.as_deref(),
             a11y_label: &a11y_label,
         };
-        if collapsible_card(ui, self.motion(), open, &header, |ui| {
-            let fallback;
-            let visible: &VisibleApps = match &visible_open {
-                Some(v) => v.as_ref(),
-                None => {
-                    fallback = self.visible_apps_cached();
-                    fallback.as_ref()
-                }
-            };
-            hline(ui);
-            self.apps_toolbar(ui, visible, c);
-            if visible.filtering && visible.matches == 0 {
-                hline(ui);
-                ui.add_space(10.0);
-                let q = self.apps_query.trim();
-                let msg = format!("No apps match \"{q}\"");
-                let clear_w = link_hit_size(
-                    ui.painter()
-                        .layout_no_wrap("Clear search".into(), FontId::proportional(13.0), SHALLOWS)
-                        .size(),
-                )
-                .x;
-                let avail = ui.available_width();
-                let indent = 28.0;
-                let gap = 12.0;
-                let right_pad = 16.0;
-                let max_text_w = (avail - indent - gap - clear_w - right_pad).max(0.0);
-                if max_text_w >= 120.0 {
-                    let natural_w = ui
-                        .painter()
-                        .layout_no_wrap(msg.clone(), FontId::proportional(13.0), MIST)
-                        .size()
-                        .x;
-                    let text_w = natural_w.min(max_text_w);
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(MIN_TARGET);
-                        ui.add_space(indent);
-                        ui.spacing_mut().item_spacing.x = gap;
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(text_w, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(text_w);
-                                ui.add(
-                                    egui::Label::new(RichText::new(&msg).size(13.0).color(MIST))
-                                        .wrap(),
-                                );
-                            },
-                        );
-                        if link(ui, "Clear search", 13.0) {
-                            c.apps_query = Some(String::new());
-                        }
-                    });
-                } else {
-                    let text_w = (avail - indent - right_pad).max(0.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(indent);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(text_w, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(text_w);
-                                ui.add(
-                                    egui::Label::new(RichText::new(&msg).size(13.0).color(MIST))
-                                        .wrap(),
-                                );
-                            },
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(MIN_TARGET);
-                        ui.add_space(indent);
-                        if link(ui, "Clear search", 13.0) {
-                            c.apps_query = Some(String::new());
-                        }
-                    });
-                }
-                ui.add_space(10.0);
-            }
-            let ready = (self.auto_done || self.scan_stopped)
-                && self.scans_running == 0
-                && !self.restarting;
-            let stride = 1.0 + (ROW_H + 8.0) + 2.0 * ui.spacing().item_spacing.y;
-            let render_culled_rows = |ui: &mut Ui, slice: &[usize], c: &mut Clicks| {
-                cull_fixed_rows(
-                    ui,
-                    slice.len(),
-                    stride,
-                    |list_scope, idx, fid| {
-                        let k = slice[idx];
-                        fid == uninstall_link_id(k) || fid == app_row_id(list_scope, k)
-                    },
-                    |ui, idx| {
-                        let k = slice[idx];
-                        ui.push_id(k, |ui| {
-                            hline(ui);
-                            self.app_row(ui, k, &self.apps_view[k], ready, c);
-                        });
-                    },
-                );
-            };
-            let job_pos = visible
-                .job_row
-                .and_then(|jr| visible.rows.iter().position(|&k| k == jr));
-            if let Some(jp) = job_pos {
-                render_culled_rows(ui, &visible.rows[..jp], c);
-                let k = visible.rows[jp];
-                ui.push_id(k, |ui| {
+        let mut clicked = false;
+        let m = self.motion();
+        Frame::new()
+            .fill(if open { CURRENT } else { DEEP })
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(8.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let header_resp = disclosure_header(ui, m, open, &header);
+                clicked = header_resp.clicked();
+                if self.uninstall.is_some() {
                     hline(ui);
-                    self.app_row(ui, k, &self.apps_view[k], ready, c);
                     self.uninstall_panel(ui, c);
-                });
-                render_culled_rows(ui, &visible.rows[jp + 1..], c);
-            } else {
-                render_culled_rows(ui, &visible.rows, c);
-            }
-            if !visible.filtering && self.apps_view.len() > APPS_SHOWN {
-                hline(ui);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(28.0);
-                    let t = if self.apps_all {
-                        "Show fewer".to_string()
-                    } else {
-                        format!("Show all {}", fmt_count(self.apps_view.len() as u64))
+                }
+                reveal(ui, header_resp.id, open, m.disclosure(), |ui| {
+                    let fallback;
+                    let visible: &VisibleApps = match &visible_open {
+                        Some(v) => v.as_ref(),
+                        None => {
+                            fallback = self.visible_apps_cached();
+                            fallback.as_ref()
+                        }
                     };
-                    if link_labeled(ui, &t, &format!("{t}: Installed apps"), 13.0) {
-                        c.apps_all = true;
+                    hline(ui);
+                    self.apps_toolbar(ui, visible, c);
+                    if visible.filtering && visible.matches == 0 {
+                        hline(ui);
+                        ui.add_space(10.0);
+                        let q = self.apps_query.trim();
+                        let msg = format!("No apps match \"{q}\"");
+                        let clear_w = link_hit_size(
+                            ui.painter()
+                                .layout_no_wrap(
+                                    "Clear search".into(),
+                                    FontId::proportional(13.0),
+                                    SHALLOWS,
+                                )
+                                .size(),
+                        )
+                        .x;
+                        let avail = ui.available_width();
+                        let indent = 28.0;
+                        let gap = 12.0;
+                        let right_pad = 16.0;
+                        let max_text_w = (avail - indent - gap - clear_w - right_pad).max(0.0);
+                        if max_text_w >= 120.0 {
+                            let natural_w = ui
+                                .painter()
+                                .layout_no_wrap(msg.clone(), FontId::proportional(13.0), MIST)
+                                .size()
+                                .x;
+                            let text_w = natural_w.min(max_text_w);
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(MIN_TARGET);
+                                ui.add_space(indent);
+                                ui.spacing_mut().item_spacing.x = gap;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_width(text_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&msg).size(13.0).color(MIST),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                                if link(ui, "Clear search", 13.0) {
+                                    c.apps_query = Some(String::new());
+                                }
+                            });
+                        } else {
+                            let text_w = (avail - indent - right_pad).max(0.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(indent);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_width(text_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&msg).size(13.0).color(MIST),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(MIN_TARGET);
+                                ui.add_space(indent);
+                                if link(ui, "Clear search", 13.0) {
+                                    c.apps_query = Some(String::new());
+                                }
+                            });
+                        }
+                        ui.add_space(10.0);
+                    }
+                    let ready = (self.auto_done || self.scan_stopped)
+                        && self.scans_running == 0
+                        && !self.restarting;
+                    let stride = 1.0 + (ROW_H + 8.0) + 2.0 * ui.spacing().item_spacing.y;
+                    cull_fixed_rows(
+                        ui,
+                        visible.rows.len(),
+                        stride,
+                        |list_scope, idx, fid| {
+                            let k = visible.rows[idx];
+                            fid == uninstall_link_id(k) || fid == app_row_id(list_scope, k)
+                        },
+                        |ui, idx| {
+                            let k = visible.rows[idx];
+                            ui.push_id(k, |ui| {
+                                hline(ui);
+                                self.app_row(ui, k, &self.apps_view[k], ready, c);
+                            });
+                        },
+                    );
+                    if !visible.filtering && self.apps_view.len() > APPS_SHOWN {
+                        hline(ui);
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(28.0);
+                            let t = if self.apps_all {
+                                "Show fewer".to_string()
+                            } else {
+                                format!("Show all {}", fmt_count(self.apps_view.len() as u64))
+                            };
+                            if link_labeled(ui, &t, &format!("{t}: Installed apps"), 13.0) {
+                                c.apps_all = true;
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                    if visible.has_unmeasured_settled {
+                        hline(ui);
+                        ui.add_space(6.0);
+                        small_wrapped(
+                            ui,
+                            "Not measured: Windows doesn't say where the app is installed, it's on a drive Mopper hasn't scanned, or its folder is shared with other apps.",
+                            28.0,
+                        );
+                        ui.add_space(6.0);
                     }
                 });
-                ui.add_space(8.0);
-            }
-            if visible.has_unmeasured_settled {
-                hline(ui);
-                ui.add_space(6.0);
-                small_wrapped(
-                    ui,
-                    "Not measured: Windows doesn't say where the app is installed, it's on a drive Mopper hasn't scanned, or its folder is shared with other apps.",
-                    28.0,
-                );
-                ui.add_space(6.0);
-            }
-        }) {
+            });
+        if clicked {
             c.apps_open = true;
         }
     }
@@ -9463,7 +9460,23 @@ impl MopperApp {
     fn uninstall_panel(&self, ui: &mut Ui, c: &mut Clicks) {
         let Some(job) = &self.uninstall else { return };
         let name = job.app.name.as_str();
-        Frame::new().fill(ABYSS).inner_margin(Margin { left: 28, right: 40, top: 12, bottom: 14 }).show(ui, |ui| {
+        Frame::new()
+            .outer_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 12,
+                bottom: 14,
+            })
+            .fill(ABYSS)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(6.0)
+            .inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 12,
+                bottom: 14,
+            })
+            .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             let say = |ui: &mut Ui, t: &str| {
@@ -15550,17 +15563,17 @@ mod tests {
             Some("Alpha Unmeasured")
         );
 
-        // Active-job pinning: changing query to a different app keeps the active uninstall row & panel visible.
+        // Persistent banner: changing query to a different app keeps the active uninstall panel
+        // visible above the filtered list without pinning the unrelated row into search results.
         app.apply(Clicks {
             apps_query: Some("delta".into()),
             ..Default::default()
         });
         let visible = app.visible_apps();
         assert_eq!(visible.matches, 1);
-        assert_eq!(visible.rows, vec![0, 2]);
+        assert_eq!(visible.rows, vec![0]);
         let pinned = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
         assert!(pinned.iter().any(|t| t == "Delta Tool"), "{pinned:?}");
-        assert!(pinned.iter().any(|t| t == "Alpha Unmeasured"), "{pinned:?}");
         assert!(
             pinned.iter().any(|t| t == "Uninstall Alpha Unmeasured"),
             "{pinned:?}"
@@ -16118,7 +16131,8 @@ mod tests {
         });
         assert_eq!(app.visible_apps_cached().matches, 1);
 
-        // Invalidation on uninstall start & close.
+        // Uninstall start & close do not invalidate visible_apps_cache since the
+        // persistent banner is decoupled from visible app rows.
         let target_row = app
             .apps_view
             .iter()
@@ -16128,14 +16142,19 @@ mod tests {
             uninstall_ask: Some(target_row),
             ..Default::default()
         });
-        assert_eq!(app.visible_apps_cached().job_row, Some(target_row));
-        assert!(app.visible_apps_cached().rows.contains(&target_row));
+        assert!(matches!(
+            app.visible_apps_cached(),
+            std::borrow::Cow::Borrowed(_)
+        ));
 
         app.apply(Clicks {
             uninstall_close: true,
             ..Default::default()
         });
-        assert_eq!(app.visible_apps_cached().job_row, None);
+        assert!(matches!(
+            app.visible_apps_cached(),
+            std::borrow::Cow::Borrowed(_)
+        ));
 
         // Invalidation on apps_view reorder via apps_sort_by_size.
         app.apps_view[target_row].size = Some((500 * MB_, false));
@@ -16480,15 +16499,14 @@ mod tests {
             "clip rect below list must keep non-boundary app rows culled"
         );
 
-        // Open uninstall_panel at row 100 (visible.job_row = Some(100)).
+        // Open uninstall_panel for row 100 as a persistent banner at the top of the card.
         app.apply(Clicks {
             uninstall_ask: Some(100),
             ..Default::default()
         });
-        assert_eq!(app.visible_apps_cached().job_row, Some(100));
 
-        // Even when scrolled to top (0.0), row 100 and its uninstall_panel are rendered
-        // unconditionally, while off-screen rows before (e.g. 50) and after (e.g. 150) are culled.
+        // Even when scrolled, the persistent uninstall_panel renders unconditionally,
+        // while off-screen app rows (including row 100) are culled normally.
         let render_at = |scroll_y: f32| -> Vec<String> {
             let mut out = ctx.run_ui(input.clone(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -16515,23 +16533,21 @@ mod tests {
         let top_texts = render_at(0.0);
         assert!(top_texts.iter().any(|t| t == "EdgeApp 000"));
         assert!(
-            top_texts.iter().any(|t| t == "EdgeApp 100"),
-            "job_row must render unconditionally even when off-screen"
-        );
-        assert!(
             top_texts.iter().any(|t| t == "Uninstall EdgeApp 100"),
-            "uninstall_panel must render unconditionally at job_row"
+            "persistent uninstall_panel must render unconditionally"
         );
         assert!(!top_texts.iter().any(|t| t == "EdgeApp 050"));
+        assert!(!top_texts.iter().any(|t| t == "EdgeApp 100"));
         assert!(!top_texts.iter().any(|t| t == "EdgeApp 150"));
 
-        // Scroll past row 100 + uninstall_panel to row 160: row 160 is visible,
-        // row 100 remains rendered, and rows 0 and 199 are culled.
+        // Scroll to row 160: row 160 is visible, the persistent banner still renders,
+        // and off-screen rows 0, 100, and 199 are culled.
         let _ = render_at(160.0 * STRIDE);
         let below_texts = render_at(160.0 * STRIDE);
         assert!(below_texts.iter().any(|t| t == "EdgeApp 160"));
-        assert!(below_texts.iter().any(|t| t == "EdgeApp 100"));
+        assert!(below_texts.iter().any(|t| t == "Uninstall EdgeApp 100"));
         assert!(!below_texts.iter().any(|t| t == "EdgeApp 000"));
+        assert!(!below_texts.iter().any(|t| t == "EdgeApp 100"));
         assert!(!below_texts.iter().any(|t| t == "EdgeApp 199"));
 
         // Empty visible.rows (search filter with zero matches) must not panic.
@@ -42824,38 +42840,38 @@ mod tests {
         );
         assert_eq!(ctx.memory(|m| m.focused()), Some(tooltip_id));
 
-        // 3. With job_row active at row 40, both slices (before and after job_row) retain
-        // boundary rows and focused rows when off-screen.
+        // 3. With an active uninstall job for row 40, the persistent banner renders
+        // unconditionally while contiguous culling still retains focused off-screen rows.
         app.apply(Clicks {
             uninstall_ask: Some(40),
             ..Default::default()
         });
         ctx.memory_mut(|m| m.request_focus(uninstall_link_id(60)));
         let _ = run_scroll(&app, 0.0, vec![]);
-        let (texts_split_top, _) = run_scroll(&app, 0.0, vec![]);
+        let (texts_top, _) = run_scroll(&app, 0.0, vec![]);
         assert!(
-            texts_split_top.iter().any(|t| t == "App 041"),
-            "slice after job_row below viewport must retain its first boundary row (App 041)"
+            texts_top.iter().any(|t| t == "Uninstall App 040"),
+            "persistent uninstall banner must render unconditionally when scrolled to top"
         );
         assert!(
-            texts_split_top.iter().any(|t| t == "App 060"),
-            "slice after job_row must retain focused off-screen row (App 060)"
+            texts_top.iter().any(|t| t == "App 060"),
+            "culled list must retain focused off-screen row (App 060)"
         );
         assert_eq!(ctx.memory(|m| m.focused()), Some(uninstall_link_id(60)));
-        assert!(!texts_split_top.iter().any(|t| t == "App 075"));
+        assert!(!texts_top.iter().any(|t| t == "App 075"));
 
-        // Scroll below job_row: slice before job_row retains its last boundary row (App 039)
-        // and any focused row (App 005).
+        // Scroll far down: persistent banner still renders and focused off-screen row (App 005)
+        // remains mounted.
         ctx.memory_mut(|m| m.request_focus(uninstall_link_id(5)));
         let _ = run_scroll(&app, 2400.0, vec![]);
-        let (texts_split_bot, _) = run_scroll(&app, 2400.0, vec![]);
+        let (texts_bot, _) = run_scroll(&app, 2400.0, vec![]);
         assert!(
-            texts_split_bot.iter().any(|t| t == "App 039"),
-            "slice before job_row above viewport must retain its last boundary row (App 039)"
+            texts_bot.iter().any(|t| t == "Uninstall App 040"),
+            "persistent uninstall banner must render unconditionally when scrolled down"
         );
         assert!(
-            texts_split_bot.iter().any(|t| t == "App 005"),
-            "slice before job_row must retain focused off-screen row (App 005)"
+            texts_bot.iter().any(|t| t == "App 005"),
+            "culled list must retain focused off-screen row (App 005)"
         );
         assert_eq!(ctx.memory(|m| m.focused()), Some(uninstall_link_id(5)));
     }
@@ -43647,6 +43663,369 @@ mod tests {
             }),
             "missing Inspect folder link"
         );
+    }
+
+    #[test]
+    fn persistent_uninstall_banner_stays_visible_when_collapsed_across_busy_stages() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let editor = InstalledApp {
+            name: "Sample Editor".into(),
+            publisher: "Acme".into(),
+            location: Some(PathBuf::from(r"C:\Program Files\Sample Editor")),
+            removable: true,
+            ..Default::default()
+        };
+        let viewer = InstalledApp {
+            name: "Other Viewer".into(),
+            publisher: "Beta".into(),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps = vec![editor.clone(), viewer];
+        app.apps_loaded = true;
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        // Open, start waiting, then collapse Installed apps.
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(app.apps_open);
+
+        // Stage::Starting while collapsed
+        app.uninstall = Some(UninstallJob {
+            app: editor.clone(),
+            stage: Stage::Starting(std::thread::spawn(|| Ok(None))),
+        });
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(!app.apps_open);
+        assert!(app.scan_again_blocker().is_some());
+        assert!(app.clean_blocker().is_some());
+        let starting_texts = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            starting_texts.contains("Starting the uninstaller for Sample Editor"),
+            "Starting stage banner must stay visible when collapsed: {starting_texts}"
+        );
+        assert!(
+            !starting_texts.contains("Filter apps") && !starting_texts.contains("Other Viewer"),
+            "Toolbar and app rows must remain collapsed: {starting_texts}"
+        );
+
+        // Stage::Waiting while collapsed
+        app.uninstall = Some(UninstallJob {
+            app: editor.clone(),
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        let waiting_texts = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            waiting_texts.contains("Waiting for Sample Editor to be uninstalled."),
+            "Waiting stage banner must stay visible when collapsed: {waiting_texts}"
+        );
+        assert!(
+            waiting_texts.contains("Stop waiting"),
+            "Stop waiting link must stay visible when collapsed: {waiting_texts}"
+        );
+        assert!(
+            !waiting_texts.contains("Filter apps") && !waiting_texts.contains("Other Viewer"),
+            "Toolbar and app rows must remain collapsed during Waiting: {waiting_texts}"
+        );
+        let waiting_a11y = a11y_tree(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(
+            waiting_a11y
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Waiting for Sample Editor to be uninstalled.")),
+            "Live status announcement must fire when collapsed"
+        );
+
+        // Stage::Looking while collapsed
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.uninstall = Some(UninstallJob {
+            app: editor,
+            stage: Stage::Looking {
+                handle: std::thread::spawn(|| uninstall::Left {
+                    apps: vec![],
+                    findings: vec![],
+                    shared: vec![],
+                    elsewhere: None,
+                }),
+                cancel,
+                stopping: false,
+            },
+        });
+        let looking_texts = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            looking_texts
+                .contains("Windows no longer lists Sample Editor. Looking for what it left"),
+            "Looking stage banner must stay visible when collapsed: {looking_texts}"
+        );
+        assert!(
+            looking_texts.contains("Stop looking"),
+            "Stop looking link must stay visible when collapsed: {looking_texts}"
+        );
+        assert!(
+            !looking_texts.contains("Filter apps") && !looking_texts.contains("Other Viewer"),
+            "Toolbar and app rows must remain collapsed during Looking: {looking_texts}"
+        );
+    }
+
+    #[test]
+    fn persistent_uninstall_banner_survives_collapse_reopen_and_last_app_removal() {
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        });
+        let solo = InstalledApp {
+            name: "Solo App".into(),
+            publisher: "Acme".into(),
+            location: Some(PathBuf::from(r"D:\Apps\Solo App")),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps = vec![solo.clone()];
+        app.apps_loaded = true;
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        // Open Installed apps so apps_view contains Solo App.
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert_eq!(app.apps_count(), 1);
+
+        // Complete uninstall: self.apps becomes empty (last removable app removed).
+        let mut leftover = scanned(vec![root.join(r"Users\Test\AppData\Roaming\Solo App")]);
+        leftover.group = Group::Leftovers;
+        leftover.title = "Solo App".into();
+        leftover.bytes = 4 * MB_;
+        let stage = app.found(
+            &solo,
+            uninstall::Left {
+                apps: vec![],
+                findings: vec![leftover],
+                shared: vec![(
+                    PathBuf::from(r"C:\ProgramData\Acme"),
+                    "shared with Acme Suite".into(),
+                )],
+                elsewhere: Some(PathBuf::from(r"D:\Apps\Solo App")),
+            },
+        );
+        app.uninstall = Some(UninstallJob {
+            app: solo.clone(),
+            stage,
+        });
+        assert_eq!(app.apps.len(), 0);
+
+        // Collapse Installed apps: apps_count() == 0 and apps_open == false,
+        // yet the card and leftover banner must stay rendered in draw().
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(!app.apps_open);
+        assert_eq!(app.apps_count(), 0);
+
+        let draw_texts = |app: &mut MopperApp| -> String {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            collect_texts(&out.shapes).join(" ")
+        };
+
+        let collapsed_draw = draw_texts(&mut app);
+        assert!(
+            collapsed_draw.contains("Installed apps"),
+            "Installed apps card must stay rendered when last app is removed and uninstall is active: {collapsed_draw}"
+        );
+        assert!(
+            collapsed_draw.contains("Solo App is uninstalled."),
+            "Stage::Found headline must stay visible when collapsed: {collapsed_draw}"
+        );
+        assert!(
+            collapsed_draw.contains("shared with Acme Suite")
+                && collapsed_draw.contains("Show in Explorer")
+                && collapsed_draw.contains("Recycle")
+                && collapsed_draw.contains("Keep them"),
+            "All leftover controls must stay visible when collapsed: {collapsed_draw}"
+        );
+
+        // Reopen Installed apps: apps_view rebuilds from empty self.apps, dropping Solo App.
+        // Stage::Found controls must still remain visible!
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(app.apps_open);
+        assert!(app.apps_view.is_empty());
+        let reopened_texts = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            reopened_texts.contains("Solo App is uninstalled.")
+                && reopened_texts.contains("shared with Acme Suite")
+                && reopened_texts.contains("Show in Explorer")
+                && reopened_texts.contains("Recycle")
+                && reopened_texts.contains("Keep them"),
+            "Reopening Installed apps must preserve Stage::Found controls after apps_view rebuild: {reopened_texts}"
+        );
+
+        // Also verify Stage::Note survives collapse & reopen after apps_view rebuild.
+        app.uninstall = Some(UninstallJob {
+            app: solo,
+            stage: Stage::Note {
+                text: "Windows no longer lists Solo App. Stopped looking for what it left. Scan again looks again.".into(),
+                action: Some(RecoveryAction::ScanAgain),
+            },
+        });
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(!app.apps_open);
+        let note_collapsed = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            note_collapsed.contains("Windows no longer lists Solo App.")
+                && note_collapsed.contains("Close"),
+            "Stage::Note must stay visible when collapsed: {note_collapsed}"
+        );
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        let note_reopened = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            note_reopened.contains("Windows no longer lists Solo App.")
+                && note_reopened.contains("Close"),
+            "Stage::Note must stay visible when reopened: {note_reopened}"
+        );
+
+        // Collapse and close the uninstall job: card should now hide since apps_count() == 0.
+        app.apply(Clicks {
+            apps_open: true,
+            uninstall_close: true,
+            ..Default::default()
+        });
+        assert!(!app.apps_open);
+        assert!(app.uninstall.is_none());
+        let after_close = draw_texts(&mut app);
+        assert!(
+            !after_close.contains("Installed apps"),
+            "Installed apps card should hide once uninstall is closed and no removable apps remain: {after_close}"
+        );
+    }
+
+    #[test]
+    fn escape_closes_non_busy_uninstall_banner_whether_collapsed_or_expanded() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let sample = InstalledApp {
+            name: "Sample Editor".into(),
+            publisher: "Acme".into(),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps = vec![sample.clone()];
+        app.apps_loaded = true;
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        let press_escape = |app: &mut MopperApp| {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+                events: vec![tooltip_key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            ctx.memory(|m| m.focused())
+        };
+
+        // Non-busy stages while collapsed (apps_open == false) and with apps_view empty:
+        // Escape must dismiss self.uninstall cleanly without focusing a hidden row link.
+        for stage in [
+            Stage::Ask,
+            Stage::StillListed {
+                checked_again: false,
+            },
+            Stage::Found {
+                rows: vec![],
+                shared: vec![],
+                elsewhere: None,
+                stopped: false,
+            },
+            Stage::Note {
+                text: "Stopped waiting while Windows still lists Sample Editor.".into(),
+                action: None,
+            },
+        ] {
+            app.apps_open = false;
+            app.apps_view.clear();
+            app.uninstall = Some(UninstallJob {
+                app: sample.clone(),
+                stage,
+            });
+            let focused = press_escape(&mut app);
+            assert!(
+                app.uninstall.is_none(),
+                "Escape must dismiss non-busy uninstall banner while collapsed"
+            );
+            assert!(
+                focused.is_none(),
+                "Escape while collapsed must not request focus on a hidden app row"
+            );
+        }
+
+        // Busy stage (Waiting) while collapsed: Escape must NOT dismiss self.uninstall.
+        app.apps_open = false;
+        app.uninstall = Some(UninstallJob {
+            app: sample.clone(),
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        let _ = press_escape(&mut app);
+        assert!(
+            app.uninstall.is_some(),
+            "Escape must not dismiss busy Stage::Waiting banner"
+        );
+
+        // Expanded with Stage::Ask when app row is absent from apps_view: still closes cleanly.
+        app.apps_open = true;
+        app.apps_view.clear();
+        app.uninstall = Some(UninstallJob {
+            app: sample,
+            stage: Stage::Ask,
+        });
+        let focused = press_escape(&mut app);
+        assert!(
+            app.uninstall.is_none(),
+            "Escape must dismiss Stage::Ask even if app row is no longer in apps_view"
+        );
+        assert!(focused.is_none());
     }
 
     #[test]
