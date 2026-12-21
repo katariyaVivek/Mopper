@@ -353,15 +353,18 @@ pub fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
 }
 
 /// Validates that `path` and every ancestor on the way to it is a real local
-/// directory (not a symlink or NTFS junction) and pins an open directory handle
+/// directory (not a symlink or NTFS junction; cloud placeholders are allowed) and pins an open directory handle
 /// to close the TOCTOU window before walking.
 #[cfg(any(windows, test))]
 fn pin_local_job_dir(path: &std::path::Path) -> Option<crate::platform::Held> {
     if !is_local_job_path(path) {
         return None;
     }
-    crate::platform::check_chain(path).ok()?;
-    let held = crate::platform::pin(path).ok()?;
+    // Refuse junctions and links only, like the scan: a OneDrive or other
+    // cloud placeholder folder is a reparse point too, and the scan measures
+    // inside it, so the helper must be able to as well.
+    crate::platform::check_link_chain(path).ok()?;
+    let held = crate::platform::pin_no_links(path).ok()?;
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
