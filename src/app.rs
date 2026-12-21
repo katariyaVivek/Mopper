@@ -335,6 +335,7 @@ struct Clicks {
     inspect_query: Option<String>,
     inspect_search_all: bool,
     close_guard: Option<CloseGuardClick>,
+    focus_after: Option<egui::Id>,
 }
 
 enum InspectOutcome {
@@ -377,6 +378,97 @@ impl Drop for BigFilesRefresh {
     }
 }
 
+/// Lightweight reference to a cached `DriveState.tree` node used as an
+/// immediate preview while `mopper-inspect` is measuring, avoiding UI-thread
+/// `DirNode` deep clones and drops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedPreviewRef {
+    drive_idx: usize,
+    drive_root: PathBuf,
+    rel_path: Vec<String>,
+}
+
+impl CachedPreviewRef {
+    fn resolve<'a>(&self, drives: &'a [DriveState]) -> Option<&'a DirNode> {
+        let d = drives.get(self.drive_idx)?;
+        if d.info.root != self.drive_root {
+            return None;
+        }
+        node_at(&d.tree, &self.rel_path)
+    }
+}
+
+/// Retained node budget for `mopper-inspect` trees before pruning deep folders
+/// smaller than `INSPECT_PRUNE_MIN_BYTES`.
+const INSPECT_MAX_NODES: usize = 50_000;
+const INSPECT_PRUNE_MIN_BYTES: u64 = 1024 * 1024;
+
+fn dir_nodes_exceed(root: &DirNode, limit: usize) -> bool {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        count += 1;
+        if count > limit {
+            return true;
+        }
+        for c in &node.children {
+            stack.push(c);
+        }
+    }
+    false
+}
+
+/// Bounds large inspected trees off the UI thread by folding `depth >= 1`
+/// children smaller than `min_bytes` into their parent's `other_bytes` once
+/// retained nodes exceed `max_nodes`. Preserves `bytes`, `files`, `newest`,
+/// `unreadable`, and all depth-0 children so small folders remain lossless.
+fn prune_inspect_tree(root: &mut DirNode, max_nodes: usize, min_bytes: u64) {
+    if !dir_nodes_exceed(root, max_nodes) {
+        return;
+    }
+    let mut stack: Vec<&mut DirNode> = root.children.iter_mut().collect();
+    while let Some(node) = stack.pop() {
+        let mut folded = 0u64;
+        node.children.retain(|c| {
+            if c.bytes < min_bytes {
+                folded += c.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        node.other_bytes += folded;
+        if node.children.capacity() > node.children.len() {
+            node.children.shrink_to_fit();
+        }
+        for c in &mut node.children {
+            stack.push(c);
+        }
+    }
+}
+
+/// Drops an `InspectedFolder` while keeping cancellation synchronous and
+/// offloading non-trivial `DirNode` teardown onto a detached worker thread.
+fn drop_inspected_off_ui(inspected: Option<InspectedFolder>) {
+    let Some(mut insp) = inspected else {
+        return;
+    };
+    let stage = std::mem::replace(&mut insp.stage, InspectStage::Error(String::new()));
+    // Drop `insp` synchronously so any running `BigFilesRefresh` cancels immediately.
+    drop(insp);
+    // `InspectStage::Measuring` drops synchronously here so `InspectWalk` cancels immediately.
+    if let InspectStage::Ready { root_node, .. } = stage {
+        if !root_node.children.is_empty() {
+            if let Err(e) = std::thread::Builder::new()
+                .name("mopper-drop".into())
+                .spawn(move || drop(root_node))
+            {
+                let _ = e;
+            }
+        }
+    }
+}
+
 enum InspectStage {
     /// Target is on an unscanned external/network drive or an unlisted path:
     /// nothing has been read yet; wait for explicit confirmation.
@@ -386,10 +478,10 @@ enum InspectStage {
     },
     /// Background `mopper-inspect` walk is running with `keep_min = 0`.
     Measuring {
-        preview: Option<DirNode>,
+        preview: Option<CachedPreviewRef>,
         walk: InspectWalk,
     },
-    /// Full subtree measured with `keep_min = 0` (no depth cap, small folders kept).
+    /// Full subtree measured (lossless up to `INSPECT_MAX_NODES`, bounded on large trees).
     Ready {
         root_node: DirNode,
         big_files: Vec<(String, u64)>,
@@ -429,12 +521,12 @@ impl InspectedFolder {
         p
     }
 
-    fn current_node(&self) -> Option<&DirNode> {
+    fn current_node<'a>(&'a self, drives: &'a [DriveState]) -> Option<&'a DirNode> {
         let root = match &self.stage {
             InspectStage::Ready { root_node, .. } => Some(root_node),
             InspectStage::Measuring {
                 preview: Some(p), ..
-            } => Some(p),
+            } => p.resolve(drives),
             _ => None,
         }?;
         node_at(root, &self.rel_path)
@@ -1244,27 +1336,32 @@ impl MopperApp {
         }
     }
 
-    /// Reuse cached `DriveState.tree` data only as an immediate preview when
-    /// the folder is already above 1 MiB.
-    fn cached_preview(&self, path: &Path) -> Option<DirNode> {
-        let d = self
+    /// Reuse cached `DriveState.tree` data by reference as an immediate preview
+    /// when the folder is already above 1 MiB.
+    fn cached_preview(&self, path: &Path) -> Option<CachedPreviewRef> {
+        let (drive_idx, d) = self
             .drives
             .iter()
-            .filter(|d| is_within(path, &d.info.root))
-            .max_by_key(|d| platform::norm(&d.info.root).len())?;
-        let rel = platform::rel_comps(path, &d.info.root);
-        let node = if rel.is_empty() {
+            .enumerate()
+            .filter(|(_, d)| is_within(path, &d.info.root))
+            .max_by_key(|(_, d)| platform::norm(&d.info.root).len())?;
+        let rel_path = platform::rel_comps(path, &d.info.root);
+        let node = if rel_path.is_empty() {
             Some(&d.tree)
         } else {
-            node_at(&d.tree, &rel)
+            node_at(&d.tree, &rel_path)
         }?;
-        (node.bytes >= 1024 * 1024).then(|| node.clone())
+        (node.bytes >= 1024 * 1024).then(|| CachedPreviewRef {
+            drive_idx,
+            drive_root: d.info.root.clone(),
+            rel_path,
+        })
     }
 
     /// Open `raw_path` in the in-place *Inspected folder* card. Cancels any
     /// previous inspection walk and frees its temporary `DirNode`.
     fn open_inspect(&mut self, raw_path: PathBuf, confirmed: bool) {
-        self.inspected = None;
+        drop_inspected_off_ui(self.inspected.take());
         self.inspect_query.clear();
         self.inspect_search_all = false;
         self.inspect_search_cache = None;
@@ -1345,10 +1442,16 @@ impl MopperApp {
                                     older_than: 0,
                                     denied: None,
                                 };
-                                let (node, big_files) = w.walk_with_top_files(&walk_path, name, 5);
+                                let (mut node, big_files) =
+                                    w.walk_with_top_files(&walk_path, name, 5);
                                 let big_files = if c_flag.load(Relaxed) {
                                     Vec::new()
                                 } else {
+                                    prune_inspect_tree(
+                                        &mut node,
+                                        INSPECT_MAX_NODES,
+                                        INSPECT_PRUNE_MIN_BYTES,
+                                    );
                                     big_files
                                 };
                                 InspectOutcome::Ready {
@@ -1384,8 +1487,8 @@ impl MopperApp {
     }
 
     fn close_inspect(&mut self) {
-        // Dropping `InspectWalk` sets its cancel flag and frees any `DirNode`.
-        self.inspected = None;
+        // Cancels any active walk/refresh synchronously and offloads large `DirNode` drops.
+        drop_inspected_off_ui(self.inspected.take());
         self.inspect_query.clear();
         self.inspect_search_all = false;
         self.inspect_search_cache = None;
@@ -1393,17 +1496,23 @@ impl MopperApp {
 
     fn navigate_breadcrumb(&mut self, target: PathBuf) {
         let target = platform::normalize_inspect_path(&target);
-        if let Some(insp) = self.inspected.as_mut() {
-            if is_within(&target, &insp.root_path)
-                && matches!(
-                    insp.stage,
-                    InspectStage::Ready { .. }
-                        | InspectStage::Measuring {
-                            preview: Some(_),
-                            ..
-                        }
-                )
-            {
+        let can_nav_in_place = self.inspected.as_ref().is_some_and(|insp| {
+            is_within(&target, &insp.root_path)
+                && match &insp.stage {
+                    InspectStage::Ready { .. } => true,
+                    InspectStage::Measuring {
+                        preview: Some(p), ..
+                    } => {
+                        let rel = platform::rel_comps(&target, &insp.root_path);
+                        p.resolve(&self.drives)
+                            .and_then(|root| node_at(root, &rel))
+                            .is_some()
+                    }
+                    _ => false,
+                }
+        });
+        if can_nav_in_place {
+            if let Some(insp) = self.inspected.as_mut() {
                 insp.rel_path = platform::rel_comps(&target, &insp.root_path);
                 insp.show_all = false;
                 insp.cache = None;
@@ -4184,6 +4293,8 @@ impl MopperApp {
                         focus_after = Some(uninstall_link_id(k));
                     }
                 }
+            } else if let Some(id) = c.focus_after {
+                focus_after = Some(id);
             }
         }
         self.apply_with_ctx(c, Some(ui.ctx()));
@@ -6021,56 +6132,25 @@ impl MopperApp {
             };
             if visible > 0 {
                 let spacing_y = ui.spacing().item_spacing.y;
-                let row_stride = |m: &FolderMatch| drive_search_row_height(m) + spacing_y;
-                let list_top = ui.cursor().min.y;
-                let clip = ui.clip_rect();
-                let (first, last, above_h, below_h) = if !clip.is_positive() {
-                    let total_h: f32 = matches[..visible].iter().map(&row_stride).sum();
-                    (0, 0, 0.0, total_h)
-                } else {
-                    let mut y = list_top;
-                    let mut first = visible;
-                    let mut last = 0;
-                    for (idx, m) in matches[..visible].iter().enumerate() {
-                        let h = row_stride(m);
-                        let row_top = y;
-                        let row_bot = y + h;
-                        if row_bot >= clip.min.y && row_top <= clip.max.y {
-                            if first == visible {
-                                first = idx;
+                cull_variable_rows(
+                    ui,
+                    visible,
+                    |row_idx| drive_search_row_height(&matches[row_idx]) + spacing_y,
+                    |list_scope, row_idx, fid| fid == drive_search_row_id(list_scope, row_idx),
+                    |ui, row_idx| {
+                        let m = &matches[row_idx];
+                        ui.push_id(("drive_search_row", row_idx), |ui| {
+                            let id = ui.scope_id().with("drive_search_item");
+                            if drive_search_row_with_id(ui, id, m) {
+                                let mut full = d.info.root.clone();
+                                for seg in &m.rel_path {
+                                    full.push(seg);
+                                }
+                                c.inspect = Some(full);
                             }
-                            last = idx + 1;
-                        }
-                        y = row_bot;
-                    }
-                    let (first, last) = if first < last {
-                        (first.saturating_sub(1), (last + 1).min(visible))
-                    } else {
-                        (0, 0)
-                    };
-                    let above_h: f32 = matches[..first].iter().map(&row_stride).sum();
-                    let below_h: f32 = matches[last..visible].iter().map(&row_stride).sum();
-                    (first, last, above_h, below_h)
-                };
-                if above_h > 0.0 {
-                    ui.add_space(above_h);
-                }
-                for (idx, m) in matches[first..last].iter().enumerate() {
-                    let row_idx = first + idx;
-                    ui.push_id(("drive_search_row", row_idx), |ui| {
-                        if drive_search_row(ui, m) {
-                            let mut full = d.info.root.clone();
-                            for seg in &m.rel_path {
-                                full.push(seg);
-                            }
-                            c.inspect = Some(full);
-                        }
-                    });
-                }
-                ui.skip_ahead_auto_ids(visible - (last - first));
-                if below_h > 0.0 {
-                    ui.add_space(below_h);
-                }
+                        });
+                    },
+                );
             }
             if matches.len() > DRIVE_SEARCH_LIMIT {
                 let text = if self.drive_search_all {
@@ -6492,7 +6572,7 @@ impl MopperApp {
             self.inspect_search_cache = None;
             return;
         };
-        let Some(node) = insp.current_node() else {
+        let Some(node) = insp.current_node(&self.drives) else {
             self.inspect_search_cache = None;
             return;
         };
@@ -6979,12 +7059,17 @@ impl MopperApp {
                     } else {
                         total_findings
                     };
-                    if total_findings > 0 || !self.checklist_query.is_empty() {
-                        self.checklist_search_bar(ui, total_matches, total_findings, c);
+                    let checklist_search_id = if total_findings > 0
+                        || !self.checklist_query.is_empty()
+                    {
+                        let id = self.checklist_search_bar(ui, total_matches, total_findings, c);
                         ui.add_space(10.0);
-                    }
+                        Some(id)
+                    } else {
+                        None
+                    };
                     if filtering && total_matches == 0 {
-                        self.checklist_empty_search(ui, c);
+                        self.checklist_empty_search(ui, checklist_search_id, c);
                         ui.add_space(10.0);
                     } else {
                         self.group(ui, Group::CachesTemp, c, narrow);
@@ -7011,7 +7096,7 @@ impl MopperApp {
         total_matches: usize,
         total_findings: usize,
         c: &mut Clicks,
-    ) {
+    ) -> egui::Id {
         let filtering = self.checklist_filtering();
         let summary = filtering.then(|| {
             if total_matches == 0 {
@@ -7037,7 +7122,7 @@ impl MopperApp {
                 let mut query = self.checklist_query.clone();
                 let avail = ui.available_width();
                 let input_w = 280.0f32.min((avail - 24.0).max(120.0));
-                search_field(
+                let edit_resp = search_field(
                     ui,
                     &mut query,
                     &SearchFieldConfig {
@@ -7055,10 +7140,12 @@ impl MopperApp {
                 if query != self.checklist_query {
                     c.checklist_query = Some(query);
                 }
-            });
+                edit_resp.id
+            })
+            .inner
     }
 
-    fn checklist_empty_search(&self, ui: &mut Ui, c: &mut Clicks) {
+    fn checklist_empty_search(&self, ui: &mut Ui, search_id: Option<egui::Id>, c: &mut Clicks) {
         Frame::new()
             .fill(DEEP)
             .stroke(Stroke::new(1.0, SHORE))
@@ -7077,6 +7164,7 @@ impl MopperApp {
                     );
                     if link(ui, "Clear search", 13.0) {
                         c.checklist_query = Some(String::new());
+                        c.focus_after = search_id;
                     }
                 });
             });
@@ -7119,7 +7207,7 @@ impl MopperApp {
             InspectStage::Error(_) => (String::new(), MIST),
             InspectStage::File { size } => (amount(*size), FOAM),
             InspectStage::Ready { .. } | InspectStage::Measuring { .. } => {
-                match insp.current_node() {
+                match insp.current_node(&self.drives) {
                     Some(n) if n.unreadable > 0 => (format!("≥\u{a0}{}", amount(n.bytes)), FOAM),
                     Some(n) => (amount(n.bytes), FOAM),
                     None => ("Measuring…".to_string(), MIST),
@@ -7254,7 +7342,7 @@ impl MopperApp {
                         ui.add(egui::Label::new(RichText::new(&ex.consequence).size(13.0).color(MIST)).wrap());
 
                         // Why Mopper thinks this (evidence box)
-                        let node_opt = insp.current_node();
+                        let node_opt = insp.current_node(&self.drives);
                         let extra_unreadable = node_opt.map_or(0, |n| n.unreadable);
                         if !ex.evidence.is_empty() || extra_unreadable > 0 {
                             Frame::new()
@@ -7287,9 +7375,9 @@ impl MopperApp {
                         }
 
                         // Live progress while measuring
-                        if let InspectStage::Measuring { preview, walk } = &insp.stage {
+                        if let InspectStage::Measuring { walk, .. } = &insp.stage {
                             let files = walk.counters.files.load(Relaxed);
-                            let status = if preview.is_some() {
+                            let status = if node_opt.is_some() {
                                 format!("Showing cached overview while measuring exact contents… {} scanned", files_text(files))
                             } else {
                                 format!("Measuring folder… {} scanned", files_text(files))
@@ -7301,11 +7389,7 @@ impl MopperApp {
                         if let Some(node) = node_opt {
                             let can_filter = matches!(
                                 insp.stage,
-                                InspectStage::Ready { .. }
-                                    | InspectStage::Measuring {
-                                        preview: Some(_),
-                                        ..
-                                    }
+                                InspectStage::Ready { .. } | InspectStage::Measuring { .. }
                             ) && (!node.children.is_empty() || !self.inspect_query.is_empty());
                             if can_filter {
                                 ui.add_space(2.0);
@@ -7360,43 +7444,36 @@ impl MopperApp {
                                             matches.len().min(INSPECT_CHILDREN_SHOWN)
                                         };
                                         let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
-                                        let list_top = ui.cursor().min.y;
-                                        let clip = ui.clip_rect();
-                                        let (first, last) = if shown == 0 || !clip.is_positive() {
-                                            (0, 0)
-                                        } else {
-                                            let first = (((clip.min.y - list_top) / stride).floor()
-                                                - 1.0)
-                                                .max(0.0)
-                                                as usize;
-                                            let last = ((((clip.max.y - list_top) / stride).ceil()
-                                                + 1.0)
-                                                .max(0.0)
-                                                as usize)
-                                                .min(shown);
-                                            (first.min(last), last)
-                                        };
-                                        if first > 0 {
-                                            ui.add_space(first as f32 * stride);
-                                        }
-                                        for (idx, m) in matches[first..last].iter().enumerate() {
-                                            let match_idx = first + idx;
-                                            ui.push_id(("inspect_match", match_idx), |ui| {
-                                                hline(ui);
-                                                let sz = if m.unreadable > 0 {
-                                                    format!("≥\u{a0}{}", amount(m.bytes))
-                                                } else {
-                                                    amount(m.bytes)
-                                                };
-                                                if inspect_item_row(ui, &m.rel_display, &sz, true) {
-                                                    c.inspect_descendant = Some(m.rel_path.clone());
-                                                }
-                                            });
-                                        }
-                                        ui.skip_ahead_auto_ids(shown - (last - first));
-                                        if last < shown {
-                                            ui.add_space((shown - last) as f32 * stride);
-                                        }
+                                        cull_fixed_rows(
+                                            ui,
+                                            shown,
+                                            stride,
+                                            |list_scope, match_idx, fid| {
+                                                fid == inspect_match_row_id(list_scope, match_idx)
+                                            },
+                                            |ui, match_idx| {
+                                                let m = &matches[match_idx];
+                                                ui.push_id(("inspect_match", match_idx), |ui| {
+                                                    let id = ui.scope_id().with("inspect_item");
+                                                    hline(ui);
+                                                    let sz = if m.unreadable > 0 {
+                                                        format!("≥\u{a0}{}", amount(m.bytes))
+                                                    } else {
+                                                        amount(m.bytes)
+                                                    };
+                                                    if inspect_item_row_with_id(
+                                                        ui,
+                                                        id,
+                                                        &m.rel_display,
+                                                        &sz,
+                                                        true,
+                                                    ) {
+                                                        c.inspect_descendant =
+                                                            Some(m.rel_path.clone());
+                                                    }
+                                                });
+                                            },
+                                        );
                                         if matches.len() > INSPECT_CHILDREN_SHOWN {
                                             hline(ui);
                                             ui.add_space(6.0);
@@ -7439,48 +7516,38 @@ impl MopperApp {
                                 if has_rows {
                                     ui.add_space(2.0);
                                     let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
-                                    let list_top = ui.cursor().min.y;
-                                    let clip = ui.clip_rect();
-                                    let (first, last) = if shown == 0 || !clip.is_positive() {
-                                        (0, 0)
-                                    } else {
-                                        let first = (((clip.min.y - list_top) / stride).floor()
-                                            - 1.0)
-                                            .max(0.0)
-                                            as usize;
-                                        let last = ((((clip.max.y - list_top) / stride).ceil()
-                                            + 1.0)
-                                            .max(0.0)
-                                            as usize)
-                                            .min(shown);
-                                        (first.min(last), last)
-                                    };
-                                    if first > 0 {
-                                        ui.add_space(first as f32 * stride);
-                                    }
-                                    for (idx, child) in
-                                        node.children[first..last].iter().enumerate()
-                                    {
-                                        ui.push_id(first + idx, |ui| {
-                                            hline(ui);
-                                            let sz = if child.unreadable > 0 {
-                                                format!("≥\u{a0}{}", amount(child.bytes))
-                                            } else {
-                                                amount(child.bytes)
-                                            };
-                                            if inspect_item_row(ui, &child.name, &sz, true) {
-                                                c.inspect_child = Some(child.name.clone());
-                                            }
-                                        });
-                                    }
                                     // Keep later auto ids (Show all, file rows, the
                                     // checklist below) independent of how many rows
-                                    // scrolling left on screen: advance the counter as
-                                    // if every row had been drawn.
-                                    ui.skip_ahead_auto_ids(shown - (last - first));
-                                    if last < shown {
-                                        ui.add_space((shown - last) as f32 * stride);
-                                    }
+                                    // scrolling left on screen.
+                                    cull_fixed_rows(
+                                        ui,
+                                        shown,
+                                        stride,
+                                        |list_scope, child_idx, fid| {
+                                            fid == inspect_child_row_id(list_scope, child_idx)
+                                        },
+                                        |ui, child_idx| {
+                                            let child = &node.children[child_idx];
+                                            ui.push_id(child_idx, |ui| {
+                                                let id = ui.scope_id().with("inspect_item");
+                                                hline(ui);
+                                                let sz = if child.unreadable > 0 {
+                                                    format!("≥\u{a0}{}", amount(child.bytes))
+                                                } else {
+                                                    amount(child.bytes)
+                                                };
+                                                if inspect_item_row_with_id(
+                                                    ui,
+                                                    id,
+                                                    &child.name,
+                                                    &sz,
+                                                    true,
+                                                ) {
+                                                    c.inspect_child = Some(child.name.clone());
+                                                }
+                                            });
+                                        },
+                                    );
                                     if node.children.len() > INSPECT_CHILDREN_SHOWN {
                                         hline(ui);
                                         ui.add_space(6.0);
@@ -7538,14 +7605,14 @@ impl MopperApp {
                 if !matches!(insp.stage, InspectStage::Error(_)) {
                     let export_content = match &insp.stage {
                         InspectStage::Ready { big_files, .. } => {
-                            insp.current_node().map(|node| export::InspectedContent::Folder {
+                            insp.current_node(&self.drives).map(|node| export::InspectedContent::Folder {
                                 node,
                                 big_files,
                             })
                         }
                         InspectStage::Measuring {
                             preview: Some(_), ..
-                        } => insp.current_node().map(|node| export::InspectedContent::Folder {
+                        } => insp.current_node(&self.drives).map(|node| export::InspectedContent::Folder {
                             node,
                             big_files: &[],
                         }),
@@ -8352,37 +8419,22 @@ impl MopperApp {
                 && !self.restarting;
             let stride = 1.0 + (ROW_H + 8.0) + 2.0 * ui.spacing().item_spacing.y;
             let render_culled_rows = |ui: &mut Ui, slice: &[usize], c: &mut Clicks| {
-                let count = slice.len();
-                if count == 0 {
-                    return;
-                }
-                let list_top = ui.cursor().min.y;
-                let clip = ui.clip_rect();
-                let (first, last) = if !clip.is_positive() {
-                    (0, 0)
-                } else {
-                    let first =
-                        (((clip.min.y - list_top) / stride).floor() - 1.0).max(0.0) as usize;
-                    let last = ((((clip.max.y - list_top) / stride).ceil() + 1.0).max(0.0)
-                        as usize)
-                        .min(count);
-                    (first.min(last), last)
-                };
-                if first > 0 {
-                    ui.add_space(first as f32 * stride);
-                }
-                for &k in &slice[first..last] {
-                    ui.push_id(k, |ui| {
-                        hline(ui);
-                        self.app_row(ui, k, &self.apps_view[k], ready, c);
-                    });
-                }
-                // Keep later auto ids (Show all, footnote, widgets below)
-                // independent of how many rows scrolling left on screen.
-                ui.skip_ahead_auto_ids(count - (last - first));
-                if last < count {
-                    ui.add_space((count - last) as f32 * stride);
-                }
+                cull_fixed_rows(
+                    ui,
+                    slice.len(),
+                    stride,
+                    |list_scope, idx, fid| {
+                        let k = slice[idx];
+                        fid == uninstall_link_id(k) || fid == app_row_id(list_scope, k)
+                    },
+                    |ui, idx| {
+                        let k = slice[idx];
+                        ui.push_id(k, |ui| {
+                            hline(ui);
+                            self.app_row(ui, k, &self.apps_view[k], ready, c);
+                        });
+                    },
+                );
             };
             let job_pos = visible
                 .job_row
@@ -8485,7 +8537,8 @@ impl MopperApp {
         } else {
             Sense::hover()
         };
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H + 8.0), sense);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW_H + 8.0), Sense::hover());
+        let resp = ui.interact(rect, ui.scope_id().with(("app_row", k)), sense);
         if tip.is_some() {
             paint_focus_ring(ui, rect, 4.0, &resp);
         }
@@ -9706,55 +9759,57 @@ impl MopperApp {
                         ui.add(egui::Label::new(RichText::new(why).size(12.0).color(MIST)).wrap());
                         let count = f.personal.len();
                         let stride = MIN_TARGET + ui.spacing().item_spacing.y;
-                        let list_top = ui.cursor().min.y;
-                        let clip = ui.clip_rect();
-                        let (first, last) = if !clip.is_positive() {
-                            (0, 0)
-                        } else {
-                            let first =
-                                (((clip.min.y - list_top) / stride).floor() - 1.0).max(0.0) as usize;
-                            let last = ((((clip.max.y - list_top) / stride).ceil() + 1.0).max(0.0)
-                                as usize)
-                                .min(count);
-                            (first.min(last), last)
-                        };
-                        if first > 0 {
-                            ui.add_space(first as f32 * stride);
-                        }
-                        for (k, pd) in f.personal.iter().enumerate().skip(first).take(last - first) {
-                            let inc = self.include_personal.contains(&(i, k));
-                            ui.push_id(k, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.set_min_height(MIN_TARGET);
-                                    let state = if inc { "to the Recycle Bin" } else { "kept" };
-                                    ui.label(RichText::new(format!("{} · {} · {state}", pd.label, amount(pd.bytes))).size(12.0).color(if inc { CAUTION } else { FOAM }));
-                                    let toggle_text = if inc { "Keep it" } else { "Include it" };
-                                    if f.cleanable()
-                                        && self.outcome[i].is_none()
-                                        && link_labeled(
+                        cull_fixed_rows(
+                            ui,
+                            count,
+                            stride,
+                            |list_scope, k, fid| {
+                                fid == personal_toggle_link_id(list_scope, k)
+                                    || fid == personal_show_link_id(list_scope, k)
+                            },
+                            |ui, k| {
+                                let pd = &f.personal[k];
+                                let inc = self.include_personal.contains(&(i, k));
+                                ui.push_id(k, |ui| {
+                                    let row_scope = ui.scope_id();
+                                    ui.horizontal(|ui| {
+                                        ui.set_min_height(MIN_TARGET);
+                                        let state = if inc { "to the Recycle Bin" } else { "kept" };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {} · {state}",
+                                                pd.label,
+                                                amount(pd.bytes)
+                                            ))
+                                            .size(12.0)
+                                            .color(if inc { CAUTION } else { FOAM }),
+                                        );
+                                        let toggle_text = if inc { "Keep it" } else { "Include it" };
+                                        if f.cleanable()
+                                            && self.outcome[i].is_none()
+                                            && link_labeled_with_id(
+                                                ui,
+                                                row_scope.with("personal_toggle"),
+                                                toggle_text,
+                                                &format!("{toggle_text}: {}", pd.label),
+                                                12.0,
+                                            )
+                                        {
+                                            c.personal = Some((i, k));
+                                        }
+                                        if link_labeled_with_id(
                                             ui,
-                                            toggle_text,
-                                            &format!("{toggle_text}: {}", pd.label),
+                                            row_scope.with("personal_show"),
+                                            "Show",
+                                            &format!("Show: {} in Explorer", pd.label),
                                             12.0,
-                                        )
-                                    {
-                                        c.personal = Some((i, k));
-                                    }
-                                    if link_labeled(
-                                        ui,
-                                        "Show",
-                                        &format!("Show: {} in Explorer", pd.label),
-                                        12.0,
-                                    ) {
-                                        c.explorer = Some(pd.path.clone());
-                                    }
+                                        ) {
+                                            c.explorer = Some(pd.path.clone());
+                                        }
+                                    });
                                 });
-                            });
-                        }
-                        ui.skip_ahead_auto_ids(count - (last - first));
-                        if last < count {
-                            ui.add_space((count - last) as f32 * stride);
-                        }
+                            },
+                        );
                     }
                 });
                 ui.add_space(20.0);
@@ -10711,6 +10766,182 @@ fn uninstall_link_id(k: usize) -> egui::Id {
     egui::Id::NULL.with(("mopper-uninstall", k))
 }
 
+fn drive_search_row_id(list_scope: egui::Id, row_idx: usize) -> egui::Id {
+    list_scope
+        .with(egui::IdSalt::new(("drive_search_row", row_idx)))
+        .with("drive_search_item")
+}
+
+fn inspect_match_row_id(list_scope: egui::Id, match_idx: usize) -> egui::Id {
+    list_scope
+        .with(egui::IdSalt::new(("inspect_match", match_idx)))
+        .with("inspect_item")
+}
+
+fn inspect_child_row_id(list_scope: egui::Id, child_idx: usize) -> egui::Id {
+    list_scope
+        .with(egui::IdSalt::new(child_idx))
+        .with("inspect_item")
+}
+
+fn app_row_id(list_scope: egui::Id, k: usize) -> egui::Id {
+    list_scope.with(egui::IdSalt::new(k)).with(("app_row", k))
+}
+
+fn personal_toggle_link_id(list_scope: egui::Id, k: usize) -> egui::Id {
+    list_scope
+        .with(egui::IdSalt::new(k))
+        .with("personal_toggle")
+}
+
+fn personal_show_link_id(list_scope: egui::Id, k: usize) -> egui::Id {
+    list_scope.with(egui::IdSalt::new(k)).with("personal_show")
+}
+
+/// Renders a fixed-stride virtualized list while preserving keyboard accessibility
+/// (WCAG 2.2 SC 2.1.1):
+/// - Retains boundary row `0` when the list sits below `clip.max.y` so Tab enters.
+/// - Retains boundary row `count - 1` when the list sits above `clip.min.y` so Shift+Tab enters.
+/// - Retains any off-screen row whose interactive widget currently holds egui focus.
+/// - Flushes exact skipped vertical space and `ui.skip_ahead_auto_ids` around mounted rows.
+fn cull_fixed_rows(
+    ui: &mut Ui,
+    count: usize,
+    stride: f32,
+    mut is_focused: impl FnMut(egui::Id, usize, egui::Id) -> bool,
+    mut render_row: impl FnMut(&mut Ui, usize),
+) {
+    if count == 0 {
+        return;
+    }
+    let list_top = ui.cursor().min.y;
+    let clip = ui.clip_rect();
+    let clip_positive = clip.is_positive();
+    let list_bottom = list_top + count as f32 * stride;
+    let (win_start, win_end) = if !clip_positive || stride <= 0.0 {
+        (0, 0)
+    } else if list_top >= clip.max.y {
+        (0, 1)
+    } else if list_bottom <= clip.min.y {
+        (count - 1, count)
+    } else {
+        let first = (((clip.min.y - list_top) / stride).floor() - 1.0).max(0.0) as usize;
+        let last = ((((clip.max.y - list_top) / stride).ceil() + 1.0).max(0.0) as usize).min(count);
+        (first.min(last), last)
+    };
+
+    let focused_id = if clip_positive {
+        ui.ctx().memory(|m| m.focused())
+    } else {
+        None
+    };
+    let list_scope = ui.scope_id();
+    let mut skipped_rows = 0usize;
+    let flush_skipped = |ui: &mut Ui, skipped: &mut usize| {
+        if *skipped > 0 {
+            let space = *skipped as f32 * stride;
+            if space > 0.0 {
+                ui.add_space(space);
+            }
+            ui.skip_ahead_auto_ids(*skipped);
+            *skipped = 0;
+        }
+    };
+
+    for idx in 0..count {
+        let in_window = idx >= win_start && idx < win_end;
+        let row_focused =
+            !in_window && focused_id.is_some_and(|fid| is_focused(list_scope, idx, fid));
+        if !(in_window || row_focused) {
+            skipped_rows += 1;
+            continue;
+        }
+        flush_skipped(ui, &mut skipped_rows);
+        render_row(ui, idx);
+    }
+    flush_skipped(ui, &mut skipped_rows);
+}
+
+/// Renders a variable-height virtualized list while preserving keyboard accessibility
+/// (WCAG 2.2 SC 2.1.1) and exact per-row vertical spacing.
+fn cull_variable_rows(
+    ui: &mut Ui,
+    count: usize,
+    row_stride: impl Fn(usize) -> f32,
+    mut is_focused: impl FnMut(egui::Id, usize, egui::Id) -> bool,
+    mut render_row: impl FnMut(&mut Ui, usize),
+) {
+    if count == 0 {
+        return;
+    }
+    let list_top = ui.cursor().min.y;
+    let clip = ui.clip_rect();
+    let clip_positive = clip.is_positive();
+    let (win_start, win_end) = if !clip_positive {
+        (0, 0)
+    } else {
+        let mut y = list_top;
+        let mut first_vis: Option<usize> = None;
+        let mut last_vis = 0usize;
+        for idx in 0..count {
+            let h = row_stride(idx);
+            let next_y = y + h;
+            if next_y > clip.min.y && y < clip.max.y {
+                if first_vis.is_none() {
+                    first_vis = Some(idx);
+                }
+                last_vis = idx;
+            }
+            y = next_y;
+        }
+        match first_vis {
+            Some(first) => (first.saturating_sub(1), (last_vis + 2).min(count)),
+            None => {
+                if list_top >= clip.max.y {
+                    (0, 1)
+                } else if y <= clip.min.y {
+                    (count - 1, count)
+                } else {
+                    (0, 0)
+                }
+            }
+        }
+    };
+
+    let focused_id = if clip_positive {
+        ui.ctx().memory(|m| m.focused())
+    } else {
+        None
+    };
+    let list_scope = ui.scope_id();
+    let mut skipped_space = 0.0f32;
+    let mut skipped_ids = 0usize;
+    let flush_skipped = |ui: &mut Ui, space: &mut f32, ids: &mut usize| {
+        if *space > 0.0 {
+            ui.add_space(*space);
+            *space = 0.0;
+        }
+        if *ids > 0 {
+            ui.skip_ahead_auto_ids(*ids);
+            *ids = 0;
+        }
+    };
+
+    for idx in 0..count {
+        let in_window = idx >= win_start && idx < win_end;
+        let row_focused =
+            !in_window && focused_id.is_some_and(|fid| is_focused(list_scope, idx, fid));
+        if !(in_window || row_focused) {
+            skipped_space += row_stride(idx);
+            skipped_ids += 1;
+            continue;
+        }
+        flush_skipped(ui, &mut skipped_space, &mut skipped_ids);
+        render_row(ui, idx);
+    }
+    flush_skipped(ui, &mut skipped_space, &mut skipped_ids);
+}
+
 fn disclosure(p: &egui::Painter, row: Rect, openness: f32) {
     let c = Pos2::new(row.max.x - 22.0, row.center().y);
     disclosure_rotated(p, c, openness, 1.0);
@@ -11222,6 +11453,26 @@ fn mini_tank(p: &egui::Painter, r: Rect, d: &DriveState) {
 /// One row inside the *Inspected folder* card. Reserves `SIZE_COL` on the right
 /// first so sizes never truncate or clip.
 fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
+    inspect_item_row_inner(ui, None, name, size, is_dir)
+}
+
+fn inspect_item_row_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    name: &str,
+    size: &str,
+    is_dir: bool,
+) -> bool {
+    inspect_item_row_inner(ui, Some(id), name, size, is_dir)
+}
+
+fn inspect_item_row_inner(
+    ui: &mut Ui,
+    id: Option<egui::Id>,
+    name: &str,
+    size: &str,
+    is_dir: bool,
+) -> bool {
     let h = if is_dir { 34.0 } else { 30.0 };
     let width = ui.available_width();
     let name_w = (width - 4.0 - SIZE_COL - 12.0 - 24.0).max(40.0);
@@ -11235,7 +11486,14 @@ fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), sense);
+    let (rect, resp) = match id {
+        Some(id) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+            let resp = ui.interact(rect, id, sense);
+            (rect, resp)
+        }
+        None => ui.allocate_exact_size(Vec2::new(width, h), sense),
+    };
     if is_dir && resp.gained_focus() {
         resp.scroll_to_me(None);
     }
@@ -11288,7 +11546,16 @@ fn drive_search_row_height(m: &FolderMatch) -> f32 {
     }
 }
 
+#[cfg(test)]
 fn drive_search_row(ui: &mut Ui, m: &FolderMatch) -> bool {
+    drive_search_row_inner(ui, None, m)
+}
+
+fn drive_search_row_with_id(ui: &mut Ui, id: egui::Id, m: &FolderMatch) -> bool {
+    drive_search_row_inner(ui, Some(id), m)
+}
+
+fn drive_search_row_inner(ui: &mut Ui, id: Option<egui::Id>, m: &FolderMatch) -> bool {
     let nested = m.rel_path.len() > 1;
     let h = drive_search_row_height(m);
     let width = ui.available_width();
@@ -11318,7 +11585,14 @@ fn drive_search_row(ui: &mut Ui, m: &FolderMatch) -> bool {
         (sg, ng, pg)
     };
     let cut = ng.elided || pg.as_ref().is_some_and(|g| g.elided);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
+    let (rect, resp) = match id {
+        Some(id) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+            let resp = ui.interact(rect, id, Sense::click());
+            (rect, resp)
+        }
+        None => ui.allocate_exact_size(Vec2::new(width, h), Sense::click()),
+    };
     if resp.gained_focus() {
         resp.scroll_to_me(None);
     }
@@ -11876,8 +12150,8 @@ fn last_pointer_pass_id() -> egui::Id {
 /// Tracks whether the user is currently navigating with the keyboard (or an
 /// assistive tool that moves focus programmatically) versus a pointer.
 fn update_keyboard_focus_mode(ctx: &egui::Context) {
-    let (pointer_pressed, nav_key_pressed) = ctx.input(|i| {
-        let pointer = i.pointer.primary_pressed();
+    let (pointer_event, nav_key_pressed) = ctx.input(|i| {
+        let pointer = i.pointer.primary_pressed() || i.pointer.primary_released();
         let nav = i.key_pressed(egui::Key::Tab)
             || i.key_pressed(egui::Key::ArrowUp)
             || i.key_pressed(egui::Key::ArrowDown)
@@ -11893,19 +12167,19 @@ fn update_keyboard_focus_mode(ctx: &egui::Context) {
         let prev = d.get_temp::<Option<egui::Id>>(last_focused_id()).flatten();
         d.insert_temp(last_focused_id(), focused);
         let lp = d.get_temp::<u64>(last_pointer_pass_id());
-        if pointer_pressed {
+        if pointer_event {
             d.insert_temp(last_pointer_pass_id(), pass);
         }
         (prev, lp)
     });
     let recent_pointer =
-        pointer_pressed || last_pointer_pass.is_some_and(|lp| pass <= lp.saturating_add(1));
+        pointer_event || last_pointer_pass.is_some_and(|lp| pass <= lp.saturating_add(1));
     let focus_changed_without_pointer =
         !recent_pointer && focused.is_some() && focused != prev_focused;
 
     if nav_key_pressed || focus_changed_without_pointer {
         ctx.data_mut(|d| d.insert_temp(keyboard_focus_id(), true));
-    } else if pointer_pressed {
+    } else if pointer_event {
         ctx.data_mut(|d| d.insert_temp(keyboard_focus_id(), false));
     }
 }
@@ -12007,6 +12281,8 @@ fn search_field(ui: &mut Ui, query: &mut String, cfg: &SearchFieldConfig<'_>) ->
                     a11y::text_input(&edit_resp, cfg.label);
                     if has_text && link(ui, "Clear", 12.0) {
                         query.clear();
+                        edit_resp.request_focus();
+                        ui.ctx().request_repaint();
                     }
                     edit_resp
                 })
@@ -12451,6 +12727,17 @@ fn link_labeled(ui: &mut Ui, text: &str, accessible_label: &str, size: f32) -> b
     link_color_labeled(ui, text, accessible_label, size, SHALLOWS)
 }
 
+fn link_labeled_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+) -> bool {
+    link_color_labeled_response_inner(ui, Some(id), text, accessible_label, size, SHALLOWS)
+        .clicked()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn link_in_rect_galley(
     ui: &mut Ui,
@@ -12588,13 +12875,31 @@ fn link_color_labeled_response(
     size: f32,
     color: Color32,
 ) -> egui::Response {
+    link_color_labeled_response_inner(ui, None, text, accessible_label, size, color)
+}
+
+fn link_color_labeled_response_inner(
+    ui: &mut Ui,
+    id: Option<egui::Id>,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+    color: Color32,
+) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(
         text.into(),
         FontId::proportional(size),
         Color32::PLACEHOLDER,
     );
     let text_size = galley.size();
-    let (rect, resp) = ui.allocate_exact_size(link_hit_size(text_size), Sense::click());
+    let (rect, resp) = match id {
+        Some(id) => {
+            let (rect, _) = ui.allocate_exact_size(link_hit_size(text_size), Sense::hover());
+            let resp = ui.interact(rect, id, Sense::click());
+            (rect, resp)
+        }
+        None => ui.allocate_exact_size(link_hit_size(text_size), Sense::click()),
+    };
     a11y::link(&resp, accessible_label);
     let text_x = if text_size.x < rect.width() {
         rect.center().x - text_size.x / 2.0
@@ -14663,7 +14968,8 @@ mod tests {
             "Rect::NOTHING must render zero app rows"
         );
 
-        // Clip rect completely above list (list starts far below clip.max.y).
+        // Clip rect completely above list (list starts far below clip.max.y):
+        // boundary row 0 stays mounted for keyboard Tab entry while interior rows are culled.
         let mut out = ctx.run_ui(input.clone(), |ui| {
             ui.add_space(600.0);
             ui.set_clip_rect(Rect::from_min_max(
@@ -14678,11 +14984,18 @@ mod tests {
             collect_texts(&s.shape, &mut texts);
         }
         assert!(
-            !texts.iter().any(|t| t.starts_with("EdgeApp ")),
-            "clip rect above list must render zero app rows"
+            texts.iter().any(|t| t == "EdgeApp 000"),
+            "clip rect above list must retain boundary row 0 for Tab entry"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "EdgeApp 001" || t == "EdgeApp 199"),
+            "clip rect above list must keep non-boundary app rows culled"
         );
 
-        // Clip rect completely below list (scrolled past all 200 rows).
+        // Clip rect completely below list (scrolled past all 200 rows):
+        // boundary row len-1 stays mounted for keyboard Shift+Tab entry while interior rows are culled.
         let mut out = ctx.run_ui(input.clone(), |ui| {
             ui.set_clip_rect(Rect::from_min_max(
                 Pos2::new(0.0, 50_000.0),
@@ -14696,8 +15009,14 @@ mod tests {
             collect_texts(&s.shape, &mut texts);
         }
         assert!(
-            !texts.iter().any(|t| t.starts_with("EdgeApp ")),
-            "clip rect below list must render zero app rows"
+            texts.iter().any(|t| t == "EdgeApp 199"),
+            "clip rect below list must retain boundary row len-1 for Shift+Tab entry"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "EdgeApp 000" || t == "EdgeApp 198"),
+            "clip rect below list must keep non-boundary app rows culled"
         );
 
         // Open uninstall_panel at row 100 (visible.job_row = Some(100)).
@@ -18967,7 +19286,7 @@ mod tests {
         assert_eq!(
             app.inspected
                 .as_ref()
-                .and_then(|i| i.current_node())
+                .and_then(|i| i.current_node(&app.drives))
                 .map(|n| n.bytes),
             Some(2048)
         );
@@ -19065,7 +19384,7 @@ mod tests {
         assert_eq!(
             app.inspected
                 .as_ref()
-                .and_then(|i| i.current_node())
+                .and_then(|i| i.current_node(&app.drives))
                 .map(|n| n.bytes),
             Some(512)
         );
@@ -19090,7 +19409,7 @@ mod tests {
         assert_eq!(
             app.inspected
                 .as_ref()
-                .and_then(|i| i.current_node())
+                .and_then(|i| i.current_node(&app.drives))
                 .map(|n| n.bytes),
             Some(512)
         );
@@ -19240,7 +19559,7 @@ mod tests {
         assert_eq!(
             app.inspected
                 .as_ref()
-                .and_then(|i| i.current_node())
+                .and_then(|i| i.current_node(&app.drives))
                 .map(|n| n.bytes),
             Some(2048)
         );
@@ -19334,12 +19653,17 @@ mod tests {
         let mut preview = node("Root", 14_336);
         preview.children = vec![node("Alpha", 4096), node("Beta", 8192)];
         let finished_root = preview.clone();
+        app.drives[0].tree.children.push(preview);
         app.inspected = Some(InspectedFolder {
             root_path: root.clone(),
             rel_path: vec![],
             show_all: false,
             stage: InspectStage::Measuring {
-                preview: Some(preview),
+                preview: Some(CachedPreviewRef {
+                    drive_idx: 0,
+                    drive_root: base.clone(),
+                    rel_path: vec!["Root".into()],
+                }),
                 walk: InspectWalk {
                     handle: Some(std::thread::spawn(move || {
                         let _ = gate_rx.recv();
@@ -19530,6 +19854,442 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cached_preview_borrows_without_cloning_and_handles_drive_reset_during_measuring() {
+        const MB: u64 = 1024 * 1024;
+        let base = PathBuf::from("/c");
+        let big_dir = base.join("BigDir");
+        let tiny_dir = base.join("TinyDir");
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        app.drain_events();
+
+        let mut big = node("BigDir", 3 * MB);
+        big.other_bytes = 2 * MB;
+        big.children = vec![node("Sub", MB)];
+        let tiny = node("TinyDir", 512 * 1024);
+        app.drives[0].tree.children = vec![big, tiny];
+
+        assert!(
+            app.cached_preview(&tiny_dir).is_none(),
+            "folders below 1 MiB must not produce a cached preview"
+        );
+        let preview_ref = app
+            .cached_preview(&big_dir)
+            .expect("folders >= 1 MiB must produce a CachedPreviewRef");
+        assert_eq!(
+            preview_ref,
+            CachedPreviewRef {
+                drive_idx: 0,
+                drive_root: base.clone(),
+                rel_path: vec!["BigDir".into()],
+            }
+        );
+
+        let expected_ptr = &app.drives[0].tree.children[0] as *const DirNode;
+        let resolved = preview_ref
+            .resolve(&app.drives)
+            .expect("preview must resolve to live node");
+        assert!(
+            std::ptr::eq(resolved, expected_ptr),
+            "cached preview must borrow DriveState.tree directly without cloning"
+        );
+
+        let counters = Arc::new(walk::Counters::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.inspected = Some(InspectedFolder {
+            root_path: big_dir.clone(),
+            rel_path: vec!["Sub".into()],
+            show_all: false,
+            stage: InspectStage::Measuring {
+                preview: Some(preview_ref.clone()),
+                walk: InspectWalk {
+                    handle: None,
+                    cancel: cancel.clone(),
+                    counters: counters.clone(),
+                },
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let sub_ptr = &app.drives[0].tree.children[0].children[0] as *const DirNode;
+        assert!(std::ptr::eq(
+            app.inspected
+                .as_ref()
+                .unwrap()
+                .current_node(&app.drives)
+                .unwrap(),
+            sub_ptr
+        ));
+        let text_with_preview =
+            painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            text_with_preview.contains("Showing cached overview while measuring exact contents"),
+            "{text_with_preview}"
+        );
+
+        // Breadcrumb navigation inside a live preview updates rel_path in place.
+        app.navigate_breadcrumb(big_dir.clone());
+        assert_eq!(
+            app.inspected.as_ref().unwrap().rel_path,
+            Vec::<String>::new()
+        );
+        assert!(
+            !cancel.load(Relaxed),
+            "in-place breadcrumb navigation during live preview must not cancel walk"
+        );
+
+        // Clearing self.drives during a rescan makes resolution fall back cleanly to None.
+        app.drives.clear();
+        assert!(app
+            .inspected
+            .as_ref()
+            .unwrap()
+            .current_node(&app.drives)
+            .is_none());
+        let text_after_clear =
+            painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            text_after_clear.contains("Measuring folder…"),
+            "{text_after_clear}"
+        );
+        assert!(
+            !text_after_clear.contains("Showing cached overview"),
+            "{text_after_clear}"
+        );
+
+        // Replacing drive 0 with a different drive root must also return None.
+        app.drives.push(DriveState {
+            info: test_drive(Path::new("/d")),
+            tree: DirNode {
+                children: vec![node("BigDir", 5 * MB)],
+                ..Default::default()
+            },
+            root_files: vec![],
+            status: DriveStatus::Done(0.1),
+            denied: vec![],
+        });
+        assert!(
+            preview_ref.resolve(&app.drives).is_none(),
+            "mismatched drive_root must not resolve a stale CachedPreviewRef"
+        );
+    }
+
+    #[test]
+    fn prune_inspect_tree_preserves_small_trees_and_bounds_large_trees_with_totals() {
+        const MB: u64 = 1024 * 1024;
+        fn count_nodes(n: &DirNode) -> usize {
+            1 + n.children.iter().map(count_nodes).sum::<usize>()
+        }
+
+        fn check_invariants(n: &DirNode) {
+            let child_sum: u64 = n.children.iter().map(|c| c.bytes).sum();
+            assert_eq!(
+                n.bytes,
+                n.other_bytes + child_sum,
+                "bytes invariant broken at {}",
+                n.name
+            );
+            for c in &n.children {
+                check_invariants(c);
+            }
+        }
+
+        // 1. Small tree under budget stays lossless at unlimited depth (< 1 MiB folders kept).
+        let mut small = DirNode {
+            name: "small".into(),
+            bytes: 1_500,
+            files: 3,
+            newest: 100,
+            other_bytes: 500,
+            children: vec![DirNode {
+                name: "d1".into(),
+                bytes: 1_000,
+                files: 2,
+                newest: 100,
+                other_bytes: 400,
+                children: vec![DirNode {
+                    name: "d2".into(),
+                    bytes: 600,
+                    files: 1,
+                    newest: 100,
+                    other_bytes: 600,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        prune_inspect_tree(&mut small, INSPECT_MAX_NODES, INSPECT_PRUNE_MIN_BYTES);
+        assert_eq!(count_nodes(&small), 3);
+        assert!(small.child("d1").unwrap().child("d2").is_some());
+        check_invariants(&small);
+
+        // 2. Large tree over budget folds depth >= 1 children < 1 MiB into parent other_bytes
+        // while keeping all depth-0 children and preserving bytes, files, newest, and unreadable.
+        let mut root = DirNode {
+            name: "root".into(),
+            bytes: 0,
+            files: 1,
+            newest: 50,
+            other_bytes: 200,
+            ..Default::default()
+        };
+        // Depth-0 small folder (< 1 MiB) must stay visible.
+        let depth0_small = DirNode {
+            name: "tiny_direct".into(),
+            bytes: 4_096,
+            files: 2,
+            newest: 90,
+            other_bytes: 1_024,
+            children: vec![DirNode {
+                name: "tiny_grandchild".into(),
+                bytes: 3_072,
+                files: 1,
+                newest: 90,
+                other_bytes: 3_072,
+                unreadable: 1,
+                ..Default::default()
+            }],
+            unreadable: 1,
+            ..Default::default()
+        };
+        // Depth-0 large folder with a large depth-1 child and many small depth-1/depth-2 children.
+        let depth1_large = DirNode {
+            name: "big_sub".into(),
+            bytes: 2 * MB + 10_000,
+            files: 15,
+            newest: 250,
+            other_bytes: 2 * MB,
+            unreadable: 2,
+            children: vec![DirNode {
+                name: "deep_small_unreadable".into(),
+                bytes: 10_000,
+                files: 5,
+                newest: 250,
+                other_bytes: 10_000,
+                unreadable: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut depth0_large = DirNode {
+            name: "big_direct".into(),
+            bytes: depth1_large.bytes + 500,
+            files: depth1_large.files + 1,
+            newest: 250,
+            other_bytes: 500,
+            unreadable: depth1_large.unreadable,
+            children: vec![],
+            ..Default::default()
+        };
+        for i in 0..20 {
+            let small_child = DirNode {
+                name: format!("small_{i}"),
+                bytes: 8_192,
+                files: 1,
+                newest: 300,
+                other_bytes: 8_192,
+                unreadable: u32::from(i == 0),
+                ..Default::default()
+            };
+            depth0_large.bytes += small_child.bytes;
+            depth0_large.files += small_child.files;
+            depth0_large.newest = depth0_large.newest.max(small_child.newest);
+            depth0_large.unreadable += small_child.unreadable;
+            depth0_large.children.push(small_child);
+        }
+        depth0_large.children.insert(0, depth1_large);
+
+        root.bytes = root.other_bytes + depth0_small.bytes + depth0_large.bytes;
+        root.files += depth0_small.files + depth0_large.files;
+        root.newest = root
+            .newest
+            .max(depth0_small.newest)
+            .max(depth0_large.newest);
+        root.unreadable = depth0_small.unreadable + depth0_large.unreadable;
+        root.children = vec![depth0_large, depth0_small];
+
+        let orig_bytes = root.bytes;
+        let orig_files = root.files;
+        let orig_newest = root.newest;
+        let orig_unreadable = root.unreadable;
+
+        prune_inspect_tree(&mut root, 10, INSPECT_PRUNE_MIN_BYTES);
+
+        assert_eq!(root.bytes, orig_bytes);
+        assert_eq!(root.files, orig_files);
+        assert_eq!(root.newest, orig_newest);
+        assert_eq!(root.unreadable, orig_unreadable);
+        assert_eq!(root.children.len(), 2, "all depth-0 children must be kept");
+        let tiny_dir = root.child("tiny_direct").unwrap();
+        assert!(
+            tiny_dir.children.is_empty(),
+            "depth >= 1 child < 1 MiB must be folded"
+        );
+        assert_eq!(tiny_dir.other_bytes, 4_096);
+        assert_eq!(tiny_dir.unreadable, 1);
+
+        let big_dir = root.child("big_direct").unwrap();
+        assert_eq!(
+            big_dir.children.len(),
+            1,
+            "only >= 1 MiB depth-1 child survives"
+        );
+        assert_eq!(big_dir.unreadable, 3);
+        let big_sub = big_dir.child("big_sub").unwrap();
+        assert!(big_sub.children.is_empty());
+        assert_eq!(big_sub.other_bytes, 2 * MB + 10_000);
+        assert_eq!(big_sub.unreadable, 2);
+        check_invariants(&root);
+    }
+
+    #[test]
+    fn close_inspect_offloads_large_tree_drop_and_cancels_walks_synchronously() {
+        const MB: u64 = 1024 * 1024;
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+
+        // 1. Closing during Measuring cancels both InspectWalk and BigFilesRefresh synchronously.
+        let walk_cancel = Arc::new(AtomicBool::new(false));
+        let files_cancel = Arc::new(AtomicBool::new(false));
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/Active"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Measuring {
+                preview: None,
+                walk: InspectWalk {
+                    handle: None,
+                    cancel: walk_cancel.clone(),
+                    counters: Arc::new(walk::Counters::default()),
+                },
+            },
+            cache: None,
+            big_files_gen: 1,
+            big_files_refresh: Some(BigFilesRefresh {
+                handle: None,
+                cancel: files_cancel.clone(),
+            }),
+        });
+        app.close_inspect();
+        assert!(app.inspected.is_none());
+        assert!(
+            walk_cancel.load(Relaxed),
+            "close_inspect must cancel InspectWalk synchronously"
+        );
+        assert!(
+            files_cancel.load(Relaxed),
+            "close_inspect must cancel BigFilesRefresh synchronously"
+        );
+
+        // 2. Build a 256,522-folder tree (matching docs/performance.md C: drive scale):
+        // verify pruning bounds retained nodes and close_inspect offloads teardown off the UI thread.
+        const TOTAL_FOLDERS: usize = 256_522;
+        const TOP_BUCKETS: usize = 50;
+        let per_bucket = (TOTAL_FOLDERS - 1 - TOP_BUCKETS) / TOP_BUCKETS;
+        let remainder = (TOTAL_FOLDERS - 1 - TOP_BUCKETS) % TOP_BUCKETS;
+        let mut root = DirNode {
+            name: "C:\\".into(),
+            ..Default::default()
+        };
+        let mut built = 1usize;
+        for b in 0..TOP_BUCKETS {
+            let extra = usize::from(b < remainder);
+            let n_sub = per_bucket + extra;
+            let mut bucket = DirNode {
+                name: format!("Top_{b:02}"),
+                ..Default::default()
+            };
+            built += 1;
+            for j in 0..n_sub {
+                let bytes = if j < 40 { 2 * MB } else { 4_096 };
+                bucket.bytes += bytes;
+                bucket.files += 1;
+                bucket.children.push(DirNode {
+                    name: format!("sub_{j:05}"),
+                    bytes,
+                    files: 1,
+                    other_bytes: bytes,
+                    ..Default::default()
+                });
+                built += 1;
+            }
+            root.bytes += bucket.bytes;
+            root.files += bucket.files;
+            root.children.push(bucket);
+        }
+        assert_eq!(built, TOTAL_FOLDERS);
+
+        // Verify prune_inspect_tree bounds a 256,522-node tree while preserving totals.
+        let mut pruned = root.clone();
+        let orig_bytes = pruned.bytes;
+        let orig_files = pruned.files;
+        prune_inspect_tree(&mut pruned, INSPECT_MAX_NODES, INSPECT_PRUNE_MIN_BYTES);
+        let retained_after_prune: usize = 1 + pruned
+            .children
+            .iter()
+            .map(|c| 1 + c.children.len())
+            .sum::<usize>();
+        assert_eq!(pruned.bytes, orig_bytes);
+        assert_eq!(pruned.files, orig_files);
+        assert_eq!(pruned.children.len(), TOP_BUCKETS);
+        assert!(
+            retained_after_prune < 5_000,
+            "pruned tree should retain only depth-0 + >=1 MiB deep folders, got {retained_after_prune}"
+        );
+
+        // Warm up thread spawning once, then measure UI-thread close_inspect on the full 256,522-node tree.
+        drop_inspected_off_ui(Some(InspectedFolder {
+            root_path: PathBuf::from("/c/Warm"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Warm".into(),
+                    children: vec![node("c", 1)],
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        }));
+
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: root,
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let t_close = Instant::now();
+        app.close_inspect();
+        let close_us = t_close.elapsed().as_micros();
+        assert!(app.inspected.is_none());
+        eprintln!(
+            "INSPECT PERF: 256,522-folder prune retained={retained_after_prune} nodes, close_inspect={close_us} us"
+        );
+        let max_close_us = if cfg!(debug_assertions) {
+            10_000
+        } else {
+            1_000
+        };
+        assert!(
+            close_us < max_close_us,
+            "close_inspect should offload DirNode drop off the UI thread, took {close_us} us"
+        );
     }
 
     fn click_at(
@@ -33269,7 +34029,7 @@ mod tests {
             ..Default::default()
         });
         let insp = app.inspected.as_ref().unwrap();
-        let node = insp.current_node().unwrap();
+        let node = insp.current_node(&app.drives).unwrap();
         let matches = app.inspect_search_cached(insp, node);
         assert!(matches!(matches, std::borrow::Cow::Borrowed(_)));
         assert_eq!(matches.len(), 2);
@@ -37987,6 +38747,529 @@ mod tests {
         assert!(status_none.1.is_live_atomic());
     }
 
+    #[test]
+    fn inline_clear_restores_focus_to_search_input_across_all_search_surfaces() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode {
+                name: r"C:\".into(),
+                bytes: 10 * GB,
+                children: vec![
+                    DirNode {
+                        name: "Alpha".into(),
+                        bytes: 6 * GB,
+                        ..Default::default()
+                    },
+                    DirNode {
+                        name: "Beta".into(),
+                        bytes: 4 * GB,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Workspace"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Workspace".into(),
+                    bytes: 10 * GB,
+                    children: vec![
+                        DirNode {
+                            name: "Alpha".into(),
+                            bytes: 6 * GB,
+                            ..Default::default()
+                        },
+                        DirNode {
+                            name: "Beta".into(),
+                            bytes: 4 * GB,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        for (title, path) in [("Chrome cache", r"C:\chrome"), ("Edge cache", r"C:\edge")] {
+            let f = test_finding(title, "Rebuilt.", Some("thumbnails"), 200 << 20, path);
+            let i = app.findings.len();
+            let d = app.drive_of(&f);
+            app.order[f.group as usize].push(i);
+            app.checked.push(false);
+            app.outcome.push(None);
+            app.finding_drive.push(d);
+            app.findings.push(f);
+        }
+
+        app.drive_query = "alp".into();
+        app.inspect_query = "alp".into();
+        app.checklist_query = "chrome".into();
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1180.0, 900.0);
+
+        let run_app_frame =
+            |app: &mut MopperApp, time: f64, events: Vec<egui::Event>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out
+            };
+
+        let mut time = 0.0;
+        let initial = run_app_frame(&mut app, time, vec![]);
+        let initial_tree = initial
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+
+        let surfaces = [
+            ("Search folders", egui::Key::Space),
+            ("Filter subfolders", egui::Key::Enter),
+            ("Filter checklist", egui::Key::Enter),
+        ];
+
+        for (label, activate_key) in surfaces {
+            let (input_ak_id, _) = initial_tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == a11y::Role::TextInput && n.label() == Some(label))
+                .unwrap_or_else(|| panic!("{label} TextInput node must exist"));
+            let input_ak_id = *input_ak_id;
+
+            // Tab until the target search TextInput has focus.
+            let mut reached_input = false;
+            for _ in 0..80 {
+                time += 0.02;
+                let out = run_app_frame(&mut app, time, vec![key_event(egui::Key::Tab)]);
+                if out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .is_some_and(|t| t.focus == input_ak_id)
+                {
+                    reached_input = true;
+                    break;
+                }
+            }
+            assert!(reached_input, "Tab navigation must reach {label}");
+
+            // Tab once more to reach the inline Clear link for this search field.
+            time += 0.02;
+            let clear_focus_out = run_app_frame(&mut app, time, vec![key_event(egui::Key::Tab)]);
+            let clear_tree = clear_focus_out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            let focused_clear = clear_tree
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == clear_tree.focus)
+                .map(|(_, n)| (n.role(), n.label()));
+            assert_eq!(
+                focused_clear,
+                Some((a11y::Role::Link, Some("Clear"))),
+                "Tab from {label} must focus its inline Clear link"
+            );
+
+            // Activate Clear with keyboard and settle one frame.
+            time += 0.02;
+            let _ = run_app_frame(&mut app, time, vec![key_event(activate_key)]);
+            time += 0.02;
+            let settled = run_app_frame(&mut app, time, vec![]);
+
+            let query_after = match label {
+                "Search folders" => app.drive_query.as_str(),
+                "Filter subfolders" => app.inspect_query.as_str(),
+                "Filter checklist" => app.checklist_query.as_str(),
+                _ => unreachable!(),
+            };
+            assert!(
+                query_after.is_empty(),
+                "activating Clear on {label} must clear its query"
+            );
+            assert!(
+                ctx.memory(|m| m.focused()).is_some(),
+                "egui focus must remain set after clearing {label}"
+            );
+            let settled_tree = settled
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            assert_eq!(
+                settled_tree.focus, input_ak_id,
+                "AccessKit focus must return to {label} TextInput after Clear"
+            );
+            let input_node = settled_tree
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == input_ak_id)
+                .map(|(_, n)| n)
+                .expect("TextInput node must remain present");
+            assert_eq!(input_node.value().unwrap_or(""), "");
+            assert!(
+                keyboard_focus_active(&ctx),
+                "keyboard focus mode must remain active after clearing {label}"
+            );
+            assert!(
+                !focus_rings(&settled).is_empty(),
+                "restored focus on {label} must paint the 2 px SHALLOWS focus ring"
+            );
+        }
+    }
+
+    #[test]
+    fn checklist_empty_search_clear_restores_focus_to_checklist_search() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.apps_loaded = true;
+        let f = test_finding(
+            "Chrome cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\chrome",
+        );
+        let d = app.drive_of(&f);
+        app.order[f.group as usize].push(0);
+        app.checked.push(false);
+        app.outcome.push(None);
+        app.finding_drive.push(d);
+        app.findings.push(f);
+        app.checklist_query = "zzzz".into();
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1180.0, 800.0);
+
+        let run_app_frame =
+            |app: &mut MopperApp, time: f64, events: Vec<egui::Event>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out
+            };
+
+        let mut time = 0.0;
+        let initial = run_app_frame(&mut app, time, vec![]);
+        let initial_tree = initial
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let input_ak_id = initial_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == a11y::Role::TextInput && n.label() == Some("Filter checklist")
+            })
+            .map(|(id, _)| *id)
+            .expect("checklist_search TextInput node must exist");
+        let clear_search_ak_id = initial_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == a11y::Role::Link && n.label() == Some("Clear search"))
+            .map(|(id, _)| *id)
+            .expect("Clear search link node must exist");
+
+        // Tab until Clear search in checklist_empty_search has focus.
+        let mut reached_clear = false;
+        for _ in 0..60 {
+            time += 0.02;
+            let out = run_app_frame(&mut app, time, vec![key_event(egui::Key::Tab)]);
+            if out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|t| t.focus == clear_search_ak_id)
+            {
+                reached_clear = true;
+                break;
+            }
+        }
+        assert!(reached_clear, "Tab navigation must reach Clear search");
+
+        // Activate Clear search with Space and settle one frame.
+        time += 0.02;
+        let _ = run_app_frame(&mut app, time, vec![key_event(egui::Key::Space)]);
+        time += 0.02;
+        let settled = run_app_frame(&mut app, time, vec![]);
+
+        assert!(
+            app.checklist_query.is_empty(),
+            "Clear search must clear checklist_query"
+        );
+        let texts = collect_texts(&settled.shapes);
+        assert!(
+            !texts.iter().any(|t| t == "Clear search"),
+            "empty-state card must unmount after clearing search"
+        );
+        let settled_tree = settled
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        assert_eq!(
+            settled_tree.focus, input_ak_id,
+            "AccessKit focus must return to checklist_search TextInput"
+        );
+        assert!(
+            keyboard_focus_active(&ctx),
+            "keyboard focus mode must remain active"
+        );
+        assert!(
+            !focus_rings(&settled).is_empty(),
+            "restored focus on checklist_search must paint the 2 px SHALLOWS focus ring"
+        );
+    }
+
+    #[test]
+    fn pointer_click_on_search_clear_focuses_input_without_keyboard_ring() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.apps_loaded = true;
+        let f = test_finding(
+            "Chrome cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\chrome",
+        );
+        let d = app.drive_of(&f);
+        app.order[f.group as usize].push(0);
+        app.checked.push(false);
+        app.outcome.push(None);
+        app.finding_drive.push(d);
+        app.findings.push(f);
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1180.0, 800.0);
+
+        let run_app_frame =
+            |app: &mut MopperApp, time: f64, events: Vec<egui::Event>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out
+            };
+
+        let mut time = 0.0;
+        for target_button in ["Clear", "Clear search"] {
+            app.checklist_query = "zzzz".into();
+            time += 0.02;
+            let out = run_app_frame(&mut app, time, vec![]);
+            let tree = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            let input_ak_id = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == a11y::Role::TextInput && n.label() == Some("Filter checklist")
+                })
+                .map(|(id, _)| *id)
+                .expect("checklist_search TextInput must exist");
+            let btn_bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == a11y::Role::Link && n.label() == Some(target_button))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("{target_button} link bounds must exist"));
+            let center = Pos2::new(
+                ((btn_bounds.x0 + btn_bounds.x1) * 0.5) as f32,
+                ((btn_bounds.y0 + btn_bounds.y1) * 0.5) as f32,
+            );
+
+            // Press in one frame and release in the next frame (realistic pointer click).
+            time += 0.02;
+            let _ = run_app_frame(
+                &mut app,
+                time,
+                vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            time += 0.02;
+            let _ = run_app_frame(
+                &mut app,
+                time,
+                vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            time += 0.02;
+            let settled = run_app_frame(&mut app, time, vec![]);
+
+            assert!(
+                app.checklist_query.is_empty(),
+                "pointer click on {target_button} must clear checklist_query"
+            );
+            let settled_tree = settled
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            assert_eq!(
+                settled_tree.focus, input_ak_id,
+                "pointer click on {target_button} must focus checklist_search TextInput"
+            );
+            assert!(
+                !keyboard_focus_active(&ctx),
+                "pointer click on {target_button} must not activate keyboard focus mode"
+            );
+            assert!(
+                focus_rings(&settled).is_empty(),
+                "pointer click on {target_button} must not paint a keyboard-only focus ring"
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_checklist_search_with_zero_findings_unmounts_safely() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.apps_loaded = true;
+        app.checklist_query = "zzzz".into();
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1180.0, 800.0);
+
+        let run_app_frame =
+            |app: &mut MopperApp, time: f64, events: Vec<egui::Event>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out
+            };
+
+        let mut time = 0.0;
+        let initial = run_app_frame(&mut app, time, vec![]);
+        let initial_tree = initial
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let clear_search_ak_id = initial_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == a11y::Role::Link && n.label() == Some("Clear search"))
+            .map(|(id, _)| *id)
+            .expect("Clear search link node must exist");
+
+        let mut reached_clear = false;
+        for _ in 0..60 {
+            time += 0.02;
+            let out = run_app_frame(&mut app, time, vec![key_event(egui::Key::Tab)]);
+            if out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|t| t.focus == clear_search_ak_id)
+            {
+                reached_clear = true;
+                break;
+            }
+        }
+        assert!(reached_clear, "Tab navigation must reach Clear search");
+
+        time += 0.02;
+        let _ = run_app_frame(&mut app, time, vec![key_event(egui::Key::Enter)]);
+        time += 0.02;
+        let _ = run_app_frame(&mut app, time, vec![]);
+        time += 0.02;
+        let settled = run_app_frame(&mut app, time, vec![]);
+
+        assert!(app.checklist_query.is_empty());
+        let texts = collect_texts(&settled.shapes);
+        assert!(
+            !texts.iter().any(|t| t == "Filter checklist"),
+            "search bar must unmount when total_findings == 0 and query is cleared"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            None,
+            "focus must safely clear when checklist_search_bar unmounts"
+        );
+    }
+
     fn two_drive_receipt_app() -> MopperApp {
         let root_c = PathBuf::from("/c");
         let root_d = PathBuf::from("/d");
@@ -38307,6 +39590,733 @@ mod tests {
             ..Default::default()
         });
         assert!(app.last_clean.is_none());
+    }
+
+    #[test]
+    fn largest_search_culling_retains_boundary_and_focused_mixed_height_rows() {
+        const COUNT: usize = 80;
+        const MB: u64 = 1024 * 1024;
+
+        let mut children = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            let bytes = (COUNT * 2 - i) as u64 * MB;
+            if i % 2 == 0 {
+                children.push(node(&format!("match_top_{i:03}"), bytes));
+            } else {
+                let mut parent = node(&format!("wrap_{i:03}"), bytes + MB);
+                parent
+                    .children
+                    .push(node(&format!("match_nested_{i:03}"), bytes));
+                children.push(parent);
+            }
+        }
+        let root = DirNode {
+            name: r"C:\".into(),
+            bytes: 100 * GB,
+            children,
+            ..Default::default()
+        };
+        let mut app = app_with_tree(root);
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.apply(Clicks {
+            drive_query: Some("match_".into()),
+            drive_search_all: true,
+            ..Default::default()
+        });
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 400.0));
+
+        // 1. Clip rect above list (list sits below clip.max.y): row 0 stays mounted, interior culled.
+        let mut out_above = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(240.0);
+                ui.add_space(600.0);
+                ui.set_clip_rect(Rect::from_min_max(
+                    Pos2::new(0.0, 0.0),
+                    Pos2::new(240.0, 200.0),
+                ));
+                app.largest(ui, &app.drives[0], &mut Clicks::default());
+            },
+        );
+        out_above.textures_delta.clear();
+        let mut texts_above = Vec::new();
+        for s in &out_above.shapes {
+            collect_shape_texts(&s.shape, &mut texts_above);
+        }
+        assert!(
+            texts_above.iter().any(|t| t == "match_top_000"),
+            "largest() below clip rect must retain boundary row 0"
+        );
+        assert!(
+            !texts_above
+                .iter()
+                .any(|t| t == "match_nested_001" || t == "match_nested_079"),
+            "largest() below clip rect must cull non-boundary rows"
+        );
+
+        // 2. Clip rect below list (list sits above clip.min.y): row len-1 stays mounted, interior culled.
+        let mut out_below = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(240.0);
+                ui.set_clip_rect(Rect::from_min_max(
+                    Pos2::new(0.0, 50_000.0),
+                    Pos2::new(240.0, 50_400.0),
+                ));
+                app.largest(ui, &app.drives[0], &mut Clicks::default());
+            },
+        );
+        out_below.textures_delta.clear();
+        let mut texts_below = Vec::new();
+        for s in &out_below.shapes {
+            collect_shape_texts(&s.shape, &mut texts_below);
+        }
+        assert!(
+            texts_below.iter().any(|t| t == "match_nested_079"),
+            "largest() above clip rect must retain boundary row len-1"
+        );
+        assert!(
+            !texts_below
+                .iter()
+                .any(|t| t == "match_top_000" || t == "match_top_078"),
+            "largest() above clip rect must cull non-boundary rows"
+        );
+
+        // 3. Mixed 28 px + 40 px rows: focused off-screen row stays mounted with exact total height.
+        let run_scroll =
+            |scroll_y: f32, events: Vec<egui::Event>| -> (Vec<String>, f32, Option<String>) {
+                let mut content_h = 0.0f32;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let sr = egui::ScrollArea::vertical()
+                                .id_salt("largest_focus_cull")
+                                .auto_shrink([false, false])
+                                .max_height(300.0)
+                                .vertical_scroll_offset(scroll_y)
+                                .show(ui, |ui| {
+                                    ui.set_width(240.0);
+                                    app.largest(ui, &app.drives[0], &mut Clicks::default());
+                                });
+                            content_h = sr.content_size.y;
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+                let mut texts = Vec::new();
+                for s in &out.shapes {
+                    collect_shape_texts(&s.shape, &mut texts);
+                }
+                let focused_label = out.platform_output.accesskit_update.as_ref().and_then(|u| {
+                    let fid = u.focus;
+                    u.nodes
+                        .iter()
+                        .find(|(id, _)| *id == fid)
+                        .and_then(|(_, n)| n.label().map(str::to_string))
+                });
+                (texts, content_h, focused_label)
+            };
+
+        let _ = run_scroll(0.0, vec![]);
+        let (_, baseline_h, _) = run_scroll(0.0, vec![]);
+
+        // Tab until row 0 (28 px) is focused.
+        let mut row0_id = None;
+        for _ in 0..12 {
+            let (_, _, label) = run_scroll(0.0, vec![key_event(egui::Key::Tab)]);
+            if label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("match_top_000"))
+            {
+                row0_id = ctx.memory(|m| m.focused());
+                break;
+            }
+        }
+        let row0_id = row0_id.expect("Tab should reach match_top_000");
+
+        // Scroll far away: row 0 stays mounted, keeps focus, and exact height is preserved.
+        let (texts_scrolled, h_row0, _) = run_scroll(1800.0, vec![]);
+        assert!(
+            texts_scrolled.iter().any(|t| t == "match_top_000"),
+            "focused 28 px drive_search_row must stay mounted when scrolled off-screen"
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(row0_id));
+        assert!(
+            !texts_scrolled.iter().any(|t| t == "match_top_004"),
+            "unfocused off-screen drive_search_row must remain culled"
+        );
+        assert!(
+            (h_row0 - baseline_h).abs() <= 0.5,
+            "mixed-height list with focused 28 px off-screen row must preserve height ({baseline_h} vs {h_row0})"
+        );
+
+        // Tab once more at scroll 0 to focus row 1 (40 px nested row), then scroll far away.
+        let _ = run_scroll(0.0, vec![]);
+        let (_, _, label1) = run_scroll(0.0, vec![key_event(egui::Key::Tab)]);
+        assert!(
+            label1
+                .as_deref()
+                .is_some_and(|l| l.starts_with("match_nested_001")),
+            "next Tab should reach 40 px nested row match_nested_001, got {label1:?}"
+        );
+        let row1_id = ctx.memory(|m| m.focused()).expect("row 1 focused");
+        let (texts_scrolled_nested, h_row1, _) = run_scroll(1800.0, vec![]);
+        assert!(
+            texts_scrolled_nested
+                .iter()
+                .any(|t| t == "match_nested_001"),
+            "focused 40 px drive_search_row must stay mounted when scrolled off-screen"
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(row1_id));
+        assert!(
+            (h_row1 - baseline_h).abs() <= 0.5,
+            "mixed-height list with focused 40 px off-screen row must preserve height ({baseline_h} vs {h_row1})"
+        );
+
+        // Surrendering focus allows the off-screen row to be culled again.
+        ctx.memory_mut(|m| m.surrender_focus(row1_id));
+        let (texts_after_blur, h_after_blur, _) = run_scroll(1800.0, vec![]);
+        assert!(
+            !texts_after_blur.iter().any(|t| t == "match_nested_001"),
+            "off-screen drive_search_row must be culled again once focus is surrendered"
+        );
+        assert!((h_after_blur - baseline_h).abs() <= 0.5);
+    }
+
+    #[test]
+    fn inspected_block_search_and_children_culling_retain_boundary_and_focused_rows() {
+        const TOTAL: usize = 80;
+        const MB: u64 = 1024 * 1024;
+
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let mut root_node = node("InspectRoot", 20 * GB);
+        root_node.children = (0..TOTAL)
+            .map(|i| node(&format!("folder_{i:03}"), (TOTAL - i) as u64 * MB))
+            .collect();
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/InspectRoot"),
+            rel_path: vec![],
+            show_all: true,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 380.0));
+
+        // Helper to test both inspected_block() children (query = "") and search matches (query = "folder_").
+        for (mode, query) in [("children", ""), ("search_matches", "folder_")] {
+            app.apply(Clicks {
+                inspect_query: Some(query.into()),
+                ..Default::default()
+            });
+            app.inspect_search_all = true;
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+
+            // 1. Clip rect above list -> row 0 mounted, interior culled.
+            let mut out_above = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.add_space(600.0);
+                    ui.set_clip_rect(Rect::from_min_max(
+                        Pos2::new(0.0, 0.0),
+                        Pos2::new(720.0, 200.0),
+                    ));
+                    app.inspected_block(ui, &mut Clicks::default());
+                },
+            );
+            out_above.textures_delta.clear();
+            let mut texts_above = Vec::new();
+            for s in &out_above.shapes {
+                collect_shape_texts(&s.shape, &mut texts_above);
+            }
+            assert!(
+                texts_above.iter().any(|t| t == "folder_000"),
+                "inspected_block {mode} below clip rect must retain boundary row 0"
+            );
+            assert!(
+                !texts_above
+                    .iter()
+                    .any(|t| t == "folder_001" || t == "folder_079"),
+                "inspected_block {mode} below clip rect must cull non-boundary rows"
+            );
+
+            // 2. Clip rect below list -> row len-1 mounted, interior culled.
+            let mut out_below = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_clip_rect(Rect::from_min_max(
+                        Pos2::new(0.0, 50_000.0),
+                        Pos2::new(720.0, 50_400.0),
+                    ));
+                    app.inspected_block(ui, &mut Clicks::default());
+                },
+            );
+            out_below.textures_delta.clear();
+            let mut texts_below = Vec::new();
+            for s in &out_below.shapes {
+                collect_shape_texts(&s.shape, &mut texts_below);
+            }
+            assert!(
+                texts_below.iter().any(|t| t == "folder_079"),
+                "inspected_block {mode} above clip rect must retain boundary row len-1"
+            );
+            assert!(
+                !texts_below
+                    .iter()
+                    .any(|t| t == "folder_000" || t == "folder_078"),
+                "inspected_block {mode} above clip rect must cull non-boundary rows"
+            );
+
+            // 3. Focused off-screen row stays mounted when scrolled out of view.
+            let run_scroll = |scroll_y: f32, events: Vec<egui::Event>| -> Vec<String> {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("inspect_focus_cull", mode))
+                                .auto_shrink([false, false])
+                                .max_height(320.0)
+                                .vertical_scroll_offset(scroll_y)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.set_width(ui.available_width() - 6.0);
+                                    app.inspected_block(ui, &mut Clicks::default());
+                                });
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+                let mut texts = Vec::new();
+                for s in &out.shapes {
+                    collect_shape_texts(&s.shape, &mut texts);
+                }
+                texts
+            };
+
+            let _ = run_scroll(0.0, vec![]);
+            // Tab through card header controls until folder_000's row is focused.
+            // Detect it by pressing Tab and checking whether scrolling to 2000.0 keeps folder_000 mounted.
+            let mut focused_row0 = None;
+            for _ in 0..16 {
+                let _ = run_scroll(0.0, vec![key_event(egui::Key::Tab)]);
+                let fid = ctx.memory(|m| m.focused());
+                let scrolled = run_scroll(2000.0, vec![]);
+                if scrolled.iter().any(|t| t == "folder_000") {
+                    focused_row0 = fid;
+                    assert_eq!(
+                        ctx.memory(|m| m.focused()),
+                        fid,
+                        "inspected_block {mode}: focus must remain intact while scrolled away"
+                    );
+                    assert!(
+                        !scrolled.iter().any(|t| t == "folder_005"),
+                        "inspected_block {mode}: unfocused off-screen rows must remain culled"
+                    );
+                    break;
+                }
+            }
+            let fid = focused_row0.unwrap_or_else(|| {
+                panic!("inspected_block {mode}: Tab must reach folder_000 and retain it off-screen")
+            });
+            ctx.memory_mut(|m| m.surrender_focus(fid));
+            let after_blur = run_scroll(2000.0, vec![]);
+            assert!(
+                !after_blur.iter().any(|t| t == "folder_000"),
+                "inspected_block {mode}: off-screen row must cull again after focus is surrendered"
+            );
+        }
+    }
+
+    #[test]
+    fn apps_block_culling_retains_boundary_and_focused_tooltip_and_uninstall_rows() {
+        const TOTAL: usize = 80;
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let apps: Vec<InstalledApp> = (0..TOTAL)
+            .map(|i| InstalledApp {
+                // Row 0 has a very long name so it elides and exposes a focusable tooltip row.
+                name: if i == 0 {
+                    "App 000 Extremely Long Application Name That Always Elides For Tooltip Focus"
+                        .into()
+                } else {
+                    format!("App {i:03}")
+                },
+                publisher: "Acme Corp".into(),
+                removable: true,
+                ..Default::default()
+            })
+            .collect();
+        events.send(ScanEvent::InstalledApps(apps)).unwrap();
+        app.drain_events();
+        app.apply(Clicks {
+            apps_open: true,
+            apps_all: true,
+            ..Default::default()
+        });
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(560.0, 380.0));
+
+        let run_scroll = |app: &MopperApp,
+                          scroll_y: f32,
+                          events: Vec<egui::Event>|
+         -> (Vec<String>, Option<String>) {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("apps_focus_cull")
+                            .auto_shrink([false, false])
+                            .max_height(320.0)
+                            .vertical_scroll_offset(scroll_y)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.set_width(ui.available_width() - 6.0);
+                                app.apps_block(ui, &mut Clicks::default());
+                            });
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                collect_shape_texts(&s.shape, &mut texts);
+            }
+            let focused_desc = out.platform_output.accesskit_update.as_ref().and_then(|u| {
+                let fid = u.focus;
+                u.nodes
+                    .iter()
+                    .find(|(id, _)| *id == fid)
+                    .and_then(|(_, n)| n.description().or_else(|| n.label()).map(str::to_string))
+            });
+            (texts, focused_desc)
+        };
+
+        // 1. Focus uninstall_link_id(0), then scroll far past row 0: row 0 stays mounted and focused.
+        let _ = run_scroll(&app, 0.0, vec![]);
+        ctx.memory_mut(|m| m.request_focus(uninstall_link_id(0)));
+        let _ = run_scroll(&app, 0.0, vec![]);
+        let (texts_uninstall_scrolled, _) = run_scroll(&app, 2000.0, vec![]);
+        assert!(
+            texts_uninstall_scrolled
+                .iter()
+                .any(|t| t.starts_with("App 000")),
+            "row with focused uninstall_link_id(0) must stay mounted when scrolled off-screen"
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(uninstall_link_id(0)));
+        assert!(
+            !texts_uninstall_scrolled.iter().any(|t| t == "App 005"),
+            "unfocused off-screen app rows must remain culled"
+        );
+
+        // 2. Focus row 0's focusable tooltip rect via Tab, then scroll far past row 0.
+        ctx.memory_mut(|m| m.surrender_focus(uninstall_link_id(0)));
+        let _ = run_scroll(&app, 0.0, vec![]);
+        let mut tooltip_id = None;
+        for _ in 0..16 {
+            let (_, desc) = run_scroll(&app, 0.0, vec![key_event(egui::Key::Tab)]);
+            if desc
+                .as_deref()
+                .is_some_and(|d| d.contains("App 000 Extremely Long Application Name"))
+            {
+                let fid = ctx.memory(|m| m.focused());
+                if fid != Some(uninstall_link_id(0)) {
+                    tooltip_id = fid;
+                    break;
+                }
+            }
+        }
+        let tooltip_id = tooltip_id.expect("Tab must reach elided app_row tooltip widget");
+        let (texts_tip_scrolled, _) = run_scroll(&app, 2000.0, vec![]);
+        assert!(
+            texts_tip_scrolled.iter().any(|t| t.starts_with("App 000")),
+            "row with focused app_row tooltip rect must stay mounted when scrolled off-screen"
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(tooltip_id));
+
+        // 3. With job_row active at row 40, both slices (before and after job_row) retain
+        // boundary rows and focused rows when off-screen.
+        app.apply(Clicks {
+            uninstall_ask: Some(40),
+            ..Default::default()
+        });
+        ctx.memory_mut(|m| m.request_focus(uninstall_link_id(60)));
+        let _ = run_scroll(&app, 0.0, vec![]);
+        let (texts_split_top, _) = run_scroll(&app, 0.0, vec![]);
+        assert!(
+            texts_split_top.iter().any(|t| t == "App 041"),
+            "slice after job_row below viewport must retain its first boundary row (App 041)"
+        );
+        assert!(
+            texts_split_top.iter().any(|t| t == "App 060"),
+            "slice after job_row must retain focused off-screen row (App 060)"
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(uninstall_link_id(60)));
+        assert!(!texts_split_top.iter().any(|t| t == "App 075"));
+
+        // Scroll below job_row: slice before job_row retains its last boundary row (App 039)
+        // and any focused row (App 005).
+        ctx.memory_mut(|m| m.request_focus(uninstall_link_id(5)));
+        let _ = run_scroll(&app, 2400.0, vec![]);
+        let (texts_split_bot, _) = run_scroll(&app, 2400.0, vec![]);
+        assert!(
+            texts_split_bot.iter().any(|t| t == "App 039"),
+            "slice before job_row above viewport must retain its last boundary row (App 039)"
+        );
+        assert!(
+            texts_split_bot.iter().any(|t| t == "App 005"),
+            "slice before job_row must retain focused off-screen row (App 005)"
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(uninstall_link_id(5)));
+    }
+
+    #[test]
+    fn opened_personal_culling_retains_boundary_and_focused_toggle_and_show_links() {
+        let (mut app, events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let drive = test_drive(Path::new("/c"));
+        events.send(ScanEvent::Drives(vec![drive])).unwrap();
+
+        let mut f = test_finding(
+            "Old Game Leftover",
+            "Leftover folder.",
+            Some("thumbnails"),
+            100 * 1024 * 1024,
+            "/c/leftovers/old_game",
+        );
+        f.group = Group::Leftovers;
+        f.action = crate::rules::by_id("thumbnails").unwrap().action();
+        assert!(
+            f.cleanable(),
+            "test finding must be cleanable so Include it renders"
+        );
+        f.personal = (0..80usize)
+            .map(|k| PersonalData {
+                label: format!("Save Slot {k:02}"),
+                path: PathBuf::from(format!("/c/leftovers/old_game/save_{k:02}")),
+                bytes: 1024 * 1024,
+            })
+            .collect();
+        events.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        events.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        app.open_row = Some(0);
+        app.open_kept = true;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 360.0));
+
+        let a11y_labels = |out: &egui::FullOutput| -> Vec<String> {
+            out.platform_output
+                .accesskit_update
+                .as_ref()
+                .map(|u| {
+                    u.nodes
+                        .iter()
+                        .filter_map(|(_, n)| n.label().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // 1. Clip rect above list -> row 0 mounted, interior culled.
+        let mut out_above = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                ui.add_space(600.0);
+                ui.set_clip_rect(Rect::from_min_max(
+                    Pos2::new(0.0, 0.0),
+                    Pos2::new(760.0, 200.0),
+                ));
+                app.opened(ui, 0, &mut Clicks::default());
+            },
+        );
+        out_above.textures_delta.clear();
+        let labels_above = a11y_labels(&out_above);
+        assert!(
+            labels_above.iter().any(|l| l == "Include it: Save Slot 00"),
+            "opened() below clip rect must retain boundary row 0"
+        );
+        assert!(
+            !labels_above
+                .iter()
+                .any(|l| l == "Include it: Save Slot 01" || l == "Include it: Save Slot 79"),
+            "opened() below clip rect must cull non-boundary rows"
+        );
+
+        // 2. Clip rect below list -> row len-1 mounted, interior culled.
+        let mut out_below = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_clip_rect(Rect::from_min_max(
+                    Pos2::new(0.0, 50_000.0),
+                    Pos2::new(760.0, 50_400.0),
+                ));
+                app.opened(ui, 0, &mut Clicks::default());
+            },
+        );
+        out_below.textures_delta.clear();
+        let labels_below = a11y_labels(&out_below);
+        assert!(
+            labels_below.iter().any(|l| l == "Include it: Save Slot 79"),
+            "opened() above clip rect must retain boundary row len-1"
+        );
+        assert!(
+            !labels_below
+                .iter()
+                .any(|l| l == "Include it: Save Slot 00" || l == "Include it: Save Slot 78"),
+            "opened() above clip rect must cull non-boundary rows"
+        );
+
+        // 3. Focus both "Include it" toggle link and "Show" link on row 0, then scroll far away.
+        let run_scroll =
+            |scroll_y: f32, events: Vec<egui::Event>| -> (Vec<String>, Option<String>) {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("opened_focus_cull")
+                                .auto_shrink([false, false])
+                                .max_height(320.0)
+                                .vertical_scroll_offset(scroll_y)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.set_width(ui.available_width() - 6.0);
+                                    app.opened(ui, 0, &mut Clicks::default());
+                                });
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+                let labels = a11y_labels(&out);
+                let focused_label = out.platform_output.accesskit_update.as_ref().and_then(|u| {
+                    let fid = u.focus;
+                    u.nodes
+                        .iter()
+                        .find(|(id, _)| *id == fid)
+                        .and_then(|(_, n)| n.label().map(str::to_string))
+                });
+                (labels, focused_label)
+            };
+
+        let _ = run_scroll(0.0, vec![]);
+        let mut toggle_id = None;
+        for _ in 0..16 {
+            let (_, label) = run_scroll(0.0, vec![key_event(egui::Key::Tab)]);
+            if label.as_deref() == Some("Include it: Save Slot 00") {
+                toggle_id = ctx.memory(|m| m.focused());
+                break;
+            }
+        }
+        let toggle_id = toggle_id.expect("Tab must reach Include it link on Save Slot 00");
+
+        let (labels_toggle_scrolled, _) = run_scroll(2000.0, vec![]);
+        assert!(
+            labels_toggle_scrolled
+                .iter()
+                .any(|l| l == "Include it: Save Slot 00"),
+            "row with focused Include it / Keep it link must stay mounted when scrolled off-screen"
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(toggle_id));
+        assert!(
+            !labels_toggle_scrolled
+                .iter()
+                .any(|l| l == "Include it: Save Slot 05"),
+            "unfocused off-screen personal rows must remain culled"
+        );
+
+        // Next Tab from Include it focuses "Show: Save Slot 00 in Explorer".
+        let _ = run_scroll(0.0, vec![]);
+        let (_, show_label) = run_scroll(0.0, vec![key_event(egui::Key::Tab)]);
+        assert_eq!(
+            show_label.as_deref(),
+            Some("Show: Save Slot 00 in Explorer")
+        );
+        let show_id = ctx.memory(|m| m.focused()).expect("Show link focused");
+        let (labels_show_scrolled, _) = run_scroll(2000.0, vec![]);
+        assert!(
+            labels_show_scrolled
+                .iter()
+                .any(|l| l == "Show: Save Slot 00 in Explorer"),
+            "row with focused Show link must stay mounted when scrolled off-screen"
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(show_id));
+
+        // Surrendering focus allows row 0 to be culled again.
+        ctx.memory_mut(|m| m.surrender_focus(show_id));
+        let (labels_after_blur, _) = run_scroll(2000.0, vec![]);
+        assert!(
+            !labels_after_blur
+                .iter()
+                .any(|l| l == "Show: Save Slot 00 in Explorer"),
+            "off-screen personal row must be culled again once focus is surrendered"
+        );
     }
 
     #[test]

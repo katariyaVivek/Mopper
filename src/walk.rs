@@ -310,7 +310,10 @@ impl Walker<'_> {
             node.newest = node.newest.max(c.newest);
             // Kept even when the child is folded away, so totals can say "at least".
             node.unreadable += c.unreadable;
-            if depth < self.max_depth && c.bytes >= self.keep_min {
+            let keep = depth < self.max_depth
+                && c.bytes >= self.keep_min
+                && (depth == 0 || c.bytes > 0 || c.unreadable > 0);
+            if keep {
                 node.children.push(c);
             } else {
                 node.other_bytes += c.bytes;
@@ -1278,5 +1281,77 @@ mod tests {
         assert_eq!(empty_root.files, 0);
         assert!(empty_root.children.is_empty());
         assert_eq!(counters_root.dirs.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn keep_min_zero_keeps_depth_zero_empty_children_and_folds_deeper_empty_readable_subfolders() {
+        let dir = std::env::temp_dir().join(format!("mopper-zero-fold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("empty_direct")).unwrap();
+        fs::create_dir_all(dir.join("parent/deep_empty")).unwrap();
+        fs::create_dir_all(dir.join("parent/deep_nested_empty/leaf")).unwrap();
+        fs::create_dir_all(dir.join("parent/deep_small")).unwrap();
+        fs::write(dir.join("parent/file.bin"), vec![0u8; 512]).unwrap();
+        fs::write(dir.join("parent/deep_small/tiny.bin"), vec![0u8; 128]).unwrap();
+
+        #[cfg(unix)]
+        let locked = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("parent/deep_locked");
+            fs::create_dir_all(&p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+            p
+        };
+
+        let cancel = AtomicBool::new(false);
+        let counters = Counters::default();
+        let w = Walker {
+            cancel: &cancel,
+            counters: &counters,
+            keep_min: 0,
+            max_depth: usize::MAX,
+            older_than: 0,
+            denied: None,
+        };
+        let root = w.walk(&dir, "root".into());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(root.bytes, 640);
+        assert_eq!(root.files, 2);
+        assert!(
+            root.child("empty_direct").is_some(),
+            "depth-0 empty direct child must stay visible"
+        );
+        let parent = root.child("parent").expect("parent must be kept");
+        assert_eq!(parent.bytes, 640);
+        assert_eq!(parent.files, 2);
+        assert!(
+            parent.child("deep_small").is_some(),
+            "non-empty depth >= 1 subfolder must be kept"
+        );
+        assert!(
+            parent.child("deep_empty").is_none(),
+            "0-byte readable depth >= 1 subfolder must be folded"
+        );
+        assert!(
+            parent.child("deep_nested_empty").is_none(),
+            "nested 0-byte readable depth >= 1 subfolder must be folded"
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(root.unreadable, 1);
+            assert_eq!(parent.unreadable, 1);
+            let deep_locked = parent
+                .child("deep_locked")
+                .expect("unreadable 0-byte depth >= 1 subfolder must be kept");
+            assert_eq!(deep_locked.unreadable, 1);
+            assert!(deep_locked.denied);
+        }
     }
 }
