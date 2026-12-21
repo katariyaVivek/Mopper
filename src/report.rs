@@ -160,7 +160,11 @@ pub fn run(out_path: &str, include_paths: bool) -> std::io::Result<()> {
                     .get(drive)
                     .map(|d| format_root(&d.root, &dirs, include_paths))
                     .unwrap_or_default();
-                drive_lines.push(format!("{root}  failed: {reason}"));
+                // The report is for diagnosing: keep Windows' own words too.
+                match reason.technical() {
+                    Some(tech) => drive_lines.push(format!("{root}  failed: {reason} ({tech})")),
+                    None => drive_lines.push(format!("{root}  failed: {reason}")),
+                }
             }
             ScanEvent::Unlisted(u) => unlisted = u,
             ScanEvent::Done | ScanEvent::Stopped => break,
