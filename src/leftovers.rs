@@ -7,9 +7,11 @@
 
 use crate::platform::{self, is_within_norm, norm, AppSource, InstalledApp, KnownDirs};
 use crate::walk::list_dir;
+use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Why a folder name is never treated as an app leftover, shared between
 /// leftover discovery (`candidates`) and the folder inspector (`knowledge::explain`).
@@ -395,7 +397,7 @@ pub fn package_names(full: &str) -> Option<(String, String)> {
 
 /// Start menu shortcuts, as apps. Portable and per-user apps often have one
 /// even though they are missing from the installed-programs list.
-pub fn shortcuts(dirs: &KnownDirs) -> Vec<InstalledApp> {
+pub fn shortcuts_cancellable(dirs: &KnownDirs, cancel: &AtomicBool) -> Vec<InstalledApp> {
     const NOT_APP_NAMES: &[&str] = &[
         "uninstall",
         "readme",
@@ -415,58 +417,104 @@ pub fn shortcuts(dirs: &KnownDirs) -> Vec<InstalledApp> {
                 .join("Programs")
         })
     };
-    let mut out: Vec<InstalledApp> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let visit = |dir: &Path,
-                 folder: &str,
-                 out: &mut Vec<InstalledApp>,
-                 seen: &mut HashSet<String>,
-                 subdirs: &mut Vec<(PathBuf, String)>| {
-        let _ = list_dir(dir, &mut |e| {
-            if e.is_dir {
-                if !e.is_link {
-                    subdirs.push((e.join_to(dir), e.name_to_string()));
-                }
+    let collect_tree = |root: &Path, cancel: &AtomicBool| -> Vec<InstalledApp> {
+        let mut out: Vec<InstalledApp> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let visit = |dir: &Path,
+                     folder: &str,
+                     out: &mut Vec<InstalledApp>,
+                     seen: &mut HashSet<String>,
+                     subdirs: &mut Vec<(PathBuf, String)>| {
+            if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            e.with_name(|name| {
-                let Some(stem) = name
-                    .strip_suffix(".lnk")
-                    .or_else(|| name.strip_suffix(".LNK"))
-                else {
-                    return;
-                };
-                let lower = stem.to_lowercase();
-                if NOT_APP_NAMES.iter().any(|w| lower.contains(w)) || squash(stem).len() < 3 {
+            let _ = list_dir(dir, &mut |e| {
+                if e.is_dir {
+                    if !e.is_link {
+                        subdirs.push((e.join_to(dir), e.name_to_string()));
+                    }
                     return;
                 }
-                if !seen.contains(stem) {
-                    seen.insert(stem.to_string());
-                    out.push(InstalledApp {
-                        name: stem.into(),
-                        publisher: folder.into(),
-                        source: AppSource::Shortcut,
-                        ..Default::default()
-                    });
-                }
+                e.with_name(|name| {
+                    let Some(stem) = name
+                        .strip_suffix(".lnk")
+                        .or_else(|| name.strip_suffix(".LNK"))
+                    else {
+                        return;
+                    };
+                    let lower = stem.to_lowercase();
+                    if NOT_APP_NAMES.iter().any(|w| lower.contains(w)) || squash(stem).len() < 3 {
+                        return;
+                    }
+                    if !seen.contains(stem) {
+                        seen.insert(stem.to_string());
+                        out.push(InstalledApp {
+                            name: stem.into(),
+                            publisher: folder.into(),
+                            source: AppSource::Shortcut,
+                            ..Default::default()
+                        });
+                    }
+                });
             });
-        });
-    };
-    for root in [menu(&dirs.appdata), menu(&dirs.programdata)]
-        .into_iter()
-        .flatten()
-    {
+        };
         let mut level1 = Vec::new();
-        visit(&root, "", &mut out, &mut seen, &mut level1);
+        visit(root, "", &mut out, &mut seen, &mut level1);
         for (d, name) in level1 {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let mut deeper = Vec::new();
             visit(&d, &name, &mut out, &mut seen, &mut deeper);
             for (d2, _) in deeper {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 visit(&d2, &name, &mut out, &mut seen, &mut Vec::new());
+            }
+        }
+        out
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let user_root = menu(&dirs.appdata);
+    let common_root = menu(&dirs.programdata);
+    let (mut out, common) = rayon::join(
+        || {
+            user_root
+                .as_deref()
+                .map(|r| collect_tree(r, cancel))
+                .unwrap_or_default()
+        },
+        || {
+            common_root
+                .as_deref()
+                .map(|r| collect_tree(r, cancel))
+                .unwrap_or_default()
+        },
+    );
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    if !common.is_empty() {
+        if out.is_empty() {
+            return common;
+        }
+        let seen: HashSet<String> = out.iter().map(|a| a.name.clone()).collect();
+        for app in common {
+            if !seen.contains(&app.name) {
+                out.push(app);
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+pub fn shortcuts(dirs: &KnownDirs) -> Vec<InstalledApp> {
+    let cancel = AtomicBool::new(false);
+    shortcuts_cancellable(dirs, &cancel)
 }
 
 /// "142 installed programs, 37 Store apps and 88 Start menu shortcuts".
@@ -483,8 +531,22 @@ pub fn compared_with(apps: &[InstalledApp]) -> String {
 /// All apps Mopper knows about: installed programs, Store apps and Start menu
 /// shortcuts.
 pub fn known_apps(dirs: &KnownDirs) -> Vec<InstalledApp> {
-    let mut apps = platform::installed_apps();
-    apps.extend(shortcuts(dirs));
+    let cancel = AtomicBool::new(false);
+    known_apps_cancellable(dirs, &cancel)
+}
+
+pub fn known_apps_cancellable(dirs: &KnownDirs, cancel: &AtomicBool) -> Vec<InstalledApp> {
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let (mut apps, menu_shortcuts) = rayon::join(
+        || platform::installed_apps_cancellable(cancel),
+        || shortcuts_cancellable(dirs, cancel),
+    );
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    apps.extend(menu_shortcuts);
     apps
 }
 
@@ -511,28 +573,54 @@ pub fn roots(dirs: &KnownDirs) -> Vec<(PathBuf, &'static str)> {
 }
 
 pub fn candidates(dirs: &KnownDirs) -> Vec<Candidate> {
-    let mut out: Vec<Candidate> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    for (base, place) in roots(dirs) {
-        let _ = list_dir(&base, &mut |e| {
-            if !e.is_dir || e.is_link {
-                return;
+    let cancel = AtomicBool::new(false);
+    candidates_cancellable(dirs, &cancel)
+}
+
+pub fn candidates_cancellable(dirs: &KnownDirs, cancel: &AtomicBool) -> Vec<Candidate> {
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let per_root: Vec<Vec<Candidate>> = roots(dirs)
+        .into_par_iter()
+        .map(|(base, place)| {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
             }
-            let keep = e.with_name(|name| {
-                !name.starts_with('.') && !name.starts_with('{') && protected_kind(name).is_none()
-            });
-            if !keep {
-                return;
-            }
-            let path = e.join_to(&base);
-            if seen.insert(path.clone()) {
-                out.push(Candidate {
-                    path,
+            let mut local = Vec::new();
+            let _ = list_dir(&base, &mut |e| {
+                if !e.is_dir || e.is_link {
+                    return;
+                }
+                let keep = e.with_name(|name| {
+                    !name.starts_with('.')
+                        && !name.starts_with('{')
+                        && protected_kind(name).is_none()
+                });
+                if !keep {
+                    return;
+                }
+                local.push(Candidate {
+                    path: e.join_to(&base),
                     name: e.name_to_string(),
                     place,
                 });
+            });
+            local
+        })
+        .collect();
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let total = per_root.iter().map(Vec::len).sum();
+    let mut out: Vec<Candidate> = Vec::with_capacity(total);
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(total);
+    for list in per_root {
+        for c in list {
+            if seen.insert(c.path.clone()) {
+                out.push(c);
             }
-        });
+        }
     }
     out
 }
@@ -1208,6 +1296,87 @@ mod tests {
         actual_shortcuts.sort();
         expected_shortcuts.sort();
         assert_eq!(actual_shortcuts, expected_shortcuts);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn shortcuts_and_candidates_parallel_match_serial_canonical_order_and_cancel() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-parallel-canonical-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let roaming = base.join("Roaming");
+        let local = base.join("Local");
+        let programs = local.join("Programs");
+        let programdata = base.join("ProgramData");
+        let pf = base.join("Program Files");
+        let pf86 = base.join("Program Files (x86)");
+        for d in [&roaming, &local, &programs, &programdata, &pf, &pf86] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::create_dir_all(roaming.join("AppRoam")).unwrap();
+        std::fs::create_dir_all(local.join("AppLocal")).unwrap();
+        std::fs::create_dir_all(programs.join("AppProg")).unwrap();
+        std::fs::create_dir_all(programdata.join("AppData")).unwrap();
+        std::fs::create_dir_all(pf.join("AppPF")).unwrap();
+        std::fs::create_dir_all(pf86.join("AppPF86")).unwrap();
+
+        let rel = Path::new("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
+        let user_menu = roaming.join(&rel);
+        let common_menu = programdata.join(&rel);
+        std::fs::create_dir_all(user_menu.join("SuiteA")).unwrap();
+        std::fs::create_dir_all(common_menu.join("SuiteB")).unwrap();
+        std::fs::write(user_menu.join("SuiteA").join("AlphaApp.lnk"), b"").unwrap();
+        std::fs::write(user_menu.join("SuiteA").join("SharedApp.lnk"), b"").unwrap();
+        std::fs::write(common_menu.join("SuiteB").join("SharedApp.lnk"), b"").unwrap();
+        std::fs::write(common_menu.join("SuiteB").join("BetaApp.lnk"), b"").unwrap();
+
+        let dirs = KnownDirs {
+            appdata: Some(roaming),
+            local_appdata: Some(local),
+            programdata: Some(programdata),
+            program_files: Some(pf),
+            program_files_x86: Some(pf86),
+            ..Default::default()
+        };
+
+        // Candidates preserve canonical root order: Roaming -> Local -> Local\Programs ->
+        // ProgramData -> Program Files -> Program Files (x86).
+        let got_candidates = candidates(&dirs);
+        let places: Vec<&str> = got_candidates.iter().map(|c| c.place).collect();
+        assert_eq!(
+            places,
+            vec![
+                "Roaming AppData",
+                "Local AppData",
+                "your per-user Programs folder",
+                "ProgramData",
+                "Program Files",
+                "Program Files (x86)",
+            ]
+        );
+
+        // Shortcuts preserve canonical tree order (user Start Menu before common Start Menu)
+        // and first-seen deduplication.
+        let got_shortcuts = shortcuts(&dirs);
+        let user_count = got_shortcuts
+            .iter()
+            .take_while(|a| a.publisher == "SuiteA")
+            .count();
+        assert_eq!(user_count, 2);
+        assert_eq!(got_shortcuts.len(), 3);
+        assert_eq!(got_shortcuts[2].name, "BetaApp");
+        assert_eq!(got_shortcuts[2].publisher, "SuiteB");
+
+        // Pre-cancelled calls return empty immediately.
+        let cancel = AtomicBool::new(true);
+        assert!(shortcuts_cancellable(&dirs, &cancel).is_empty());
+        assert!(candidates_cancellable(&dirs, &cancel).is_empty());
+        assert!(known_apps_cancellable(&dirs, &cancel).is_empty());
 
         std::fs::remove_dir_all(&base).unwrap();
     }
