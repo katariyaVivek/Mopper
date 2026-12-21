@@ -36030,8 +36030,11 @@ mod tests {
         let ctx = egui::Context::default();
         setup_style(&ctx);
         ctx.enable_accesskit();
+        // Tall enough that the open child's nested row stays in view when Windows
+        // loads Segoe UI, whose wider glyphs wrap the explanation onto more lines
+        // than egui's default font does on Linux.
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 520.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 800.0))),
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| {
