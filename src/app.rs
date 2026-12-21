@@ -2093,15 +2093,32 @@ impl MopperApp {
                 ScanEvent::Phase(p) => self.phase = p,
                 ScanEvent::Finding(f) => {
                     let drive = self.drive_of(&f);
-                    if self.finding_drive.len() < self.findings.len() {
+                    if self.finding_drive.len() != self.findings.len() {
                         self.finding_drive =
                             self.findings.iter().map(|g| self.drive_of(g)).collect();
                     }
-                    self.checked.push(f.default_selected());
-                    self.outcome.push(None);
-                    self.finding_drive.push(drive);
-                    self.order[f.group as usize].push(self.findings.len());
-                    self.findings.push(*f);
+                    if let Some(i) = self.findings.iter().enumerate().position(|(i, g)| {
+                        self.finding_drive_of(i) == drive
+                            && g.group == f.group
+                            && g.rule == f.rule
+                            && g.paths == f.paths
+                    }) {
+                        self.findings[i] = *f;
+                        self.finding_drive[i] = drive;
+                        if let Some(slot) = self.checked.get_mut(i) {
+                            *slot = self.findings[i].default_selected();
+                        }
+                        if let Some(slot) = self.outcome.get_mut(i) {
+                            *slot = None;
+                        }
+                        self.include_personal.retain(|(j, _)| *j != i);
+                    } else {
+                        self.checked.push(f.default_selected());
+                        self.outcome.push(None);
+                        self.finding_drive.push(drive);
+                        self.order[f.group as usize].push(self.findings.len());
+                        self.findings.push(*f);
+                    }
                 }
                 ScanEvent::InstalledApps(a) => {
                     self.apps = a;
@@ -2260,6 +2277,83 @@ impl MopperApp {
             .get(i)
             .copied()
             .unwrap_or_else(|| self.drive_of(&self.findings[i]))
+    }
+
+    /// Removes all findings belonging to `drive`, compacting parallel vectors
+    /// and remapping every stored finding index while preserving arrival order
+    /// for unaffected drives (decision 12).
+    fn clear_drive_findings(&mut self, drive: usize) {
+        if self.last_clean.as_ref().is_some_and(|c| c.drive == drive) {
+            self.last_clean = None;
+        }
+        if self.finding_drive.len() != self.findings.len() {
+            self.finding_drive = self.findings.iter().map(|g| self.drive_of(g)).collect();
+        }
+        let mut next = 0usize;
+        let mut remap = Vec::with_capacity(self.findings.len());
+        for i in 0..self.findings.len() {
+            if self.finding_drive_of(i) == drive {
+                remap.push(None);
+            } else {
+                remap.push(Some(next));
+                next += 1;
+            }
+        }
+        if next == self.findings.len() {
+            return;
+        }
+
+        let mut idx = 0;
+        self.findings.retain(|_| {
+            let keep = remap.get(idx).is_some_and(Option::is_some);
+            idx += 1;
+            keep
+        });
+        idx = 0;
+        self.finding_drive.retain(|_| {
+            let keep = remap.get(idx).is_some_and(Option::is_some);
+            idx += 1;
+            keep
+        });
+        idx = 0;
+        self.checked.retain(|_| {
+            let keep = remap.get(idx).is_some_and(Option::is_some);
+            idx += 1;
+            keep
+        });
+        idx = 0;
+        self.outcome.retain(|_| {
+            let keep = remap.get(idx).is_some_and(Option::is_some);
+            idx += 1;
+            keep
+        });
+
+        let map_idx = |i: usize| remap.get(i).copied().flatten();
+        for group_order in &mut self.order {
+            *group_order = group_order.iter().copied().filter_map(map_idx).collect();
+        }
+        let had_open_row = self.open_row.is_some();
+        self.open_row = self.open_row.and_then(map_idx);
+        if had_open_row && self.open_row.is_none() {
+            self.open_kept = false;
+        }
+        self.scroll_to_row = self.scroll_to_row.and_then(map_idx);
+        self.retry_only = self.retry_only.and_then(map_idx);
+        self.include_personal = self
+            .include_personal
+            .iter()
+            .filter_map(|&(i, which)| map_idx(i).map(|new_i| (new_i, which)))
+            .collect();
+        if let Some(last) = &mut self.last_clean {
+            last.first_issue = last.first_issue.and_then(map_idx);
+        }
+        if let Some(UninstallJob {
+            stage: Stage::Found { rows, .. },
+            ..
+        }) = &mut self.uninstall
+        {
+            *rows = rows.iter().copied().filter_map(map_idx).collect();
+        }
     }
 
     fn on_drive_iter(&self, g: Group) -> impl Iterator<Item = usize> + '_ {
@@ -4571,7 +4665,7 @@ impl MopperApp {
         }
         if let Some(d) = c.scan_drive {
             if self.scan_drive_blocker().is_none() {
-                if let Some(s) = self.drives.get_mut(d) {
+                let started = if let Some(s) = self.drives.get_mut(d) {
                     if matches!(
                         s.status,
                         DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
@@ -4587,7 +4681,15 @@ impl MopperApp {
                         self.scans_running += 1;
                         self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                         self.drive_search_cache = None;
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if started {
+                    self.clear_drive_findings(d);
                 }
             }
         }
@@ -35692,6 +35794,321 @@ mod tests {
             })
             .role(),
             a11y::Role::Link
+        );
+    }
+
+    #[test]
+    fn rescan_stopped_opted_in_drive_clears_stale_findings_without_duplicates_or_inflated_selection(
+    ) {
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, KnownDirs::default());
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, e_drive]))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::Finding(Box::new(test_finding(
+                "C Thumbnails",
+                "Rebuilt.",
+                Some("thumbnails"),
+                100 << 20,
+                r"C:\Users\u\AppData\Local\Microsoft\Windows\Explorer",
+            ))))
+            .unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Start opted-in scan on E:, emit a partial finding, then stop the scan.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        events_tx
+            .send(ScanEvent::Finding(Box::new(test_finding(
+                "E Thumbnails",
+                "Rebuilt.",
+                Some("thumbnails"),
+                200 << 20,
+                r"E:\Users\u\AppData\Local\Microsoft\Windows\Explorer",
+            ))))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanStopped { drive: 1 })
+            .unwrap();
+        app.drain_events();
+
+        assert_eq!(app.drives[1].status, DriveStatus::Stopped);
+        app.drive_sel = 1;
+        assert_eq!(app.on_drive(Group::CachesTemp).len(), 1);
+        assert_eq!(app.selection().all(), 200 << 20);
+
+        // Rescanning stopped drive E: clears its stale partial findings immediately.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+        assert!(app.on_drive(Group::CachesTemp).is_empty());
+        assert_eq!(app.selection().all(), 0);
+        // C: findings stay intact.
+        assert_eq!(app.findings.len(), 1);
+        assert_eq!(app.findings[0].title, "C Thumbnails");
+
+        // Rescan re-emits E:'s finding with updated size plus a second finding.
+        events_tx
+            .send(ScanEvent::Finding(Box::new(test_finding(
+                "E Thumbnails",
+                "Rebuilt.",
+                Some("thumbnails"),
+                250 << 20,
+                r"E:\Users\u\AppData\Local\Microsoft\Windows\Explorer",
+            ))))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::Finding(Box::new(test_finding(
+                "E Icons",
+                "Rebuilt.",
+                Some("icons"),
+                50 << 20,
+                r"E:\Users\u\AppData\Local\Microsoft\Windows\Explorer",
+            ))))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
+        app.drain_events();
+
+        let e_rows = app.on_drive(Group::CachesTemp);
+        assert_eq!(e_rows.len(), 2);
+        assert_eq!(app.findings[e_rows[0]].title, "E Thumbnails");
+        assert_eq!(app.findings[e_rows[1]].title, "E Icons");
+        assert_eq!(app.selection().all(), 300 << 20);
+    }
+
+    #[test]
+    fn clear_drive_findings_remaps_indices_and_preserves_other_drive_order() {
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, KnownDirs::default());
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, e_drive]))
+            .unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.drives[1].status = DriveStatus::Stopped;
+
+        let mk = |title: &str, group: Group, rule: Option<&'static str>, path: &str| {
+            let mut f = test_finding(title, "Rebuilt.", rule, 10 << 20, path);
+            f.group = group;
+            f
+        };
+        // Interleaved across drive 1 (E:) and drive 0 (C:):
+        // 0: E: cache (drop)
+        // 1: C: cache A (keep -> 0)
+        // 2: E: leftover (drop)
+        // 3: C: leftover X (keep -> 1)
+        // 4: E: cache 2 (drop)
+        // 5: C: cache B (keep -> 2)
+        for f in [
+            mk("E0", Group::CachesTemp, Some("thumbnails"), r"E:\a"),
+            mk("C1", Group::CachesTemp, Some("thumbnails"), r"C:\a"),
+            mk("E2", Group::Leftovers, Some("leftover"), r"E:\b"),
+            mk("C3", Group::Leftovers, Some("leftover"), r"C:\b"),
+            mk("E4", Group::CachesTemp, Some("icons"), r"E:\c"),
+            mk("C5", Group::CachesTemp, Some("icons"), r"C:\c"),
+        ] {
+            events_tx.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        }
+        app.drain_events();
+
+        app.open_row = Some(5);
+        app.open_kept = true;
+        app.scroll_to_row = Some(3);
+        app.include_personal.insert((0, 0));
+        app.include_personal.insert((3, 1));
+        app.include_personal.insert((5, 0));
+        app.last_clean = Some(Cleaned {
+            drive: 0,
+            deleted: 10,
+            first_issue: Some(5),
+            ..Default::default()
+        });
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "OldApp".into(),
+                ..Default::default()
+            },
+            stage: Stage::Found {
+                rows: vec![2, 3],
+                shared: vec![],
+                elsewhere: None,
+                stopped: false,
+            },
+        });
+
+        // Rescanning E: is allowed while uninstall is idle in Stage::Found.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+
+        assert_eq!(app.findings.len(), 3);
+        assert_eq!(app.finding_drive, vec![0, 0, 0]);
+        assert_eq!(app.checked.len(), 3);
+        assert_eq!(app.outcome.len(), 3);
+        assert_eq!(
+            app.findings
+                .iter()
+                .map(|f| f.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["C1", "C3", "C5"]
+        );
+        // Decision 12 arrival order preserved for unaffected drive C:.
+        assert_eq!(app.order[Group::CachesTemp as usize], vec![0, 2]);
+        assert_eq!(app.order[Group::Leftovers as usize], vec![1]);
+
+        assert_eq!(app.open_row, Some(2));
+        assert!(app.open_kept);
+        assert_eq!(app.scroll_to_row, Some(1));
+        assert_eq!(
+            app.include_personal,
+            std::collections::HashSet::from([(1, 1), (2, 0)])
+        );
+        assert_eq!(app.last_clean.as_ref().and_then(|c| c.first_issue), Some(2));
+        match app.uninstall.as_ref().map(|j| &j.stage) {
+            Some(Stage::Found { rows, .. }) => assert_eq!(rows, &vec![1]),
+            _ => panic!("expected Stage::Found"),
+        }
+
+        // Clearing drive 0 drops open_row/scroll_to_row/retry_only/last_clean on drive 0.
+        app.retry_only = Some(2);
+        app.clear_drive_findings(0);
+        assert!(app.findings.is_empty());
+        assert!(app.finding_drive.is_empty());
+        assert!(app.checked.is_empty());
+        assert!(app.outcome.is_empty());
+        assert!(app.order[0].is_empty() && app.order[1].is_empty());
+        assert_eq!(app.open_row, None);
+        assert!(!app.open_kept);
+        assert_eq!(app.scroll_to_row, None);
+        assert_eq!(app.retry_only, None);
+        assert!(app.include_personal.is_empty());
+        assert!(app.last_clean.is_none());
+        match app.uninstall.as_ref().map(|j| &j.stage) {
+            Some(Stage::Found { rows, .. }) => assert!(rows.is_empty()),
+            _ => panic!("expected Stage::Found"),
+        }
+
+        // Direct clear_drive_findings also remaps retry_only when an earlier drive's rows drop.
+        events_tx
+            .send(ScanEvent::Finding(Box::new(mk(
+                "E_new",
+                Group::CachesTemp,
+                Some("thumbnails"),
+                r"E:\x",
+            ))))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::Finding(Box::new(mk(
+                "C_new",
+                Group::CachesTemp,
+                Some("thumbnails"),
+                r"C:\x",
+            ))))
+            .unwrap();
+        app.drain_events();
+        app.retry_only = Some(1);
+        app.clear_drive_findings(1);
+        assert_eq!(app.retry_only, Some(0));
+    }
+
+    #[test]
+    fn duplicate_scan_event_finding_deduplicates_in_place_and_preserves_distinct_rules() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        tx.send(ScanEvent::Drives(vec![c_drive, e_drive])).unwrap();
+        tx.send(ScanEvent::Finding(Box::new(test_finding(
+            "E Thumbnails",
+            "Rebuilt.",
+            Some("thumbnails"),
+            100 << 20,
+            r"E:\Users\u\AppData\Local\Microsoft\Windows\Explorer",
+        ))))
+        .unwrap();
+        // Same path, different rule: must remain a distinct finding.
+        tx.send(ScanEvent::Finding(Box::new(test_finding(
+            "E Icons",
+            "Rebuilt.",
+            Some("icons"),
+            50 << 20,
+            r"E:\Users\u\AppData\Local\Microsoft\Windows\Explorer",
+        ))))
+        .unwrap();
+        tx.send(ScanEvent::Finding(Box::new(test_finding(
+            "E Temp",
+            "Temp files.",
+            Some("user_temp"),
+            80 << 20,
+            r"E:\Users\u\AppData\Local\Temp",
+        ))))
+        .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        assert_eq!(app.findings.len(), 3);
+        assert_eq!(app.order[Group::CachesTemp as usize], vec![0, 1, 2]);
+
+        // Mutate row 0 state before a duplicate ScanEvent::Finding arrives.
+        app.checked[0] = false;
+        app.outcome[0] = Some(Err(CleanError::SpawnFailed("busy".into())));
+        app.include_personal.insert((0, 0));
+        app.include_personal.insert((2, 0));
+
+        let mut updated = test_finding(
+            "E Thumbnails",
+            "Rebuilt.",
+            Some("thumbnails"),
+            150 << 20,
+            r"E:\Users\u\AppData\Local\Microsoft\Windows\Explorer",
+        );
+        updated.preselect = true;
+        let expected_checked = updated.default_selected();
+        tx.send(ScanEvent::Finding(Box::new(updated))).unwrap();
+        app.drain_events();
+
+        assert_eq!(app.findings.len(), 3);
+        assert_eq!(app.order[Group::CachesTemp as usize], vec![0, 1, 2]);
+        assert_eq!(app.findings[0].bytes, 150 << 20);
+        assert_eq!(app.checked[0], expected_checked);
+        assert!(app.outcome[0].is_none());
+        assert_eq!(
+            app.include_personal,
+            std::collections::HashSet::from([(2, 0)])
         );
     }
 }
