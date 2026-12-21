@@ -3,7 +3,10 @@
 //! code builds, tests and runs on a Linux development machine.
 
 use crate::model::{Drive, DriveKind};
+#[cfg(any(windows, test))]
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstalledApp {
@@ -495,6 +498,7 @@ fn push_store_app(
 /// `winreg` reads so filtering, indirect display-name resolution, and
 /// deduplication can be tested cross-platform.
 #[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(test, derive(Clone))]
 struct StorePackageRecord {
     full_name: String,
     display_name: String,
@@ -504,24 +508,106 @@ struct StorePackageRecord {
     non_removable: bool,
 }
 
+#[cfg(any(windows, test))]
+fn clean_path(s: &str) -> Option<PathBuf> {
+    let t = s.trim().trim_matches('"').trim();
+    (t.len() > 3).then(|| PathBuf::from(t))
+}
+
+/// The directory of the executable in a command line like
+/// `"C:\Program Files\Foo\uninst.exe" /S` or `C:\Foo\app.exe,0`.
+#[cfg(any(windows, test))]
+fn exe_dir(cmd: &str) -> Option<PathBuf> {
+    let cmd = cmd.trim();
+    let exe = if let Some(rest) = cmd.strip_prefix('"') {
+        rest.split('"').next()?
+    } else {
+        let lower = cmd.to_lowercase();
+        let end = lower.find(".exe").map(|i| i + 4).unwrap_or(cmd.len());
+        &cmd[..end]
+    };
+    let exe = exe.split(',').next()?;
+    let lower = exe.to_lowercase();
+    // msiexec / rundll32 live in System32 and say nothing about the app.
+    if lower.contains("\\windows\\") || !lower.contains(":\\") {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        Path::new(exe)
+            .parent()
+            .map(Path::to_path_buf)
+            .filter(|d| d.as_os_str().len() > 3)
+    }
+    #[cfg(not(windows))]
+    {
+        let trimmed = exe.trim_end_matches(['\\', '/']);
+        let idx = trimmed.rfind(['\\', '/'])?;
+        let dir = &trimmed[..idx];
+        (dir.len() > 3).then(|| PathBuf::from(dir))
+    }
+}
+
+/// Resolves an app's install location from `InstallLocation`, falling back to
+/// the already-read `UninstallString` value and querying `DisplayIcon` only if
+/// both fail.
+#[cfg(any(windows, test))]
+fn resolve_install_location(
+    install_location: &str,
+    uninstall: &str,
+    read_display_icon: impl FnOnce() -> String,
+) -> Option<PathBuf> {
+    clean_path(install_location)
+        .or_else(|| exe_dir(uninstall))
+        .or_else(|| {
+            let icon = read_display_icon();
+            exe_dir(&icon)
+        })
+}
+
 /// Filters, resolves display names for, and deduplicates Store / MSIX packages.
 ///
-/// Removability is evaluated first so `resolve_indirect` (`SHLoadIndirectString`)
-/// is skipped for non-removable packages (which still trim plain non-`@` names
-/// or fall back to `id_name` for `leftovers::OwnerIndex`) and for duplicate
-/// removable packages within the same lowercase package family.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Removability and package-family deduplication run first in canonical order,
+/// then indirect display-name lookups (`SHLoadIndirectString`) run in parallel
+/// only for unique removable packages, and finally `push_store_app` merges
+/// results in the same canonical order.
+#[cfg(test)]
 fn collect_store_apps(
     packages: impl IntoIterator<Item = StorePackageRecord>,
     windir: Option<&Path>,
-    mut resolve_indirect: impl FnMut(&str) -> Option<String>,
+    resolve_indirect: impl Fn(&str) -> Option<String> + Sync,
 ) -> Vec<InstalledApp> {
-    let mut out: Vec<InstalledApp> = Vec::new();
-    let mut seen_names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let cancel = AtomicBool::new(false);
+    collect_store_apps_cancellable(packages, windir, resolve_indirect, &cancel)
+}
+
+#[cfg(any(windows, test))]
+struct StagedStorePackage {
+    publisher: String,
+    id_name: String,
+    display_name: String,
+    location: Option<PathBuf>,
+    removable: bool,
+}
+
+#[cfg(any(windows, test))]
+fn collect_store_apps_cancellable(
+    packages: impl IntoIterator<Item = StorePackageRecord>,
+    windir: Option<&Path>,
+    resolve_indirect: impl Fn(&str) -> Option<String> + Sync,
+    cancel: &AtomicBool,
+) -> Vec<InstalledApp> {
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     let mut seen_removable_families: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut staged: Vec<StagedStorePackage> = Vec::new();
 
     for pkg in packages {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let Some((publisher, id_name)) = crate::leftovers::package_names(&pkg.full_name) else {
             continue;
         };
@@ -547,23 +633,47 @@ fn collect_store_apps(
                 continue;
             }
         }
-        let name = if removable {
-            resolve_store_display_name(&pkg.display_name, &id_name, &mut resolve_indirect)
-        } else {
-            resolve_store_display_name(&pkg.display_name, &id_name, |_| None)
-        };
-        push_store_app(
-            &mut out,
-            &mut seen_names,
+        staged.push(StagedStorePackage {
+            publisher,
+            id_name,
+            display_name: pkg.display_name,
+            location: pkg.location,
+            removable,
+        });
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+
+    let resolved: Vec<InstalledApp> = staged
+        .into_par_iter()
+        .map(|entry| {
+            let name = if entry.removable && !cancel.load(Ordering::Relaxed) {
+                resolve_store_display_name(&entry.display_name, &entry.id_name, &resolve_indirect)
+            } else {
+                resolve_store_display_name(&entry.display_name, &entry.id_name, |_| None)
+            };
             InstalledApp {
                 name,
-                publisher,
-                location: pkg.location,
+                publisher: entry.publisher,
+                location: entry.location,
                 source: AppSource::Store,
                 entry: None,
-                removable,
-            },
-        );
+                removable: entry.removable,
+            }
+        })
+        .collect();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+
+    let mut out: Vec<InstalledApp> = Vec::with_capacity(resolved.len());
+    let mut seen_names: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(resolved.len());
+    for app in resolved {
+        push_store_app(&mut out, &mut seen_names, app);
     }
     out
 }
@@ -1376,76 +1486,107 @@ mod win {
         out
     }
 
-    pub fn installed_apps() -> Vec<InstalledApp> {
+    const UNINSTALL_ROOTS: [(bool, &str); 3] = [
+        (true, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (
+            true,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            false,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ];
+
+    fn read_uninstall_hive(machine: bool, path: &str, cancel: &AtomicBool) -> Vec<InstalledApp> {
         use winreg::enums::*;
         use winreg::RegKey;
-        let roots = [
-            (
-                HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-            ),
-            (
-                HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-            ),
-            (
-                HKEY_CURRENT_USER,
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-            ),
-        ];
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let hive = if machine {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        };
+        let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(path, KEY_READ) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
-        for (hive, path) in roots {
-            let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(path, KEY_READ) else {
+        for sub in key.enum_keys().flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(k) = key.open_subkey_with_flags(&sub, KEY_READ) else {
                 continue;
             };
-            for sub in key.enum_keys().flatten() {
-                let Ok(k) = key.open_subkey_with_flags(&sub, KEY_READ) else {
-                    continue;
-                };
-                let name: String = k.get_value("DisplayName").unwrap_or_default();
-                if name.trim().is_empty() {
-                    continue;
-                }
-                let publisher: String = k.get_value("Publisher").unwrap_or_default();
-                let uninstall: String = k.get_value("UninstallString").unwrap_or_default();
-                let num = |v: &str| k.get_value::<u32, _>(v).unwrap_or(0);
-                let text = |v: &str| k.get_value::<String, _>(v).unwrap_or_default();
-                // What Settings › Apps hides: system components, and updates
-                // and patches listed under the app they belong to.
-                let hidden = num("SystemComponent") == 1
-                    || !text("ParentKeyName").trim().is_empty()
-                    || ["update", "hotfix", "security update", "update rollup"]
-                        .contains(&text("ReleaseType").trim().to_lowercase().as_str());
-                let msi = num("WindowsInstaller") == 1 && is_product_code(&sub);
-                let removable =
-                    !hidden && num("NoRemove") != 1 && (msi || !uninstall.trim().is_empty());
-                let entry = Some(AppEntry {
-                    machine: hive == HKEY_LOCAL_MACHINE,
-                    key: format!("{path}\\{sub}"),
-                });
-                let loc: String = k.get_value("InstallLocation").unwrap_or_default();
-                let mut location = clean_path(&loc);
-                if location.is_none() {
-                    // Fall back to the folder holding the uninstaller or the icon.
-                    for v in ["UninstallString", "DisplayIcon"] {
-                        let s: String = k.get_value(v).unwrap_or_default();
-                        if let Some(p) = exe_dir(&s) {
-                            location = Some(p);
-                            break;
-                        }
-                    }
-                }
-                out.push(InstalledApp {
-                    name: name.trim().to_string(),
-                    publisher,
-                    location,
-                    source: AppSource::Programs,
-                    entry,
-                    removable,
-                });
+            let name: String = k.get_value("DisplayName").unwrap_or_default();
+            if name.trim().is_empty() {
+                continue;
             }
+            let publisher: String = k.get_value("Publisher").unwrap_or_default();
+            let uninstall: String = k.get_value("UninstallString").unwrap_or_default();
+            let num = |v: &str| k.get_value::<u32, _>(v).unwrap_or(0);
+            let text = |v: &str| k.get_value::<String, _>(v).unwrap_or_default();
+            // What Settings › Apps hides: system components, and updates
+            // and patches listed under the app they belong to.
+            let hidden = num("SystemComponent") == 1
+                || !text("ParentKeyName").trim().is_empty()
+                || ["update", "hotfix", "security update", "update rollup"]
+                    .contains(&text("ReleaseType").trim().to_lowercase().as_str());
+            let msi = num("WindowsInstaller") == 1 && is_product_code(&sub);
+            let removable =
+                !hidden && num("NoRemove") != 1 && (msi || !uninstall.trim().is_empty());
+            let entry = Some(AppEntry {
+                machine,
+                key: format!("{path}\\{sub}"),
+            });
+            let loc: String = k.get_value("InstallLocation").unwrap_or_default();
+            // Fall back to the folder holding the uninstaller (reusing `uninstall`)
+            // or, only if that fails, the icon.
+            let location = resolve_install_location(&loc, &uninstall, || {
+                k.get_value("DisplayIcon").unwrap_or_default()
+            });
+            out.push(InstalledApp {
+                name: name.trim().to_string(),
+                publisher,
+                location,
+                source: AppSource::Programs,
+                entry,
+                removable,
+            });
         }
-        out.extend(store_apps());
+        out
+    }
+
+    #[cfg(test)]
+    pub fn installed_apps() -> Vec<InstalledApp> {
+        let cancel = AtomicBool::new(false);
+        installed_apps_cancellable(&cancel)
+    }
+
+    pub fn installed_apps_cancellable(cancel: &AtomicBool) -> Vec<InstalledApp> {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let (hive_results, store) = rayon::join(
+            || {
+                UNINSTALL_ROOTS
+                    .par_iter()
+                    .map(|&(machine, path)| read_uninstall_hive(machine, path, cancel))
+                    .collect::<Vec<_>>()
+            },
+            || store_apps_cancellable(cancel),
+        );
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let total = hive_results.iter().map(Vec::len).sum::<usize>() + store.len();
+        let mut out = Vec::with_capacity(total);
+        for apps in hive_results {
+            out.extend(apps);
+        }
+        out.extend(store);
         out
     }
 
@@ -1480,9 +1621,12 @@ mod win {
     /// Frameworks, resource packages, and inbox/non-removable system packages
     /// are retained with `removable: false` so leftover detection still knows
     /// about them while Installed apps hides them.
-    fn store_apps() -> Vec<InstalledApp> {
+    fn store_apps_cancellable(cancel: &AtomicBool) -> Vec<InstalledApp> {
         use winreg::enums::*;
         use winreg::RegKey;
+        if cancel.load(Ordering::Relaxed) {
+            return vec![];
+        }
         const PACKAGES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
         let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(PACKAGES, KEY_READ)
         else {
@@ -1495,6 +1639,7 @@ mod win {
         let records = key
             .enum_keys()
             .flatten()
+            .take_while(|_| !cancel.load(Ordering::Relaxed))
             .filter(|full| !full.split('_').next().unwrap_or("").trim().is_empty())
             .map(|full| {
                 let k = key.open_subkey_with_flags(&full, KEY_READ).ok();
@@ -1521,35 +1666,7 @@ mod win {
                     non_removable: flag("NonRemovable"),
                 }
             });
-        collect_store_apps(records, windir.as_deref(), load_indirect_string)
-    }
-
-    fn clean_path(s: &str) -> Option<PathBuf> {
-        let t = s.trim().trim_matches('"').trim();
-        (t.len() > 3).then(|| PathBuf::from(t))
-    }
-
-    /// The directory of the executable in a command line like
-    /// `"C:\Program Files\Foo\uninst.exe" /S` or `C:\Foo\app.exe,0`.
-    fn exe_dir(cmd: &str) -> Option<PathBuf> {
-        let cmd = cmd.trim();
-        let exe = if let Some(rest) = cmd.strip_prefix('"') {
-            rest.split('"').next()?
-        } else {
-            let lower = cmd.to_lowercase();
-            let end = lower.find(".exe").map(|i| i + 4).unwrap_or(cmd.len());
-            &cmd[..end]
-        };
-        let exe = exe.split(',').next()?;
-        let p = PathBuf::from(exe);
-        let lower = exe.to_lowercase();
-        // msiexec / rundll32 live in System32 and say nothing about the app.
-        if lower.contains("\\windows\\") || !lower.contains(":\\") {
-            return None;
-        }
-        p.parent()
-            .map(Path::to_path_buf)
-            .filter(|d| d.as_os_str().len() > 3)
+        collect_store_apps_cancellable(records, windir.as_deref(), load_indirect_string, cancel)
     }
 
     /// Windows background mode lowers CPU, I/O and memory priority of the
@@ -2410,13 +2527,15 @@ mod win {
     }
 }
 
+#[cfg(all(windows, test))]
+pub use win::installed_apps;
 #[cfg(windows)]
 pub use win::{
     attach_parent_console, drive_volume_info, drives, free_space, harden_process_search_paths,
-    input_idle_ms, inspect_path_kind, installed_apps, is_elevated, local_date, low_memory_priority,
-    memory_used, pick_folder, recycle_bin, reduced_motion, running_processes, set_background,
-    show_in_explorer, start_uninstaller, still_listed, uninstall_command, OtherWrites, Recycler,
-    UninstallProcess,
+    input_idle_ms, inspect_path_kind, installed_apps_cancellable, is_elevated, local_date,
+    low_memory_priority, memory_used, pick_folder, recycle_bin, reduced_motion, running_processes,
+    set_background, show_in_explorer, start_uninstaller, still_listed, uninstall_command,
+    OtherWrites, Recycler, UninstallProcess,
 };
 #[cfg(windows)]
 pub(crate) use win::{own_window, wide, ComSta};
@@ -2499,7 +2618,10 @@ pub fn free_space(root: &Path) -> Option<u64> {
 /// An app with a marker file that exists can be "uninstalled": it stays
 /// listed while the file is there (see `start_uninstaller`).
 #[cfg(not(windows))]
-pub fn installed_apps() -> Vec<InstalledApp> {
+pub fn installed_apps_cancellable(cancel: &AtomicBool) -> Vec<InstalledApp> {
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     std::env::var("MOPPER_FAKE_APPS")
         .unwrap_or_default()
         .split(';')
@@ -4256,9 +4378,9 @@ mod tests {
             },
         ];
 
-        let mut indirect_calls: Vec<String> = Vec::new();
+        let indirect_calls: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let apps = collect_store_apps(records, win, |src| {
-            indirect_calls.push(src.to_string());
+            indirect_calls.lock().unwrap().push(src.to_string());
             if src.contains("WindowsCalculator") {
                 Some("Calculator".into())
             } else {
@@ -4267,11 +4389,13 @@ mod tests {
         });
 
         // Only the two unique removable packages with `@`-prefixed names triggered resolution.
+        let mut calls = indirect_calls.into_inner().unwrap();
+        calls.sort();
         assert_eq!(
-            indirect_calls,
+            calls,
             vec![
-                "@{Microsoft.WindowsCalculator?ms-resource://Calc/AppName}",
                 "@{Contoso.NotePadPro?ms-resource://Missing}",
+                "@{Microsoft.WindowsCalculator?ms-resource://Calc/AppName}",
             ]
         );
 
@@ -4404,15 +4528,15 @@ mod tests {
         }
 
         // Optimized path via collect_store_apps.
-        let mut optimized_indirect_calls = 0usize;
+        let optimized_indirect_calls = std::sync::atomic::AtomicUsize::new(0);
         let optimized_out = collect_store_apps(records, win, |src| {
-            optimized_indirect_calls += 1;
+            optimized_indirect_calls.fetch_add(1, Ordering::Relaxed);
             Some(format!("Localized {}", src.split('?').next().unwrap_or("")))
         });
 
         // Baseline hits all 250 packages; optimized only resolves the 45 unique removable families.
         assert_eq!(baseline_indirect_calls, 250);
-        assert_eq!(optimized_indirect_calls, 45);
+        assert_eq!(optimized_indirect_calls.load(Ordering::Relaxed), 45);
         assert!(baseline_dedup_comparisons > 5_000);
 
         // Exact same removable apps (names, publishers, and locations).
@@ -4420,6 +4544,173 @@ mod tests {
         let optimized_removable: Vec<_> = optimized_out.iter().filter(|a| a.removable).collect();
         assert_eq!(optimized_removable, baseline_removable);
         assert_eq!(optimized_removable.len(), 45);
+    }
+
+    #[test]
+    fn resolve_install_location_reuses_uninstall_without_display_icon_lookup() {
+        // 1. Valid InstallLocation wins without reading DisplayIcon.
+        let mut icon_reads = 0usize;
+        let loc = resolve_install_location(
+            r"C:\Program Files\Acme",
+            r#""C:\Program Files\Other\uninst.exe" /S"#,
+            || {
+                icon_reads += 1;
+                r"C:\Program Files\IconDir\app.exe,0".into()
+            },
+        );
+        assert_eq!(loc, Some(PathBuf::from(r"C:\Program Files\Acme")));
+        assert_eq!(icon_reads, 0);
+
+        // 2. Missing InstallLocation reuses the already-read UninstallString value
+        // without issuing a DisplayIcon lookup.
+        let mut icon_reads = 0usize;
+        let loc = resolve_install_location("", r#""C:\Program Files\Acme\uninst.exe" /S"#, || {
+            icon_reads += 1;
+            r"C:\Program Files\IconDir\app.exe,0".into()
+        });
+        assert_eq!(loc, Some(PathBuf::from(r"C:\Program Files\Acme")));
+        assert_eq!(icon_reads, 0);
+
+        // 3. When UninstallString points to msiexec (no app dir), falls back to DisplayIcon.
+        let mut icon_reads = 0usize;
+        let loc = resolve_install_location(
+            "",
+            r"MsiExec.exe /X{12345678-1234-1234-1234-1234567890AB}",
+            || {
+                icon_reads += 1;
+                r"C:\Program Files\Acme\acme.exe,0".into()
+            },
+        );
+        assert_eq!(loc, Some(PathBuf::from(r"C:\Program Files\Acme")));
+        assert_eq!(icon_reads, 1);
+
+        // 4. When all three fail, returns None.
+        let mut icon_reads = 0usize;
+        let loc = resolve_install_location("", r"C:\Windows\System32\msiexec.exe /X{1}", || {
+            icon_reads += 1;
+            String::new()
+        });
+        assert_eq!(loc, None);
+        assert_eq!(icon_reads, 1);
+    }
+
+    #[test]
+    fn collect_store_apps_parallel_matches_serial_order_and_cancellation() {
+        let win = Some(Path::new(r"C:\Windows"));
+        let mut records: Vec<StorePackageRecord> = Vec::new();
+        for i in 0..32 {
+            // Non-removable resource package with plain name before its removable main package.
+            records.push(StorePackageRecord {
+                full_name: format!(
+                    "Contoso.Tool{i:02}_1.0.0.0_neutral_split.scale-100_8wekyb3d8bbwe"
+                ),
+                display_name: format!("Tool {i:02}"),
+                location: Some(PathBuf::from(format!(
+                    r"C:\Program Files\WindowsApps\Contoso.Tool{i:02}_res"
+                ))),
+                is_framework: false,
+                is_resource_package: true,
+                non_removable: false,
+            });
+            // Removable main package with indirect name that replaces the resource entry.
+            records.push(StorePackageRecord {
+                full_name: format!("Contoso.Tool{i:02}_1.0.0.0_x64__8wekyb3d8bbwe"),
+                display_name: format!("@{{Contoso.Tool{i:02}?ms-resource://Name}}"),
+                location: Some(PathBuf::from(format!(
+                    r"C:\Program Files\WindowsApps\Contoso.Tool{i:02}_x64"
+                ))),
+                is_framework: false,
+                is_resource_package: false,
+                non_removable: false,
+            });
+            // Duplicate removable family (must be skipped).
+            records.push(StorePackageRecord {
+                full_name: format!("contoso.tool{i:02}_1.0.0.0_x86__8wekyb3d8bbwe"),
+                display_name: format!("@{{Contoso.Tool{i:02}?ms-resource://Dup}}"),
+                location: Some(PathBuf::from(format!(
+                    r"C:\Program Files\WindowsApps\Contoso.Tool{i:02}_x86"
+                ))),
+                is_framework: false,
+                is_resource_package: false,
+                non_removable: false,
+            });
+        }
+
+        let resolver = |src: &str| {
+            let num = src
+                .strip_prefix("@{Contoso.Tool")
+                .and_then(|s| s.get(..2))?;
+            Some(format!("Tool {num}"))
+        };
+
+        // Serial reference implementation.
+        let mut serial_out: Vec<InstalledApp> = Vec::new();
+        let mut serial_names: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut serial_families: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for pkg in &records {
+            let Some((publisher, id_name)) = crate::leftovers::package_names(&pkg.full_name) else {
+                continue;
+            };
+            let removable = is_removable_store_package(
+                &StorePackageMeta {
+                    full_name: &pkg.full_name,
+                    location: pkg.location.as_deref(),
+                    is_framework: pkg.is_framework,
+                    is_resource_package: pkg.is_resource_package,
+                    non_removable: pkg.non_removable,
+                },
+                win,
+            );
+            if removable {
+                let family = pkg
+                    .full_name
+                    .split('_')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !serial_families.insert(family) {
+                    continue;
+                }
+            }
+            let name = if removable {
+                resolve_store_display_name(&pkg.display_name, &id_name, resolver)
+            } else {
+                resolve_store_display_name(&pkg.display_name, &id_name, |_| None)
+            };
+            push_store_app(
+                &mut serial_out,
+                &mut serial_names,
+                InstalledApp {
+                    name,
+                    publisher,
+                    location: pkg.location.clone(),
+                    source: AppSource::Store,
+                    entry: None,
+                    removable,
+                },
+            );
+        }
+
+        let parallel_out = collect_store_apps(records.clone(), win, resolver);
+        assert_eq!(parallel_out, serial_out);
+
+        // Cancelled call returns empty and skips indirect lookups.
+        let cancel = AtomicBool::new(true);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled = collect_store_apps_cancellable(
+            records,
+            win,
+            |src| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                resolver(src)
+            },
+            &cancel,
+        );
+        assert!(cancelled.is_empty());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
     /// On CI this is the runner's virtual disks; it shows the Windows calls

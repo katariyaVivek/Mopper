@@ -6,6 +6,7 @@ mod app;
 mod clean;
 mod elevated;
 mod errors;
+mod export;
 #[cfg(feature = "heap-stats")]
 mod heapstats;
 mod history;
