@@ -1190,6 +1190,29 @@ fn standard_folders(dirs: &KnownDirs) -> Vec<(&'static str, &'static str, PathBu
         .collect()
 }
 
+/// Set in a standard folder's basis when Windows keeps that personal folder
+/// somewhere other than `%USERPROFILE%\<name>` (e.g. OneDrive). Sizes kept
+/// before Mopper read Known Folders measured the profile folder, so a moved
+/// folder starts afresh instead of comparing with a different folder.
+const MOVED_FOLDER: u64 = 1 << 8;
+
+/// Whether personal folder `k` at `path` is somewhere other than its
+/// default place in the user profile. Other standard folders never move.
+fn moved_from_profile(k: &str, path: &Path, dirs: &KnownDirs) -> bool {
+    let sub = match k {
+        "downloads" => "Downloads",
+        "desktop" => "Desktop",
+        "documents" => "Documents",
+        "pictures" => "Pictures",
+        "videos" => "Videos",
+        "music" => "Music",
+        _ => return false,
+    };
+    dirs.userprofile
+        .as_ref()
+        .is_none_or(|home| platform::norm(&home.join(sub)) != platform::norm(path))
+}
+
 /// A drive letter like "C:", never a folder name (the Linux dev build
 /// scans folders).
 fn drive_letter(s: &str) -> bool {
@@ -1289,7 +1312,11 @@ pub fn measured(
                         size: Size {
                             at: now,
                             key: format!("dir:{k}"),
-                            basis,
+                            basis: if moved_from_profile(k, path, dirs) {
+                                basis | MOVED_FOLDER
+                            } else {
+                                basis
+                            },
                             bytes: n.bytes,
                         },
                         label: (*label).into(),
@@ -1754,6 +1781,31 @@ mod tests {
                 ("dir:pictures", 8 * MB),
             ]
         );
+        // Folders moved out of the profile get a different basis, so a size
+        // kept for the old %USERPROFILE%\Documents is never compared with them.
+        let letter = b'C' as u64;
+        assert!(got
+            .current
+            .iter()
+            .filter(|c| c.size.key.starts_with("dir:"))
+            .all(|c| c.size.basis == letter | MOVED_FOLDER));
+        let mut local = scoped.clone();
+        local.documents = Some(PathBuf::from("/c/Users/Alex/Documents"));
+        let view = DriveView {
+            letter: "C:".into(),
+            root: &c_root,
+            total: 100 * MB,
+            free: 40 * MB,
+            tree: &tree,
+            scanned: true,
+        };
+        let got = measured(None, &[view], &[0], &local, NOW);
+        let docs = got
+            .current
+            .iter()
+            .find(|c| c.size.key == "dir:documents")
+            .unwrap();
+        assert_eq!((docs.size.bytes, docs.size.basis), (1_500_000, letter));
     }
 
     #[test]
