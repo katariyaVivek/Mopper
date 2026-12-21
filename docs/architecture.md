@@ -109,16 +109,18 @@ The scan is ordered for **time to first useful result** (decision 6A):
    (up to the last named-file rule) and reserve non-overlapping paths in rule
    priority order so earlier rules keep ownership (paths are normalized once
    when reserved). Non-recursive named-file checks (such as the thumbnail
-   cache) run first; only then are the remaining rules (including wildcard
-   ones such as Store app caches) and Chromium cache locations expanded and
-   reserved, still in the same priority order. The recursive tasks then run
-   concurrently on the scanner thread pool, streaming each finding as soon as
-   it finishes so the first finding usually appears in well under a second
-   even when temporary folders are large.
-3. **App leftovers** — read the installed-programs list, Store packages and
-   Start menu shortcuts, then compare them with folders in `AppData`,
-   `ProgramData` and `Program Files`. Cache bytes inside a leftover are
-   subtracted using the exact per-folder sizes recorded in phase 2.
+   cache) run first so the first finding usually appears in well under a second.
+   Once the fast checks finish, the remaining rules (including wildcard ones
+   such as Store app caches), Chromium cache discovery, and recursive cache
+   walks run concurrently on the scanner thread pool alongside app discovery
+   (installed programs across the three Registry Uninstall hives, Store
+   packages, Start menu shortcuts, and candidate app folders), streaming each
+   finding and `ScanEvent::InstalledApps` as soon as it finishes.
+3. **App leftovers** — once both the recursive cache walks and overlapped app
+   discovery complete, compare the discovered folders in `AppData`,
+   `ProgramData` and `Program Files` against installed programs, Store packages
+   and Start menu shortcuts. Cache bytes inside a leftover are subtracted using
+   the exact per-folder sizes recorded in phase 2.
 4. **Full drive walk** — C: first, then other internal drives (decision 7A).
    Each top-level folder appears in *Largest on C:* as soon as it finishes.
 5. **On request** — when you click Scan for a USB or network drive

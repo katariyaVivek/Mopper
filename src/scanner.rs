@@ -321,17 +321,61 @@ pub(crate) fn before_consent(cx: &mut Ctx, drives: &[Drive]) -> KnownDirs {
 
 /// Caches and app leftovers in the known folders `cx.dirs` holds.
 fn targeted(cx: &Ctx) {
+    targeted_with(
+        cx,
+        |cx| leftovers::known_apps_cancellable(&cx.dirs, &cx.cancel),
+        |cx| leftovers::candidates_cancellable(&cx.dirs, &cx.cancel),
+    );
+}
+
+fn targeted_with(
+    cx: &Ctx,
+    discover_apps: impl FnOnce(&Ctx) -> Vec<platform::InstalledApp> + Send,
+    discover_candidates: impl FnOnce(&Ctx) -> Vec<leftovers::Candidate> + Send,
+) {
     cx.send(ScanEvent::Phase(
         "Looking for caches and temporary files".into(),
     ));
-    let claimed = caches(cx);
+    let prep = caches_fast(cx);
+    if cx.cancelled() {
+        return;
+    }
+    // Fast named-file rules have already emitted; overlap app discovery
+    // (`known_apps` and `candidates`) with trailing rule expansion, Chromium
+    // discovery, and recursive cache walks inside the existing Rayon pool.
+    let (claimed, (apps, raw_candidates)) = rayon::join(
+        || caches_recursive(cx, prep),
+        || {
+            if cx.cancelled() {
+                return (Vec::new(), Vec::new());
+            }
+            rayon::join(
+                || {
+                    if cx.cancelled() {
+                        return Vec::new();
+                    }
+                    let apps = discover_apps(cx);
+                    if !cx.cancelled() {
+                        cx.send(ScanEvent::InstalledApps(apps.clone()));
+                    }
+                    apps
+                },
+                || {
+                    if cx.cancelled() {
+                        return Vec::new();
+                    }
+                    discover_candidates(cx)
+                },
+            )
+        },
+    );
     if cx.cancelled() {
         return;
     }
     cx.send(ScanEvent::Phase(
         "Comparing app folders with installed programs".into(),
     ));
-    app_leftovers(cx, &claimed);
+    app_leftovers_from(cx, &claimed, apps, raw_candidates);
 }
 
 /// Everything read on a drive after the user clicks Scan for it: volume
@@ -622,7 +666,77 @@ fn reserve_rule(
     reserve_task(reserved, tasks, paths, k);
 }
 
-fn caches(cx: &Ctx) -> Claimed {
+struct CachePrep {
+    reserved: Vec<String>,
+    recursive: Vec<CacheTask>,
+    fast_end: usize,
+    claimed: Claimed,
+}
+
+fn run_cache_tasks(cx: &Ctx, tasks: Vec<CacheTask>) -> Claimed {
+    tasks
+        .into_par_iter()
+        .flat_map_iter(|task| {
+            if cx.cancelled() {
+                return Vec::new();
+            }
+            let measured_at = now_unix();
+            let s = size_paths(cx, &task.paths, task.kind.m);
+            if cx.cancelled() {
+                return Vec::new();
+            }
+            // Record each path with exactly the bytes counted for it, so a
+            // leftover folder around it can subtract them (no double counting).
+            let listed = s.bytes >= MB;
+            let claimed: Claimed = task
+                .paths
+                .iter()
+                .cloned()
+                .zip(s.per_path.iter().copied())
+                .map(|(p, b)| (p, b, listed))
+                .collect();
+            if listed {
+                let k = task.kind;
+                let mut evidence = k.evidence;
+                if k.m.scope.min_age_days > 0 && s.too_new > 0 {
+                    evidence.push(format!(
+                        "Files changed in the last {} days are left alone: {} of them right now.",
+                        k.m.scope.min_age_days,
+                        amount(s.too_new)
+                    ));
+                }
+                cx.send(ScanEvent::Finding(Box::new(Finding {
+                    group: Group::CachesTemp,
+                    title: k.title,
+                    app: k.app,
+                    paths: task.paths,
+                    bytes: s.bytes,
+                    files: s.files,
+                    newest: s.newest,
+                    confidence: k.confidence,
+                    action: k.action,
+                    consequence: k.consequence,
+                    evidence,
+                    personal: vec![],
+                    inside: s.inside,
+                    preselect: k.m.preselect,
+                    rebuilt: k.m.rebuilt,
+                    rule: k.rule,
+                    scope: k.m.scope,
+                    seen: s.seen,
+                    measured_at,
+                    unreadable: s.unreadable,
+                    exclude: vec![],
+                    denied: s.denied,
+                    left_by: None,
+                })));
+            }
+            claimed
+        })
+        .collect()
+}
+
+fn caches_fast(cx: &Ctx) -> CachePrep {
     let mut reserved: Vec<String> = Vec::new();
     let mut tasks: Vec<CacheTask> = Vec::new();
 
@@ -637,7 +751,12 @@ fn caches(cx: &Ctx) -> Claimed {
         .map_or(0, |i| i + 1);
     for r in RULES[..fast_end].iter().filter(|r| !r.patterns.is_empty()) {
         if cx.cancelled() {
-            return Vec::new();
+            return CachePrep {
+                reserved,
+                recursive: Vec::new(),
+                fast_end,
+                claimed: Vec::new(),
+            };
         }
         reserve_rule(r, &cx.dirs, &mut reserved, &mut tasks);
     }
@@ -646,86 +765,36 @@ fn caches(cx: &Ctx) -> Claimed {
     // the cheap named-file checks before expanding trailing wildcard rules,
     // starting Chromium discovery, or running recursive walks so the first
     // finding appears immediately.
-    let (fast, mut recursive): (Vec<_>, Vec<_>) = tasks
+    let (fast, recursive): (Vec<_>, Vec<_>) = tasks
         .into_iter()
         .partition(|t| !t.kind.m.scope.only_files.is_empty());
-    let run = |tasks: Vec<CacheTask>| -> Claimed {
-        tasks
-            .into_par_iter()
-            .flat_map_iter(|task| {
-                if cx.cancelled() {
-                    return Vec::new();
-                }
-                let measured_at = now_unix();
-                let s = size_paths(cx, &task.paths, task.kind.m);
-                if cx.cancelled() {
-                    return Vec::new();
-                }
-                // Record each path with exactly the bytes counted for it, so a
-                // leftover folder around it can subtract them (no double counting).
-                let listed = s.bytes >= MB;
-                let claimed: Claimed = task
-                    .paths
-                    .iter()
-                    .cloned()
-                    .zip(s.per_path.iter().copied())
-                    .map(|(p, b)| (p, b, listed))
-                    .collect();
-                if listed {
-                    let k = task.kind;
-                    let mut evidence = k.evidence;
-                    if k.m.scope.min_age_days > 0 && s.too_new > 0 {
-                        evidence.push(format!(
-                        "Files changed in the last {} days are left alone: {} of them right now.",
-                        k.m.scope.min_age_days,
-                        amount(s.too_new)
-                    ));
-                    }
-                    cx.send(ScanEvent::Finding(Box::new(Finding {
-                        group: Group::CachesTemp,
-                        title: k.title,
-                        app: k.app,
-                        paths: task.paths,
-                        bytes: s.bytes,
-                        files: s.files,
-                        newest: s.newest,
-                        confidence: k.confidence,
-                        action: k.action,
-                        consequence: k.consequence,
-                        evidence,
-                        personal: vec![],
-                        inside: s.inside,
-                        preselect: k.m.preselect,
-                        rebuilt: k.m.rebuilt,
-                        rule: k.rule,
-                        scope: k.m.scope,
-                        seen: s.seen,
-                        measured_at,
-                        unreadable: s.unreadable,
-                        exclude: vec![],
-                        denied: s.denied,
-                        left_by: None,
-                    })));
-                }
-                claimed
-            })
-            .collect()
-    };
-    let mut claimed = run(fast);
+    let claimed = run_cache_tasks(cx, fast);
+    CachePrep {
+        reserved,
+        recursive,
+        fast_end,
+        claimed,
+    }
+}
+
+fn caches_recursive(cx: &Ctx, mut prep: CachePrep) -> Claimed {
     if cx.cancelled() {
-        return claimed;
+        return prep.claimed;
     }
 
-    for r in RULES[fast_end..].iter().filter(|r| !r.patterns.is_empty()) {
+    for r in RULES[prep.fast_end..]
+        .iter()
+        .filter(|r| !r.patterns.is_empty())
+    {
         if cx.cancelled() {
-            return claimed;
+            return prep.claimed;
         }
-        reserve_rule(r, &cx.dirs, &mut reserved, &mut recursive);
+        reserve_rule(r, &cx.dirs, &mut prep.reserved, &mut prep.recursive);
     }
 
     for c in rules::find_chromium_caches_cancellable(&cx.dirs, &cx.cancel) {
         if cx.cancelled() {
-            return claimed;
+            return prep.claimed;
         }
         let names: Vec<String> = {
             let mut v: Vec<String> = c
@@ -778,21 +847,38 @@ fn caches(cx: &Ctx) -> Claimed {
             action,
             m,
         };
-        reserve_task(&mut reserved, &mut recursive, c.dirs, k);
+        reserve_task(&mut prep.reserved, &mut prep.recursive, c.dirs, k);
     }
     if cx.cancelled() {
-        return claimed;
+        return prep.claimed;
     }
 
-    claimed.extend(run(recursive));
-    claimed
+    prep.claimed.extend(run_cache_tasks(cx, prep.recursive));
+    prep.claimed
 }
 
+#[cfg(test)]
+fn caches(cx: &Ctx) -> Claimed {
+    let prep = caches_fast(cx);
+    caches_recursive(cx, prep)
+}
+
+#[cfg(test)]
 fn app_leftovers(cx: &Ctx, claimed: &[(PathBuf, u64, bool)]) {
     let apps = leftovers::known_apps(&cx.dirs);
     cx.send(ScanEvent::InstalledApps(apps.clone()));
+    let raw_candidates = leftovers::candidates(&cx.dirs);
+    app_leftovers_from(cx, claimed, apps, raw_candidates);
+}
+
+fn app_leftovers_from(
+    cx: &Ctx,
+    claimed: &[(PathBuf, u64, bool)],
+    apps: Vec<platform::InstalledApp>,
+    raw_candidates: Vec<leftovers::Candidate>,
+) {
     let index = OwnerIndex::new(&apps);
-    let candidates: Vec<_> = leftovers::candidates(&cx.dirs)
+    let candidates: Vec<_> = raw_candidates
         .into_iter()
         .filter(|c| squash(&c.name).len() >= 3 && index.owner(&c.path, &c.name).is_none())
         .collect();
@@ -2920,6 +3006,361 @@ pub(crate) mod tests {
             "root must not retain children at max_depth=0"
         );
         assert_eq!(depth_zero.other_bytes, depth_zero.bytes);
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn targeted_emits_installed_apps_after_fast_cache_and_before_slow_recursive_caches() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-overlap-discovery-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let local = base.join("Local");
+        let explorer = local.join("Microsoft").join("Windows").join("Explorer");
+        let inet = local.join("Microsoft").join("Windows").join("INetCache");
+        let orphan = local.join("OrphanStudio");
+
+        // Fast `only_files` rule (`thumbnails`).
+        fs::create_dir_all(&explorer).unwrap();
+        fs::write(
+            explorer.join("thumbcache_32.db"),
+            vec![0u8; 2 * MB as usize],
+        )
+        .unwrap();
+
+        // Slow recursive cache rule (`inetcache`) with enough nested directories to take
+        // noticeably longer than in-memory/fast app discovery.
+        for i in 0..40 {
+            for j in 0..10 {
+                let d = inet.join(format!("c{i:02}")).join(format!("s{j:02}"));
+                fs::create_dir_all(&d).unwrap();
+                fs::write(d.join("f.dat"), vec![0u8; 4 * 1024]).unwrap();
+            }
+        }
+
+        // Unowned leftover candidate folder (> 1 MB).
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join("data.bin"), vec![0u8; 2 * MB as usize]).unwrap();
+
+        let (cx, rx) = ctx(KnownDirs {
+            local_appdata: Some(local.clone()),
+            ..Default::default()
+        });
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            targeted_with(
+                &cx,
+                |_| {
+                    vec![platform::InstalledApp {
+                        name: "InstalledTool".into(),
+                        publisher: "Acme".into(),
+                        source: platform::AppSource::Programs,
+                        removable: true,
+                        ..Default::default()
+                    }]
+                },
+                |cx| leftovers::candidates_cancellable(&cx.dirs, &cx.cancel),
+            );
+        });
+
+        let events: Vec<ScanEvent> = rx.try_iter().collect();
+        fs::remove_dir_all(&base).unwrap();
+
+        let idx_fast = events
+            .iter()
+            .position(|e| matches!(e, ScanEvent::Finding(f) if f.rule == Some("thumbnails")))
+            .expect("expected fast thumbnails finding");
+        let idx_apps = events
+            .iter()
+            .position(|e| matches!(e, ScanEvent::InstalledApps(a) if a.len() == 1 && a[0].name == "InstalledTool"))
+            .expect("expected InstalledApps event");
+        let idx_recursive = events
+            .iter()
+            .position(|e| matches!(e, ScanEvent::Finding(f) if f.rule == Some("inetcache")))
+            .expect("expected slow inetcache finding");
+        let idx_compare_phase = events
+            .iter()
+            .position(|e| matches!(e, ScanEvent::Phase(p) if p == "Comparing app folders with installed programs"))
+            .expect("expected leftover comparison phase");
+        let idx_leftover = events
+            .iter()
+            .position(|e| matches!(e, ScanEvent::Finding(f) if f.group == Group::Leftovers && f.title == "OrphanStudio"))
+            .expect("expected OrphanStudio leftover finding");
+
+        assert!(
+            idx_fast < idx_apps,
+            "InstalledApps must arrive after fast cache rules (fast={idx_fast}, apps={idx_apps})"
+        );
+        assert!(
+            idx_apps < idx_recursive,
+            "InstalledApps must arrive before slow recursive caches finish (apps={idx_apps}, recursive={idx_recursive})"
+        );
+        assert!(
+            idx_recursive < idx_compare_phase,
+            "leftover comparison phase must wait for recursive caches (recursive={idx_recursive}, phase={idx_compare_phase})"
+        );
+        assert!(
+            idx_compare_phase < idx_leftover,
+            "leftover findings must emit after comparison phase (phase={idx_compare_phase}, leftover={idx_leftover})"
+        );
+    }
+
+    #[test]
+    fn targeted_suppresses_installed_apps_and_leftovers_when_cancelled() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-overlap-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local = base.join("Local");
+        fs::create_dir_all(local.join("OrphanStudio")).unwrap();
+        fs::write(
+            local.join("OrphanStudio").join("data.bin"),
+            vec![0u8; 2 * MB as usize],
+        )
+        .unwrap();
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+
+        // 1. Cancelled before targeted starts: discovery must not run at all.
+        let (cx, rx) = ctx(KnownDirs {
+            local_appdata: Some(local.clone()),
+            ..Default::default()
+        });
+        cx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ran_apps = AtomicBool::new(false);
+        let ran_candidates = AtomicBool::new(false);
+        pool.install(|| {
+            targeted_with(
+                &cx,
+                |_| {
+                    ran_apps.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Vec::new()
+                },
+                |_| {
+                    ran_candidates.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Vec::new()
+                },
+            );
+        });
+        assert!(!ran_apps.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!ran_candidates.load(std::sync::atomic::Ordering::Relaxed));
+        let events: Vec<ScanEvent> = rx.try_iter().collect();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, ScanEvent::InstalledApps(_))));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, ScanEvent::Finding(f) if f.group == Group::Leftovers)));
+
+        // 2. Cancelled during overlapped discovery: InstalledApps and leftovers must be suppressed.
+        let (cx, rx) = ctx(KnownDirs {
+            local_appdata: Some(local),
+            ..Default::default()
+        });
+        pool.install(|| {
+            targeted_with(
+                &cx,
+                |cx| {
+                    cx.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    vec![platform::InstalledApp {
+                        name: "ShouldNotEmit".into(),
+                        ..Default::default()
+                    }]
+                },
+                |cx| leftovers::candidates_cancellable(&cx.dirs, &cx.cancel),
+            );
+        });
+        let events: Vec<ScanEvent> = rx.try_iter().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ScanEvent::InstalledApps(_))),
+            "InstalledApps must be suppressed when cancelled during discovery"
+        );
+        assert!(
+            !events.iter().any(
+                |e| matches!(e, ScanEvent::Phase(p) if p == "Comparing app folders with installed programs")
+            ),
+            "leftover comparison phase must be suppressed when cancelled"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ScanEvent::Finding(f) if f.group == Group::Leftovers)),
+            "leftover findings must be suppressed when cancelled"
+        );
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn targeted_overlap_improves_installed_apps_and_wall_time_benchmark() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-overlap-bench-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Multi-root filesystem fixture for shortcuts + candidates I/O.
+        let roaming = base.join("Roaming");
+        let local = base.join("Local");
+        let programs = local.join("Programs");
+        let programdata = base.join("ProgramData");
+        let pf = base.join("Program Files");
+        let pf86 = base.join("Program Files (x86)");
+        let roots = [&roaming, &local, &programs, &programdata, &pf, &pf86];
+        for r in roots {
+            fs::create_dir_all(r).unwrap();
+            for i in 0..80 {
+                fs::create_dir_all(r.join(format!("BenchApp_{i:03}"))).unwrap();
+            }
+        }
+        let rel = Path::new("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
+        for (root, suite) in [(&roaming, "SuiteU"), (&programdata, "SuiteC")] {
+            let dir = root.join(&rel).join(suite);
+            fs::create_dir_all(&dir).unwrap();
+            for i in 0..120 {
+                fs::write(dir.join(format!("Tool_{suite}_{i:03}.lnk")), b"").unwrap();
+            }
+        }
+
+        // Fast cache rule + slow recursive cache rule.
+        let explorer = local.join("Microsoft").join("Windows").join("Explorer");
+        let inet = local.join("Microsoft").join("Windows").join("INetCache");
+        fs::create_dir_all(&explorer).unwrap();
+        fs::write(
+            explorer.join("thumbcache_32.db"),
+            vec![0u8; 2 * MB as usize],
+        )
+        .unwrap();
+        for i in 0..30 {
+            for j in 0..10 {
+                let d = inet.join(format!("c{i:02}")).join(format!("s{j:02}"));
+                fs::create_dir_all(&d).unwrap();
+                fs::write(d.join("f.dat"), vec![0u8; 4 * 1024]).unwrap();
+            }
+        }
+
+        let dirs = KnownDirs {
+            appdata: Some(roaming),
+            local_appdata: Some(local),
+            programdata: Some(programdata),
+            program_files: Some(pf),
+            program_files_x86: Some(pf86),
+            ..Default::default()
+        };
+
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+
+        // Warm OS dentry cache.
+        let _ = leftovers::shortcuts(&dirs);
+        let _ = leftovers::candidates(&dirs);
+
+        // Measure shortcuts + candidates I/O: 1 thread vs 4 threads.
+        let t0 = Instant::now();
+        let (s1, c1) =
+            pool1.install(|| (leftovers::shortcuts(&dirs), leftovers::candidates(&dirs)));
+        let io_serial = t0.elapsed();
+
+        let t0 = Instant::now();
+        let (s4, c4) = pool4.install(|| {
+            rayon::join(
+                || leftovers::shortcuts(&dirs),
+                || leftovers::candidates(&dirs),
+            )
+        });
+        let io_parallel = t0.elapsed();
+        assert_eq!(s1.len(), s4.len());
+        assert_eq!(c1.len(), c4.len());
+
+        // Measure targeted: serial baseline (caches then discovery) vs overlapped targeted_with.
+        let sim_apps = |_cx: &Ctx| {
+            std::thread::sleep(Duration::from_millis(25));
+            leftovers::shortcuts(&dirs)
+        };
+        let sim_cands = |_cx: &Ctx| {
+            std::thread::sleep(Duration::from_millis(15));
+            leftovers::candidates(&dirs)
+        };
+
+        let (cx_s, rx_s) = ctx(dirs.clone());
+        let t_serial = Instant::now();
+        let mut serial_fast = Duration::ZERO;
+        let mut serial_apps = Duration::ZERO;
+        pool4.install(|| {
+            let claimed = caches(&cx_s);
+            let apps = sim_apps(&cx_s);
+            cx_s.send(ScanEvent::InstalledApps(apps.clone()));
+            let raw_cands = sim_cands(&cx_s);
+            app_leftovers_from(&cx_s, &claimed, apps, raw_cands);
+        });
+        let serial_total = t_serial.elapsed();
+        for ev in rx_s.try_iter() {
+            if matches!(ev, ScanEvent::Finding(ref f) if f.rule == Some("thumbnails"))
+                && serial_fast.is_zero()
+            {
+                serial_fast = serial_total;
+            }
+            if matches!(ev, ScanEvent::InstalledApps(_)) {
+                serial_apps = serial_total;
+            }
+        }
+
+        let (cx_o, rx_o) = ctx(dirs.clone());
+        let t_overlap = Instant::now();
+        let (fast_time, apps_time, overlap_total) = std::thread::scope(|s| {
+            let reader = s.spawn(move || {
+                let mut fast_t = Duration::ZERO;
+                let mut apps_t = Duration::ZERO;
+                while let Ok(ev) = rx_o.recv() {
+                    if matches!(ev, ScanEvent::Finding(ref f) if f.rule == Some("thumbnails"))
+                        && fast_t.is_zero()
+                    {
+                        fast_t = t_overlap.elapsed();
+                    }
+                    if matches!(ev, ScanEvent::InstalledApps(_)) && apps_t.is_zero() {
+                        apps_t = t_overlap.elapsed();
+                    }
+                }
+                (fast_t, apps_t)
+            });
+            pool4.install(|| {
+                targeted_with(&cx_o, sim_apps, sim_cands);
+            });
+            let total = t_overlap.elapsed();
+            drop(cx_o);
+            let (fast_t, apps_t) = reader.join().unwrap();
+            (fast_t, apps_t, total)
+        });
+
+        eprintln!(
+            "OVERLAP BENCH: io_serial={io_serial:?} io_parallel={io_parallel:?} | \
+             serial_total={serial_total:?} overlap_total={overlap_total:?} | \
+             fast_finding={fast_time:?} installed_apps={apps_time:?}"
+        );
+        assert!(
+            fast_time < Duration::from_secs(1),
+            "fast cache finding regressed: {fast_time:?}"
+        );
+        assert!(
+            apps_time <= overlap_total,
+            "InstalledApps must arrive within targeted wall time"
+        );
+        let _ = (serial_fast, serial_apps);
 
         fs::remove_dir_all(&base).unwrap();
     }
