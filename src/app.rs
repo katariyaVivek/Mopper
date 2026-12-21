@@ -9,6 +9,7 @@
 use crate::a11y;
 use crate::clean::{self, Receipt};
 use crate::elevated;
+use crate::export;
 use crate::history;
 use crate::knowledge;
 use crate::model::*;
@@ -6202,6 +6203,55 @@ impl MopperApp {
                 }
             }
         }
+        if show_search {
+            let status_label = match &d.status {
+                DriveStatus::Done(_) => "Complete",
+                DriveStatus::Scanning(_) => "Scanning (partial)",
+                DriveStatus::Stopped => "Stopped (partial)",
+                DriveStatus::Queued => "Queued",
+                DriveStatus::NotScanned => "Not scanned",
+                DriveStatus::Failed(_) => "Failed",
+            };
+            let summary_key = format!("drive-summary:{}", self.drive_sel);
+            let csv_key = format!("drive-csv:{}", self.drive_sel);
+            let summary_copied = self.is_copied(&summary_key);
+            let csv_copied = self.is_copied(&csv_key);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let summary_clicked = copy_action_link(
+                    ui,
+                    &summary_key,
+                    "Copy summary",
+                    &format!("Copy summary: {letter}"),
+                    12.0,
+                    summary_copied,
+                );
+                ui.label(RichText::new("·").size(12.0).color(MIST));
+                let csv_clicked = copy_action_link(
+                    ui,
+                    &csv_key,
+                    "Copy CSV",
+                    &format!("Copy CSV: {letter}"),
+                    12.0,
+                    csv_copied,
+                );
+                if summary_clicked || csv_clicked {
+                    let exp = export::DriveExport {
+                        letter: &letter,
+                        info: &d.info,
+                        tree: &d.tree,
+                        root_files: &d.root_files,
+                        status_label,
+                    };
+                    if summary_clicked {
+                        c.copy = Some((summary_key, export::drive_summary(&exp)));
+                    } else {
+                        c.copy = Some((csv_key, export::drive_csv(&exp)));
+                    }
+                }
+            });
+        }
         ui.add_space(10.0);
         if self.picker.is_some() {
             ui.label(RichText::new("Choosing folder…").size(13.0).color(MIST));
@@ -7484,9 +7534,32 @@ impl MopperApp {
                 }
 
                 // Bottom action row: Show in Explorer (+ Inspect parent folder for dropped files)
+                // and read-only clipboard copy links when folder/file data is ready.
                 if !matches!(insp.stage, InspectStage::Error(_)) {
+                    let export_content = match &insp.stage {
+                        InspectStage::Ready { big_files, .. } => {
+                            insp.current_node().map(|node| export::InspectedContent::Folder {
+                                node,
+                                big_files,
+                            })
+                        }
+                        InspectStage::Measuring {
+                            preview: Some(_), ..
+                        } => insp.current_node().map(|node| export::InspectedContent::Folder {
+                            node,
+                            big_files: &[],
+                        }),
+                        InspectStage::File { size } => {
+                            Some(export::InspectedContent::File { size: *size })
+                        }
+                        InspectStage::NeedConsent { .. }
+                        | InspectStage::Link
+                        | InspectStage::Error(_)
+                        | InspectStage::Measuring { preview: None, .. } => None,
+                    };
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if link_labeled(
                             ui,
                             "Show in Explorer",
@@ -7500,6 +7573,44 @@ impl MopperApp {
                                 ui.label(RichText::new("·").size(13.0).color(MIST));
                                 if link(ui, "Inspect parent folder", 13.0) {
                                     c.inspect = Some(parent.to_path_buf());
+                                }
+                            }
+                        }
+                        if let Some(content) = export_content {
+                            let path_key = current_path.display().to_string();
+                            let summary_key = format!("inspect-summary:{path_key}");
+                            let csv_key = format!("inspect-csv:{path_key}");
+                            let summary_copied = self.is_copied(&summary_key);
+                            let csv_copied = self.is_copied(&csv_key);
+                            ui.label(RichText::new("·").size(13.0).color(MIST));
+                            let summary_clicked = copy_action_link(
+                                ui,
+                                &summary_key,
+                                "Copy summary",
+                                &format!("Copy summary: {title}"),
+                                13.0,
+                                summary_copied,
+                            );
+                            ui.label(RichText::new("·").size(13.0).color(MIST));
+                            let csv_clicked = copy_action_link(
+                                ui,
+                                &csv_key,
+                                "Copy CSV",
+                                &format!("Copy CSV: {title}"),
+                                13.0,
+                                csv_copied,
+                            );
+                            if summary_clicked || csv_clicked {
+                                let exp = export::InspectedExport {
+                                    path: &current_path,
+                                    verdict: &ex.badge,
+                                    consequence: &ex.consequence,
+                                    content,
+                                };
+                                if summary_clicked {
+                                    c.copy = Some((summary_key, export::inspected_summary(&exp)));
+                                } else {
+                                    c.copy = Some((csv_key, export::inspected_csv(&exp)));
                                 }
                             }
                         }
@@ -9653,7 +9764,25 @@ impl MopperApp {
                         Some(o) => {
                             let can_retry = matches!(self.clean_state, CleanState::Idle)
                                 && self.clean_blocker().is_none();
-                            what_happened(ui, i, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default(), can_retry, self.can_scan_again(), c);
+                            let letter = self
+                                .drives
+                                .get(self.finding_drive_of(i))
+                                .map(|d| d.letter())
+                                .unwrap_or_default();
+                            let receipt_key = format!("receipt:{i}");
+                            what_happened_with_copy(
+                                ui,
+                                WhatHappenedParams {
+                                    index: i,
+                                    title: &f.title,
+                                    outcome: o,
+                                    letter: &letter,
+                                    can_retry,
+                                    can_scan_again: self.can_scan_again(),
+                                    copied: self.is_copied(&receipt_key),
+                                },
+                                c,
+                            );
                         }
                         None => receipt(ui, f, reclaimable, kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
                     }
@@ -9853,8 +9982,19 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c
     }
 }
 
+struct WhatHappenedParams<'a> {
+    index: usize,
+    title: &'a str,
+    outcome: &'a Result<Receipt, CleanError>,
+    letter: &'a str,
+    can_retry: bool,
+    can_scan_again: bool,
+    copied: bool,
+}
+
 /// The receipt after cleaning: what actually happened, next to what the
 /// scan measured.
+#[cfg(test)]
 fn what_happened(
     ui: &mut Ui,
     i: usize,
@@ -9864,8 +10004,28 @@ fn what_happened(
     can_scan_again: bool,
     c: &mut Clicks,
 ) {
+    what_happened_with_copy(
+        ui,
+        WhatHappenedParams {
+            index: i,
+            title: "",
+            outcome: o,
+            letter,
+            can_retry,
+            can_scan_again,
+            copied: false,
+        },
+        c,
+    );
+}
+
+fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Clicks) {
+    let i = p.index;
+    let letter = p.letter;
+    let can_retry = p.can_retry;
+    let can_scan_again = p.can_scan_again;
     let live_id = ui.scope_id().with(("what-happened-live", i));
-    let r = match o {
+    let r = match p.outcome {
         Ok(r) => r,
         Err(why) => {
             let title_r = ui.label(
@@ -9951,32 +10111,7 @@ fn what_happened(
         receipt_line(ui, &format!("{letter} free space"), &v, false);
     }
     ui.add_space(6.0);
-    let mut notes: Vec<String> = Vec::new();
-    if !r.recycled.is_empty() {
-        notes.push("Recycled files still take up space until the Recycle Bin is emptied. Until then you can restore them from there.".into());
-    }
-    if !r.in_use.is_empty() {
-        notes.push("Another program had some of these open, so they were left. They usually free up after a restart; then scan and clean again.".into());
-    }
-    if !r.denied.is_empty() {
-        notes.push("Windows refused some of these. They may still be in use, protected by permissions, or already being deleted; Mopper can't tell which and doesn't change permissions.".into());
-    }
-    if !r.changed.is_empty() {
-        notes.push("Some files were new, bigger, or no longer plain files when Mopper checked them, so they were left: Mopper never cleans more than it showed you. Scan again to include them.".into());
-    }
-    if !r.no_bin.is_empty() {
-        notes.push("Windows can't put some of these in the Recycle Bin: they're bigger than the Bin allows, or the Bin is turned off for this drive. Mopper left them rather than delete them for good.".into());
-    }
-    if r.free_gained()
-        .is_some_and(|g| (g - r.deleted.bytes as i64).unsigned_abs() > 64 * 1024 * 1024)
-    {
-        notes.push("Free space changed by a different amount than Mopper deleted, usually because other programs were writing to the drive at the same time.".into());
-    }
-    notes.extend(r.problems.iter().take(3).cloned());
-    if r.problems.len() > 3 {
-        notes.push(format!("…and {} more like these.", r.problems.len() - 3));
-    }
-    for n in notes {
+    for n in export::receipt_notes(r, Some(3)) {
         ui.add(egui::Label::new(RichText::new(n).size(12.0).color(MIST)).wrap());
         ui.add_space(4.0);
     }
@@ -9987,7 +10122,39 @@ fn what_happened(
     if can_scan_again && (!r.in_use.is_empty() || !r.changed.is_empty() || r.stopped) {
         actions.push(RecoveryAction::ScanAgain);
     }
-    recovery_links(ui, &actions, 12.0, c);
+    let receipt_key = format!("receipt:{i}");
+    let a11y_label = if p.title.is_empty() {
+        "Copy receipt".to_string()
+    } else {
+        format!("Copy receipt: {}", p.title)
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (idx, &action) in actions.iter().enumerate() {
+            if idx > 0 {
+                ui.label(RichText::new("·").size(12.0).color(MIST));
+            }
+            recovery_link(ui, action, 12.0, c);
+        }
+        if !actions.is_empty() {
+            ui.label(RichText::new("·").size(12.0).color(MIST));
+        }
+        if copy_action_link(
+            ui,
+            &receipt_key,
+            "Copy receipt",
+            &a11y_label,
+            12.0,
+            p.copied,
+        ) {
+            let payload = export::receipt_summary(&export::ReceiptExport {
+                title: p.title,
+                letter,
+                receipt: r,
+            });
+            c.copy = Some((receipt_key, payload));
+        }
+    });
 }
 
 fn files_text(n: u64) -> String {
@@ -12209,6 +12376,35 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
     clicked
 }
 
+/// Inline copy action link that switches to `"Copied"` in `SAFE` and emits a
+/// polite AccessKit live status while active.
+fn copy_action_link(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    accessible_label: &str,
+    size: f32,
+    copied: bool,
+) -> bool {
+    let text = if copied { "Copied" } else { label };
+    let a11y_label = if copied {
+        format!("Copied: {accessible_label}")
+    } else {
+        accessible_label.to_string()
+    };
+    let color = if copied { SAFE } else { SHALLOWS };
+    let resp = link_color_labeled_response(ui, text, &a11y_label, size, color);
+    if copied {
+        let status_resp = ui.interact(
+            Rect::from_min_size(resp.rect.min, Vec2::ZERO),
+            ui.scope_id().with(("copy-action-status", id_salt)),
+            Sense::hover(),
+        );
+        a11y::live_status(&status_resp, "Copied");
+    }
+    resp.clicked()
+}
+
 /// Returns the allocated hit-box size for a text link, enforcing at least
 /// `MIN_TARGET x MIN_TARGET` (24x24 logical px, WCAG 2.2 SC 2.5.8).
 fn link_hit_size(text_size: Vec2) -> Vec2 {
@@ -12365,18 +12561,6 @@ fn recovery_link(ui: &mut Ui, action: RecoveryAction, size: f32, c: &mut Clicks)
     } else {
         false
     }
-}
-
-fn recovery_links(ui: &mut Ui, actions: &[RecoveryAction], size: f32, c: &mut Clicks) {
-    if actions.is_empty() {
-        return;
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        for &action in actions {
-            recovery_link(ui, action, size, c);
-        }
-    });
 }
 
 fn link_color(ui: &mut Ui, text: &str, size: f32, color: Color32) -> bool {
@@ -21223,7 +21407,7 @@ mod tests {
 
         // Tab to the WATER-filled Clean button (identified by its 44 px button height).
         let mut found_clean = false;
-        for _ in 0..12 {
+        for _ in 0..20 {
             let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Tab)], |ui| app.draw(ui));
             let out = run_keyboard_frame(&ctx, vec![], |ui| app.draw(ui));
             if focus_strokes(&out.shapes)
@@ -38123,5 +38307,327 @@ mod tests {
             ..Default::default()
         });
         assert!(app.last_clean.is_none());
+    }
+
+    #[test]
+    fn drive_copy_links_respect_status_visibility_and_emit_copy_text_with_live_status() {
+        use egui::accesskit::{Live, Role};
+
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Temp")], "thumbnails");
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.drives[0].info.label = "System".into();
+        app.drives[0].tree = DirNode {
+            name: r"C:\".into(),
+            bytes: 200 << 30,
+            files: 50_000,
+            newest: 0,
+            children: vec![DirNode {
+                name: "Users".into(),
+                bytes: 150 << 30,
+                files: 40_000,
+                newest: 0,
+                children: vec![],
+                other_bytes: 0,
+                denied: false,
+                unreadable: 1,
+            }],
+            other_bytes: 0,
+            denied: false,
+            unreadable: 1,
+        };
+        app.drives[0].root_files = vec![("hiberfil.sys".into(), 12 << 30)];
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1280.0, 900.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // Hidden for NotScanned and Failed.
+        for status in [
+            DriveStatus::NotScanned,
+            DriveStatus::Failed("Offline".into()),
+        ] {
+            app.drives[0].status = status;
+            let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+            out.textures_delta.clear();
+            let texts: Vec<String> = placed(&out).into_iter().map(|p| p.text).collect();
+            assert!(
+                !texts.iter().any(|t| t == "Copy summary" || t == "Copy CSV"),
+                "drive copy links must be hidden for NotScanned/Failed: {texts:?}"
+            );
+        }
+
+        // Visible for Done; clicking Copy summary and Copy CSV emits CopyText + Copied live status.
+        app.drives[0].status = DriveStatus::Done(5.0);
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let texts = placed(&out);
+        let summary_pos = texts
+            .iter()
+            .find(|p| p.text == "Copy summary")
+            .expect("expected Copy summary link under Largest on C:")
+            .rect
+            .center();
+        assert!(
+            texts.iter().any(|p| p.text == "Copy CSV"),
+            "expected Copy CSV link under Largest on C:"
+        );
+
+        let out = click_at(&ctx, size, summary_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t)
+                    if t.contains("Drive C:")
+                        && t.contains("Users")
+                        && t.contains(">= 150 GB")
+                        && t.contains("hiberfil.sys")
+            )),
+            "expected drive summary CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after.textures_delta.clear();
+        let after_texts: Vec<String> = placed(&after).into_iter().map(|p| p.text).collect();
+        assert!(after_texts.iter().any(|t| t == "Copied"), "{after_texts:?}");
+        let update = after
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update expected");
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == Role::Status
+                    && n.live() == Some(Live::Polite)
+                    && n.label() == Some("Copied")
+            }),
+            "expected polite Role::Status Copied announcement"
+        );
+
+        let csv_pos = placed(&after)
+            .into_iter()
+            .find(|p| p.text == "Copy CSV")
+            .expect("expected Copy CSV link after Copy summary changed to Copied")
+            .rect
+            .center();
+        let out = click_at(&ctx, size, csv_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t)
+                    if t.starts_with("path,name,kind,size_bytes,size,lower_bound,files,unreadable_folders\n")
+                        && t.contains("C:\\Users,Users,folder,")
+                        && t.contains("C:\\hiberfil.sys,hiberfil.sys,file,")
+            )),
+            "expected drive CSV CopyText, got {:?}",
+            out.platform_output.commands
+        );
+    }
+
+    #[test]
+    fn inspected_folder_copy_links_respect_stage_visibility_and_copy_without_walking() {
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Temp")], "thumbnails");
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        // Keep drive NotScanned so drive copy links don't collide with inspected copy links.
+        app.drives[0].status = DriveStatus::NotScanned;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(1280.0, 900.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        let path = PathBuf::from(r"C:\Users\alex\AppData\Local");
+        // Hidden for NeedConsent, Link, and Error.
+        for stage in [
+            InspectStage::NeedConsent {
+                drive_label: Some("E:".into()),
+                drive_kind: Some(DriveKind::Removable),
+            },
+            InspectStage::Link,
+            InspectStage::Error("Not found".into()),
+        ] {
+            app.inspected = Some(InspectedFolder {
+                root_path: path.clone(),
+                rel_path: vec![],
+                show_all: false,
+                stage,
+                cache: None,
+                big_files_gen: 0,
+                big_files_refresh: None,
+            });
+            let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+            out.textures_delta.clear();
+            let texts: Vec<String> = placed(&out).into_iter().map(|p| p.text).collect();
+            assert!(
+                !texts.iter().any(|t| t == "Copy summary" || t == "Copy CSV"),
+                "inspected copy links must be hidden in NeedConsent/Link/Error: {texts:?}"
+            );
+        }
+
+        // Visible for Ready; clicking Copy summary and Copy CSV copies in-memory breakdown without starting a walk.
+        let node = DirNode {
+            name: "Local".into(),
+            bytes: 48 << 30,
+            files: 4_000,
+            newest: 0,
+            children: vec![DirNode {
+                name: "Temp".into(),
+                bytes: 14 << 30,
+                files: 1_200,
+                newest: 0,
+                children: vec![],
+                other_bytes: 0,
+                denied: false,
+                unreadable: 0,
+            }],
+            other_bytes: 3 << 30,
+            denied: false,
+            unreadable: 1,
+        };
+        app.inspected = Some(InspectedFolder {
+            root_path: path.clone(),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: node,
+                big_files: vec![("blob.bin".into(), 1 << 30)],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let texts = placed(&out);
+        let summary_pos = texts
+            .iter()
+            .find(|p| p.text == "Copy summary")
+            .expect("expected Copy summary link in Inspected folder")
+            .rect
+            .center();
+        let csv_pos = texts
+            .iter()
+            .find(|p| p.text == "Copy CSV")
+            .expect("expected Copy CSV link in Inspected folder")
+            .rect
+            .center();
+
+        let out = click_at(&ctx, size, summary_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t)
+                    if t.contains(r"Inspected: C:\Users\alex\AppData\Local")
+                        && t.contains("Verdict:")
+                        && t.contains(">= 48.0 GB")
+                        && t.contains("Temp")
+                        && t.contains("blob.bin")
+                        && t.contains("Files and small folders: 2.00 GB")
+            )),
+            "expected inspected summary CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Ready { .. })
+            ),
+            "copying inspected folder must not start a new walk"
+        );
+
+        let out = click_at(&ctx, size, csv_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t)
+                    if t.starts_with("path,name,kind,size_bytes,size,lower_bound,files,unreadable_folders,verdict\n")
+                        && t.contains("Temp,folder,")
+                        && t.contains("blob.bin,file,")
+                        && t.contains("Files and small folders,other,")
+            )),
+            "expected inspected CSV CopyText, got {:?}",
+            out.platform_output.commands
+        );
+    }
+
+    #[test]
+    fn cleanup_receipt_copy_link_emits_copy_text_and_live_status() {
+        use egui::accesskit::{Live, Role};
+
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Temp")], "thumbnails");
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.open_row = Some(0);
+
+        let mut receipt = Receipt {
+            measured: 452 << 20,
+            free_before: Some(100 << 30),
+            free_after: Some((100 << 30) + (440 << 20)),
+            ..Default::default()
+        };
+        receipt.deleted.add_many("thumb.db".into(), 452 << 20, 1240);
+        app.outcome[0] = Some(Ok(receipt));
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1280.0, 900.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let copy_pos = placed(&out)
+            .into_iter()
+            .find(|p| p.text == "Copy receipt")
+            .expect("expected Copy receipt link in What happened")
+            .rect
+            .center();
+
+        let out = click_at(&ctx, size, copy_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t)
+                    if t.contains("What happened")
+                        && t.contains("Deleted (1,240 files): 452 MB")
+                        && t.contains("The scan measured: 452 MB")
+                        && t.contains("C: free space: +440 MB")
+            )),
+            "expected receipt CopyText, got {:?}",
+            out.platform_output.commands
+        );
+
+        let mut after = ctx.run_ui(input, |ui| app.draw(ui));
+        after.textures_delta.clear();
+        let after_texts: Vec<String> = placed(&after).into_iter().map(|p| p.text).collect();
+        assert!(after_texts.iter().any(|t| t == "Copied"), "{after_texts:?}");
+        let update = after
+            .platform_output
+            .accesskit_update
+            .expect("accesskit update expected");
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == Role::Status
+                    && n.live() == Some(Live::Polite)
+                    && n.label() == Some("Copied")
+            }),
+            "expected polite Role::Status Copied announcement for receipt"
+        );
     }
 }
