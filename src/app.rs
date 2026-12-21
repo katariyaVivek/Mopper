@@ -1243,6 +1243,8 @@ pub struct MopperApp {
     reduced_motion: bool,
     /// On-demand folder inspector card (read-only, unlimited depth).
     inspected: Option<InspectedFolder>,
+    /// One-shot scroll target: bring `inspected_block` into view on open.
+    scroll_to_inspect: bool,
     /// On-demand drive-wide largest files & file-type scan card (read-only).
     largest_files: LargestFilesState,
     /// Live filter query inside *Inspected folder* (in-memory subtree search).
@@ -1358,6 +1360,7 @@ impl MopperApp {
             reduced_motion: platform::reduced_motion(),
             copied: None,
             inspected: None,
+            scroll_to_inspect: false,
             largest_files: LargestFilesState::default(),
             inspect_query: String::new(),
             inspect_search_all: false,
@@ -1416,9 +1419,15 @@ impl MopperApp {
         })
     }
 
-    /// Open `raw_path` in the in-place *Inspected folder* card. Cancels any
-    /// previous inspection walk and frees its temporary `DirNode`.
+    /// Open `raw_path` in the in-place *Inspected folder* card and scroll it
+    /// into view. Cancels any previous inspection walk and frees its temporary
+    /// `DirNode`.
     fn open_inspect(&mut self, raw_path: PathBuf, confirmed: bool) {
+        self.scroll_to_inspect = true;
+        self.start_inspect(raw_path, confirmed, true);
+    }
+
+    fn start_inspect(&mut self, raw_path: PathBuf, confirmed: bool, use_preview: bool) {
         drop_inspected_off_ui(self.inspected.take());
         self.inspect_query.clear();
         self.inspect_search_all = false;
@@ -1451,7 +1460,7 @@ impl MopperApp {
                     .into(),
             )
         } else {
-            let preview = self.cached_preview(&path);
+            let preview = use_preview.then(|| self.cached_preview(&path)).flatten();
             let cancel = Arc::new(AtomicBool::new(false));
             let counters = Arc::new(walk::Counters::default());
             let c_flag = cancel.clone();
@@ -1547,6 +1556,7 @@ impl MopperApp {
     fn close_inspect(&mut self) {
         // Cancels any active walk/refresh synchronously and offloads large `DirNode` drops.
         drop_inspected_off_ui(self.inspected.take());
+        self.scroll_to_inspect = false;
         self.inspect_query.clear();
         self.inspect_search_all = false;
         self.inspect_search_cache = None;
@@ -2292,9 +2302,7 @@ impl MopperApp {
         self.apps_loaded = false;
         self.folder_explanations.clear();
         self.folder_explanations_apps_loaded = false;
-        if let Some(insp) = self.inspected.as_mut() {
-            insp.cache = None;
-        }
+        self.close_inspect();
         self.phase = "Starting".into();
         self.auto_done = false;
         self.open_row = None;
@@ -2969,10 +2977,18 @@ impl MopperApp {
         let mut first_refused: Option<usize> = None;
         let mut first_problem: Option<usize> = None;
         let mut cleaned = Vec::new();
+        let mut cleaned_paths: Vec<PathBuf> = Vec::new();
         let mut removed_personal = result.removed_personal;
         for (i, res) in result.outcomes {
             match &res {
                 Ok(r) => {
+                    if r.deleted.files > 0
+                        || r.recycled.files > 0
+                        || r.deleted.bytes > 0
+                        || r.recycled.bytes > 0
+                    {
+                        cleaned_paths.extend(self.findings[i].paths.iter().cloned());
+                    }
                     cleaned.push((i, self.findings[i].bytes));
                     let removed = removed_personal.remove(&i).unwrap_or_default();
                     let d = self.after_clean(i, r, &removed);
@@ -3016,6 +3032,29 @@ impl MopperApp {
         self.set_leftovers_stopped(&logs, partial);
         self.last_clean = Some(sum);
         self.remember_cleaned(&cleaned);
+        if !cleaned_paths.is_empty() {
+            let refresh_target = self.inspected.as_ref().and_then(|insp| {
+                if !matches!(
+                    insp.stage,
+                    InspectStage::Ready { .. }
+                        | InspectStage::Measuring { .. }
+                        | InspectStage::File { .. }
+                ) {
+                    return None;
+                }
+                let current_path = insp.current_path();
+                let overlaps = cleaned_paths.iter().any(|p| {
+                    is_within(p, &insp.root_path)
+                        || is_within(&insp.root_path, p)
+                        || is_within(p, &current_path)
+                        || is_within(&current_path, p)
+                });
+                overlaps.then_some(current_path)
+            });
+            if let Some(target) = refresh_target {
+                self.start_inspect(target, true, false);
+            }
+        }
     }
 
     /// A finding after cleaning: it loses exactly what was deleted or
@@ -4462,6 +4501,7 @@ impl MopperApp {
         }
         // Consume any one-shot scroll target drawn this frame before applying new clicks.
         self.scroll_to_row = None;
+        self.scroll_to_inspect = false;
         // Restoring focus when Cancel buttons dismiss confirmation panels.
         if focus_after.is_none() {
             if matches!(c.clean, Some(CleanClick::Cancel))
@@ -7218,12 +7258,7 @@ impl MopperApp {
             }
         };
         if !ex.badge.is_empty() {
-            let color = match ex.verdict {
-                knowledge::Verdict::Keep => SHALLOWS,
-                knowledge::Verdict::Personal => SAFE,
-                knowledge::Verdict::AppData => FOAM,
-                knowledge::Verdict::Review => CAUTION,
-            };
+            let color = verdict_color(ex.verdict);
             ui.horizontal(|ui| {
                 ui.add_space(indent);
                 Frame::new()
@@ -7798,6 +7833,15 @@ impl MopperApp {
             }
         };
 
+        let eyebrow = match &insp.stage {
+            InspectStage::File { .. } => "Inspected file",
+            InspectStage::Link => "Inspected item",
+            InspectStage::NeedConsent { .. }
+            | InspectStage::Error(_)
+            | InspectStage::Measuring { .. }
+            | InspectStage::Ready { .. } => "Inspected folder",
+        };
+
         let card = Frame::new()
             .fill(DEEP)
             .stroke(Stroke::new(1.0, SHORE))
@@ -7809,12 +7853,12 @@ impl MopperApp {
 
                 // Row 1: Eyebrow label + Close link
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Inspected folder").size(12.0).color(MIST));
+                    ui.label(RichText::new(eyebrow).size(12.0).color(MIST));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if link_labeled(
                             ui,
                             "Close",
-                            &format!("Close: Inspected folder {title}"),
+                            &format!("Close: {eyebrow} {title}"),
                             13.0,
                         ) {
                             c.inspect_close = true;
@@ -7861,14 +7905,21 @@ impl MopperApp {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                             let title_resp = ui.add(egui::Label::new(role_text(&title, TypeRole::Heading, FOAM)).wrap());
                             a11y::heading(&title_resp, &title, 2);
-                            if matches!(insp.stage, InspectStage::Ready { .. } | InspectStage::Measuring { .. } | InspectStage::File { .. }) {
+                            if !ex.badge.is_empty()
+                                && matches!(
+                                    insp.stage,
+                                    InspectStage::Ready { .. }
+                                        | InspectStage::Measuring { .. }
+                                        | InspectStage::File { .. }
+                                )
+                            {
+                                let color = verdict_color(ex.verdict);
                                 Frame::new()
-                                    .fill(CURRENT)
-                                    .stroke(Stroke::new(1.0, SHORE))
-                                    .corner_radius(4.0)
-                                    .inner_margin(Margin::symmetric(8, 2))
+                                    .stroke(Stroke::new(1.0, color))
+                                    .corner_radius(10.0)
+                                    .inner_margin(Margin::symmetric(8, 1))
                                     .show(ui, |ui| {
-                                        ui.label(role_text(&ex.badge, TypeRole::Caption, MIST));
+                                        ui.label(role_text(&ex.badge, TypeRole::Caption, color));
                                     });
                             }
                         },
@@ -7910,7 +7961,7 @@ impl MopperApp {
                     InspectStage::Link => {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("This folder is a symbolic link or junction. Mopper does not follow links so nothing is counted twice, and read zero files inside its target.")
+                                RichText::new("This item is a symbolic link or junction. Mopper does not follow links so nothing is counted twice, and read zero files inside its target.")
                                     .size(13.0)
                                     .color(MIST),
                             )
@@ -8218,6 +8269,19 @@ impl MopperApp {
                         ) {
                             c.explorer = Some(current_path.clone());
                         }
+                        let path_key = current_path.display().to_string();
+                        let copy_path_key = format!("inspect-path:{path_key}");
+                        ui.label(RichText::new("·").size(13.0).color(MIST));
+                        if copy_action_link(
+                            ui,
+                            &copy_path_key,
+                            "Copy path",
+                            &format!("Copy path: {title}"),
+                            13.0,
+                            self.is_copied(&copy_path_key),
+                        ) {
+                            c.copy = Some((copy_path_key, path_key.clone()));
+                        }
                         if is_file {
                             if let Some(parent) = current_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                                 ui.label(RichText::new("·").size(13.0).color(MIST));
@@ -8227,7 +8291,6 @@ impl MopperApp {
                             }
                         }
                         if let Some(content) = export_content {
-                            let path_key = current_path.display().to_string();
                             let summary_key = format!("inspect-summary:{path_key}");
                             let csv_key = format!("inspect-csv:{path_key}");
                             let summary_copied = self.is_copied(&summary_key);
@@ -8267,6 +8330,9 @@ impl MopperApp {
                     });
                 }
             });
+        if self.scroll_to_inspect {
+            card.response.scroll_to_me(Some(egui::Align::TOP));
+        }
         let animate_sweep = self.sweep_animated(ui.ctx());
         let inspect_fade = if self.viewport_focused_and_visible(ui.ctx()) {
             self.motion().projection_fade()
@@ -12287,6 +12353,15 @@ fn drive_search_row_inner(ui: &mut Ui, id: Option<egui::Id>, m: &FolderMatch) ->
     resp.clicked()
 }
 
+fn verdict_color(verdict: knowledge::Verdict) -> Color32 {
+    match verdict {
+        knowledge::Verdict::Keep => SHALLOWS,
+        knowledge::Verdict::Personal => SAFE,
+        knowledge::Verdict::AppData => FOAM,
+        knowledge::Verdict::Review => CAUTION,
+    }
+}
+
 /// Water-styled drop overlay shown while dragging files/folders over Mopper.
 fn drop_overlay(ctx: &egui::Context) {
     let screen = ctx.content_rect();
@@ -12313,14 +12388,14 @@ fn drop_overlay(ctx: &egui::Context) {
     p.text(
         Pos2::new(card.center().x, card.center().y - 12.0),
         Align2::CENTER_CENTER,
-        "Drop a folder to inspect it",
+        "Drop a file or folder to inspect it",
         role_font(TypeRole::Heading),
         FOAM,
     );
     p.text(
         Pos2::new(card.center().x, card.center().y + 16.0),
         Align2::CENTER_CENTER,
-        "Mopper measures only that folder and changes nothing.",
+        "Mopper measures only what you drop and changes nothing.",
         role_font(TypeRole::Body),
         MIST,
     );
@@ -24579,9 +24654,9 @@ mod tests {
                 .is_file
         );
 
-        // `scan_again` clears the cache.
+        // `scan_again` clears the open inspector card cleanly.
         app.scan_again();
-        assert!(app.inspected.as_ref().unwrap().cache.is_none());
+        assert!(app.inspected.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -41989,6 +42064,520 @@ mod tests {
                 n.role() == a11y::Role::Link && n.label() == Some("Inspect folder: clip_00.mp4")
             }),
             "missing Inspect folder link"
+        );
+    }
+
+    #[test]
+    fn scan_again_clears_inspected_and_scroll_flag() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-inspect-scan-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let folder = base.join("Logs");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.log"), vec![0u8; 512]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        app.open_inspect(folder.clone(), false);
+        assert!(app.scroll_to_inspect);
+        wait_inspect(&mut app);
+        assert!(app.inspected.is_some());
+
+        app.scan_again();
+        assert!(
+            app.inspected.is_none(),
+            "scan_again must clear stale inspected folder"
+        );
+        assert!(
+            !app.scroll_to_inspect,
+            "scan_again must clear scroll_to_inspect"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn finish_cleaning_refreshes_overlapping_inspected_and_preserves_unrelated() {
+        let base = std::env::temp_dir().join(format!(
+            "mopper-inspect-clean-refresh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let usb_root = base.join("usb");
+        let inspected_root = usb_root.join("AppData");
+        let cleaned_sub = inspected_root.join("Cache");
+        let unrelated_dir = usb_root.join("Other");
+        std::fs::create_dir_all(&cleaned_sub).unwrap();
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+        let gone_file = cleaned_sub.join("old.tmp");
+        let kept_file = inspected_root.join("keep.dat");
+        std::fs::write(&gone_file, vec![0u8; 4096]).unwrap();
+        std::fs::write(&kept_file, vec![0u8; 1024]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut usb = test_drive(&usb_root);
+        usb.kind = DriveKind::Removable;
+        usb.label = "Work USB".into();
+        tx.send(ScanEvent::Drives(vec![usb])).unwrap();
+        let make_finding = |title: &str, path: PathBuf, bytes: u64| {
+            Box::new(Finding {
+                group: Group::CachesTemp,
+                title: title.into(),
+                app: "Test".into(),
+                paths: vec![path],
+                bytes,
+                files: 1,
+                newest: 0,
+                confidence: Confidence::Verified,
+                action: Action::DeleteNow,
+                consequence: String::new(),
+                evidence: vec![],
+                personal: vec![],
+                inside: vec![],
+                preselect: true,
+                rebuilt: true,
+                rule: None,
+                scope: Scope::default(),
+                seen: vec![],
+                measured_at: 0,
+                unreadable: 0,
+                exclude: vec![],
+                denied: vec![],
+                left_by: None,
+            })
+        };
+        tx.send(ScanEvent::Finding(make_finding(
+            "unrelated",
+            unrelated_dir.clone(),
+            2048,
+        )))
+        .unwrap();
+        tx.send(ScanEvent::Finding(make_finding(
+            "overlap",
+            cleaned_sub.clone(),
+            4096,
+        )))
+        .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Grant consent once on the removable drive and let the initial walk finish.
+        app.open_inspect(inspected_root.clone(), false);
+        assert!(matches!(
+            app.inspected.as_ref().map(|i| &i.stage),
+            Some(InspectStage::NeedConsent { .. })
+        ));
+        app.open_inspect(inspected_root.clone(), true);
+        wait_inspect(&mut app);
+        assert_eq!(
+            app.inspected
+                .as_ref()
+                .and_then(|i| i.current_node(&app.drives))
+                .map(|n| n.bytes),
+            Some(5120)
+        );
+
+        let run_finish = |app: &mut MopperApp, finding_idx: usize, bytes: u64| {
+            let mut receipt = Receipt::default();
+            receipt.deleted.bytes = bytes;
+            receipt.deleted.files = 1;
+            let result = CleanResult {
+                outcomes: vec![(finding_idx, Ok(receipt))],
+                removed_personal: Default::default(),
+                bin: None,
+                stopped: false,
+            };
+            let handle = std::thread::spawn(move || result);
+            app.clean_state = CleanState::Running {
+                handle: Some(handle),
+                logs: vec![(finding_idx, Arc::new(Mutex::new(clean::Log::default())))],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+        };
+
+        // 1. Cleaning a non-overlapping finding must leave self.inspected undisturbed (still Ready).
+        run_finish(&mut app, 0, 2048);
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Ready { .. })
+            ),
+            "non-overlapping clean must not restart inspection"
+        );
+
+        // 2. Remove the file on disk and finish cleaning the overlapping finding:
+        //    must refresh in place (preserving consent) and reflect the new smaller size.
+        std::fs::remove_file(&gone_file).unwrap();
+        app.scroll_to_inspect = false;
+        run_finish(&mut app, 1, 4096);
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Measuring { preview: None, .. })
+            ),
+            "overlapping clean must start a fresh measurement without stale preview"
+        );
+        assert!(
+            !app.scroll_to_inspect,
+            "background clean refresh must not hijack scroll position"
+        );
+        wait_inspect(&mut app);
+        assert_eq!(
+            app.inspected
+                .as_ref()
+                .and_then(|i| i.current_node(&app.drives))
+                .map(|n| n.bytes),
+            Some(1024),
+            "refreshed inspected folder must reflect post-clean disk size"
+        );
+
+        // 3. Unconfirmed NeedConsent stage must NOT start measuring on overlapping clean.
+        app.open_inspect(inspected_root.clone(), false);
+        assert!(matches!(
+            app.inspected.as_ref().map(|i| &i.stage),
+            Some(InspectStage::NeedConsent { .. })
+        ));
+        run_finish(&mut app, 1, 1024);
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::NeedConsent { .. })
+            ),
+            "NeedConsent must not bypass consent on clean completion"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_inspect_sets_scroll_flag_scrolls_into_view_and_clears_after_render() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-inspect-scroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let folder = base.join("TargetFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("item.bin"), vec![0u8; 256]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        // Add enough findings so ScrollArea("list") can scroll down far past the top.
+        for i in 0..30 {
+            tx.send(ScanEvent::Finding(Box::new(Finding {
+                group: Group::CachesTemp,
+                title: format!("Cache item {i}"),
+                app: "App".into(),
+                paths: vec![base.join(format!("f{i}"))],
+                bytes: 10 << 20,
+                files: 1,
+                newest: 0,
+                confidence: Confidence::Verified,
+                action: Action::DeleteNow,
+                consequence: String::new(),
+                evidence: vec![],
+                personal: vec![],
+                inside: vec![],
+                preselect: false,
+                rebuilt: true,
+                rule: None,
+                scope: Scope::default(),
+                seen: vec![],
+                measured_at: 0,
+                unreadable: 0,
+                exclude: vec![],
+                denied: vec![],
+                left_by: None,
+            })))
+            .unwrap();
+        }
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.show_more = [true, true];
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(960.0, 520.0);
+        let mut t = 0.0f64;
+        let mut next_input = || {
+            t += 0.25;
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(t),
+                ..Default::default()
+            }
+        };
+
+        // Initial render, then scroll the list down.
+        let mut out = ctx.run_ui(next_input(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let mut wheel_input = next_input();
+        wheel_input
+            .events
+            .push(egui::Event::PointerMoved(Pos2::new(600.0, 300.0)));
+        wheel_input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -600.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        let mut out = ctx.run_ui(wheel_input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(next_input(), |ui| app.draw(ui));
+            out.textures_delta.clear();
+        }
+
+        // Open inspect while scrolled down: flag must be set.
+        app.open_inspect(folder.clone(), false);
+        wait_inspect(&mut app);
+        assert!(
+            app.scroll_to_inspect,
+            "open_inspect must set scroll_to_inspect"
+        );
+
+        // Render one frame: inspected_block requests scroll_to_me(TOP) and draw() clears the flag.
+        let mut out = ctx.run_ui(next_input(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert!(
+            !app.scroll_to_inspect,
+            "scroll_to_inspect must clear after inspected_block renders"
+        );
+
+        // Advance time for ScrollArea to settle at the top and verify the card is on-screen.
+        let mut out = ctx.run_ui(next_input(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        for _ in 0..4 {
+            out = ctx.run_ui(next_input(), |ui| app.draw(ui));
+            out.textures_delta.clear();
+        }
+        let texts = placed(&out);
+        let eyebrow = texts
+            .iter()
+            .find(|p| p.text == "Inspected folder")
+            .expect("Inspected folder card must be visible after scrolling to top");
+        assert!(
+            eyebrow.rect.min.y >= 0.0 && eyebrow.rect.max.y <= size.y,
+            "Inspected folder eyebrow must be on-screen, got {:?}",
+            eyebrow.rect
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inspected_block_verdict_badge_colors_and_copy_path() {
+        let dirs = KnownDirs {
+            windir: Some(PathBuf::from(r"C:\Windows")),
+            userprofile: Some(PathBuf::from(r"C:\Users\alex")),
+            appdata: Some(PathBuf::from(r"C:\Users\alex\AppData\Roaming")),
+            local_appdata: Some(PathBuf::from(r"C:\Users\alex\AppData\Local")),
+            ..Default::default()
+        };
+        let (mut app, tx) = bare_app(dirs);
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        tx.send(ScanEvent::InstalledApps(vec![InstalledApp {
+            name: "Blender".into(),
+            publisher: "Blender Foundation".into(),
+            location: Some(PathBuf::from(r"C:\Program Files\Blender Foundation")),
+            ..Default::default()
+        }]))
+        .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let cases = [
+            (r"C:\Windows\WinSxS", "Part of Windows", SHALLOWS),
+            (r"C:\Users\alex\Documents", "Your files", SAFE),
+            (
+                r"C:\Users\alex\AppData\Roaming\Blender Foundation",
+                "Blender data",
+                FOAM,
+            ),
+            (
+                r"C:\Users\alex\AppData\Roaming\OldMysteryApp",
+                "Possibly left behind",
+                CAUTION,
+            ),
+        ];
+
+        for (raw, expected_badge, expected_color) in cases {
+            app.inspected = Some(InspectedFolder {
+                root_path: PathBuf::from(raw),
+                rel_path: vec![],
+                show_all: false,
+                stage: InspectStage::Ready {
+                    root_node: node("folder", GB),
+                    big_files: vec![],
+                },
+                cache: None,
+                big_files_gen: 0,
+                big_files_refresh: None,
+            });
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.inspected_block(ui, &mut Clicks::default());
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            let shapes = flatten_shapes(&out);
+            let has_colored_badge_stroke = shapes.iter().any(|s| {
+                matches!(
+                    s,
+                    egui::Shape::Rect(r)
+                        if r.stroke.color == expected_color && (r.corner_radius.nw as f32 - 10.0).abs() < 0.5
+                )
+            });
+            assert!(
+                has_colored_badge_stroke,
+                "{raw} ({expected_badge}) must paint verdict pill stroke {expected_color:?} with radius 10"
+            );
+            let has_colored_badge_text = shapes.iter().any(|s| {
+                matches!(
+                    s,
+                    egui::Shape::Text(t)
+                        if t.galley.job.text == expected_badge
+                            && t.galley
+                                .job
+                                .sections
+                                .iter()
+                                .any(|sec| sec.format.color == expected_color)
+                )
+            });
+            assert!(
+                has_colored_badge_text,
+                "{raw} ({expected_badge}) must paint badge text in {expected_color:?}"
+            );
+        }
+
+        // Verify Copy path action copies the current path and shows Copied feedback.
+        let path_str = r"C:\Users\alex\Documents";
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(path_str),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: node("Documents", GB),
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(960.0, 600.0);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        out.textures_delta.clear();
+        let copy_path_pos = placed(&out)
+            .iter()
+            .find(|p| p.text == "Copy path")
+            .expect("expected Copy path link in inspected_block")
+            .rect
+            .center();
+
+        let out = click_at(&ctx, size, copy_path_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == path_str
+            )),
+            "clicking Copy path must copy exact path, got {:?}",
+            out.platform_output.commands
+        );
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        out.textures_delta.clear();
+        assert!(
+            placed(&out).iter().any(|p| p.text == "Copied"),
+            "Copy path should show Copied confirmation"
+        );
+    }
+
+    #[test]
+    fn inspected_block_and_drop_overlay_use_file_and_item_accurate_copy() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // 1. File stage: "Inspected file" eyebrow + Close a11y label.
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/report.pdf"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::File { size: 4096 },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let file_text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(file_text.contains("Inspected file"), "{file_text}");
+        assert!(!file_text.contains("Inspected folder"), "{file_text}");
+        let file_tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        assert!(
+            file_tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Close: Inspected file report.pdf")),
+            "expected file-accurate Close label"
+        );
+
+        // 2. Link stage: "Inspected item" eyebrow + "This item is a symbolic link or junction".
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/shortcut"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Link,
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let link_text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(link_text.contains("Inspected item"), "{link_text}");
+        assert!(
+            link_text.contains("This item is a symbolic link or junction"),
+            "{link_text}"
+        );
+        assert!(
+            !link_text.contains("This folder is a symbolic link or junction"),
+            "{link_text}"
+        );
+
+        // 3. drop_overlay mentions both files and folders.
+        let overlay_text = painted(|ui| drop_overlay(ui.ctx())).join("\n");
+        assert!(
+            overlay_text.contains("Drop a file or folder to inspect it"),
+            "{overlay_text}"
+        );
+        assert!(
+            overlay_text.contains("Mopper measures only what you drop and changes nothing."),
+            "{overlay_text}"
         );
     }
 }
