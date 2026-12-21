@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use eframe::egui::{Context, Id};
+use eframe::egui::{style::ScrollAnimation, Context, Id};
 
 /// Tank water level transition duration (seconds).
 pub const TANK_LEVEL_S: f32 = 0.32;
@@ -68,10 +68,22 @@ impl Motion {
         !self.reduced
     }
 
-    /// Syncs egui's built-in widget animation duration with the motion policy.
+    pub fn scroll_animation(self) -> ScrollAnimation {
+        if self.reduced {
+            ScrollAnimation::none()
+        } else {
+            ScrollAnimation::default()
+        }
+    }
+
+    /// Syncs egui's built-in widget and scroll animations with the motion policy.
     pub fn apply_to_ctx(self, ctx: &Context) {
         let t = self.disclosure();
-        ctx.all_styles_mut(|s| s.animation_time = t);
+        let scroll = self.scroll_animation();
+        ctx.all_styles_mut(|s| {
+            s.animation_time = t;
+            s.scroll_animation = scroll;
+        });
     }
 }
 
@@ -82,7 +94,7 @@ pub fn cubic_out(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct ValueAnim {
     from: f32,
     to: f32,
@@ -151,6 +163,14 @@ pub fn animate_f32(ctx: &Context, id: Id, target: f32, duration: f32) -> f32 {
         ctx.request_repaint();
     }
     value
+}
+
+/// Clears any stored `animate_f32` state for `id` so the next call initializes
+/// directly at its target instead of easing from a previous run's value.
+pub fn reset_f32(ctx: &Context, id: Id) {
+    ctx.data_mut(|d| {
+        d.remove_temp::<ValueAnim>(id);
+    });
 }
 
 #[inline]
@@ -314,6 +334,50 @@ mod tests {
             vb = animate_bool(ui.ctx(), id_b, true, 0.0);
         });
         assert_eq!((vf, vb), (90.0, 1.0));
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX
+        );
+    }
+
+    #[test]
+    fn apply_to_ctx_toggles_scroll_animation_with_reduced_motion() {
+        let ctx = Context::default();
+
+        Motion::new(true).apply_to_ctx(&ctx);
+        let reduced_scroll = ctx.global_style().scroll_animation;
+        assert_eq!(reduced_scroll, ScrollAnimation::none());
+        assert_eq!(reduced_scroll.duration.max, 0.0);
+        assert_eq!(ctx.global_style().animation_time, 0.0);
+
+        Motion::new(false).apply_to_ctx(&ctx);
+        let normal_scroll = ctx.global_style().scroll_animation;
+        assert_ne!(normal_scroll, ScrollAnimation::none());
+        assert!(normal_scroll.duration.min > 0.0);
+        assert!(normal_scroll.duration.max >= normal_scroll.duration.min);
+        assert!(normal_scroll.points_per_second.is_finite());
+        assert_eq!(ctx.global_style().animation_time, DISCLOSURE_S);
+    }
+
+    #[test]
+    fn reset_f32_prevents_backward_animation_on_new_run() {
+        let ctx = warm_ctx();
+        let id = Id::unique("retry_reset_test");
+        let dur = TANK_LEVEL_S;
+
+        // Prior run settles at 1.0.
+        let mut val = 0.0;
+        let _ = run_at(&ctx, 1.0, |ui| {
+            val = animate_f32(ui.ctx(), id, 1.0, dur);
+        });
+        assert_eq!(val, 1.0);
+
+        // Reset before starting a new run at 0.0 -> initializes directly at 0.0 with no repaint.
+        reset_f32(&ctx, id);
+        let out = run_at(&ctx, 1.1, |ui| {
+            val = animate_f32(ui.ctx(), id, 0.0, dur);
+        });
+        assert_eq!(val, 0.0);
         assert_eq!(
             out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
             std::time::Duration::MAX

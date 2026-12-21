@@ -1058,6 +1058,9 @@ pub struct MopperApp {
     can_elevate: bool,
     /// *Retry as administrator* in progress, streaming per-folder updates.
     retry: Option<RetryState>,
+    /// Monotonic counter incremented when a new administrator retry starts so
+    /// its progress bar animation resets cleanly instead of easing backward.
+    retry_gen: u64,
     /// What the last retry did, in words.
     retry_note: Option<String>,
     /// How to measure as administrator: `elevated::retry_streaming_dyn`; tests swap it.
@@ -1172,6 +1175,7 @@ impl MopperApp {
             reselect: None,
             can_elevate: elevated::available(),
             retry: None,
+            retry_gen: 0,
             retry_note: None,
             retry_fn: elevated::retry_streaming_dyn,
             history: HistoryState {
@@ -1508,13 +1512,17 @@ impl MopperApp {
         Motion::new(self.reduced_motion)
     }
 
-    /// True while a scan, clean, administrator retry, or uninstall wait is active.
+    /// True while a scan, clean, administrator retry, folder inspection, or uninstall wait is active.
     fn is_active(&self) -> bool {
         self.scans_running > 0
             || self.restarting
             || self.scan.progress.drive.load(Relaxed) != usize::MAX
             || matches!(self.clean_state, CleanState::Running { .. })
             || self.retry.is_some()
+            || self
+                .inspected
+                .as_ref()
+                .is_some_and(InspectedFolder::is_measuring)
             || self.uninstall_busy()
     }
 
@@ -1526,6 +1534,10 @@ impl MopperApp {
             || self.scan.progress.drive.load(Relaxed) != usize::MAX
             || matches!(self.clean_state, CleanState::Running { .. })
             || self.retry.is_some()
+            || self
+                .inspected
+                .as_ref()
+                .is_some_and(InspectedFolder::is_measuring)
             || matches!(
                 self.uninstall.as_ref().map(|j| &j.stage),
                 Some(Stage::Starting(_) | Stage::Looking { .. })
@@ -1756,6 +1768,7 @@ impl MopperApp {
             });
         match spawned {
             Ok(handle) => {
+                self.retry_gen = self.retry_gen.wrapping_add(1);
                 self.retry = Some(RetryState {
                     handle: Some(handle),
                     jobs,
@@ -6075,6 +6088,7 @@ impl MopperApp {
     /// Folders Windows didn't let Mopper read (decision 20): offer to
     /// measure just those as administrator, and say what came of it.
     fn retry_block(&self, ui: &mut Ui, c: &mut Clicks) {
+        let retry_anim_id = Id::unique("mopper_retry_progress").with(self.retry_gen);
         if let Some(r) = &self.retry {
             ui.add_space(6.0);
             let total = r.jobs.len();
@@ -6112,8 +6126,18 @@ impl MopperApp {
                 } else {
                     (r.done as f32 / total as f32).clamp(0.0, 1.0)
                 };
-                if frac > 0.0 {
-                    let fill_w = (bar_rect.width() * frac).max(4.0).min(bar_rect.width());
+                let shown_frac =
+                    motion::animate_f32(ui.ctx(), retry_anim_id, frac, self.motion().tank_level());
+                if r.done == 0 {
+                    let animate_sweep = self.sweep_animated(ui.ctx());
+                    let phase = motion::sweep_phase(ui.ctx(), motion::SWEEP_CYCLE_S);
+                    let trough = bar_rect.shrink(1.0);
+                    let trough_p = p.with_clip_rect(trough.intersect(p.clip_rect()));
+                    paint_progress_edge(&trough_p, trough, phase, 1.0, !animate_sweep);
+                } else if shown_frac > 0.0 {
+                    let fill_w = (bar_rect.width() * shown_frac)
+                        .max(4.0)
+                        .min(bar_rect.width());
                     p.rect_filled(
                         Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
                         3.0,
@@ -6126,12 +6150,15 @@ impl MopperApp {
                     c.retry_cancel = true;
                 }
             });
-        } else if self.can_retry() {
-            ui.add_space(6.0);
-            if link(ui, "Retry as administrator", 13.0) {
-                c.retry = true;
+        } else {
+            motion::reset_f32(ui.ctx(), retry_anim_id);
+            if self.can_retry() {
+                ui.add_space(6.0);
+                if link(ui, "Retry as administrator", 13.0) {
+                    c.retry = true;
+                }
+                small_wrapped(ui, "Measures only the folders Windows refused. Windows asks first; Mopper changes nothing.", 0.0);
             }
-            small_wrapped(ui, "Measures only the folders Windows refused. Windows asks first; Mopper changes nothing.", 0.0);
         }
         if let Some(n) = &self.retry_note {
             ui.add_space(4.0);
@@ -6862,7 +6889,7 @@ impl MopperApp {
             }
         };
 
-        Frame::new()
+        let card = Frame::new()
             .fill(DEEP)
             .stroke(Stroke::new(1.0, SHORE))
             .corner_radius(8.0)
@@ -7291,6 +7318,28 @@ impl MopperApp {
                     });
                 }
             });
+        let animate_sweep = self.sweep_animated(ui.ctx());
+        let inspect_fade = if self.viewport_focused_and_visible(ui.ctx()) {
+            self.motion().projection_fade()
+        } else {
+            0.0
+        };
+        let inspect_alpha = motion::animate_bool(
+            ui.ctx(),
+            Id::unique("mopper_inspect_sweep"),
+            insp.is_measuring(),
+            inspect_fade,
+        );
+        if inspect_alpha > 0.001 {
+            let card_rect = card.response.rect;
+            let inset = 4.0f32.min(card_rect.width() * 0.5);
+            let edge = Rect::from_min_max(
+                Pos2::new(card_rect.min.x + inset, card_rect.min.y),
+                Pos2::new(card_rect.max.x - inset, card_rect.min.y + 2.0),
+            );
+            let phase = motion::sweep_phase(ui.ctx(), motion::SWEEP_CYCLE_S);
+            paint_progress_edge(ui.painter(), edge, phase, inspect_alpha, !animate_sweep);
+        }
     }
 
     /// In-place prompt at the top of the checklist when the selected drive
@@ -11426,7 +11475,7 @@ fn paint_focus_ring(ui: &Ui, rect: Rect, rounding: impl Into<CornerRadius>, resp
         return;
     }
     if resp.gained_focus() {
-        ui.scroll_to_rect_animation(rect.expand(2.0), None, egui::style::ScrollAnimation::none());
+        ui.scroll_to_rect(rect.expand(2.0), None);
     }
     if resp.has_focus() {
         let clip = ui.clip_rect().expand(2.0);
@@ -19309,6 +19358,444 @@ mod tests {
             out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
             Duration::MAX,
             "zero repaints at idle"
+        );
+    }
+
+    #[test]
+    fn inspected_measuring_drives_sweeps_and_settles_to_zero_idle_repaints() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = false;
+        app.drives.push(DriveState {
+            info: test_drive(Path::new("/c")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+
+        let counters = Arc::new(walk::Counters::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/LargeFolder"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Measuring {
+                preview: None,
+                walk: InspectWalk {
+                    handle: None,
+                    cancel,
+                    counters,
+                },
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        assert!(
+            app.is_active(),
+            "InspectStage::Measuring must mark app active"
+        );
+        assert!(
+            app.is_actively_working(),
+            "InspectStage::Measuring must mark app actively working"
+        );
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        app.motion().apply_to_ctx(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+        // Normal motion: header, tank surface, and inspected_block top edge paint sweep meshes.
+        let out_hdr = run_timed_frame(&ctx, 1.0, |ui| {
+            app.header(ui, &mut Clicks::default());
+        });
+        assert!(
+            count_meshes(&out_hdr.shapes) >= 1,
+            "measuring folder should paint active header sweep"
+        );
+
+        let out_tank = run_timed_frame(&ctx, 1.05, |ui| {
+            let d = &app.drives[0];
+            let _ = app.tank(ui, d, 0, Vec2::new(88.0, 220.0));
+        });
+        assert!(
+            count_meshes(&out_tank.shapes) >= 2,
+            "measuring folder should paint tank depth gradient plus surface sweep"
+        );
+
+        let out_card = run_timed_frame(&ctx, 1.1, |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        assert!(
+            count_meshes(&out_card.shapes) >= 1,
+            "measuring folder should paint 2 px progress sweep along inspected_block top edge"
+        );
+
+        // Reduced motion: inspected_block switches to static hairline (no moving sweep mesh).
+        app.reduced_motion = true;
+        app.motion().apply_to_ctx(&ctx);
+        let out_card_reduced = run_timed_frame(&ctx, 1.15, |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        assert_eq!(
+            count_meshes(&out_card_reduced.shapes),
+            0,
+            "reduced motion must render static hairline instead of sweep mesh"
+        );
+
+        // Completing measurement makes is_active() false and returns idle repaint delay to Duration::MAX.
+        app.reduced_motion = false;
+        app.motion().apply_to_ctx(&ctx);
+        if let Some(insp) = app.inspected.as_mut() {
+            insp.stage = InspectStage::Ready {
+                root_node: node("LargeFolder", 4 * GB),
+                big_files: vec![],
+            };
+        }
+        assert!(!app.is_active());
+        let _ = run_timed_frame(&ctx, 1.2, |ui| app.draw(ui));
+        let _ = run_timed_frame(&ctx, 1.6, |ui| app.draw(ui));
+        let out_idle = run_timed_frame(&ctx, 2.0, |ui| app.draw(ui));
+        assert_eq!(
+            out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "completing inspection must return idle repaint delay to Duration::MAX"
+        );
+
+        // Closing while measuring also clears is_active() and settles to Duration::MAX.
+        let counters2 = Arc::new(walk::Counters::default());
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/LargeFolder2"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Measuring {
+                preview: None,
+                walk: InspectWalk {
+                    handle: None,
+                    cancel: cancel2,
+                    counters: counters2,
+                },
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        assert!(app.is_active());
+        app.inspected = None;
+        assert!(!app.is_active());
+        let _ = run_timed_frame(&ctx, 2.1, |ui| app.draw(ui));
+        let _ = run_timed_frame(&ctx, 2.6, |ui| app.draw(ui));
+        let out_closed_idle = run_timed_frame(&ctx, 3.0, |ui| app.draw(ui));
+        assert_eq!(
+            out_closed_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "closing measuring folder must return idle repaint delay to Duration::MAX"
+        );
+    }
+
+    #[test]
+    fn retry_block_shows_zero_percent_sweep_eases_fill_and_resets_between_runs() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = false;
+        app.drives.push(DriveState {
+            info: test_drive(Path::new("/c")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+
+        let make_retry = |done: usize| {
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let jobs: Vec<RetryJob> = (0..4)
+                .map(|i| RetryJob {
+                    job: elevated::Job {
+                        path: PathBuf::from(format!("/c/Refused{i}")),
+                        older_than: 0,
+                    },
+                    targets: vec![],
+                })
+                .collect();
+            RetryState {
+                handle: None,
+                jobs,
+                rx,
+                results: vec![None; 4],
+                done,
+                cancel: elevated::RetryCancel::new(),
+                cancelling: false,
+            }
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        app.motion().apply_to_ctx(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+        // 1. At r.done == 0, retry_block paints an indeterminate sweep mesh inside the 6 px trough.
+        app.retry = Some(make_retry(0));
+        let out_zero = run_timed_frame(&ctx, 1.0, |ui| {
+            ui.set_width(260.0);
+            app.retry_block(ui, &mut Clicks::default());
+        });
+        assert!(
+            count_meshes(&out_zero.shapes) >= 1,
+            "r.done == 0 should paint indeterminate sweep mesh inside trough"
+        );
+
+        let shallows_bar_width = |shapes: &[egui::epaint::ClippedShape]| -> Option<f32> {
+            fn find_w(shape: &egui::Shape) -> Option<f32> {
+                match shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == SHALLOWS && (r.rect.height() - 6.0).abs() < 0.5 =>
+                    {
+                        Some(r.rect.width())
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(find_w),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|s| find_w(&s.shape))
+        };
+
+        // 2. Incrementing r.done to 2/4 (50%) eases smoothly with cubic ease-out via tank_level().
+        if let Some(r) = app.retry.as_mut() {
+            r.done = 2;
+        }
+        let _ = run_timed_frame(&ctx, 1.0, |ui| {
+            ui.set_width(260.0);
+            app.retry_block(ui, &mut Clicks::default());
+        });
+        let dur = motion::TANK_LEVEL_S as f64;
+        let out_mid = run_timed_frame(&ctx, 1.0 + dur * 0.25, |ui| {
+            ui.set_width(260.0);
+            app.retry_block(ui, &mut Clicks::default());
+        });
+        let out_end = run_timed_frame(&ctx, 1.0 + dur + 0.05, |ui| {
+            ui.set_width(260.0);
+            app.retry_block(ui, &mut Clicks::default());
+        });
+        let w_mid = shallows_bar_width(&out_mid.shapes).expect("mid-ease determinate fill bar");
+        let w_end = shallows_bar_width(&out_end.shapes).expect("settled determinate fill bar");
+        assert!(
+            w_mid > 4.0 && w_mid < w_end,
+            "retry bar fill should ease smoothly toward target: mid={w_mid}, end={w_end}"
+        );
+
+        // 3. Complete run to 100%, finish retry, then start a fresh retry at 0%:
+        // must NOT animate backward from 100%.
+        if let Some(r) = app.retry.as_mut() {
+            r.done = 4;
+        }
+        let _ = run_timed_frame(&ctx, 2.0, |ui| {
+            ui.set_width(260.0);
+            app.retry_block(ui, &mut Clicks::default());
+        });
+        let _ = run_timed_frame(&ctx, 2.5, |ui| {
+            ui.set_width(260.0);
+            app.retry_block(ui, &mut Clicks::default());
+        });
+        app.retry = None;
+        let _ = run_timed_frame(&ctx, 2.6, |ui| {
+            ui.set_width(260.0);
+            app.retry_block(ui, &mut Clicks::default());
+        });
+        app.retry_gen = app.retry_gen.wrapping_add(1);
+        app.retry = Some(make_retry(0));
+        let out_restart = run_timed_frame(&ctx, 2.7, |ui| {
+            ui.set_width(260.0);
+            app.retry_block(ui, &mut Clicks::default());
+        });
+        assert!(
+            shallows_bar_width(&out_restart.shapes).is_none(),
+            "new retry at 0% must not render leftover determinate fill"
+        );
+        assert!(
+            count_meshes(&out_restart.shapes) >= 1,
+            "new retry at 0% must render indeterminate sweep"
+        );
+
+        // 4. Under reduced motion: 0% renders static hairline (no mesh) and progress snaps in one frame.
+        app.reduced_motion = true;
+        app.motion().apply_to_ctx(&ctx);
+        let out_zero_reduced = run_timed_frame(&ctx, 2.8, |ui| {
+            ui.set_width(260.0);
+            app.retry_block(ui, &mut Clicks::default());
+        });
+        assert_eq!(
+            count_meshes(&out_zero_reduced.shapes),
+            0,
+            "reduced motion 0% retry bar should paint static hairline without sweep mesh"
+        );
+
+        if let Some(r) = app.retry.as_mut() {
+            r.done = 2;
+        }
+        let out_snap = run_timed_frame(&ctx, 2.816, |ui| {
+            ui.set_width(260.0);
+            app.retry_block(ui, &mut Clicks::default());
+        });
+        let w_snap = shallows_bar_width(&out_snap.shapes).expect("snapped fill bar");
+        assert!(
+            (w_snap - w_end).abs() < 1.0,
+            "reduced motion should snap directly to 50% fill in one frame: snap={w_snap}, end={w_end}"
+        );
+    }
+
+    #[test]
+    fn finding_row_and_focus_ring_scroll_obey_motion_scroll_policy() {
+        let run_scroll_case = |reduced: bool| -> (f32, f32) {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            Motion::new(reduced).apply_to_ctx(&ctx);
+
+            let run_at = |time: f64, scroll_target: Option<usize>| -> f32 {
+                let mut offset_y = 0.0f32;
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 260.0))),
+                    focused: true,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let sr = egui::ScrollArea::vertical()
+                            .id_salt("scroll_policy_test")
+                            .auto_shrink([false, false])
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for i in 0..30usize {
+                                    let _ = finding_row(
+                                        ui,
+                                        i,
+                                        &format!("Row {i:02}"),
+                                        "Short consequence.",
+                                        "100 MB",
+                                        true,
+                                        false,
+                                        false,
+                                        false,
+                                        scroll_target == Some(i),
+                                        0.0,
+                                    );
+                                }
+                            });
+                        offset_y = sr.state.clamped_offset().y;
+                    });
+                });
+                out.textures_delta.clear();
+                offset_y
+            };
+
+            let _ = run_at(0.0, None);
+            let _ = run_at(0.016, None);
+            // Trigger recovery jump to row 25.
+            let _ = run_at(1.0, Some(25));
+            // One frame (16 ms) later: reduced motion has already snapped, normal motion is mid-scroll.
+            let y_one_frame = run_at(1.016, None);
+            // After scroll animation duration (>0.3s): both have settled at target.
+            let y_settled = run_at(1.5, None);
+            (y_one_frame, y_settled)
+        };
+
+        let (normal_1f, normal_settled) = run_scroll_case(false);
+        assert!(
+            normal_settled > 400.0,
+            "normal motion recovery jump should settle at target row: {normal_settled}"
+        );
+        assert!(
+            normal_1f < normal_settled - 50.0,
+            "normal motion recovery jump should animate instead of snapping in 1 frame: 1f={normal_1f}, settled={normal_settled}"
+        );
+
+        let (reduced_1f, reduced_settled) = run_scroll_case(true);
+        assert!(
+            reduced_settled > 400.0,
+            "reduced motion recovery jump should reach target row: {reduced_settled}"
+        );
+        assert!(
+            (reduced_1f - reduced_settled).abs() < 1.0,
+            "reduced motion recovery jump must snap in one frame: 1f={reduced_1f}, settled={reduced_settled}"
+        );
+
+        // Also verify paint_focus_ring keyboard focus scrolling obeys Motion::apply_to_ctx.
+        let run_focus_case = |reduced: bool| -> (f32, f32) {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            Motion::new(reduced).apply_to_ctx(&ctx);
+
+            let run_at = |time: f64, events: Vec<egui::Event>, focus_idx: Option<usize>| -> f32 {
+                let mut offset_y = 0.0f32;
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 260.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let sr = egui::ScrollArea::vertical()
+                            .id_salt("focus_scroll_policy_test")
+                            .auto_shrink([false, false])
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for i in 0..30usize {
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 40.0),
+                                        Sense::click(),
+                                    );
+                                    if focus_idx == Some(i) {
+                                        resp.request_focus();
+                                    }
+                                    paint_focus_ring(ui, rect, 4.0, &resp);
+                                }
+                            });
+                        offset_y = sr.state.clamped_offset().y;
+                    });
+                });
+                out.textures_delta.clear();
+                offset_y
+            };
+
+            let _ = run_at(0.0, vec![key_event(egui::Key::Tab)], None);
+            let _ = run_at(0.016, vec![], None);
+            // Request focus inside the frame so gained_focus() fires and calls ui.scroll_to_rect.
+            let _ = run_at(1.0, vec![], Some(25));
+            // One frame (16 ms) later: reduced motion snaps, normal motion is mid-scroll.
+            let y_one_frame = run_at(1.016, vec![], None);
+            // Settled after scroll animation duration.
+            let y_settled = run_at(1.5, vec![], None);
+            (y_one_frame, y_settled)
+        };
+
+        let (focus_normal_1f, focus_normal_settled) = run_focus_case(false);
+        assert!(
+            focus_normal_settled > 400.0,
+            "normal motion focus ring should settle at focused control: {focus_normal_settled}"
+        );
+        assert!(
+            focus_normal_1f < focus_normal_settled - 50.0,
+            "normal motion focus ring should animate instead of snapping in 1 frame: 1f={focus_normal_1f}, settled={focus_normal_settled}"
+        );
+
+        let (focus_reduced_1f, focus_reduced_settled) = run_focus_case(true);
+        assert!(
+            focus_reduced_settled > 400.0,
+            "reduced motion focus ring should reach focused control: {focus_reduced_settled}"
+        );
+        assert!(
+            (focus_reduced_1f - focus_reduced_settled).abs() < 1.0,
+            "reduced motion focus ring must snap in one frame: 1f={focus_reduced_1f}, settled={focus_reduced_settled}"
         );
     }
 
@@ -32715,12 +33202,16 @@ mod tests {
         setup_style(&ctx);
 
         let mut list_scope = None;
-        let run_frame = |ctx: &egui::Context,
-                         events: Vec<egui::Event>,
-                         forced_scroll: Option<f32>,
-                         captured_scope: &mut Option<Id>|
+        let mut frame_time = 0.0f64;
+        let mut run_frame = |ctx: &egui::Context,
+                             dt: f64,
+                             events: Vec<egui::Event>,
+                             forced_scroll: Option<f32>,
+                             captured_scope: &mut Option<Id>|
          -> (Vec<String>, f32) {
+            frame_time += dt;
             let input = egui::RawInput {
+                time: Some(frame_time),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 360.0))),
                 focused: true,
                 events,
@@ -32757,7 +33248,7 @@ mod tests {
         };
 
         // 1. At top (scroll_y == 0), Leftovers sits below the fold but mounts its first boundary row.
-        let (texts_top, _) = run_frame(&ctx, vec![], Some(0.0), &mut list_scope);
+        let (texts_top, _) = run_frame(&ctx, 0.016, vec![], Some(0.0), &mut list_scope);
         let scope = list_scope.expect("captured list scope");
         assert!(
             texts_top.iter().any(|t| t == "Leftover 00"),
@@ -32778,14 +33269,20 @@ mod tests {
             .with(egui::IdSalt::new(last_mounted_cache))
             .with(("row", last_mounted_cache));
         ctx.memory_mut(|m| m.request_focus(last_cache_row));
-        let (_, y_before_tab) = run_frame(&ctx, vec![], Some(0.0), &mut list_scope);
+        let (_, y_before_tab) = run_frame(&ctx, 0.016, vec![], Some(0.0), &mut list_scope);
 
         let leftover_first_cb = scope.with(egui::IdSalt::new(20usize)).with(("cb", 20usize));
-        let _ = run_frame(&ctx, vec![key_event(egui::Key::Tab)], None, &mut list_scope);
-        // Frame where Leftover 00 gains focus and queues scroll_to_rect_animation,
-        // followed by a settle frame where ScrollArea applies the scroll target.
-        let _ = run_frame(&ctx, vec![], None, &mut list_scope);
-        let (texts_after_tab, y_after_tab) = run_frame(&ctx, vec![], None, &mut list_scope);
+        let _ = run_frame(
+            &ctx,
+            0.016,
+            vec![key_event(egui::Key::Tab)],
+            None,
+            &mut list_scope,
+        );
+        // Frame where Leftover 00 gains focus and queues scroll_to_rect,
+        // followed by a settle frame after the scroll animation finishes.
+        let _ = run_frame(&ctx, 0.016, vec![], None, &mut list_scope);
+        let (texts_after_tab, y_after_tab) = run_frame(&ctx, 0.5, vec![], None, &mut list_scope);
         assert_eq!(
             ctx.memory(|m| m.focused()),
             Some(leftover_first_cb),
@@ -32801,7 +33298,7 @@ mod tests {
         );
 
         // 2. Scroll deep into Leftovers so all CachesTemp rows sit above the fold.
-        let (texts_bottom, _) = run_frame(&ctx, vec![], Some(1600.0), &mut list_scope);
+        let (texts_bottom, _) = run_frame(&ctx, 0.016, vec![], Some(1600.0), &mut list_scope);
         assert!(
             texts_bottom.iter().any(|t| t == "Cache 19"),
             "off-screen group above the fold must keep its last boundary row mounted"
@@ -32823,7 +33320,7 @@ mod tests {
             .with(egui::IdSalt::new(first_mounted_leftover))
             .with(("cb", first_mounted_leftover));
         ctx.memory_mut(|m| m.request_focus(start_cb));
-        let (_, y_before_shift_tab) = run_frame(&ctx, vec![], None, &mut list_scope);
+        let (_, y_before_shift_tab) = run_frame(&ctx, 0.016, vec![], None, &mut list_scope);
 
         let shift_tab = egui::Event::Key {
             key: egui::Key::Tab,
@@ -32835,12 +33332,12 @@ mod tests {
         let cache_last_row = scope
             .with(egui::IdSalt::new(19usize))
             .with(("row", 19usize));
-        let _ = run_frame(&ctx, vec![shift_tab], None, &mut list_scope);
-        // Frame where Cache 19 gains focus and queues scroll_to_rect_animation,
-        // followed by a settle frame where ScrollArea applies the scroll target.
-        let _ = run_frame(&ctx, vec![], None, &mut list_scope);
+        let _ = run_frame(&ctx, 0.016, vec![shift_tab], None, &mut list_scope);
+        // Frame where Cache 19 gains focus and queues scroll_to_rect,
+        // followed by a settle frame after the scroll animation finishes.
+        let _ = run_frame(&ctx, 0.016, vec![], None, &mut list_scope);
         let (texts_after_shift_tab, y_after_shift_tab) =
-            run_frame(&ctx, vec![], None, &mut list_scope);
+            run_frame(&ctx, 0.5, vec![], None, &mut list_scope);
         assert_eq!(
             ctx.memory(|m| m.focused()),
             Some(cache_last_row),
