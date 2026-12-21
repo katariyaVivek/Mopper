@@ -11035,8 +11035,17 @@ fn drive_row(
     } else {
         format!("{} free of {}", amount(d.info.free), amount(d.info.total))
     };
-    let sub_g = trunc_tabular(p, &sub, role_font(TypeRole::Body), MIST, text_w);
+    // Sizes are never cut (CLAUDE.md): when "free of total" doesn't fit, drop
+    // to "free" alone, and if even that doesn't fit let it run on uncut.
+    let mut sub_g = trunc_tabular(p, &sub, role_font(TypeRole::Body), MIST, text_w);
     let sub_cut = sub_g.elided;
+    if sub_cut && d.info.total != 0 {
+        let short = format!("{} free", amount(d.info.free));
+        sub_g = trunc_tabular(p, &short, role_font(TypeRole::Body), MIST, text_w);
+        if sub_g.elided {
+            sub_g = trunc_tabular(p, &short, role_font(TypeRole::Body), MIST, f32::INFINITY);
+        }
+    }
     let sub_rect = Align2::LEFT_CENTER.anchor_size(Pos2::new(x, rect.min.y + 32.0), sub_g.size());
     p.galley(sub_rect.min, sub_g, MIST);
     let acc_label = format!("{letter} {label}, {sub}");
