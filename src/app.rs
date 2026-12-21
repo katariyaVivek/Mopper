@@ -680,6 +680,24 @@ struct InspectSearchCache {
     matches: Vec<FolderMatch>,
 }
 
+/// Inputs that determine `MopperApp::checklist_search_cache`.
+#[derive(Clone, PartialEq, Eq)]
+struct ChecklistSearchKey {
+    query: String,
+    drive_sel: usize,
+    findings_rev: u64,
+    findings_len: usize,
+    findings_ptr: usize,
+    order_len: [usize; 2],
+    order_ptr: [usize; 2],
+}
+
+/// Cached matching finding indices per group for `MopperApp::checklist_query`.
+struct ChecklistSearchCache {
+    key: ChecklistSearchKey,
+    matches: [Vec<usize>; 2],
+}
+
 /// Searches all descendant folders in `root` using case-insensitive substring
 /// matching against each folder name and relative path (normalizing `/` and
 /// `\`). Results are sorted largest-first, tie-breaking by relative path.
@@ -1082,6 +1100,10 @@ pub struct MopperApp {
     findings: Vec<Finding>,
     /// Cached drive index per finding (parallel to `findings`).
     finding_drive: Vec<usize>,
+    /// Precomputed lowercase searchable text per finding (parallel to `findings`).
+    finding_search_text: Vec<String>,
+    /// Monotonic revision bumped whenever `findings` or `finding_drive` changes.
+    findings_rev: u64,
     checked: Vec<bool>,
     /// Arrival order per group; never re-sorted (decision 12).
     order: [Vec<usize>; 2],
@@ -1116,6 +1138,8 @@ pub struct MopperApp {
     show_more: [bool; 2],
     /// Live search query filtering the cleanup checklist in memory.
     checklist_query: String,
+    /// Cached matching finding indices per group for `checklist_query`.
+    checklist_search_cache: Option<ChecklistSearchCache>,
     details_open: bool,
     /// What cleaning did, per finding (same index as `findings`).
     outcome: Vec<Option<Result<Receipt, CleanError>>>,
@@ -1227,6 +1251,8 @@ impl MopperApp {
             drives: vec![],
             findings: vec![],
             finding_drive: vec![],
+            finding_search_text: vec![],
+            findings_rev: 0,
             checked: vec![],
             order: [vec![], vec![]],
             apps: vec![],
@@ -1251,6 +1277,7 @@ impl MopperApp {
             directions: None,
             show_more: [false, false],
             checklist_query: String::new(),
+            checklist_search_cache: None,
             details_open: false,
             outcome: vec![],
             clean_state: CleanState::Idle,
@@ -2104,6 +2131,8 @@ impl MopperApp {
         self.drives.clear();
         self.findings.clear();
         self.finding_drive.clear();
+        self.finding_search_text.clear();
+        self.findings_rev = self.findings_rev.wrapping_add(1);
         self.checked.clear();
         self.order = [vec![], vec![]];
         self.apps.clear();
@@ -2128,6 +2157,7 @@ impl MopperApp {
         self.folder_children_all.clear();
         self.show_more = [false, false];
         self.checklist_query.clear();
+        self.checklist_search_cache = None;
         self.outcome.clear();
         self.last_clean = None;
         self.unlisted.clear();
@@ -2176,6 +2206,7 @@ impl MopperApp {
                     self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                     self.drive_search_cache = None;
                     self.checklist_query.clear();
+                    self.checklist_search_cache = None;
                 }
                 continue;
             }
@@ -2207,6 +2238,8 @@ impl MopperApp {
                             .unwrap_or(0);
                     }
                     self.finding_drive = self.findings.iter().map(|f| self.drive_of(f)).collect();
+                    self.findings_rev = self.findings_rev.wrapping_add(1);
+                    self.checklist_search_cache = None;
                     for row in &mut self.apps_view {
                         row.drive_idx = row
                             .own_folder
@@ -2225,6 +2258,10 @@ impl MopperApp {
                         self.finding_drive =
                             self.findings.iter().map(|g| self.drive_of(g)).collect();
                     }
+                    if self.finding_search_text.len() < self.findings.len() {
+                        self.finding_search_text =
+                            self.findings.iter().map(finding_search_text).collect();
+                    }
                     if let Some(i) = self.findings.iter().enumerate().position(|(idx, g)| {
                         self.finding_drive_of(idx) == drive
                             && g.group == f.group
@@ -2234,14 +2271,18 @@ impl MopperApp {
                         self.checked[i] = f.default_selected();
                         self.outcome[i] = None;
                         self.include_personal.retain(|(j, _)| *j != i);
+                        self.finding_search_text[i] = finding_search_text(&f);
                         self.findings[i] = *f;
                     } else {
                         self.checked.push(f.default_selected());
                         self.outcome.push(None);
                         self.finding_drive.push(drive);
+                        self.finding_search_text.push(finding_search_text(&f));
                         self.order[f.group as usize].push(self.findings.len());
                         self.findings.push(*f);
                     }
+                    self.findings_rev = self.findings_rev.wrapping_add(1);
+                    self.checklist_search_cache = None;
                 }
                 ScanEvent::InstalledApps(a) => {
                     self.apps = a;
@@ -2379,6 +2420,7 @@ impl MopperApp {
                     self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                     self.drive_search_cache = None;
                     self.checklist_query.clear();
+                    self.checklist_search_cache = None;
                 }
             }
         }
@@ -2410,6 +2452,9 @@ impl MopperApp {
         if self.finding_drive.len() < self.findings.len() {
             self.finding_drive = self.findings.iter().map(|f| self.drive_of(f)).collect();
         }
+        if self.finding_search_text.len() < self.findings.len() {
+            self.finding_search_text = self.findings.iter().map(finding_search_text).collect();
+        }
         let mut remap: Vec<Option<usize>> = Vec::with_capacity(self.findings.len());
         let mut next = 0usize;
         for i in 0..self.findings.len() {
@@ -2428,6 +2473,12 @@ impl MopperApp {
         });
         let mut idx = 0usize;
         self.finding_drive.retain(|_| {
+            let keep = remap.get(idx).is_some_and(Option::is_some);
+            idx += 1;
+            keep
+        });
+        let mut idx = 0usize;
+        self.finding_search_text.retain(|_| {
             let keep = remap.get(idx).is_some_and(Option::is_some);
             idx += 1;
             keep
@@ -2490,6 +2541,8 @@ impl MopperApp {
                 lc.first_issue = lc.first_issue.and_then(|i| remap.get(i).copied().flatten());
             }
         }
+        self.findings_rev = self.findings_rev.wrapping_add(1);
+        self.checklist_search_cache = None;
     }
 
     fn on_drive_iter(&self, g: Group) -> impl Iterator<Item = usize> + '_ {
@@ -2503,11 +2556,94 @@ impl MopperApp {
         !self.checklist_query.trim().is_empty()
     }
 
-    fn matching_on_drive_iter(&self, g: Group) -> impl Iterator<Item = usize> + '_ {
-        let needle = self.checklist_query.trim().to_lowercase();
-        self.on_drive_iter(g).filter(move |&i| {
-            needle.is_empty() || finding_matches_needle(&self.findings[i], &needle)
-        })
+    fn finding_matches_lower(&self, i: usize, needle_lower: &str) -> bool {
+        if needle_lower.is_empty() {
+            return true;
+        }
+        if !needle_lower.contains('\0') {
+            if let Some(text) = self.finding_search_text.get(i) {
+                return text.contains(needle_lower);
+            }
+        }
+        finding_matches_needle(&self.findings[i], needle_lower)
+    }
+
+    fn checklist_search_cache_matches(&self, cache: &ChecklistSearchCache) -> bool {
+        cache.key.drive_sel == self.drive_sel
+            && cache.key.findings_rev == self.findings_rev
+            && cache.key.findings_len == self.findings.len()
+            && cache.key.findings_ptr == self.findings.as_ptr() as usize
+            && cache.key.order_len == [self.order[0].len(), self.order[1].len()]
+            && cache.key.order_ptr
+                == [
+                    self.order[0].as_ptr() as usize,
+                    self.order[1].as_ptr() as usize,
+                ]
+            && cache.key.query == self.checklist_query.trim()
+    }
+
+    fn checklist_search_key(&self) -> ChecklistSearchKey {
+        ChecklistSearchKey {
+            query: self.checklist_query.trim().to_string(),
+            drive_sel: self.drive_sel,
+            findings_rev: self.findings_rev,
+            findings_len: self.findings.len(),
+            findings_ptr: self.findings.as_ptr() as usize,
+            order_len: [self.order[0].len(), self.order[1].len()],
+            order_ptr: [
+                self.order[0].as_ptr() as usize,
+                self.order[1].as_ptr() as usize,
+            ],
+        }
+    }
+
+    /// Populates or refreshes `checklist_search_cache` when `checklist_query`
+    /// is active and the query, selected drive, or findings have changed.
+    fn sync_checklist_search(&mut self) {
+        let trimmed = self.checklist_query.trim();
+        if trimmed.is_empty() {
+            self.checklist_search_cache = None;
+            return;
+        }
+        if self
+            .checklist_search_cache
+            .as_ref()
+            .is_some_and(|c| self.checklist_search_cache_matches(c))
+        {
+            return;
+        }
+        let needle = trimmed.to_lowercase();
+        let mut matches = [Vec::new(), Vec::new()];
+        for g in [Group::CachesTemp, Group::Leftovers] {
+            let dst = &mut matches[g as usize];
+            for i in self.on_drive_iter(g) {
+                if self.finding_matches_lower(i, &needle) {
+                    dst.push(i);
+                }
+            }
+        }
+        let key = self.checklist_search_key();
+        self.checklist_search_cache = Some(ChecklistSearchCache { key, matches });
+    }
+
+    /// Borrows cached checklist matches for `g` when valid, falling back to an
+    /// on-demand filter when uninitialized or after direct mutation in tests.
+    fn checklist_matches_cached(&self, g: Group) -> std::borrow::Cow<'_, [usize]> {
+        let trimmed = self.checklist_query.trim();
+        if trimmed.is_empty() {
+            return std::borrow::Cow::Owned(self.on_drive_iter(g).collect());
+        }
+        if let Some(cache) = &self.checklist_search_cache {
+            if self.checklist_search_cache_matches(cache) {
+                return std::borrow::Cow::Borrowed(&cache.matches[g as usize]);
+            }
+        }
+        let needle = trimmed.to_lowercase();
+        std::borrow::Cow::Owned(
+            self.on_drive_iter(g)
+                .filter(|&i| self.finding_matches_lower(i, &needle))
+                .collect(),
+        )
     }
 
     /// Whether finding `i` can currently be ticked: its rule allows selection
@@ -3787,11 +3923,17 @@ impl MopperApp {
                 // words of what left it, take its place unless it was cleaned.
                 if self.outcome[i].is_none() {
                     let drive = self.drive_of(&f);
+                    let search_text = finding_search_text(&f);
                     self.findings[i] = f;
                     if let Some(slot) = self.finding_drive.get_mut(i) {
                         *slot = drive;
                     }
+                    if let Some(slot) = self.finding_search_text.get_mut(i) {
+                        *slot = search_text;
+                    }
                     self.include_personal.retain(|(j, _)| *j != i);
+                    self.findings_rev = self.findings_rev.wrapping_add(1);
+                    self.checklist_search_cache = None;
                 }
                 rows.push(i);
                 continue;
@@ -3800,12 +3942,18 @@ impl MopperApp {
             if self.finding_drive.len() < self.findings.len() {
                 self.finding_drive = self.findings.iter().map(|g| self.drive_of(g)).collect();
             }
+            if self.finding_search_text.len() < self.findings.len() {
+                self.finding_search_text = self.findings.iter().map(finding_search_text).collect();
+            }
             rows.push(self.findings.len());
             self.checked.push(false);
             self.outcome.push(None);
             self.finding_drive.push(drive);
+            self.finding_search_text.push(finding_search_text(&f));
             self.order[Group::Leftovers as usize].push(self.findings.len());
             self.findings.push(f);
+            self.findings_rev = self.findings_rev.wrapping_add(1);
+            self.checklist_search_cache = None;
         }
         self.apps = left.apps;
         self.apps_loaded = true;
@@ -4100,6 +4248,7 @@ impl MopperApp {
         self.sync_inspected_cache();
         self.sync_drive_search();
         self.sync_inspect_search();
+        self.sync_checklist_search();
         let sel = self.selection();
         let mut c = Clicks::default();
         let modal_open = matches!(
@@ -4707,8 +4856,10 @@ impl MopperApp {
                         self.drive_sel = d;
                         self.open_folder.clear();
                         self.checklist_query.clear();
+                        self.checklist_search_cache = None;
                     } else if !self.checklist_query.trim().is_empty() && !matches_filter {
                         self.checklist_query.clear();
+                        self.checklist_search_cache = None;
                     }
                     if first_size < SMALL_ROW {
                         self.show_more[group_idx] = true;
@@ -4737,7 +4888,9 @@ impl MopperApp {
         if let Some(g) = c.group_box {
             // The group box ticks verified, recommended, uncleaned visible items only.
             let idx: Vec<usize> = self
-                .matching_on_drive_iter(g)
+                .checklist_matches_cached(g)
+                .iter()
+                .copied()
                 .filter(|&i| self.findings[i].default_selected() && self.is_row_selectable(i))
                 .collect();
             let all = idx.iter().all(|&i| self.checked[i]);
@@ -4747,7 +4900,7 @@ impl MopperApp {
         }
         if !matches!(self.clean_state, CleanState::Running { .. }) {
             if let Some(g) = c.clear_group {
-                let visible: Vec<usize> = self.matching_on_drive_iter(g).collect();
+                let visible = self.checklist_matches_cached(g).into_owned();
                 for &i in &visible {
                     self.checked[i] = false;
                 }
@@ -4780,7 +4933,10 @@ impl MopperApp {
             self.show_more[g as usize] = !self.show_more[g as usize];
         }
         if let Some(q) = c.checklist_query {
-            self.checklist_query = q;
+            if q != self.checklist_query {
+                self.checklist_query = q;
+                self.sync_checklist_search();
+            }
         }
         if c.managed {
             self.managed_open = !self.managed_open;
@@ -4836,6 +4992,7 @@ impl MopperApp {
                 self.drive_search_all = false;
                 self.drive_search_cache = None;
                 self.checklist_query.clear();
+                self.checklist_search_cache = None;
                 self.folder_children_all.clear();
                 self.open_row = None;
                 self.scroll_to_row = None;
@@ -7004,8 +7161,8 @@ impl MopperApp {
                         + self.on_drive_iter(Group::Leftovers).count();
                     let filtering = self.checklist_filtering();
                     let total_matches = if filtering {
-                        self.matching_on_drive_iter(Group::CachesTemp).count()
-                            + self.matching_on_drive_iter(Group::Leftovers).count()
+                        self.checklist_matches_cached(Group::CachesTemp).len()
+                            + self.checklist_matches_cached(Group::Leftovers).len()
                     } else {
                         total_findings
                     };
@@ -9153,7 +9310,8 @@ impl MopperApp {
         let mut hidden = (0usize, 0u64, 0u64);
         let mut visible_rows: Vec<(usize, u64, u64)> =
             Vec::with_capacity(self.order[g as usize].len());
-        for i in self.matching_on_drive_iter(g) {
+        let cached_matches = filtering.then(|| self.checklist_matches_cached(g));
+        let mut visit = |i: usize| {
             has_items = true;
             let f = &self.findings[i];
             let (all_personal, kept, personal_hash) = if f.personal.is_empty() {
@@ -9195,10 +9353,19 @@ impl MopperApp {
                 if self.checked[i] && selectable {
                     hidden.2 += reclaimable;
                 }
-                continue;
+                return;
             }
             let fp = row_height_fingerprint(f, self.outcome[i].as_ref(), personal_hash);
             visible_rows.push((i, reclaimable, fp));
+        };
+        if let Some(matches) = &cached_matches {
+            for &i in matches.iter() {
+                visit(i);
+            }
+        } else {
+            for i in self.on_drive_iter(g) {
+                visit(i);
+            }
         }
         let (name, sub, stripe) = match g {
             Group::CachesTemp => (
@@ -12051,6 +12218,36 @@ const SEARCH_LIVE_THROTTLE_SECS: f64 = 0.75;
 struct SearchLiveStatus<'a> {
     phase: u8,
     text: &'a str,
+}
+
+fn push_lowercase(out: &mut String, s: &str) {
+    if s.is_ascii() {
+        out.reserve(s.len());
+        for b in s.bytes() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        out.push_str(&s.to_lowercase());
+    }
+}
+
+/// Precomputes a `\0`-delimited lowercase searchable string for a `Finding`
+/// covering `title`, `app`, `consequence`, and every path.
+fn finding_search_text(f: &Finding) -> String {
+    let mut out = String::with_capacity(
+        f.title.len() + f.app.len() + f.consequence.len() + f.paths.len() * 32 + 3,
+    );
+    push_lowercase(&mut out, &f.title);
+    out.push('\0');
+    push_lowercase(&mut out, &f.app);
+    out.push('\0');
+    push_lowercase(&mut out, &f.consequence);
+    for p in &f.paths {
+        out.push('\0');
+        let lossy = p.to_string_lossy();
+        push_lowercase(&mut out, &lossy);
+    }
+    out
 }
 
 fn finding_matches_needle(f: &Finding, needle_lower: &str) -> bool {
@@ -38561,6 +38758,414 @@ mod tests {
             })
             .expect("polite live status must announce 'No matching items'");
         assert!(status_none.1.is_live_atomic());
+    }
+
+    #[test]
+    fn checklist_search_cache_reuses_across_frames_and_invalidates_on_mutations() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![
+            test_drive(Path::new(r"C:\")),
+            test_drive(Path::new(r"D:\")),
+        ]))
+        .unwrap();
+        let f_c0 = test_finding(
+            "Alpha cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\alpha_cache",
+        );
+        let f_c1 = test_finding(
+            "Beta cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\beta_cache",
+        );
+        let mut f_c2 = test_finding(
+            "Alpha leftover",
+            "Old files.",
+            Some("leftover"),
+            50 << 20,
+            r"C:\alpha_leftover",
+        );
+        f_c2.group = Group::Leftovers;
+        let f_d0 = test_finding(
+            "Alpha on D",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"D:\alpha_d",
+        );
+        for f in [f_c0, f_c1, f_c2, f_d0] {
+            tx.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        }
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert_eq!(app.finding_search_text.len(), app.findings.len());
+        assert!(app.checklist_search_cache.is_none());
+
+        // Setting checklist_query via apply() populates the cache immediately.
+        app.apply(Clicks {
+            checklist_query: Some("  ALPHA ".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        assert!(matches!(
+            app.checklist_matches_cached(Group::CachesTemp),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[0]
+        );
+        assert_eq!(
+            app.checklist_matches_cached(Group::Leftovers).as_ref(),
+            &[2]
+        );
+
+        // Steady-state draw frames reuse the cached match vectors without rebuilding.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let draw_once = |app: &mut MopperApp| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0))),
+                    ..Default::default()
+                },
+                |ui| app.draw(ui),
+            );
+            out.textures_delta.clear();
+        };
+        draw_once(&mut app);
+        let ptr_cache_1 = app
+            .checklist_search_cache
+            .as_ref()
+            .expect("cache populated")
+            .matches[Group::CachesTemp as usize]
+            .as_ptr();
+        let ptr_left_1 = app
+            .checklist_search_cache
+            .as_ref()
+            .expect("cache populated")
+            .matches[Group::Leftovers as usize]
+            .as_ptr();
+        draw_once(&mut app);
+        let ptr_cache_2 = app
+            .checklist_search_cache
+            .as_ref()
+            .expect("cache populated")
+            .matches[Group::CachesTemp as usize]
+            .as_ptr();
+        let ptr_left_2 = app
+            .checklist_search_cache
+            .as_ref()
+            .expect("cache populated")
+            .matches[Group::Leftovers as usize]
+            .as_ptr();
+        assert_eq!(
+            ptr_cache_1, ptr_cache_2,
+            "steady-state frames must reuse cached CachesTemp matches"
+        );
+        assert_eq!(
+            ptr_left_1, ptr_left_2,
+            "steady-state frames must reuse cached Leftovers matches"
+        );
+
+        // Query change recomputes the cache; whitespace-only clears it.
+        app.apply(Clicks {
+            checklist_query: Some("beta".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[1]
+        );
+        assert!(app.checklist_matches_cached(Group::Leftovers).is_empty());
+
+        app.apply(Clicks {
+            checklist_query: Some("   ".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_none());
+
+        // ScanEvent::Finding (append + in-place replacement) invalidates cache and updates search text.
+        app.apply(Clicks {
+            checklist_query: Some("gamma".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        assert!(app.checklist_matches_cached(Group::CachesTemp).is_empty());
+
+        let f_gamma = test_finding(
+            "Gamma cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            100 << 20,
+            r"C:\gamma_cache",
+        );
+        tx.send(ScanEvent::Finding(Box::new(f_gamma))).unwrap();
+        app.drain_events();
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "ScanEvent::Finding append must invalidate checklist_search_cache"
+        );
+        app.sync_checklist_search();
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[4]
+        );
+
+        // In-place replacement via ScanEvent::Finding updates finding_search_text and invalidates cache.
+        let f_gamma_replaced = test_finding(
+            "Renamed cache",
+            "Now mentions delta.",
+            Some("thumbnails"),
+            120 << 20,
+            r"C:\gamma_cache",
+        );
+        tx.send(ScanEvent::Finding(Box::new(f_gamma_replaced)))
+            .unwrap();
+        app.drain_events();
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "ScanEvent::Finding replacement must invalidate checklist_search_cache"
+        );
+        app.apply(Clicks {
+            checklist_query: Some("delta".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[4]
+        );
+
+        // found() append and in-place replacement update finding_search_text and invalidate cache.
+        let dummy_app = InstalledApp {
+            name: "DummyApp".into(),
+            publisher: "Vendor".into(),
+            removable: true,
+            ..Default::default()
+        };
+        let mut lo_new = test_finding(
+            "Epsilon leftover",
+            "Left after uninstall.",
+            Some("leftover"),
+            80 << 20,
+            r"C:\epsilon_leftover",
+        );
+        lo_new.group = Group::Leftovers;
+        app.apply(Clicks {
+            checklist_query: Some("epsilon".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        let _ = app.found(
+            &dummy_app,
+            uninstall::Left {
+                findings: vec![lo_new],
+                apps: vec![],
+                shared: vec![],
+                elsewhere: None,
+            },
+        );
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "found() append must invalidate checklist_search_cache"
+        );
+        app.sync_checklist_search();
+        assert_eq!(
+            app.checklist_matches_cached(Group::Leftovers).as_ref(),
+            &[5]
+        );
+
+        let mut lo_replaced = test_finding(
+            "Zeta leftover",
+            "Updated leftover.",
+            Some("leftover"),
+            90 << 20,
+            r"C:\epsilon_leftover",
+        );
+        lo_replaced.group = Group::Leftovers;
+        let _ = app.found(
+            &dummy_app,
+            uninstall::Left {
+                findings: vec![lo_replaced],
+                apps: vec![],
+                shared: vec![],
+                elsewhere: None,
+            },
+        );
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "found() replacement must invalidate checklist_search_cache"
+        );
+        app.apply(Clicks {
+            checklist_query: Some("zeta".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.checklist_matches_cached(Group::Leftovers).as_ref(),
+            &[5]
+        );
+
+        // ScanEvent::Drives invalidates checklist_search_cache.
+        assert!(app.checklist_search_cache.is_some());
+        tx.send(ScanEvent::Drives(vec![
+            test_drive(Path::new(r"C:\")),
+            test_drive(Path::new(r"D:\")),
+        ]))
+        .unwrap();
+        app.drain_events();
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "ScanEvent::Drives must invalidate checklist_search_cache"
+        );
+
+        // clear_drive_findings invalidates cache and keeps finding_search_text aligned.
+        app.sync_checklist_search();
+        assert!(app.checklist_search_cache.is_some());
+        app.clear_drive_findings(1);
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "clear_drive_findings must invalidate checklist_search_cache"
+        );
+        assert_eq!(app.finding_search_text.len(), app.findings.len());
+        app.sync_checklist_search();
+        assert_eq!(
+            app.checklist_matches_cached(Group::Leftovers).as_ref(),
+            &[4]
+        );
+
+        // Switching drive via c.drive clears query and cache.
+        app.apply(Clicks {
+            drive: Some(1),
+            ..Default::default()
+        });
+        assert!(app.checklist_query.is_empty());
+        assert!(app.checklist_search_cache.is_none());
+
+        // scroll_to_open to a non-matching row clears query and cache.
+        app.apply(Clicks {
+            drive: Some(0),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            checklist_query: Some("alpha".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        app.apply(Clicks {
+            toggle_open: Some(1),
+            scroll_to_open: true,
+            ..Default::default()
+        });
+        assert!(app.checklist_query.is_empty());
+        assert!(app.checklist_search_cache.is_none());
+
+        // ScanEvent::Restarted and scan_again() clear query and cache.
+        app.apply(Clicks {
+            checklist_query: Some("alpha".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        tx.send(ScanEvent::Restarted).unwrap();
+        app.drain_events();
+        assert!(app.checklist_query.is_empty());
+        assert!(app.checklist_search_cache.is_none());
+
+        app.apply(Clicks {
+            checklist_query: Some("alpha".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        app.scan_again();
+        assert!(app.checklist_query.is_empty());
+        assert!(app.checklist_search_cache.is_none());
+        assert!(app.finding_search_text.is_empty());
+    }
+
+    #[test]
+    fn checklist_search_cache_fallback_handles_direct_test_mutations_and_field_boundaries() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+
+        let mut f0 = test_finding(
+            "Foo",
+            "Rebuilt in München.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\foo_dir",
+        );
+        f0.app = "Bar".into();
+
+        // Directly mutate findings/order without populating finding_search_text or calling draw().
+        app.order[Group::CachesTemp as usize].push(0);
+        app.checked.push(false);
+        app.outcome.push(None);
+        app.finding_drive.push(0);
+        app.findings.push(f0);
+        app.checklist_query = "münchen".into();
+
+        // Fallback matches Unicode case-insensitively even when cache is empty and finding_search_text is empty.
+        assert!(app.checklist_search_cache.is_none());
+        assert!(app.finding_search_text.is_empty());
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[0]
+        );
+
+        // Sync cache, then directly mutate findings and checklist_query without calling sync/draw.
+        app.sync_checklist_search();
+        assert!(app.checklist_search_cache.is_some());
+        app.checklist_query = "MÜNCHEN".into();
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[0]
+        );
+
+        // Push a second finding directly; findings_len/order_len mismatch forces on-demand fallback.
+        let f1 = test_finding(
+            "Second München cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\second",
+        );
+        app.order[Group::CachesTemp as usize].push(1);
+        app.checked.push(false);
+        app.outcome.push(None);
+        app.finding_drive.push(0);
+        app.findings.push(f1);
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[0, 1]
+        );
+
+        // Precomputed `\0`-delimited search text must not allow cross-field substring matches ("foo" + "bar").
+        app.finding_search_text = app.findings.iter().map(finding_search_text).collect();
+        app.apply(Clicks {
+            checklist_query: Some("foobar".into()),
+            ..Default::default()
+        });
+        assert!(
+            app.checklist_matches_cached(Group::CachesTemp).is_empty(),
+            "cross-field substring across title and app must not match"
+        );
+        app.apply(Clicks {
+            checklist_query: Some("MÜNCHEN".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[0, 1]
+        );
     }
 
     #[test]
