@@ -376,6 +376,97 @@ impl Drop for BigFilesRefresh {
     }
 }
 
+/// Lightweight reference to a cached `DriveState.tree` node used as an
+/// immediate preview while `mopper-inspect` is measuring, avoiding UI-thread
+/// `DirNode` deep clones and drops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedPreviewRef {
+    drive_idx: usize,
+    drive_root: PathBuf,
+    rel_path: Vec<String>,
+}
+
+impl CachedPreviewRef {
+    fn resolve<'a>(&self, drives: &'a [DriveState]) -> Option<&'a DirNode> {
+        let d = drives.get(self.drive_idx)?;
+        if d.info.root != self.drive_root {
+            return None;
+        }
+        node_at(&d.tree, &self.rel_path)
+    }
+}
+
+/// Retained node budget for `mopper-inspect` trees before pruning deep folders
+/// smaller than `INSPECT_PRUNE_MIN_BYTES`.
+const INSPECT_MAX_NODES: usize = 50_000;
+const INSPECT_PRUNE_MIN_BYTES: u64 = 1024 * 1024;
+
+fn dir_nodes_exceed(root: &DirNode, limit: usize) -> bool {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        count += 1;
+        if count > limit {
+            return true;
+        }
+        for c in &node.children {
+            stack.push(c);
+        }
+    }
+    false
+}
+
+/// Bounds large inspected trees off the UI thread by folding `depth >= 1`
+/// children smaller than `min_bytes` into their parent's `other_bytes` once
+/// retained nodes exceed `max_nodes`. Preserves `bytes`, `files`, `newest`,
+/// `unreadable`, and all depth-0 children so small folders remain lossless.
+fn prune_inspect_tree(root: &mut DirNode, max_nodes: usize, min_bytes: u64) {
+    if !dir_nodes_exceed(root, max_nodes) {
+        return;
+    }
+    let mut stack: Vec<&mut DirNode> = root.children.iter_mut().collect();
+    while let Some(node) = stack.pop() {
+        let mut folded = 0u64;
+        node.children.retain(|c| {
+            if c.bytes < min_bytes {
+                folded += c.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        node.other_bytes += folded;
+        if node.children.capacity() > node.children.len() {
+            node.children.shrink_to_fit();
+        }
+        for c in &mut node.children {
+            stack.push(c);
+        }
+    }
+}
+
+/// Drops an `InspectedFolder` while keeping cancellation synchronous and
+/// offloading non-trivial `DirNode` teardown onto a detached worker thread.
+fn drop_inspected_off_ui(inspected: Option<InspectedFolder>) {
+    let Some(mut insp) = inspected else {
+        return;
+    };
+    let stage = std::mem::replace(&mut insp.stage, InspectStage::Error(String::new()));
+    // Drop `insp` synchronously so any running `BigFilesRefresh` cancels immediately.
+    drop(insp);
+    // `InspectStage::Measuring` drops synchronously here so `InspectWalk` cancels immediately.
+    if let InspectStage::Ready { root_node, .. } = stage {
+        if !root_node.children.is_empty() {
+            if let Err(e) = std::thread::Builder::new()
+                .name("mopper-drop".into())
+                .spawn(move || drop(root_node))
+            {
+                let _ = e;
+            }
+        }
+    }
+}
+
 enum InspectStage {
     /// Target is on an unscanned external/network drive or an unlisted path:
     /// nothing has been read yet; wait for explicit confirmation.
@@ -385,10 +476,10 @@ enum InspectStage {
     },
     /// Background `mopper-inspect` walk is running with `keep_min = 0`.
     Measuring {
-        preview: Option<DirNode>,
+        preview: Option<CachedPreviewRef>,
         walk: InspectWalk,
     },
-    /// Full subtree measured with `keep_min = 0` (no depth cap, small folders kept).
+    /// Full subtree measured (lossless up to `INSPECT_MAX_NODES`, bounded on large trees).
     Ready {
         root_node: DirNode,
         big_files: Vec<(String, u64)>,
@@ -428,12 +519,12 @@ impl InspectedFolder {
         p
     }
 
-    fn current_node(&self) -> Option<&DirNode> {
+    fn current_node<'a>(&'a self, drives: &'a [DriveState]) -> Option<&'a DirNode> {
         let root = match &self.stage {
             InspectStage::Ready { root_node, .. } => Some(root_node),
             InspectStage::Measuring {
                 preview: Some(p), ..
-            } => Some(p),
+            } => p.resolve(drives),
             _ => None,
         }?;
         node_at(root, &self.rel_path)
@@ -1243,27 +1334,32 @@ impl MopperApp {
         }
     }
 
-    /// Reuse cached `DriveState.tree` data only as an immediate preview when
-    /// the folder is already above 1 MiB.
-    fn cached_preview(&self, path: &Path) -> Option<DirNode> {
-        let d = self
+    /// Reuse cached `DriveState.tree` data by reference as an immediate preview
+    /// when the folder is already above 1 MiB.
+    fn cached_preview(&self, path: &Path) -> Option<CachedPreviewRef> {
+        let (drive_idx, d) = self
             .drives
             .iter()
-            .filter(|d| is_within(path, &d.info.root))
-            .max_by_key(|d| platform::norm(&d.info.root).len())?;
-        let rel = platform::rel_comps(path, &d.info.root);
-        let node = if rel.is_empty() {
+            .enumerate()
+            .filter(|(_, d)| is_within(path, &d.info.root))
+            .max_by_key(|(_, d)| platform::norm(&d.info.root).len())?;
+        let rel_path = platform::rel_comps(path, &d.info.root);
+        let node = if rel_path.is_empty() {
             Some(&d.tree)
         } else {
-            node_at(&d.tree, &rel)
+            node_at(&d.tree, &rel_path)
         }?;
-        (node.bytes >= 1024 * 1024).then(|| node.clone())
+        (node.bytes >= 1024 * 1024).then(|| CachedPreviewRef {
+            drive_idx,
+            drive_root: d.info.root.clone(),
+            rel_path,
+        })
     }
 
     /// Open `raw_path` in the in-place *Inspected folder* card. Cancels any
     /// previous inspection walk and frees its temporary `DirNode`.
     fn open_inspect(&mut self, raw_path: PathBuf, confirmed: bool) {
-        self.inspected = None;
+        drop_inspected_off_ui(self.inspected.take());
         self.inspect_query.clear();
         self.inspect_search_all = false;
         self.inspect_search_cache = None;
@@ -1344,10 +1440,16 @@ impl MopperApp {
                                     older_than: 0,
                                     denied: None,
                                 };
-                                let (node, big_files) = w.walk_with_top_files(&walk_path, name, 5);
+                                let (mut node, big_files) =
+                                    w.walk_with_top_files(&walk_path, name, 5);
                                 let big_files = if c_flag.load(Relaxed) {
                                     Vec::new()
                                 } else {
+                                    prune_inspect_tree(
+                                        &mut node,
+                                        INSPECT_MAX_NODES,
+                                        INSPECT_PRUNE_MIN_BYTES,
+                                    );
                                     big_files
                                 };
                                 InspectOutcome::Ready {
@@ -1383,8 +1485,8 @@ impl MopperApp {
     }
 
     fn close_inspect(&mut self) {
-        // Dropping `InspectWalk` sets its cancel flag and frees any `DirNode`.
-        self.inspected = None;
+        // Cancels any active walk/refresh synchronously and offloads large `DirNode` drops.
+        drop_inspected_off_ui(self.inspected.take());
         self.inspect_query.clear();
         self.inspect_search_all = false;
         self.inspect_search_cache = None;
@@ -1392,17 +1494,23 @@ impl MopperApp {
 
     fn navigate_breadcrumb(&mut self, target: PathBuf) {
         let target = platform::normalize_inspect_path(&target);
-        if let Some(insp) = self.inspected.as_mut() {
-            if is_within(&target, &insp.root_path)
-                && matches!(
-                    insp.stage,
-                    InspectStage::Ready { .. }
-                        | InspectStage::Measuring {
-                            preview: Some(_),
-                            ..
-                        }
-                )
-            {
+        let can_nav_in_place = self.inspected.as_ref().is_some_and(|insp| {
+            is_within(&target, &insp.root_path)
+                && match &insp.stage {
+                    InspectStage::Ready { .. } => true,
+                    InspectStage::Measuring {
+                        preview: Some(p), ..
+                    } => {
+                        let rel = platform::rel_comps(&target, &insp.root_path);
+                        p.resolve(&self.drives)
+                            .and_then(|root| node_at(root, &rel))
+                            .is_some()
+                    }
+                    _ => false,
+                }
+        });
+        if can_nav_in_place {
+            if let Some(insp) = self.inspected.as_mut() {
                 insp.rel_path = platform::rel_comps(&target, &insp.root_path);
                 insp.show_all = false;
                 insp.cache = None;
@@ -6442,7 +6550,7 @@ impl MopperApp {
             self.inspect_search_cache = None;
             return;
         };
-        let Some(node) = insp.current_node() else {
+        let Some(node) = insp.current_node(&self.drives) else {
             self.inspect_search_cache = None;
             return;
         };
@@ -7069,7 +7177,7 @@ impl MopperApp {
             InspectStage::Error(_) => (String::new(), MIST),
             InspectStage::File { size } => (amount(*size), FOAM),
             InspectStage::Ready { .. } | InspectStage::Measuring { .. } => {
-                match insp.current_node() {
+                match insp.current_node(&self.drives) {
                     Some(n) if n.unreadable > 0 => (format!("≥\u{a0}{}", amount(n.bytes)), FOAM),
                     Some(n) => (amount(n.bytes), FOAM),
                     None => ("Measuring…".to_string(), MIST),
@@ -7204,7 +7312,7 @@ impl MopperApp {
                         ui.add(egui::Label::new(RichText::new(&ex.consequence).size(13.0).color(MIST)).wrap());
 
                         // Why Mopper thinks this (evidence box)
-                        let node_opt = insp.current_node();
+                        let node_opt = insp.current_node(&self.drives);
                         let extra_unreadable = node_opt.map_or(0, |n| n.unreadable);
                         if !ex.evidence.is_empty() || extra_unreadable > 0 {
                             Frame::new()
@@ -7237,9 +7345,9 @@ impl MopperApp {
                         }
 
                         // Live progress while measuring
-                        if let InspectStage::Measuring { preview, walk } = &insp.stage {
+                        if let InspectStage::Measuring { walk, .. } = &insp.stage {
                             let files = walk.counters.files.load(Relaxed);
-                            let status = if preview.is_some() {
+                            let status = if node_opt.is_some() {
                                 format!("Showing cached overview while measuring exact contents… {} scanned", files_text(files))
                             } else {
                                 format!("Measuring folder… {} scanned", files_text(files))
@@ -7251,11 +7359,7 @@ impl MopperApp {
                         if let Some(node) = node_opt {
                             let can_filter = matches!(
                                 insp.stage,
-                                InspectStage::Ready { .. }
-                                    | InspectStage::Measuring {
-                                        preview: Some(_),
-                                        ..
-                                    }
+                                InspectStage::Ready { .. } | InspectStage::Measuring { .. }
                             ) && (!node.children.is_empty() || !self.inspect_query.is_empty());
                             if can_filter {
                                 ui.add_space(2.0);
@@ -18783,7 +18887,7 @@ mod tests {
         assert_eq!(
             app.inspected
                 .as_ref()
-                .and_then(|i| i.current_node())
+                .and_then(|i| i.current_node(&app.drives))
                 .map(|n| n.bytes),
             Some(2048)
         );
@@ -18881,7 +18985,7 @@ mod tests {
         assert_eq!(
             app.inspected
                 .as_ref()
-                .and_then(|i| i.current_node())
+                .and_then(|i| i.current_node(&app.drives))
                 .map(|n| n.bytes),
             Some(512)
         );
@@ -18906,7 +19010,7 @@ mod tests {
         assert_eq!(
             app.inspected
                 .as_ref()
-                .and_then(|i| i.current_node())
+                .and_then(|i| i.current_node(&app.drives))
                 .map(|n| n.bytes),
             Some(512)
         );
@@ -19056,7 +19160,7 @@ mod tests {
         assert_eq!(
             app.inspected
                 .as_ref()
-                .and_then(|i| i.current_node())
+                .and_then(|i| i.current_node(&app.drives))
                 .map(|n| n.bytes),
             Some(2048)
         );
@@ -19150,12 +19254,17 @@ mod tests {
         let mut preview = node("Root", 14_336);
         preview.children = vec![node("Alpha", 4096), node("Beta", 8192)];
         let finished_root = preview.clone();
+        app.drives[0].tree.children.push(preview);
         app.inspected = Some(InspectedFolder {
             root_path: root.clone(),
             rel_path: vec![],
             show_all: false,
             stage: InspectStage::Measuring {
-                preview: Some(preview),
+                preview: Some(CachedPreviewRef {
+                    drive_idx: 0,
+                    drive_root: base.clone(),
+                    rel_path: vec!["Root".into()],
+                }),
                 walk: InspectWalk {
                     handle: Some(std::thread::spawn(move || {
                         let _ = gate_rx.recv();
@@ -19346,6 +19455,442 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cached_preview_borrows_without_cloning_and_handles_drive_reset_during_measuring() {
+        const MB: u64 = 1024 * 1024;
+        let base = PathBuf::from("/c");
+        let big_dir = base.join("BigDir");
+        let tiny_dir = base.join("TinyDir");
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        app.drain_events();
+
+        let mut big = node("BigDir", 3 * MB);
+        big.other_bytes = 2 * MB;
+        big.children = vec![node("Sub", MB)];
+        let tiny = node("TinyDir", 512 * 1024);
+        app.drives[0].tree.children = vec![big, tiny];
+
+        assert!(
+            app.cached_preview(&tiny_dir).is_none(),
+            "folders below 1 MiB must not produce a cached preview"
+        );
+        let preview_ref = app
+            .cached_preview(&big_dir)
+            .expect("folders >= 1 MiB must produce a CachedPreviewRef");
+        assert_eq!(
+            preview_ref,
+            CachedPreviewRef {
+                drive_idx: 0,
+                drive_root: base.clone(),
+                rel_path: vec!["BigDir".into()],
+            }
+        );
+
+        let expected_ptr = &app.drives[0].tree.children[0] as *const DirNode;
+        let resolved = preview_ref
+            .resolve(&app.drives)
+            .expect("preview must resolve to live node");
+        assert!(
+            std::ptr::eq(resolved, expected_ptr),
+            "cached preview must borrow DriveState.tree directly without cloning"
+        );
+
+        let counters = Arc::new(walk::Counters::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.inspected = Some(InspectedFolder {
+            root_path: big_dir.clone(),
+            rel_path: vec!["Sub".into()],
+            show_all: false,
+            stage: InspectStage::Measuring {
+                preview: Some(preview_ref.clone()),
+                walk: InspectWalk {
+                    handle: None,
+                    cancel: cancel.clone(),
+                    counters: counters.clone(),
+                },
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let sub_ptr = &app.drives[0].tree.children[0].children[0] as *const DirNode;
+        assert!(std::ptr::eq(
+            app.inspected
+                .as_ref()
+                .unwrap()
+                .current_node(&app.drives)
+                .unwrap(),
+            sub_ptr
+        ));
+        let text_with_preview =
+            painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            text_with_preview.contains("Showing cached overview while measuring exact contents"),
+            "{text_with_preview}"
+        );
+
+        // Breadcrumb navigation inside a live preview updates rel_path in place.
+        app.navigate_breadcrumb(big_dir.clone());
+        assert_eq!(
+            app.inspected.as_ref().unwrap().rel_path,
+            Vec::<String>::new()
+        );
+        assert!(
+            !cancel.load(Relaxed),
+            "in-place breadcrumb navigation during live preview must not cancel walk"
+        );
+
+        // Clearing self.drives during a rescan makes resolution fall back cleanly to None.
+        app.drives.clear();
+        assert!(app
+            .inspected
+            .as_ref()
+            .unwrap()
+            .current_node(&app.drives)
+            .is_none());
+        let text_after_clear =
+            painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            text_after_clear.contains("Measuring folder…"),
+            "{text_after_clear}"
+        );
+        assert!(
+            !text_after_clear.contains("Showing cached overview"),
+            "{text_after_clear}"
+        );
+
+        // Replacing drive 0 with a different drive root must also return None.
+        app.drives.push(DriveState {
+            info: test_drive(Path::new("/d")),
+            tree: DirNode {
+                children: vec![node("BigDir", 5 * MB)],
+                ..Default::default()
+            },
+            root_files: vec![],
+            status: DriveStatus::Done(0.1),
+            denied: vec![],
+        });
+        assert!(
+            preview_ref.resolve(&app.drives).is_none(),
+            "mismatched drive_root must not resolve a stale CachedPreviewRef"
+        );
+    }
+
+    #[test]
+    fn prune_inspect_tree_preserves_small_trees_and_bounds_large_trees_with_totals() {
+        const MB: u64 = 1024 * 1024;
+        fn count_nodes(n: &DirNode) -> usize {
+            1 + n.children.iter().map(count_nodes).sum::<usize>()
+        }
+
+        fn check_invariants(n: &DirNode) {
+            let child_sum: u64 = n.children.iter().map(|c| c.bytes).sum();
+            assert_eq!(
+                n.bytes,
+                n.other_bytes + child_sum,
+                "bytes invariant broken at {}",
+                n.name
+            );
+            for c in &n.children {
+                check_invariants(c);
+            }
+        }
+
+        // 1. Small tree under budget stays lossless at unlimited depth (< 1 MiB folders kept).
+        let mut small = DirNode {
+            name: "small".into(),
+            bytes: 1_500,
+            files: 3,
+            newest: 100,
+            other_bytes: 500,
+            children: vec![DirNode {
+                name: "d1".into(),
+                bytes: 1_000,
+                files: 2,
+                newest: 100,
+                other_bytes: 400,
+                children: vec![DirNode {
+                    name: "d2".into(),
+                    bytes: 600,
+                    files: 1,
+                    newest: 100,
+                    other_bytes: 600,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        prune_inspect_tree(&mut small, INSPECT_MAX_NODES, INSPECT_PRUNE_MIN_BYTES);
+        assert_eq!(count_nodes(&small), 3);
+        assert!(small.child("d1").unwrap().child("d2").is_some());
+        check_invariants(&small);
+
+        // 2. Large tree over budget folds depth >= 1 children < 1 MiB into parent other_bytes
+        // while keeping all depth-0 children and preserving bytes, files, newest, and unreadable.
+        let mut root = DirNode {
+            name: "root".into(),
+            bytes: 0,
+            files: 1,
+            newest: 50,
+            other_bytes: 200,
+            ..Default::default()
+        };
+        // Depth-0 small folder (< 1 MiB) must stay visible.
+        let depth0_small = DirNode {
+            name: "tiny_direct".into(),
+            bytes: 4_096,
+            files: 2,
+            newest: 90,
+            other_bytes: 1_024,
+            children: vec![DirNode {
+                name: "tiny_grandchild".into(),
+                bytes: 3_072,
+                files: 1,
+                newest: 90,
+                other_bytes: 3_072,
+                unreadable: 1,
+                ..Default::default()
+            }],
+            unreadable: 1,
+            ..Default::default()
+        };
+        // Depth-0 large folder with a large depth-1 child and many small depth-1/depth-2 children.
+        let depth1_large = DirNode {
+            name: "big_sub".into(),
+            bytes: 2 * MB + 10_000,
+            files: 15,
+            newest: 250,
+            other_bytes: 2 * MB,
+            unreadable: 2,
+            children: vec![DirNode {
+                name: "deep_small_unreadable".into(),
+                bytes: 10_000,
+                files: 5,
+                newest: 250,
+                other_bytes: 10_000,
+                unreadable: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut depth0_large = DirNode {
+            name: "big_direct".into(),
+            bytes: depth1_large.bytes + 500,
+            files: depth1_large.files + 1,
+            newest: 250,
+            other_bytes: 500,
+            unreadable: depth1_large.unreadable,
+            children: vec![],
+            ..Default::default()
+        };
+        for i in 0..20 {
+            let small_child = DirNode {
+                name: format!("small_{i}"),
+                bytes: 8_192,
+                files: 1,
+                newest: 300,
+                other_bytes: 8_192,
+                unreadable: u32::from(i == 0),
+                ..Default::default()
+            };
+            depth0_large.bytes += small_child.bytes;
+            depth0_large.files += small_child.files;
+            depth0_large.newest = depth0_large.newest.max(small_child.newest);
+            depth0_large.unreadable += small_child.unreadable;
+            depth0_large.children.push(small_child);
+        }
+        depth0_large.children.insert(0, depth1_large);
+
+        root.bytes = root.other_bytes + depth0_small.bytes + depth0_large.bytes;
+        root.files += depth0_small.files + depth0_large.files;
+        root.newest = root
+            .newest
+            .max(depth0_small.newest)
+            .max(depth0_large.newest);
+        root.unreadable = depth0_small.unreadable + depth0_large.unreadable;
+        root.children = vec![depth0_large, depth0_small];
+
+        let orig_bytes = root.bytes;
+        let orig_files = root.files;
+        let orig_newest = root.newest;
+        let orig_unreadable = root.unreadable;
+
+        prune_inspect_tree(&mut root, 10, INSPECT_PRUNE_MIN_BYTES);
+
+        assert_eq!(root.bytes, orig_bytes);
+        assert_eq!(root.files, orig_files);
+        assert_eq!(root.newest, orig_newest);
+        assert_eq!(root.unreadable, orig_unreadable);
+        assert_eq!(root.children.len(), 2, "all depth-0 children must be kept");
+        let tiny_dir = root.child("tiny_direct").unwrap();
+        assert!(
+            tiny_dir.children.is_empty(),
+            "depth >= 1 child < 1 MiB must be folded"
+        );
+        assert_eq!(tiny_dir.other_bytes, 4_096);
+        assert_eq!(tiny_dir.unreadable, 1);
+
+        let big_dir = root.child("big_direct").unwrap();
+        assert_eq!(
+            big_dir.children.len(),
+            1,
+            "only >= 1 MiB depth-1 child survives"
+        );
+        assert_eq!(big_dir.unreadable, 3);
+        let big_sub = big_dir.child("big_sub").unwrap();
+        assert!(big_sub.children.is_empty());
+        assert_eq!(big_sub.other_bytes, 2 * MB + 10_000);
+        assert_eq!(big_sub.unreadable, 2);
+        check_invariants(&root);
+    }
+
+    #[test]
+    fn close_inspect_offloads_large_tree_drop_and_cancels_walks_synchronously() {
+        const MB: u64 = 1024 * 1024;
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+
+        // 1. Closing during Measuring cancels both InspectWalk and BigFilesRefresh synchronously.
+        let walk_cancel = Arc::new(AtomicBool::new(false));
+        let files_cancel = Arc::new(AtomicBool::new(false));
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/Active"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Measuring {
+                preview: None,
+                walk: InspectWalk {
+                    handle: None,
+                    cancel: walk_cancel.clone(),
+                    counters: Arc::new(walk::Counters::default()),
+                },
+            },
+            cache: None,
+            big_files_gen: 1,
+            big_files_refresh: Some(BigFilesRefresh {
+                handle: None,
+                cancel: files_cancel.clone(),
+            }),
+        });
+        app.close_inspect();
+        assert!(app.inspected.is_none());
+        assert!(
+            walk_cancel.load(Relaxed),
+            "close_inspect must cancel InspectWalk synchronously"
+        );
+        assert!(
+            files_cancel.load(Relaxed),
+            "close_inspect must cancel BigFilesRefresh synchronously"
+        );
+
+        // 2. Build a 256,522-folder tree (matching docs/performance.md C: drive scale):
+        // verify pruning bounds retained nodes and close_inspect offloads teardown off the UI thread.
+        const TOTAL_FOLDERS: usize = 256_522;
+        const TOP_BUCKETS: usize = 50;
+        let per_bucket = (TOTAL_FOLDERS - 1 - TOP_BUCKETS) / TOP_BUCKETS;
+        let remainder = (TOTAL_FOLDERS - 1 - TOP_BUCKETS) % TOP_BUCKETS;
+        let mut root = DirNode {
+            name: "C:\\".into(),
+            ..Default::default()
+        };
+        let mut built = 1usize;
+        for b in 0..TOP_BUCKETS {
+            let extra = usize::from(b < remainder);
+            let n_sub = per_bucket + extra;
+            let mut bucket = DirNode {
+                name: format!("Top_{b:02}"),
+                ..Default::default()
+            };
+            built += 1;
+            for j in 0..n_sub {
+                let bytes = if j < 40 { 2 * MB } else { 4_096 };
+                bucket.bytes += bytes;
+                bucket.files += 1;
+                bucket.children.push(DirNode {
+                    name: format!("sub_{j:05}"),
+                    bytes,
+                    files: 1,
+                    other_bytes: bytes,
+                    ..Default::default()
+                });
+                built += 1;
+            }
+            root.bytes += bucket.bytes;
+            root.files += bucket.files;
+            root.children.push(bucket);
+        }
+        assert_eq!(built, TOTAL_FOLDERS);
+
+        // Verify prune_inspect_tree bounds a 256,522-node tree while preserving totals.
+        let mut pruned = root.clone();
+        let orig_bytes = pruned.bytes;
+        let orig_files = pruned.files;
+        prune_inspect_tree(&mut pruned, INSPECT_MAX_NODES, INSPECT_PRUNE_MIN_BYTES);
+        let retained_after_prune: usize = 1 + pruned
+            .children
+            .iter()
+            .map(|c| 1 + c.children.len())
+            .sum::<usize>();
+        assert_eq!(pruned.bytes, orig_bytes);
+        assert_eq!(pruned.files, orig_files);
+        assert_eq!(pruned.children.len(), TOP_BUCKETS);
+        assert!(
+            retained_after_prune < 5_000,
+            "pruned tree should retain only depth-0 + >=1 MiB deep folders, got {retained_after_prune}"
+        );
+
+        // Warm up thread spawning once, then measure UI-thread close_inspect on the full 256,522-node tree.
+        drop_inspected_off_ui(Some(InspectedFolder {
+            root_path: PathBuf::from("/c/Warm"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Warm".into(),
+                    children: vec![node("c", 1)],
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        }));
+
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: root,
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let t_close = Instant::now();
+        app.close_inspect();
+        let close_us = t_close.elapsed().as_micros();
+        assert!(app.inspected.is_none());
+        eprintln!(
+            "INSPECT PERF: 256,522-folder prune retained={retained_after_prune} nodes, close_inspect={close_us} us"
+        );
+        let max_close_us = if cfg!(debug_assertions) {
+            10_000
+        } else {
+            1_000
+        };
+        assert!(
+            close_us < max_close_us,
+            "close_inspect should offload DirNode drop off the UI thread, took {close_us} us"
+        );
     }
 
     fn click_at(
@@ -33085,7 +33630,7 @@ mod tests {
             ..Default::default()
         });
         let insp = app.inspected.as_ref().unwrap();
-        let node = insp.current_node().unwrap();
+        let node = insp.current_node(&app.drives).unwrap();
         let matches = app.inspect_search_cached(insp, node);
         assert!(matches!(matches, std::borrow::Cow::Borrowed(_)));
         assert_eq!(matches.len(), 2);
