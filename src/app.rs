@@ -2116,11 +2116,23 @@ impl MopperApp {
                         self.finding_drive =
                             self.findings.iter().map(|g| self.drive_of(g)).collect();
                     }
-                    self.checked.push(f.default_selected());
-                    self.outcome.push(None);
-                    self.finding_drive.push(drive);
-                    self.order[f.group as usize].push(self.findings.len());
-                    self.findings.push(*f);
+                    if let Some(i) = self.findings.iter().enumerate().position(|(idx, g)| {
+                        self.finding_drive_of(idx) == drive
+                            && g.group == f.group
+                            && g.rule == f.rule
+                            && g.paths == f.paths
+                    }) {
+                        self.checked[i] = f.default_selected();
+                        self.outcome[i] = None;
+                        self.include_personal.retain(|(j, _)| *j != i);
+                        self.findings[i] = *f;
+                    } else {
+                        self.checked.push(f.default_selected());
+                        self.outcome.push(None);
+                        self.finding_drive.push(drive);
+                        self.order[f.group as usize].push(self.findings.len());
+                        self.findings.push(*f);
+                    }
                 }
                 ScanEvent::InstalledApps(a) => {
                     self.apps = a;
@@ -2280,6 +2292,95 @@ impl MopperApp {
             .get(i)
             .copied()
             .unwrap_or_else(|| self.drive_of(&self.findings[i]))
+    }
+
+    /// Drops prior findings belonging to `drive` and remaps every finding index
+    /// stored across `MopperApp`, preserving Decision 12 arrival order for all
+    /// unaffected rows.
+    fn clear_drive_findings(&mut self, drive: usize) {
+        if self.finding_drive.len() < self.findings.len() {
+            self.finding_drive = self.findings.iter().map(|f| self.drive_of(f)).collect();
+        }
+        let mut remap: Vec<Option<usize>> = Vec::with_capacity(self.findings.len());
+        let mut next = 0usize;
+        for i in 0..self.findings.len() {
+            if self.finding_drive_of(i) != drive {
+                remap.push(Some(next));
+                next += 1;
+            } else {
+                remap.push(None);
+            }
+        }
+        let mut idx = 0usize;
+        self.findings.retain(|_| {
+            let keep = remap.get(idx).is_some_and(Option::is_some);
+            idx += 1;
+            keep
+        });
+        let mut idx = 0usize;
+        self.finding_drive.retain(|_| {
+            let keep = remap.get(idx).is_some_and(Option::is_some);
+            idx += 1;
+            keep
+        });
+        let mut idx = 0usize;
+        self.checked.retain(|_| {
+            let keep = remap.get(idx).is_some_and(Option::is_some);
+            idx += 1;
+            keep
+        });
+        let mut idx = 0usize;
+        self.outcome.retain(|_| {
+            let keep = remap.get(idx).is_some_and(Option::is_some);
+            idx += 1;
+            keep
+        });
+        for list in &mut self.order {
+            list.retain_mut(|i| {
+                if let Some(new_i) = remap.get(*i).copied().flatten() {
+                    *i = new_i;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        self.open_row = self.open_row.and_then(|i| remap.get(i).copied().flatten());
+        if self.open_row.is_none() {
+            self.open_kept = false;
+        }
+        self.scroll_to_row = self
+            .scroll_to_row
+            .and_then(|i| remap.get(i).copied().flatten());
+        self.retry_only = self
+            .retry_only
+            .and_then(|i| remap.get(i).copied().flatten());
+        self.include_personal = self
+            .include_personal
+            .drain()
+            .filter_map(|(i, k)| remap.get(i).copied().flatten().map(|new_i| (new_i, k)))
+            .collect();
+        if let Some(UninstallJob {
+            stage: Stage::Found { rows, .. },
+            ..
+        }) = self.uninstall.as_mut()
+        {
+            rows.retain_mut(|i| {
+                if let Some(new_i) = remap.get(*i).copied().flatten() {
+                    *i = new_i;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        if let Some(lc) = self.last_clean.as_mut() {
+            if lc.drive == drive {
+                self.last_clean = None;
+            } else {
+                lc.first_issue = lc.first_issue.and_then(|i| remap.get(i).copied().flatten());
+            }
+        }
     }
 
     fn on_drive_iter(&self, g: Group) -> impl Iterator<Item = usize> + '_ {
@@ -4621,6 +4722,7 @@ impl MopperApp {
                         self.scans_running += 1;
                         self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                         self.drive_search_cache = None;
+                        self.clear_drive_findings(d);
                     }
                 }
             }
@@ -36480,6 +36582,317 @@ mod tests {
             .role(),
             a11y::Role::Link
         );
+    }
+
+    #[test]
+    fn rescanning_stopped_opted_in_drive_clears_prior_findings_without_duplicates() {
+        let (base, dirs, _ex) = setup("ui-rescan-stopped-drive-clears-findings");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, e_drive]))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::Finding(Box::new(test_finding(
+                "C cache",
+                "Rebuilt.",
+                Some("thumbnails"),
+                10 << 20,
+                r"C:\cache",
+            ))))
+            .unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Start opt-in scan of E:, receive a partial finding, then stop it.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        events_tx
+            .send(ScanEvent::Finding(Box::new(test_finding(
+                "E thumbnails",
+                "Rebuilt.",
+                Some("thumbnails"),
+                25 << 20,
+                r"E:\Users\Me\AppData\Local\Explorer",
+            ))))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanStopped { drive: 1 })
+            .unwrap();
+        app.drain_events();
+        assert_eq!(app.drives[1].status, DriveStatus::Stopped);
+        app.drive_sel = 1;
+        assert_eq!(app.on_drive_iter(Group::CachesTemp).count(), 1);
+        assert_eq!(app.selection().all(), 25 << 20);
+
+        // Rescan E:: prior findings on E: are cleared immediately while C: stays intact.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert_eq!(app.on_drive_iter(Group::CachesTemp).count(), 0);
+        assert_eq!(app.selection().all(), 0);
+        assert_eq!(app.findings.len(), 1);
+        assert_eq!(app.findings[0].title, "C cache");
+
+        // Fresh finding arrives on rescan: no duplicate row and accurate selected total.
+        events_tx
+            .send(ScanEvent::Finding(Box::new(test_finding(
+                "E thumbnails",
+                "Rebuilt.",
+                Some("thumbnails"),
+                30 << 20,
+                r"E:\Users\Me\AppData\Local\Explorer",
+            ))))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
+        app.drain_events();
+        assert_eq!(app.on_drive_iter(Group::CachesTemp).count(), 1);
+        assert_eq!(app.selection().all(), 30 << 20);
+        assert_eq!(app.findings.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_drive_findings_remaps_indices_and_preserves_order() {
+        let (base, dirs, _ex) = setup("ui-clear-drive-findings-remap");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, _commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, e_drive]))
+            .unwrap();
+
+        // Interleave findings across C: (drive 0) and E: (drive 1) in both groups:
+        // 0: E: cache (removed)
+        // 1: C: cache A (kept -> 0)
+        // 2: E: leftover (removed)
+        // 3: C: leftover A (kept -> 1)
+        // 4: C: cache B (kept -> 2)
+        // 5: C: leftover B (kept -> 3)
+        let f0 = test_finding("E cache", "Rebuilt.", Some("thumbnails"), 1 << 20, r"E:\c0");
+        let f1 = test_finding(
+            "C cache A",
+            "Rebuilt.",
+            Some("thumbnails"),
+            2 << 20,
+            r"C:\c1",
+        );
+        let mut f2 = test_finding("E left", "Old.", Some("leftover"), 3 << 20, r"E:\l2");
+        f2.group = Group::Leftovers;
+        let mut f3 = test_finding("C left A", "Old.", Some("leftover"), 4 << 20, r"C:\l3");
+        f3.group = Group::Leftovers;
+        let f4 = test_finding("C cache B", "Rebuilt.", Some("chrome"), 5 << 20, r"C:\c4");
+        let mut f5 = test_finding("C left B", "Old.", Some("leftover"), 6 << 20, r"C:\l5");
+        f5.group = Group::Leftovers;
+
+        for f in [f0, f1, f2, f3, f4, f5] {
+            events_tx.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        }
+        app.drain_events();
+
+        // Populate every field that stores finding indices.
+        app.open_row = Some(4); // C: cache B -> 2
+        app.open_kept = true;
+        app.scroll_to_row = Some(5); // C: leftover B -> 3
+        app.retry_only = Some(3); // C: leftover A -> 1
+        app.include_personal.insert((2, 0)); // E: leftover -> dropped
+        app.include_personal.insert((3, 1)); // C: leftover A -> (1, 1)
+        app.include_personal.insert((5, 0)); // C: leftover B -> (3, 0)
+        app.last_clean = Some(Cleaned {
+            drive: 0,
+            deleted: 100,
+            first_issue: Some(4), // C: cache B -> 2
+            ..Default::default()
+        });
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "Demo".into(),
+                publisher: "Pub".into(),
+                location: None,
+                source: AppSource::Programs,
+                removable: true,
+                entry: None,
+            },
+            stage: Stage::Found {
+                rows: vec![2, 3, 5],
+                shared: vec![],
+                elsewhere: None,
+                stopped: false,
+            },
+        });
+
+        app.clear_drive_findings(1);
+
+        // Lockstep compaction of findings, finding_drive, checked, outcome.
+        let titles: Vec<&str> = app.findings.iter().map(|f| f.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["C cache A", "C left A", "C cache B", "C left B"]
+        );
+        assert_eq!(app.finding_drive, vec![0, 0, 0, 0]);
+        assert_eq!(app.checked.len(), 4);
+        assert_eq!(app.outcome.len(), 4);
+
+        // Decision 12 arrival order preserved for both groups on C:.
+        assert_eq!(app.order[Group::CachesTemp as usize], vec![0, 2]);
+        assert_eq!(app.order[Group::Leftovers as usize], vec![1, 3]);
+
+        // All index-bearing fields remapped accurately.
+        assert_eq!(app.open_row, Some(2));
+        assert!(app.open_kept);
+        assert_eq!(app.scroll_to_row, Some(3));
+        assert_eq!(app.retry_only, Some(1));
+        assert!(app.include_personal.contains(&(1, 1)));
+        assert!(app.include_personal.contains(&(3, 0)));
+        assert_eq!(app.include_personal.len(), 2);
+        assert_eq!(
+            app.last_clean.as_ref().and_then(|lc| lc.first_issue),
+            Some(2)
+        );
+        let Some(UninstallJob {
+            stage: Stage::Found { rows, .. },
+            ..
+        }) = &app.uninstall
+        else {
+            panic!("expected Stage::Found");
+        };
+        assert_eq!(rows, &vec![1, 3]);
+
+        // Clearing drive 0 drops open_row (resetting open_kept), scroll_to_row,
+        // retry_only, include_personal, Stage::Found::rows, and same-drive last_clean.
+        app.clear_drive_findings(0);
+        assert!(app.findings.is_empty());
+        assert!(app.finding_drive.is_empty());
+        assert!(app.checked.is_empty());
+        assert!(app.outcome.is_empty());
+        assert!(app.order[0].is_empty() && app.order[1].is_empty());
+        assert_eq!(app.open_row, None);
+        assert!(!app.open_kept);
+        assert_eq!(app.scroll_to_row, None);
+        assert_eq!(app.retry_only, None);
+        assert!(app.include_personal.is_empty());
+        assert!(app.last_clean.is_none());
+        let Some(UninstallJob {
+            stage: Stage::Found { rows, .. },
+            ..
+        }) = &app.uninstall
+        else {
+            panic!("expected Stage::Found");
+        };
+        assert!(rows.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duplicate_scan_event_finding_updates_in_place_and_preserves_order() {
+        let (base, dirs, _ex) = setup("ui-dedup-scan-event-finding");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, _commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+
+        events_tx
+            .send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        let f0 = test_finding(
+            "First cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            10 << 20,
+            r"C:\shared",
+        );
+        let f1 = test_finding(
+            "Second cache",
+            "Rebuilt.",
+            Some("chrome"),
+            20 << 20,
+            r"C:\other",
+        );
+        events_tx.send(ScanEvent::Finding(Box::new(f0))).unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(f1))).unwrap();
+        app.drain_events();
+        assert_eq!(app.order[Group::CachesTemp as usize], vec![0, 1]);
+
+        // Mutate state on row 0 (untick, set outcome, include personal data).
+        app.checked[0] = false;
+        app.outcome[0] = Some(Err(CleanError::SpawnFailed("boom".into())));
+        app.include_personal.insert((0, 0));
+        app.include_personal.insert((1, 0));
+
+        // Duplicate (drive, group, rule, paths) replaces row 0 in place, resets
+        // checked/outcome, prunes include_personal for row 0, and keeps order [0, 1].
+        let f0_updated = test_finding(
+            "First cache refreshed",
+            "Rebuilt.",
+            Some("thumbnails"),
+            42 << 20,
+            r"C:\shared",
+        );
+        events_tx
+            .send(ScanEvent::Finding(Box::new(f0_updated)))
+            .unwrap();
+        // Distinct rule sharing the same folder path must stay a separate row.
+        let f_diff_rule = test_finding(
+            "Same folder other rule",
+            "Rebuilt.",
+            Some("icons"),
+            7 << 20,
+            r"C:\shared",
+        );
+        events_tx
+            .send(ScanEvent::Finding(Box::new(f_diff_rule)))
+            .unwrap();
+        app.drain_events();
+
+        assert_eq!(app.findings.len(), 3);
+        assert_eq!(app.findings[0].title, "First cache refreshed");
+        assert_eq!(app.findings[0].bytes, 42 << 20);
+        assert!(app.checked[0]);
+        assert!(app.outcome[0].is_none());
+        assert!(!app.include_personal.contains(&(0, 0)));
+        assert!(app.include_personal.contains(&(1, 0)));
+        assert_eq!(app.order[Group::CachesTemp as usize], vec![0, 1, 2]);
+        assert_eq!(app.findings[2].title, "Same folder other rule");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
