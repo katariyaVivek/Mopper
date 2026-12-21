@@ -39,11 +39,14 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 ## Parts
 
 - **Tank.** One continuous fill = Windows' measured occupancy, shaded with a
-  vertical Water-to-Deep depth gradient (mini tanks use the same vertical
-  shading). Solid Foam line = now; dashed Shallows line = after the current
-  selection, with a translucent Shallows reclaimable zone between them. Four
-  ticks on the left edge. A change under 1 px is not drawn; the amount is
-  printed. Level changes and projection fades ease with cubic ease-out
+  rounded vertical Water-to-Deep depth gradient across the hero tank, narrow
+  strip tank, and drive-row thumbnails. Solid Foam line = now; dashed Shallows
+  line = after the current selection, with a translucent Shallows reclaimable
+  zone between them (in both wide and narrow layouts). Three labeled quarter
+  ticks (25%, 50%, 75%) on the hero tank's left edge, plus a hover capacity
+  tooltip. A change under 1 px is not drawn; the amount is
+  printed. Level changes (including drive switches) and projection fades ease
+  with cubic ease-out
   (clearing all selections fades the reclaimable zone and dashed line out
   smoothly); disclosures animate chevron rotation and clipped reveal height
   over ~180 ms; active scans, cleans, administrator retries, and uninstall
