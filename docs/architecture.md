@@ -183,6 +183,17 @@ The scan is ordered for **time to first useful result** (decision 6A):
     reused only as an immediate preview when the folder is already above
     1 MiB. Closing the card cancels any active walk, frees its temporary
     `DirNode`, and returns to zero idle repaints.
+11. **On-demand largest files & types** (collapsed *Largest files & types*
+    card under *Largest on C:*) — read-only, leaves the default Phase 4
+    `Walker::walk_at` path untouched. Enforces drive consent on unscanned
+    removable or network drives (decision 7), then runs a dedicated
+    cancellable worker (`mopper-largest-files`) over `walk::list_dir` with
+    adaptive pacing (`pace::obey()` / `pace::enter_active()`). Collects up to
+    50 largest non-cloud, non-link files (≥ 50 MiB) in a bounded min-heap and
+    aggregates bytes by coarse category and top extensions without per-file
+    heap allocations. Closing the card, clicking *Cancel*, switching drives,
+    or running *Scan again* cancels the worker, frees temporary state, and
+    returns to zero idle repaints.
 
 ## Keeping the PC responsive (decisions 6C and 23)
 
