@@ -5681,10 +5681,23 @@ impl MopperApp {
         let y = rect.center().y;
         // Small tank mark and title anchored on the left.
         let mark = Rect::from_min_size(Pos2::new(rect.min.x, y - 9.0), Vec2::new(14.0, 18.0));
+        p.rect_filled(mark.shrink(1.0), 2.0, DEEP);
         p.rect_filled(
             Rect::from_min_max(Pos2::new(mark.min.x, mark.center().y), mark.max),
-            3.0,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 3,
+                se: 3,
+            },
             WATER,
+        );
+        p.line_segment(
+            [
+                Pos2::new(mark.min.x + 2.0, mark.center().y + 0.5),
+                Pos2::new(mark.max.x - 2.0, mark.center().y + 0.5),
+            ],
+            Stroke::new(1.0, FOAM),
         );
         p.rect_stroke(
             mark,
@@ -6575,95 +6588,89 @@ impl MopperApp {
         small_wrapped(ui, why, 0.0);
     }
 
-    /// The tank: Windows' measured occupancy (layered depth gradient) and the
-    /// level after the current selection (translucent reclaimable zone + dashed
-    /// projection line). Both ease with cubic ease-out and settle to idle.
+    /// The hero tank: Windows' measured occupancy (layered depth gradient) and
+    /// the level after the current selection (translucent reclaimable zone +
+    /// dashed projection line). Both ease with cubic ease-out and settle to idle.
     fn tank(&self, ui: &mut Ui, d: &DriveState, now: u64, size: Vec2) -> Rect {
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        self.render_tank(ui, d, now, size, TankStyle::HERO)
+    }
+
+    /// Unified viewport-agnostic tank renderer shared by the hero tank
+    /// (`88×320` px) and narrow strip tank (`44×68` px).
+    fn render_tank(
+        &self,
+        ui: &mut Ui,
+        d: &DriveState,
+        now: u64,
+        size: Vec2,
+        style: TankStyle,
+    ) -> Rect {
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter();
         let inner = rect.shrink(2.0);
-        let total = d.info.total.max(1) as f32;
-        let used = d.info.total.saturating_sub(d.info.free) as f32;
+        let used_frac = if d.info.total == 0 {
+            0.0
+        } else {
+            (d.info.total.saturating_sub(d.info.free) as f32 / d.info.total as f32).clamp(0.0, 1.0)
+        };
+        let raw_proj_frac = if d.info.total == 0 {
+            0.0
+        } else {
+            (now as f32 / d.info.total as f32).clamp(0.0, 1.0)
+        };
+
         let ctx = ui.ctx();
         let m = self.motion();
-        let base_id = ui.scope_id().with(("tank", self.drive_sel));
-        let target = inner.height() * used / total;
-        let water_h = motion::animate_f32(ctx, base_id.with("level"), target, m.tank_level());
-        p.rect_filled(inner, 4.0, DEEP);
-        let top = (inner.max.y - water_h).clamp(inner.min.y, inner.max.y);
-        let water_rect = Rect::from_min_max(Pos2::new(inner.min.x, top), inner.max);
-        if water_rect.height() > 0.5 {
-            paint_vgradient_3(
-                p,
-                water_rect,
-                WATER,
-                blend(WATER, CURRENT, 0.55),
-                blend(CURRENT, DEEP, 0.72),
-                0.42,
-            );
-        }
-
-        let raw_proj = inner.height() * now as f32 / total;
-        let has_proj = raw_proj >= 1.0;
-        let proj_alpha =
-            motion::animate_bool(ctx, base_id.with("proj_vis"), has_proj, m.projection_fade());
-        let proj_last_id = base_id.with("proj_last");
-        let proj_target = if has_proj {
-            ctx.data_mut(|data| data.insert_temp(proj_last_id, raw_proj));
-            raw_proj
+        // Drive-independent slot key animating normalized fractions so switching
+        // drives (in wide or narrow mode) eases smoothly with cubic ease-out.
+        let base_id = Id::unique("mopper_primary_tank");
+        let water_frac = if style.animate {
+            motion::animate_f32(ctx, base_id.with("level"), used_frac, m.tank_level())
         } else {
-            ctx.data(|data| data.get_temp::<f32>(proj_last_id))
-                .unwrap_or(0.0)
+            used_frac
         };
-        let proj_h = motion::animate_f32(ctx, base_id.with("proj_h"), proj_target, m.tank_level());
-        if proj_alpha > 0.001 && proj_h >= 0.5 {
-            let y = (top + proj_h).clamp(top, inner.max.y);
-            let zone = Rect::from_min_max(Pos2::new(inner.min.x, top), Pos2::new(inner.max.x, y));
-            if zone.height() > 0.5 {
-                paint_vgradient(
-                    p,
-                    zone,
-                    SHALLOWS.gamma_multiply(0.28 * proj_alpha),
-                    SHALLOWS.gamma_multiply(0.14 * proj_alpha),
-                );
-            }
-            p.extend(Shape::dashed_line(
-                &[Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)],
-                Stroke::new(2.0, SHALLOWS.gamma_multiply(proj_alpha)),
-                6.0,
-                4.0,
-            ));
-        }
 
-        p.line_segment(
-            [
-                Pos2::new(inner.min.x, top + 1.0),
-                Pos2::new(inner.max.x, top + 1.0),
-            ],
-            Stroke::new(2.0, FOAM),
-        );
-        let animate_sweep = self.sweep_animated(ctx);
-        let (sweep_alpha, sweep_phase) = self.active_sweep(ctx);
-        if sweep_alpha > 0.001 {
-            let surf = Rect::from_min_max(
-                Pos2::new(inner.min.x, top),
-                Pos2::new(inner.max.x, (top + 2.5).min(inner.max.y)),
-            );
-            paint_progress_edge(p, surf, sweep_phase, sweep_alpha, !animate_sweep);
+        let (proj_frac, proj_alpha) = if style.show_projection {
+            let has_proj = inner.height() * raw_proj_frac >= 1.0;
+            let proj_alpha = if style.animate {
+                motion::animate_bool(ctx, base_id.with("proj_vis"), has_proj, m.projection_fade())
+            } else if has_proj {
+                1.0
+            } else {
+                0.0
+            };
+            let proj_last_id = base_id.with("proj_last");
+            let proj_target = if has_proj {
+                ctx.data_mut(|data| data.insert_temp(proj_last_id, raw_proj_frac));
+                raw_proj_frac
+            } else {
+                ctx.data(|data| data.get_temp::<f32>(proj_last_id))
+                    .unwrap_or(0.0)
+            };
+            let proj_frac = if style.animate {
+                motion::animate_f32(ctx, base_id.with("proj_h"), proj_target, m.tank_level())
+            } else {
+                proj_target
+            };
+            (proj_frac, proj_alpha)
+        } else {
+            (0.0, 0.0)
+        };
+
+        let sweep = if style.show_sweep {
+            let animate_sweep = self.sweep_animated(ctx);
+            let (sweep_alpha, sweep_phase) = self.active_sweep(ctx);
+            Some((sweep_alpha, sweep_phase, !animate_sweep))
+        } else {
+            None
+        };
+
+        paint_tank_core(p, rect, style, water_frac, proj_frac, proj_alpha, sweep);
+
+        if style.show_tooltip {
+            let tip = tank_tooltip_text(d, now);
+            accessible_tooltip(&resp, &tip);
         }
-        for k in 1..=4 {
-            let y = inner.max.y - inner.height() * k as f32 / 5.0;
-            p.line_segment(
-                [Pos2::new(inner.min.x, y), Pos2::new(inner.min.x + 8.0, y)],
-                Stroke::new(1.0, FOAM.gamma_multiply(0.75)),
-            );
-        }
-        p.rect_stroke(
-            rect,
-            6.0,
-            Stroke::new(2.0, OUTLINE),
-            egui::StrokeKind::Inside,
-        );
         rect
     }
 
@@ -7901,8 +7908,7 @@ impl MopperApp {
         let central_h = ui.available_height();
         let now = sel.can_now;
         ui.horizontal_top(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(44.0, 68.0), Sense::hover());
-            mini_tank(ui.painter(), r, d);
+            let _ = self.render_tank(ui, d, now, Vec2::new(44.0, 68.0), TankStyle::NARROW);
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 let row_w = ui.available_width();
@@ -12234,44 +12240,159 @@ fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-fn paint_vgradient(p: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+fn lerp_premultiplied(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_premultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
+
+/// Exact horizontal span `[x_left, x_right]` inside the rounded rectangle
+/// `(bounds, radius)` at vertical coordinate `y`.
+fn rounded_rect_x_span(bounds: Rect, radius: f32, y: f32) -> (f32, f32) {
+    let r = radius.clamp(0.0, 0.5 * bounds.width().min(bounds.height()));
+    if r <= 0.0 {
+        return (bounds.min.x, bounds.max.x);
+    }
+    let y = y.clamp(bounds.min.y, bounds.max.y);
+    let dy = if y < bounds.min.y + r {
+        (bounds.min.y + r) - y
+    } else if y > bounds.max.y - r {
+        y - (bounds.max.y - r)
+    } else {
+        0.0
+    };
+    if dy <= 0.0 {
+        return (bounds.min.x, bounds.max.x);
+    }
+    let dx = (r * r - dy * dy).max(0.0).sqrt();
+    let inset = (r - dx).max(0.0);
+    let xl = (bounds.min.x + inset).min(bounds.center().x);
+    let xr = (bounds.max.x - inset).max(bounds.center().x);
+    (xl, xr)
+}
+
+/// Tessellates a vertical color gradient for `rect` clipped cleanly inside the
+/// rounded rectangle `(bounds, radius)` as a single `egui::Mesh`.
+fn paint_rounded_vgradient(
+    p: &egui::Painter,
+    bounds: Rect,
+    radius: f32,
+    rect: Rect,
+    extra_ys: &[f32],
+    color_at: impl Fn(f32) -> Color32,
+) {
+    if rect.width() <= 0.0
+        || rect.height() <= 0.0
+        || bounds.width() <= 0.0
+        || bounds.height() <= 0.0
+    {
         return;
     }
+    let y0 = rect.min.y.max(bounds.min.y);
+    let y1 = rect.max.y.min(bounds.max.y);
+    if y1 <= y0 {
+        return;
+    }
+
+    let r = radius.clamp(0.0, 0.5 * bounds.width().min(bounds.height()));
+    let mut ys = Vec::with_capacity(24);
+    ys.push(y0);
+    ys.push(y1);
+    for &ey in extra_ys {
+        if ey > y0 + 1e-4 && ey < y1 - 1e-4 {
+            ys.push(ey);
+        }
+    }
+    if r > 0.0 {
+        const ARC_STEPS: usize = 8;
+        let top_join = bounds.min.y + r;
+        let bot_join = bounds.max.y - r;
+        if top_join > y0 + 1e-4 && top_join < y1 - 1e-4 {
+            ys.push(top_join);
+        }
+        if bot_join > y0 + 1e-4 && bot_join < y1 - 1e-4 {
+            ys.push(bot_join);
+        }
+        for k in 1..ARC_STEPS {
+            let theta = std::f32::consts::FRAC_PI_2 * (k as f32) / (ARC_STEPS as f32);
+            let offset = r * (1.0 - theta.cos());
+            let yt = bounds.min.y + offset;
+            if yt > y0 + 1e-4 && yt < y1 - 1e-4 {
+                ys.push(yt);
+            }
+            let yb = bounds.max.y - offset;
+            if yb > y0 + 1e-4 && yb < y1 - 1e-4 {
+                ys.push(yb);
+            }
+        }
+    }
+    ys.sort_by(|a, b| a.total_cmp(b));
+    ys.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+    if ys.len() < 2 {
+        return;
+    }
+
     let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), top);
-    mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(rect.right_bottom(), bottom);
-    mesh.colored_vertex(rect.left_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
+    let inv_h = 1.0 / rect.height();
+    for &y in &ys {
+        let (xl, xr) = rounded_rect_x_span(bounds, r, y);
+        let t = ((y - rect.min.y) * inv_h).clamp(0.0, 1.0);
+        let c = color_at(t);
+        mesh.colored_vertex(Pos2::new(xl, y), c);
+        mesh.colored_vertex(Pos2::new(xr, y), c);
+    }
+    for i in 0..(ys.len() - 1) {
+        let base = (i * 2) as u32;
+        mesh.add_triangle(base, base + 1, base + 3);
+        mesh.add_triangle(base, base + 3, base + 2);
+    }
     p.add(Shape::mesh(mesh));
 }
 
-fn paint_vgradient_3(
+fn paint_vgradient_rounded(
     p: &egui::Painter,
+    bounds: Rect,
+    radius: f32,
     rect: Rect,
     top: Color32,
-    mid: Color32,
     bottom: Color32,
+) {
+    paint_rounded_vgradient(p, bounds, radius, rect, &[], |t| {
+        lerp_premultiplied(top, bottom, t)
+    });
+}
+
+fn paint_vgradient_3_rounded(
+    p: &egui::Painter,
+    bounds: Rect,
+    radius: f32,
+    rect: Rect,
+    colors: [Color32; 3],
     mid_frac: f32,
 ) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
-    }
-    let my = rect.min.y + rect.height() * mid_frac.clamp(0.0, 1.0);
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), top);
-    mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(Pos2::new(rect.right(), my), mid);
-    mesh.colored_vertex(Pos2::new(rect.left(), my), mid);
-    mesh.colored_vertex(rect.right_bottom(), bottom);
-    mesh.colored_vertex(rect.left_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    mesh.add_triangle(3, 2, 4);
-    mesh.add_triangle(3, 4, 5);
-    p.add(Shape::mesh(mesh));
+    let [top, mid, bottom] = colors;
+    let mf = mid_frac.clamp(0.0, 1.0);
+    let my = rect.min.y + rect.height() * mf;
+    paint_rounded_vgradient(p, bounds, radius, rect, &[my], |t| {
+        if mf <= 0.0 {
+            lerp_premultiplied(mid, bottom, t)
+        } else if mf >= 1.0 {
+            lerp_premultiplied(top, mid, t)
+        } else if t <= mf {
+            lerp_premultiplied(top, mid, t / mf)
+        } else {
+            lerp_premultiplied(mid, bottom, (t - mf) / (1.0 - mf))
+        }
+    });
 }
 
 /// Subtle `SHALLOWS` progress sweep along a horizontal edge while an operation
@@ -13108,29 +13229,228 @@ fn drive_row(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TankStyle {
+    outer_radius: f32,
+    inner_radius: f32,
+    animate: bool,
+    show_projection: bool,
+    show_sweep: bool,
+    show_ticks: bool,
+    show_tooltip: bool,
+    three_stop_gradient: bool,
+    meniscus_width: f32,
+    meniscus_color: Color32,
+    dash_len: f32,
+    dash_gap: f32,
+}
+
+impl TankStyle {
+    const HERO: Self = Self {
+        outer_radius: 6.0,
+        inner_radius: 4.0,
+        animate: true,
+        show_projection: true,
+        show_sweep: true,
+        show_ticks: true,
+        show_tooltip: true,
+        three_stop_gradient: true,
+        meniscus_width: 2.0,
+        meniscus_color: FOAM,
+        dash_len: 6.0,
+        dash_gap: 4.0,
+    };
+
+    const NARROW: Self = Self {
+        outer_radius: 4.0,
+        inner_radius: 2.0,
+        animate: true,
+        show_projection: true,
+        show_sweep: true,
+        show_ticks: false,
+        show_tooltip: true,
+        three_stop_gradient: true,
+        meniscus_width: 2.0,
+        meniscus_color: FOAM,
+        dash_len: 4.0,
+        dash_gap: 3.0,
+    };
+
+    const THUMBNAIL: Self = Self {
+        outer_radius: 3.0,
+        inner_radius: 2.0,
+        animate: false,
+        show_projection: false,
+        show_sweep: false,
+        show_ticks: false,
+        show_tooltip: false,
+        three_stop_gradient: false,
+        meniscus_width: 1.0,
+        meniscus_color: Color32::from_rgba_premultiplied(0x5D, 0x8C, 0xA6, 0xA6),
+        dash_len: 0.0,
+        dash_gap: 0.0,
+    };
+}
+
+fn tank_tooltip_text(d: &DriveState, now: u64) -> String {
+    let letter = d.letter();
+    if d.info.total == 0 {
+        return match &d.status {
+            DriveStatus::Failed(_) => format!("{letter} · Drive unavailable"),
+            DriveStatus::Scanning(_) | DriveStatus::Queued => {
+                format!("{letter} · Checking drive space…")
+            }
+            _ => format!("{letter} · Not scanned yet"),
+        };
+    }
+    let used = d.info.total.saturating_sub(d.info.free);
+    let pct = (used as f64 / d.info.total as f64 * 100.0).clamp(0.0, 100.0);
+    let after = if now > 0 {
+        format!(
+            "After cleaning: {} free (+{})",
+            amount(d.info.free.saturating_add(now)),
+            amount(now)
+        )
+    } else {
+        format!("After cleaning: {} free", amount(d.info.free))
+    };
+    format!(
+        "{letter} · {pct:.1}% full\n{} used · {} free\n{after}",
+        amount(used),
+        amount(d.info.free),
+    )
+}
+
+fn paint_tank_core(
+    p: &egui::Painter,
+    rect: Rect,
+    style: TankStyle,
+    water_frac: f32,
+    proj_frac: f32,
+    proj_alpha: f32,
+    sweep: Option<(f32, f32, bool)>,
+) {
+    let inner = rect.shrink(2.0);
+    p.rect_filled(inner, style.inner_radius, DEEP);
+
+    let water_h = inner.height() * water_frac.clamp(0.0, 1.0);
+    let top = (inner.max.y - water_h).clamp(inner.min.y, inner.max.y);
+    let water_rect = Rect::from_min_max(Pos2::new(inner.min.x, top), inner.max);
+    if water_rect.height() > 0.5 {
+        if style.three_stop_gradient {
+            paint_vgradient_3_rounded(
+                p,
+                inner,
+                style.inner_radius,
+                water_rect,
+                [
+                    WATER,
+                    blend(WATER, CURRENT, 0.55),
+                    blend(CURRENT, DEEP, 0.72),
+                ],
+                0.42,
+            );
+        } else {
+            paint_vgradient_rounded(
+                p,
+                inner,
+                style.inner_radius,
+                water_rect,
+                WATER,
+                blend(CURRENT, DEEP, 0.75),
+            );
+        }
+    }
+
+    if style.show_projection && proj_alpha > 0.001 {
+        let proj_h = inner.height() * proj_frac.clamp(0.0, 1.0);
+        if proj_h >= 0.5 {
+            let y = (top + proj_h).clamp(top, inner.max.y);
+            let zone = Rect::from_min_max(Pos2::new(inner.min.x, top), Pos2::new(inner.max.x, y));
+            if zone.height() > 0.5 {
+                paint_vgradient_rounded(
+                    p,
+                    inner,
+                    style.inner_radius,
+                    zone,
+                    SHALLOWS.gamma_multiply(0.28 * proj_alpha),
+                    SHALLOWS.gamma_multiply(0.14 * proj_alpha),
+                );
+            }
+            let (xl, xr) = rounded_rect_x_span(inner, style.inner_radius, y);
+            if xr > xl + 0.5 {
+                p.extend(Shape::dashed_line(
+                    &[Pos2::new(xl, y), Pos2::new(xr, y)],
+                    Stroke::new(2.0, SHALLOWS.gamma_multiply(proj_alpha)),
+                    style.dash_len,
+                    style.dash_gap,
+                ));
+            }
+        }
+    }
+
+    let min_meniscus_h = if style.animate { 0.5 } else { 2.0 };
+    if water_rect.height() > min_meniscus_h {
+        let half_w = style.meniscus_width * 0.5;
+        let line_y = (top + half_w).clamp(inner.min.y + half_w, inner.max.y - half_w);
+        let (xl, xr) = rounded_rect_x_span(inner, style.inner_radius, line_y);
+        if xr > xl + 0.5 {
+            p.line_segment(
+                [Pos2::new(xl, line_y), Pos2::new(xr, line_y)],
+                Stroke::new(style.meniscus_width, style.meniscus_color),
+            );
+        }
+    }
+
+    if let Some((sweep_alpha, sweep_phase, static_hairline)) = sweep {
+        if sweep_alpha > 0.001 {
+            let sweep_top = top.min((inner.max.y - 2.5).max(inner.min.y));
+            let sweep_bot = (sweep_top + 2.5).min(inner.max.y);
+            let (xl_t, xr_t) = rounded_rect_x_span(inner, style.inner_radius, sweep_top);
+            let (xl_b, xr_b) = rounded_rect_x_span(inner, style.inner_radius, sweep_bot);
+            let xl = xl_t.max(xl_b);
+            let xr = xr_t.min(xr_b);
+            if xr > xl + 0.5 {
+                let surf = Rect::from_min_max(Pos2::new(xl, sweep_top), Pos2::new(xr, sweep_bot));
+                paint_progress_edge(p, surf, sweep_phase, sweep_alpha, static_hairline);
+            }
+        }
+    }
+
+    if style.show_ticks {
+        let tick_stroke = Stroke::new(1.0, FOAM.gamma_multiply(0.75));
+        let label_color = FOAM.gamma_multiply(0.85);
+        for (frac, label) in [(0.25_f32, "25%"), (0.50_f32, "50%"), (0.75_f32, "75%")] {
+            let y = inner.max.y - inner.height() * frac;
+            p.line_segment(
+                [Pos2::new(inner.min.x, y), Pos2::new(inner.min.x + 8.0, y)],
+                tick_stroke,
+            );
+            p.text(
+                Pos2::new(inner.min.x + 11.0, y),
+                Align2::LEFT_CENTER,
+                label,
+                role_font(TypeRole::Caption),
+                label_color,
+            );
+        }
+    }
+
+    p.rect_stroke(
+        rect,
+        style.outer_radius,
+        Stroke::new(2.0, OUTLINE),
+        egui::StrokeKind::Inside,
+    );
+}
+
 fn mini_tank(p: &egui::Painter, r: Rect, d: &DriveState) {
     let frac = if d.info.total == 0 {
         0.0
     } else {
         (1.0 - d.info.free as f32 / d.info.total as f32).clamp(0.0, 1.0)
     };
-    let inner = r.shrink(2.0);
-    p.rect_filled(inner, 2.0, DEEP);
-    let fill_h = inner.height() * frac;
-    if fill_h > 0.5 {
-        let fill = Rect::from_min_max(Pos2::new(inner.min.x, inner.max.y - fill_h), inner.max);
-        paint_vgradient(p, fill, WATER, blend(CURRENT, DEEP, 0.75));
-        if fill_h > 2.0 {
-            p.line_segment(
-                [
-                    Pos2::new(inner.min.x, fill.min.y + 0.5),
-                    Pos2::new(inner.max.x, fill.min.y + 0.5),
-                ],
-                Stroke::new(1.0, SHALLOWS.gamma_multiply(0.65)),
-            );
-        }
-    }
-    p.rect_stroke(r, 3.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
+    paint_tank_core(p, r, TankStyle::THUMBNAIL, frac, 0.0, 0.0, None);
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -27737,7 +28057,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(tick_colors.len(), 4, "tank should draw 4 interval ticks");
+        assert_eq!(
+            tick_colors.len(),
+            3,
+            "tank should draw 3 labeled quarter ticks (25%, 50%, 75%)"
+        );
         for color in tick_colors {
             assert_eq!(color, FOAM.gamma_multiply(0.75));
             assert!(contrast_ratio(color, WATER) >= 3.0);
@@ -46081,6 +46405,181 @@ mod tests {
         );
     }
 
+    fn point_inside_rounded_rect(bounds: Rect, radius: f32, pt: Pos2) -> bool {
+        let eps = 1e-2;
+        if pt.x < bounds.min.x - eps
+            || pt.x > bounds.max.x + eps
+            || pt.y < bounds.min.y - eps
+            || pt.y > bounds.max.y + eps
+        {
+            return false;
+        }
+        let r = radius.clamp(0.0, 0.5 * bounds.width().min(bounds.height()));
+        let (xl, xr) = rounded_rect_x_span(bounds, r, pt.y);
+        pt.x >= xl - eps && pt.x <= xr + eps
+    }
+
+    fn collect_meshes(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Mesh> {
+        fn walk(s: &egui::Shape, out: &mut Vec<egui::Mesh>) {
+            match s {
+                egui::Shape::Mesh(m) => out.push((**m).clone()),
+                egui::Shape::Vec(v) => {
+                    for c in v {
+                        walk(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn drive_with_occupancy(letter: &str, total: u64, free: u64) -> DriveState {
+        DriveState {
+            info: Drive {
+                root: PathBuf::from(format!(r"{letter}:\")),
+                label: format!("Drive {letter}"),
+                kind: DriveKind::Internal,
+                total,
+                free,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            },
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        }
+    }
+
+    #[test]
+    fn unified_tank_gradients_stay_inside_rounded_inner_frame_at_0_50_and_100_percent() {
+        let cases = [
+            ("hero", Vec2::new(88.0, 320.0), TankStyle::HERO),
+            ("narrow", Vec2::new(44.0, 68.0), TankStyle::NARROW),
+            ("thumbnail", Vec2::new(18.0, 26.0), TankStyle::THUMBNAIL),
+        ];
+        for (name, size, style) in cases {
+            for &fill_pct in &[0u64, 50, 100] {
+                let total = 100 << 30;
+                let free = (100 - fill_pct) << 30;
+                let d = drive_with_occupancy("C", total, free);
+                let now = if fill_pct >= 50 && style.show_projection {
+                    15 << 30
+                } else {
+                    0
+                };
+                let (mut app, _tx) = bare_app(KnownDirs::default());
+                app.scans_running = 0;
+                app.scan.progress.drive.store(usize::MAX, Relaxed);
+                app.reduced_motion = true;
+                app.drives.push(d);
+
+                let ctx = egui::Context::default();
+                setup_style(&ctx);
+                let mut drawn = Rect::NOTHING;
+                let out = run_timed_frame(&ctx, 1.0, |ui| {
+                    if style.animate {
+                        drawn = app.render_tank(ui, &app.drives[0], now, size, style);
+                    } else {
+                        let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                        drawn = r;
+                        mini_tank(ui.painter(), r, &app.drives[0]);
+                    }
+                });
+                let inner = drawn.shrink(2.0);
+                let meshes = collect_meshes(&out.shapes);
+                let expected_meshes = if fill_pct == 0 {
+                    0
+                } else if now > 0 {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(
+                    meshes.len(),
+                    expected_meshes,
+                    "{name} at {fill_pct}% should emit {expected_meshes} gradient meshes"
+                );
+                for (mi, mesh) in meshes.iter().enumerate() {
+                    assert!(!mesh.vertices.is_empty(), "{name} mesh {mi} empty");
+                    for v in &mesh.vertices {
+                        assert!(
+                            point_inside_rounded_rect(inner, style.inner_radius, v.pos),
+                            "{name} at {fill_pct}% mesh {mi} vertex {:?} bleeds outside rounded inner {:?} (r={})",
+                            v.pos,
+                            inner,
+                            style.inner_radius
+                        );
+                    }
+                }
+                for shape in flatten_shapes(&out) {
+                    if let egui::Shape::LineSegment { points, .. } = shape {
+                        for pt in points {
+                            assert!(
+                                point_inside_rounded_rect(inner, style.inner_radius, pt),
+                                "{name} at {fill_pct}% line endpoint {:?} bleeds outside rounded inner {:?} (r={})",
+                                pt,
+                                inner,
+                                style.inner_radius
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn header_brand_mark_has_flat_top_surface_and_rounded_bottom_corners() {
+        let (app, _tx) = bare_app(KnownDirs::default());
+        let shapes = painted_shapes(|ui| app.header(ui, &mut Clicks::default()));
+        let water_fill = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.fill == WATER && r.stroke.width == 0.0 => Some(r.clone()),
+                _ => None,
+            })
+            .expect("header brand mark should emit a WATER fill rect");
+        assert_eq!(
+            water_fill.corner_radius.nw, 0,
+            "header brand mark top-left corner must be flat"
+        );
+        assert_eq!(
+            water_fill.corner_radius.ne, 0,
+            "header brand mark top-right corner must be flat"
+        );
+        assert!(
+            water_fill.corner_radius.sw > 0 && water_fill.corner_radius.se > 0,
+            "header brand mark bottom corners must be rounded: {:?}",
+            water_fill.corner_radius
+        );
+        assert!(
+            (water_fill.rect.width() - 14.0).abs() < 0.01
+                && (water_fill.rect.height() - 9.0).abs() < 0.01,
+            "header brand mark fill should be the bottom half of 14x18 px, got {:?}",
+            water_fill.rect
+        );
+        let has_flat_meniscus = shapes.iter().any(|s| {
+            matches!(
+                s,
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == FOAM
+                        && (points[0].y - points[1].y).abs() < 0.01
+                        && (points[0].y - (water_fill.rect.min.y + 0.5)).abs() < 0.01
+            )
+        });
+        assert!(
+            has_flat_meniscus,
+            "header brand mark should paint a flat horizontal FOAM meniscus at the midline"
+        );
+    }
+
     #[test]
     fn inspected_block_sort_selector_orders_without_mutating_children() {
         let (mut app, tx) = bare_app(KnownDirs::default());
@@ -46215,6 +46714,186 @@ mod tests {
     }
 
     #[test]
+    fn switching_drives_eases_water_and_projection_with_cubic_out_and_snaps_when_reduced() {
+        for &narrow in &[false, true] {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.scans_running = 0;
+            app.scan.progress.drive.store(usize::MAX, Relaxed);
+            app.reduced_motion = false;
+            app.drives
+                .push(drive_with_occupancy("C", 100 << 30, 20 << 30)); // 80% used
+            app.drives
+                .push(drive_with_occupancy("D", 100 << 30, 70 << 30)); // 30% used
+            app.drive_sel = 0;
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let _ = run_timed_frame(&ctx, 0.0, |_| {});
+            let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+            let draw_tank = |app: &MopperApp, ui: &mut Ui, now: u64| {
+                if narrow {
+                    let sel = Sel {
+                        can_now: now,
+                        ..Default::default()
+                    };
+                    app.narrow_strip_with(ui, &mut Clicks::default(), sel);
+                } else {
+                    let d = &app.drives[app.drive_sel];
+                    let _ = app.tank(ui, d, now, Vec2::new(88.0, 320.0));
+                }
+            };
+
+            let mesh_bounds = |out: &egui::FullOutput| -> (f32, f32) {
+                let meshes = collect_meshes(&out.shapes);
+                assert_eq!(meshes.len(), 2, "expected water + projection meshes");
+                let water_top = meshes[0]
+                    .vertices
+                    .iter()
+                    .map(|v| v.pos.y)
+                    .fold(f32::INFINITY, f32::min);
+                let proj_h = meshes[1]
+                    .vertices
+                    .iter()
+                    .map(|v| v.pos.y)
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    - meshes[1]
+                        .vertices
+                        .iter()
+                        .map(|v| v.pos.y)
+                        .fold(f32::INFINITY, f32::min);
+                (water_top, proj_h)
+            };
+
+            // Initial settled frame on C: (80% full, 10% reclaimable).
+            let out_c = run_timed_frame(&ctx, 1.0, |ui| draw_tank(&app, ui, 10 << 30));
+            let (water_c, proj_c) = mesh_bounds(&out_c);
+
+            // Switch to D: (30% full, 20% reclaimable) at t=1.0.
+            app.drive_sel = 1;
+            let _ = run_timed_frame(&ctx, 1.0, |ui| draw_tank(&app, ui, 20 << 30));
+
+            // Mid-transition frame: water level and projection height ease smoothly (cubic ease-out).
+            let out_mid = run_timed_frame(&ctx, 1.0 + (motion::TANK_LEVEL_S as f64) * 0.35, |ui| {
+                draw_tank(&app, ui, 20 << 30);
+            });
+            let (water_mid, proj_mid) = mesh_bounds(&out_mid);
+            assert!(
+                out_mid.viewport_output[&egui::ViewportId::ROOT]
+                    .repaint_delay
+                    .is_zero(),
+                "narrow={narrow}: drive switch should request repaints mid-transition"
+            );
+
+            // Settled frame on D:.
+            let _ = run_timed_frame(&ctx, 1.0 + (motion::TANK_LEVEL_S as f64) + 0.15, |ui| {
+                draw_tank(&app, ui, 20 << 30);
+            });
+            let out_d = run_timed_frame(&ctx, 1.0 + (motion::TANK_LEVEL_S as f64) + 0.30, |ui| {
+                draw_tank(&app, ui, 20 << 30);
+            });
+            let (water_d, proj_d) = mesh_bounds(&out_d);
+            assert!(
+                water_mid > water_c + 0.5 && water_mid < water_d - 0.5,
+                "narrow={narrow}: water top should ease smoothly from {water_c} to {water_d}, got {water_mid}"
+            );
+            assert!(
+                proj_mid > proj_c + 0.5 && proj_mid < proj_d - 0.5,
+                "narrow={narrow}: projection height should ease smoothly from {proj_c} to {proj_d}, got {proj_mid}"
+            );
+            assert_eq!(
+                out_d.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX,
+                "narrow={narrow}: repaints must stop once drive-switch transition settles"
+            );
+
+            // Reduced motion: switching back to C: snaps in one frame with zero repaints.
+            app.reduced_motion = true;
+            app.drive_sel = 0;
+            let out_snap = run_timed_frame(&ctx, 2.0, |ui| draw_tank(&app, ui, 10 << 30));
+            let (water_snap, proj_snap) = mesh_bounds(&out_snap);
+            assert!(
+                (water_snap - water_c).abs() < 0.05 && (proj_snap - proj_c).abs() < 0.05,
+                "narrow={narrow}: reduced motion must snap to target in one frame"
+            );
+            assert_eq!(
+                out_snap.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX,
+                "narrow={narrow}: reduced motion snap must not schedule repaints"
+            );
+        }
+    }
+
+    #[test]
+    fn hero_tank_shows_labeled_quarter_ticks_and_hover_capacity_tooltip() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = true;
+        app.drives
+            .push(drive_with_occupancy("C", 100 << 30, 20 << 30)); // 80% full
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut tank_rect = Rect::NOTHING;
+        let out_idle = run_timed_frame(&ctx, 1.0, |ui| {
+            tank_rect = app.tank(ui, &app.drives[0], 10 << 30, Vec2::new(88.0, 320.0));
+        });
+        let texts: Vec<String> = placed(&out_idle).into_iter().map(|p| p.text).collect();
+        for tick in ["25%", "50%", "75%"] {
+            assert!(
+                texts.iter().any(|t| t == tick),
+                "hero tank should display labeled quarter tick {tick}, got {texts:?}"
+            );
+        }
+
+        // Hover over the hero tank -> tooltip shows occupancy %, used/free bytes, and projected free space.
+        let _ = run_ui_settled(
+            &ctx,
+            vec![egui::Event::PointerMoved(Pos2::new(700.0, 500.0))],
+            |ui| {
+                tank_rect = app.tank(ui, &app.drives[0], 10 << 30, Vec2::new(88.0, 320.0));
+            },
+        );
+        let hover_shapes = run_ui_settled(
+            &ctx,
+            vec![egui::Event::PointerMoved(tank_rect.center())],
+            |ui| {
+                let _ = app.tank(ui, &app.drives[0], 10 << 30, Vec2::new(88.0, 320.0));
+            },
+        );
+        let hover_text = shape_texts(&hover_shapes).join("\n");
+        assert!(
+            hover_text.contains("80.0% full"),
+            "tooltip should show occupancy %, got:\n{hover_text}"
+        );
+        assert!(
+            hover_text.contains("used") && hover_text.contains("free"),
+            "tooltip should show used and free bytes, got:\n{hover_text}"
+        );
+        assert!(
+            hover_text.contains("After cleaning:"),
+            "tooltip should show projected free space after cleaning, got:\n{hover_text}"
+        );
+
+        // Secondary drive-row mini_tank must stay free of tick labels and projection bands.
+        let out_mini = run_timed_frame(&ctx, 1.3, |ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 26.0), Sense::hover());
+            mini_tank(ui.painter(), r, &app.drives[0]);
+        });
+        let mini_texts: Vec<String> = placed(&out_mini).into_iter().map(|p| p.text).collect();
+        assert!(
+            mini_texts.is_empty(),
+            "drive-row thumbnail must not draw tick labels, got {mini_texts:?}"
+        );
+        assert_eq!(
+            count_meshes(&out_mini.shapes),
+            1,
+            "drive-row thumbnail must draw only the water fill mesh (no projection band)"
+        );
+    }
+
+    #[test]
     fn folder_row_bars_and_folder_detail_metadata() {
         let water_bar_fill = Color32::from_rgba_unmultiplied(WATER.r(), WATER.g(), WATER.b(), 190);
         let count_bars = |row: FolderRow<'_>| {
@@ -46332,6 +47011,67 @@ mod tests {
         assert!(
             !logs_text.contains("unknown"),
             "folder_detail must omit age when newest == 0:\n{logs_text}"
+        );
+    }
+
+    #[test]
+    fn narrow_strip_tank_has_full_parity_with_projection_and_active_sweep() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = false;
+        app.drives
+            .push(drive_with_occupancy("C", 100 << 30, 20 << 30));
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+        // With positive sel.can_now: narrow strip tank renders water gradient + SHALLOWS reclaimable band + dashed line.
+        let sel = Sel {
+            can_now: 15 << 30,
+            ..Default::default()
+        };
+        let out_proj = run_timed_frame(&ctx, 1.0, |ui| {
+            app.narrow_strip_with(ui, &mut Clicks::default(), sel);
+        });
+        assert_eq!(
+            count_meshes(&out_proj.shapes),
+            2,
+            "narrow strip tank should emit water gradient + reclaimable projection meshes"
+        );
+        let has_dashed_projection = flatten_shapes(&out_proj).iter().any(|s| {
+            matches!(
+                s,
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == SHALLOWS
+            )
+        });
+        assert!(
+            has_dashed_projection,
+            "narrow strip tank should paint dashed SHALLOWS projection line"
+        );
+
+        // Active scan: narrow strip tank runs paint_progress_edge sweep mesh even with no selection.
+        app.scans_running = 1;
+        let out_active = run_timed_frame(&ctx, 1.5, |ui| {
+            app.narrow_strip_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert!(
+            count_meshes(&out_active.shapes) >= 2,
+            "narrow strip tank should paint water gradient + active progress sweep mesh"
+        );
+
+        // Reduced motion during active scan: static hairline (no moving sweep mesh).
+        app.reduced_motion = true;
+        app.motion().apply_to_ctx(&ctx);
+        let out_reduced = run_timed_frame(&ctx, 2.0, |ui| {
+            app.narrow_strip_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert_eq!(
+            count_meshes(&out_reduced.shapes),
+            1,
+            "reduced motion narrow strip tank should show static hairline (no moving sweep mesh)"
         );
     }
 }
