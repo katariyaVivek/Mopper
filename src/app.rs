@@ -13643,13 +13643,18 @@ fn folder_row_with_id(ui: &mut Ui, id: Option<egui::Id>, row: FolderRow<'_>) -> 
         paint_focus_ring(ui, rect, 6.0, &resp);
     }
     let meta_text = folder_meta_text(share, files, newest);
-    if cut || !meta_text.is_empty() {
-        let tip = if meta_text.is_empty() {
-            name.to_string()
-        } else {
-            format!("{name}\n{meta_text}")
-        };
+    let tip = if meta_text.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}\n{meta_text}")
+    };
+    if cut {
         accessible_tooltip(&resp, &tip);
+    } else if !meta_text.is_empty() {
+        // Hover only: a tooltip opened by focus takes the next Escape, so
+        // moving to a row would make closing a panel need two presses.
+        a11y::describe(&resp, &tip);
+        resp.clone().on_hover_text(&tip);
     }
     if can_open {
         a11y::disclosure(&resp, &format!("{name}, {size}"), open);
@@ -25398,6 +25403,7 @@ mod tests {
             root_path: PathBuf::from("/c/Users"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "Users".into(),
@@ -27439,6 +27445,10 @@ mod tests {
 
     /// Collect all shapes emitted while drawing `draw`.
     fn painted_shapes(draw: impl FnMut(&mut Ui)) -> Vec<egui::Shape> {
+        painted_shapes_in(Vec2::new(1280.0, 800.0), draw)
+    }
+
+    fn painted_shapes_in(size: Vec2, draw: impl FnMut(&mut Ui)) -> Vec<egui::Shape> {
         fn flatten(s: &egui::Shape, out: &mut Vec<egui::Shape>) {
             match s {
                 egui::Shape::Vec(v) => v.iter().for_each(|c| flatten(c, out)),
@@ -27448,7 +27458,7 @@ mod tests {
         let ctx = egui::Context::default();
         setup_style(&ctx);
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, draw);
@@ -29195,7 +29205,10 @@ mod tests {
             "depth-4 child should never expand: {texts:?}"
         );
 
-        let shapes = painted_shapes(|ui| {
+        // Tall enough that every row stays in view with Windows' taller fonts
+        // and the note under each open folder; rows out of view aren't drawn.
+        let size = Vec2::new(1280.0, 1600.0);
+        let shapes = painted_shapes_in(size, |ui| {
             ui.set_width(198.0);
             app.largest(ui, &app.drives[0], &mut Clicks::default());
         });
@@ -29227,7 +29240,7 @@ mod tests {
         setup_style(&ctx);
         let mut clicks = Clicks::default();
         let press = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             events: vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -29245,7 +29258,7 @@ mod tests {
         });
         out.textures_delta.clear();
         let release = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             events: vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
