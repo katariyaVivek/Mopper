@@ -7516,7 +7516,7 @@ impl MopperApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(10.0);
-                        if link(ui, link_text, 13.0) {
+                        if disclosure_link(ui, link_text, 13.0, self.details_open) {
                             c.details = true;
                         }
                     });
@@ -9791,17 +9791,30 @@ impl MopperApp {
                 let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
                 size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
                 a11y::row_summary(&resp, &[m.name, m.consequence, &size]);
-                let r = link_in_rect(
-                    ui,
-                    hit,
-                    ui.scope_id().with(("act", m.name)),
-                    label,
-                    &format!("{label}, {}", m.name),
-                    13.0,
-                    SHALLOWS,
-                    true,
-                    None,
-                );
+                let action_id = ui.scope_id().with(("act", m.name));
+                let action_label = format!("{label}, {}", m.name);
+                let r = match act {
+                    ManagedAction::Tool(_) => link_in_rect(
+                        ui,
+                        hit,
+                        action_id,
+                        label,
+                        &action_label,
+                        13.0,
+                        SHALLOWS,
+                        true,
+                        None,
+                    ),
+                    ManagedAction::Directions { text, .. } => disclosure_link_in_rect(
+                        ui,
+                        hit,
+                        action_id,
+                        label,
+                        &action_label,
+                        13.0,
+                        self.directions == Some(text),
+                    ),
+                };
                 if r.clicked() {
                     match act {
                         ManagedAction::Tool(t) => c.tool = Some(t),
@@ -10322,7 +10335,13 @@ impl MopperApp {
                                 (0, n) => format!("Personal data included · {}", amount(n)),
                                 (k, n) => format!("Personal data · {} kept, {} included", amount(k), amount(n)),
                             };
-                            if link_color(ui, &format!("{summary} · {verb}"), 13.0, FOAM) {
+                            if disclosure_link_color(
+                                ui,
+                                &format!("{summary} · {verb}"),
+                                13.0,
+                                FOAM,
+                                self.open_kept,
+                            ) {
                                 c.kept = true;
                             }
                         }
@@ -13480,6 +13499,39 @@ fn link_in_rect(
     )
 }
 
+fn disclosure_link_in_rect(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+    expanded: bool,
+) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(
+        text.into(),
+        FontId::proportional(size),
+        Color32::PLACEHOLDER,
+    );
+    let r = ui.interact(rect, id, Sense::click());
+    let pos = rect.center() - g.size() / 2.0;
+    let text_rect = Rect::from_min_size(pos, g.size());
+    paint_link(
+        ui,
+        LinkRects {
+            hit: rect,
+            text: text_rect,
+        },
+        g,
+        SHALLOWS,
+        true,
+        &r,
+        ControlState::of(ui, &r, true),
+    );
+    a11y::disclosure(&r, accessible_label, expanded);
+    r
+}
+
 fn link_with_blocker(
     ui: &mut Ui,
     id: egui::Id,
@@ -13548,11 +13600,10 @@ fn link_color_labeled_response(
     link_color_labeled_response_inner(ui, None, text, accessible_label, size, color)
 }
 
-fn link_color_labeled_response_inner(
+fn inline_link_response(
     ui: &mut Ui,
     id: Option<egui::Id>,
     text: &str,
-    accessible_label: &str,
     size: f32,
     color: Color32,
 ) -> egui::Response {
@@ -13570,7 +13621,6 @@ fn link_color_labeled_response_inner(
         }
         None => ui.allocate_exact_size(link_hit_size(text_size), Sense::click()),
     };
-    a11y::link(&resp, accessible_label);
     let text_x = if text_size.x < rect.width() {
         rect.center().x - text_size.x / 2.0
     } else {
@@ -13594,6 +13644,35 @@ fn link_color_labeled_response_inner(
         state,
     );
     resp
+}
+
+fn link_color_labeled_response_inner(
+    ui: &mut Ui,
+    id: Option<egui::Id>,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+    color: Color32,
+) -> egui::Response {
+    let resp = inline_link_response(ui, id, text, size, color);
+    a11y::link(&resp, accessible_label);
+    resp
+}
+
+fn disclosure_link(ui: &mut Ui, text: &str, size: f32, expanded: bool) -> bool {
+    disclosure_link_color(ui, text, size, SHALLOWS, expanded)
+}
+
+fn disclosure_link_color(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    expanded: bool,
+) -> bool {
+    let resp = inline_link_response(ui, None, text, size, color);
+    a11y::disclosure(&resp, text, expanded);
+    resp.clicked()
 }
 
 fn sort_link(ui: &mut Ui, text: &str, active: bool) -> bool {
@@ -27854,7 +27933,8 @@ mod tests {
         });
         assert_eq!(d_chip.toggled(), Some(a11y::Toggled::False));
         let details_link = find_a11y(&strip_tree, |n| n.label() == Some("Drive details"));
-        assert_eq!(details_link.role(), a11y::Role::Link);
+        assert_eq!(details_link.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(details_link.is_expanded(), Some(false));
 
         // Managed block disclosure + action button.
         app.managed_open = true;
@@ -27959,6 +28039,109 @@ mod tests {
                 && n.label().is_some_and(|l| l.starts_with("Users,"))
         });
         assert_eq!(f_row.is_expanded(), Some(true));
+    }
+
+    #[test]
+    fn a11y_inline_disclosure_links_report_expanded_state() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut d1 = test_drive(Path::new(r"C:\"));
+        d1.recycle_bin = 10 << 20;
+        tx.send(ScanEvent::Drives(vec![d1])).unwrap();
+        app.drain_events();
+        app.drives[0]
+            .root_files
+            .push(("hiberfil.sys".into(), 6 << 30));
+        app.auto_done = true;
+
+        // 1. narrow_strip_with: collapsed -> expanded.
+        app.details_open = false;
+        let collapsed_strip = a11y_tree(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+        let collapsed_details = find_a11y(&collapsed_strip, |n| n.label() == Some("Drive details"));
+        assert_eq!(collapsed_details.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(collapsed_details.is_expanded(), Some(false));
+
+        app.details_open = true;
+        let expanded_strip = a11y_tree(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+        let expanded_details =
+            find_a11y(&expanded_strip, |n| n.label() == Some("Hide drive details"));
+        assert_eq!(expanded_details.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(expanded_details.is_expanded(), Some(true));
+
+        // 2. managed_block: ManagedAction::Directions exposes DisclosureTriangle + expanded,
+        //    while ManagedAction::Tool stays Role::Button.
+        app.managed_open = true;
+        let managed = app.managed();
+        let dir_text = managed
+            .iter()
+            .find_map(|m| match m.action {
+                ManagedAction::Directions { text, .. } => Some(text),
+                ManagedAction::Tool(_) => None,
+            })
+            .expect("hiberfil.sys should produce a Directions item");
+
+        app.directions = None;
+        let collapsed_managed =
+            a11y_tree(|ui| app.managed_block(ui, &managed, &mut Clicks::default()));
+        let collapsed_dir = find_a11y(&collapsed_managed, |n| {
+            n.label() == Some("How to turn off, Hibernation file")
+        });
+        assert_eq!(collapsed_dir.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(collapsed_dir.is_expanded(), Some(false));
+        let tool_btn = find_a11y(&collapsed_managed, |n| {
+            n.label().is_some_and(|l| l.contains("Recycle Bin"))
+        });
+        assert_eq!(tool_btn.role(), a11y::Role::Button);
+
+        app.directions = Some(dir_text);
+        let expanded_managed =
+            a11y_tree(|ui| app.managed_block(ui, &managed, &mut Clicks::default()));
+        let expanded_dir = find_a11y(&expanded_managed, |n| {
+            n.label() == Some("How to turn off, Hibernation file")
+        });
+        assert_eq!(expanded_dir.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(expanded_dir.is_expanded(), Some(true));
+
+        // 3. opened(): personal data toggle exposes DisclosureTriangle + expanded,
+        //    while Show in Explorer stays Role::Link.
+        let mut f = test_finding(
+            "Old game",
+            "Leftover files.",
+            Some("leftovers"),
+            200 << 20,
+            r"C:\OldGame",
+        );
+        f.personal.push(PersonalData {
+            label: "Saved games".into(),
+            path: PathBuf::from(r"C:\OldGame\Saves"),
+            bytes: 20 << 20,
+        });
+        app.findings.push(f);
+        app.checked.push(false);
+        app.order[0].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+
+        app.open_kept = false;
+        let collapsed_opened = a11y_tree(|ui| app.opened(ui, 0, &mut Clicks::default()));
+        let collapsed_kept = find_a11y(&collapsed_opened, |n| {
+            n.label()
+                .is_some_and(|l| l.starts_with("Saved games kept") && l.ends_with("· show"))
+        });
+        assert_eq!(collapsed_kept.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(collapsed_kept.is_expanded(), Some(false));
+        let show_link = find_a11y(&collapsed_opened, |n| {
+            n.label() == Some("Show in Explorer: Old game")
+        });
+        assert_eq!(show_link.role(), a11y::Role::Link);
+
+        app.open_kept = true;
+        let expanded_opened = a11y_tree(|ui| app.opened(ui, 0, &mut Clicks::default()));
+        let expanded_kept = find_a11y(&expanded_opened, |n| {
+            n.label()
+                .is_some_and(|l| l.starts_with("Saved games kept") && l.ends_with("· hide"))
+        });
+        assert_eq!(expanded_kept.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(expanded_kept.is_expanded(), Some(true));
     }
 
     #[test]
