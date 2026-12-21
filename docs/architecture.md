@@ -22,8 +22,9 @@ copy rules are in `docs/wireframes.md`. In code, `app.rs` draws:
   link sits left of the status (only where it fits beside the name).
 - **Left column** (300 px): free space, the tank, *Largest on C:* beside it
   (opens in place, one level at a time, with an *Inspect* link on opened
-  folders), *Choose folder…* ("or drag any folder here") beneath it, and other
-  drives as small tanks.
+  folders, plus inline *Copy summary* and *Copy CSV* links once scanned),
+  *Choose folder…* ("or drag any folder here") beneath it, and other drives as
+  small tanks.
 - **Checklist**: *Inspected folder* (when open via drag-and-drop, *Choose
   folder…*, or *Inspect*; information only, no checkboxes, unlimited depth),
   *What grew*, *Windows-managed storage* (no checkboxes; buttons open the
@@ -82,6 +83,7 @@ the frame, so drawing code only reads state.
 | `pace.rs` | Decision 23: when scanner threads run at normal priority and when they drop to background mode. |
 | `heapstats.rs` | Experiment-only heap counter (`--features heap-stats`). |
 | `report.rs` | `mopper --report <file>`: the same scan without a window; validates the target file before scanning (never overwrites, decision 22) and writes redacted timings, metrics, and per-group totals to a text file. Pass `--include-paths` to include individual findings and raw local paths (with a privacy warning banner). |
+| `export.rs` | Pure read-only clipboard formatters (zero disk writes) converting in-memory scanned drives, inspected folders/files, and cleanup `Receipt` records into plain-text summaries and formula-safe RFC 4180 CSV for the inline *Copy summary*, *Copy CSV*, and *Copy receipt* links. |
 | `platform.rs` | OS calls: drives, free space, whether Mopper runs as administrator (`is_elevated`, the token's elevation), installed apps (registry, Store packages), running programs (Toolhelp snapshot and `QueryFullProcessImageNameW`; `/proc` on Linux), the Recycle Bin (`Recycler`; its size), memory use, background I/O priority, opening Explorer and Windows settings pages (`WinTool`), native folder picking (`pick_folder` via `IFileOpenDialog` with `FOS_PICKFOLDERS`), link-safe path inspection (`inspect_path_kind`), path normalization and ancestor breadcrumbs (`normalize_inspect_path`, `ancestor_paths`), and an app's uninstaller: `uninstall_command` reads the entry now (`msiexec.exe /x {code}` from System32 for a Windows Installer product, else `UninstallString` with `%variables%` expanded, never the quiet one; `NoRemove` refuses), `split_command` splits it without ever running a program the line doesn't name, `start_uninstaller` starts it with `ShellExecuteExW` (no verb, so Windows asks for permission only when the uninstaller needs it; COM initialised on that thread, over Mopper's window), and `still_listed` says whether the entry is still there (only "not found" is gone). On Linux `MOPPER_FAKE_APPS` stands in, with a marker file per app. `fixed_disk_kind` decides whether a "fixed" drive is internal (bus type and hot-plug, decision 7); `KnownDirs::only_on` keeps the known folders on given drives. Non-Windows stubs exist so the code builds and tests on Linux. |
 
 ## Scan phases
@@ -181,6 +183,17 @@ The scan is ordered for **time to first useful result** (decision 6A):
     reused only as an immediate preview when the folder is already above
     1 MiB. Closing the card cancels any active walk, frees its temporary
     `DirNode`, and returns to zero idle repaints.
+11. **On-demand largest files & types** (collapsed *Largest files & types*
+    card under *Largest on C:*) — read-only, leaves the default Phase 4
+    `Walker::walk_at` path untouched. Enforces drive consent on unscanned
+    removable or network drives (decision 7), then runs a dedicated
+    cancellable worker (`mopper-largest-files`) over `walk::list_dir` with
+    adaptive pacing (`pace::obey()` / `pace::enter_active()`). Collects up to
+    50 largest non-cloud, non-link files (≥ 50 MiB) in a bounded min-heap and
+    aggregates bytes by coarse category and top extensions without per-file
+    heap allocations. Closing the card, clicking *Cancel*, switching drives,
+    or running *Scan again* cancels the worker, frees temporary state, and
+    returns to zero idle repaints.
 
 ## Keeping the PC responsive (decisions 6C and 23)
 

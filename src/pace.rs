@@ -13,7 +13,7 @@
 
 use crate::platform;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Why the scan is running the way it is right now.
@@ -50,6 +50,7 @@ const TICK: Duration = Duration::from_millis(250);
 
 static STATE: AtomicU8 = AtomicU8::new(FAST);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static EXTRA_ACTIVE: AtomicU32 = AtomicU32::new(0);
 
 /// Time spent in each state while scanning, for the report.
 pub struct Stats {
@@ -100,12 +101,34 @@ pub fn init_thread() {
 
 static MONITOR: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
+fn monitor_active() -> bool {
+    ACTIVE.load(Relaxed) || EXTRA_ACTIVE.load(Relaxed) > 0
+}
+
 /// Marks whether a scan is running; the monitor sleeps while none is.
 pub fn set_active(on: bool) {
     ACTIVE.store(on, Relaxed);
     if let Some(t) = MONITOR.get() {
         t.unpark();
     }
+}
+
+/// RAII guard keeping the pace monitor awake for on-demand background walks
+/// without clobbering `scanner.rs`'s `set_active(bool)` state.
+pub struct ActiveGuard;
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        EXTRA_ACTIVE.fetch_sub(1, Relaxed);
+    }
+}
+
+pub fn enter_active() -> ActiveGuard {
+    EXTRA_ACTIVE.fetch_add(1, Relaxed);
+    if let Some(t) = MONITOR.get() {
+        t.unpark();
+    }
+    ActiveGuard
 }
 
 /// Hysteresis for the disk signal.
@@ -160,11 +183,11 @@ fn spawn_monitor(mode: Mode) {
             let mut disk = platform::OtherWrites::open();
             let mut hot = DiskHot::default();
             loop {
-                while !ACTIVE.load(Relaxed) {
+                while !monitor_active() {
                     std::thread::park();
                 }
                 let mut last = Instant::now();
-                while ACTIVE.load(Relaxed) {
+                while monitor_active() {
                     std::thread::park_timeout(TICK);
                     let writes = disk.as_mut().and_then(|d| d.bytes_per_sec());
                     if let Some(w) = writes {

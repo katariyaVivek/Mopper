@@ -9,6 +9,7 @@
 use crate::a11y;
 use crate::clean::{self, Receipt};
 use crate::elevated;
+use crate::export;
 use crate::history;
 use crate::knowledge;
 use crate::model::*;
@@ -327,6 +328,7 @@ struct Clicks {
     uninstall_clean: bool,
     choose_folder: bool,
     inspect: Option<PathBuf>,
+    inspect_trigger: Option<egui::Id>,
     inspect_confirm: bool,
     inspect_close: bool,
     inspect_child: Option<String>,
@@ -335,6 +337,11 @@ struct Clicks {
     inspect_show_all: bool,
     inspect_query: Option<String>,
     inspect_search_all: bool,
+    largest_files_toggle: bool,
+    largest_files_scan: bool,
+    largest_files_confirm: bool,
+    largest_files_cancel: bool,
+    largest_files_show_all: bool,
     close_guard: Option<CloseGuardClick>,
     focus_after: Option<egui::Id>,
 }
@@ -361,6 +368,56 @@ struct InspectWalk {
 impl Drop for InspectWalk {
     fn drop(&mut self) {
         self.cancel.store(true, Relaxed);
+    }
+}
+
+/// A running `mopper-largest-files` thread. Dropping it cancels the walk.
+struct LargestFilesWalk {
+    handle: Option<std::thread::JoinHandle<walk::LargestFilesScan>>,
+    cancel: Arc<AtomicBool>,
+    counters: Arc<walk::Counters>,
+}
+
+impl Drop for LargestFilesWalk {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+enum LargestFilesStage {
+    Idle,
+    /// Unscanned removable or network drive: wait for explicit consent before
+    /// listing any directories (decision 7).
+    NeedConsent {
+        drive_label: Option<String>,
+        drive_kind: Option<DriveKind>,
+    },
+    Scanning(LargestFilesWalk),
+    Ready(walk::LargestFilesScan),
+    Error(String),
+}
+
+struct LargestFilesState {
+    open: bool,
+    show_all: bool,
+    drive_root: Option<PathBuf>,
+    stage: LargestFilesStage,
+}
+
+impl Default for LargestFilesState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            show_all: false,
+            drive_root: None,
+            stage: LargestFilesStage::Idle,
+        }
+    }
+}
+
+impl LargestFilesState {
+    fn is_scanning(&self) -> bool {
+        matches!(self.stage, LargestFilesStage::Scanning(_))
     }
 }
 
@@ -611,7 +668,6 @@ struct VisibleApps {
     matches: usize,
     total: usize,
     filtering: bool,
-    job_row: Option<usize>,
     active_count: usize,
     measured_bytes: u64,
     has_unmeasured_settled: bool,
@@ -626,7 +682,6 @@ struct VisibleAppsKey {
     apps_query: String,
     apps_sort: AppSort,
     apps_all: bool,
-    uninstall_app: Option<InstalledApp>,
     drives_pending_mask: u64,
 }
 
@@ -680,6 +735,24 @@ struct InspectSearchKey {
 struct InspectSearchCache {
     key: InspectSearchKey,
     matches: Vec<FolderMatch>,
+}
+
+/// Inputs that determine `MopperApp::checklist_search_cache`.
+#[derive(Clone, PartialEq, Eq)]
+struct ChecklistSearchKey {
+    query: String,
+    drive_sel: usize,
+    findings_rev: u64,
+    findings_len: usize,
+    findings_ptr: usize,
+    order_len: [usize; 2],
+    order_ptr: [usize; 2],
+}
+
+/// Cached matching finding indices per group for `MopperApp::checklist_query`.
+struct ChecklistSearchCache {
+    key: ChecklistSearchKey,
+    matches: [Vec<usize>; 2],
 }
 
 /// Searches all descendant folders in `root` using case-insensitive substring
@@ -1097,6 +1170,10 @@ pub struct MopperApp {
     findings: Vec<Finding>,
     /// Cached drive index per finding (parallel to `findings`).
     finding_drive: Vec<usize>,
+    /// Precomputed lowercase searchable text per finding (parallel to `findings`).
+    finding_search_text: Vec<String>,
+    /// Monotonic revision bumped whenever `findings` or `finding_drive` changes.
+    findings_rev: u64,
     checked: Vec<bool>,
     /// Arrival order per group; never re-sorted (decision 12).
     order: [Vec<usize>; 2],
@@ -1131,6 +1208,8 @@ pub struct MopperApp {
     show_more: [bool; 2],
     /// Live search query filtering the cleanup checklist in memory.
     checklist_query: String,
+    /// Cached matching finding indices per group for `checklist_query`.
+    checklist_search_cache: Option<ChecklistSearchCache>,
     details_open: bool,
     /// What cleaning did, per finding (same index as `findings`).
     outcome: Vec<Option<Result<Receipt, CleanError>>>,
@@ -1139,6 +1218,10 @@ pub struct MopperApp {
     /// Widget that held keyboard focus before `CloseGuard::Prompt` opened,
     /// restored when the prompt dismisses back to `CloseGuard::Idle`.
     close_guard_return_focus: Option<egui::Id>,
+    /// Next widget to receive keyboard focus at the end of `draw`.
+    pending_focus: Option<egui::Id>,
+    /// Trigger widget that opened `inspected_block`, restored when it closes.
+    inspect_return_focus: Option<egui::Id>,
     retry_only: Option<usize>,
     last_clean: Option<Cleaned>,
     /// Drive roots whose Recycle Bin size a finished clean re-measured since
@@ -1202,6 +1285,10 @@ pub struct MopperApp {
     reduced_motion: bool,
     /// On-demand folder inspector card (read-only, unlimited depth).
     inspected: Option<InspectedFolder>,
+    /// One-shot scroll target: bring `inspected_block` into view on open.
+    scroll_to_inspect: bool,
+    /// On-demand drive-wide largest files & file-type scan card (read-only).
+    largest_files: LargestFilesState,
     /// Live filter query inside *Inspected folder* (in-memory subtree search).
     inspect_query: String,
     inspect_search_all: bool,
@@ -1242,6 +1329,8 @@ impl MopperApp {
             drives: vec![],
             findings: vec![],
             finding_drive: vec![],
+            finding_search_text: vec![],
+            findings_rev: 0,
             checked: vec![],
             order: [vec![], vec![]],
             apps: vec![],
@@ -1266,6 +1355,7 @@ impl MopperApp {
             directions: None,
             show_more: [false, false],
             checklist_query: String::new(),
+            checklist_search_cache: None,
             details_open: false,
             outcome: vec![],
             clean_state: CleanState::Idle,
@@ -1317,11 +1407,15 @@ impl MopperApp {
             reduced_motion: platform::reduced_motion(),
             copied: None,
             inspected: None,
+            scroll_to_inspect: false,
+            largest_files: LargestFilesState::default(),
             inspect_query: String::new(),
             inspect_search_all: false,
             inspect_search_cache: None,
             picker: None,
             pick_fn: platform::pick_folder,
+            pending_focus: None,
+            inspect_return_focus: None,
         }
     }
 
@@ -1374,9 +1468,15 @@ impl MopperApp {
         })
     }
 
-    /// Open `raw_path` in the in-place *Inspected folder* card. Cancels any
-    /// previous inspection walk and frees its temporary `DirNode`.
+    /// Open `raw_path` in the in-place *Inspected folder* card and scroll it
+    /// into view. Cancels any previous inspection walk and frees its temporary
+    /// `DirNode`.
     fn open_inspect(&mut self, raw_path: PathBuf, confirmed: bool) {
+        self.scroll_to_inspect = true;
+        self.start_inspect(raw_path, confirmed, true);
+    }
+
+    fn start_inspect(&mut self, raw_path: PathBuf, confirmed: bool, use_preview: bool) {
         drop_inspected_off_ui(self.inspected.take());
         self.inspect_query.clear();
         self.inspect_search_all = false;
@@ -1409,7 +1509,7 @@ impl MopperApp {
                     .into(),
             )
         } else {
-            let preview = self.cached_preview(&path);
+            let preview = use_preview.then(|| self.cached_preview(&path)).flatten();
             let cancel = Arc::new(AtomicBool::new(false));
             let counters = Arc::new(walk::Counters::default());
             let c_flag = cancel.clone();
@@ -1505,6 +1605,7 @@ impl MopperApp {
     fn close_inspect(&mut self) {
         // Cancels any active walk/refresh synchronously and offloads large `DirNode` drops.
         drop_inspected_off_ui(self.inspected.take());
+        self.scroll_to_inspect = false;
         self.inspect_query.clear();
         self.inspect_search_all = false;
         self.inspect_search_cache = None;
@@ -1634,11 +1735,127 @@ impl MopperApp {
         }
     }
 
+    fn largest_files_running(&self) -> bool {
+        self.largest_files.is_scanning()
+    }
+
+    /// Why an on-demand largest-files scan is currently unavailable.
+    fn largest_files_blocker(&self) -> Option<&'static str> {
+        if self.restarting || self.scans_running > 0 {
+            Some("Available once the scan that's running finishes.")
+        } else if matches!(self.clean_state, CleanState::Running { .. }) {
+            Some("Available once the cleaning that's running finishes.")
+        } else if self.retry.is_some() {
+            Some("Available once measuring as administrator finishes.")
+        } else if self.uninstall_busy() {
+            Some("Available once the app being uninstalled is done.")
+        } else {
+            None
+        }
+    }
+
+    fn start_largest_files_scan(&mut self, confirmed: bool) {
+        if self.largest_files_running() || self.largest_files_blocker().is_some() {
+            return;
+        }
+        let Some(d) = self.drives.get(self.drive_sel) else {
+            return;
+        };
+        let root = d.info.root.clone();
+        self.largest_files.open = true;
+        self.largest_files.show_all = false;
+        self.largest_files.drive_root = Some(root.clone());
+
+        if !confirmed {
+            if let Some((drive_label, drive_kind)) = self.drive_needs_consent(&root) {
+                self.largest_files.stage = LargestFilesStage::NeedConsent {
+                    drive_label,
+                    drive_kind,
+                };
+                return;
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(walk::Counters::default());
+        let c_flag = cancel.clone();
+        let c_cnt = counters.clone();
+        let walk_root = root;
+        let repaint = repaint_window();
+        match std::thread::Builder::new()
+            .name("mopper-largest-files".into())
+            .spawn(move || {
+                crate::pace::init_thread();
+                let _pace_guard = crate::pace::enter_active();
+                let res = walk::scan_largest_files_and_types(
+                    &walk_root,
+                    walk::LARGEST_FILES_MIN_BYTES,
+                    walk::LARGEST_FILES_LIMIT,
+                    &c_flag,
+                    &c_cnt,
+                );
+                repaint();
+                res
+            }) {
+            Ok(handle) => {
+                self.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+                    handle: Some(handle),
+                    cancel,
+                    counters,
+                });
+            }
+            Err(e) => {
+                self.largest_files.stage =
+                    LargestFilesStage::Error(format!("Couldn't start scanning this drive: {e}"));
+            }
+        }
+    }
+
+    fn cancel_largest_files(&mut self) {
+        // Dropping `LargestFilesWalk` signals `cancel` immediately and frees temporary state.
+        self.largest_files.stage = LargestFilesStage::Idle;
+        self.largest_files.show_all = false;
+    }
+
+    fn reset_largest_files(&mut self) {
+        self.largest_files.open = false;
+        self.largest_files.show_all = false;
+        self.largest_files.drive_root = None;
+        self.largest_files.stage = LargestFilesStage::Idle;
+    }
+
+    /// Poll the `mopper-largest-files` worker thread. Returns `Some(Duration)`
+    /// only while scanning so idle repaints stay at zero.
+    fn poll_largest_files(&mut self) -> Option<Duration> {
+        let finished = matches!(
+            &self.largest_files.stage,
+            LargestFilesStage::Scanning(walk)
+                if walk.handle.as_ref().is_some_and(|h| h.is_finished())
+        );
+        if finished {
+            let old = std::mem::replace(&mut self.largest_files.stage, LargestFilesStage::Idle);
+            if let LargestFilesStage::Scanning(mut walk) = old {
+                self.largest_files.stage = match walk.handle.take().map(|h| h.join()) {
+                    Some(Ok(res)) if res.cancelled => LargestFilesStage::Idle,
+                    Some(Ok(res)) => LargestFilesStage::Ready(res),
+                    _ => LargestFilesStage::Error(
+                        "Scanning largest files stopped unexpectedly.".into(),
+                    ),
+                };
+            }
+        }
+        if self.largest_files_running() {
+            Some(Duration::from_millis(250))
+        } else {
+            None
+        }
+    }
+
     fn motion(&self) -> Motion {
         Motion::new(self.reduced_motion)
     }
 
-    /// True while a scan, clean, administrator retry, folder inspection, or uninstall wait is active.
+    /// True while a scan, clean, administrator retry, folder inspection, largest-files scan, or uninstall wait is active.
     fn is_active(&self) -> bool {
         self.scans_running > 0
             || self.restarting
@@ -1649,6 +1866,7 @@ impl MopperApp {
                 .inspected
                 .as_ref()
                 .is_some_and(InspectedFolder::is_measuring)
+            || self.largest_files_running()
             || self.uninstall_busy()
     }
 
@@ -1664,6 +1882,7 @@ impl MopperApp {
                 .inspected
                 .as_ref()
                 .is_some_and(InspectedFolder::is_measuring)
+            || self.largest_files_running()
             || matches!(
                 self.uninstall.as_ref().map(|j| &j.stage),
                 Some(Stage::Starting(_) | Stage::Looking { .. })
@@ -1717,6 +1936,8 @@ impl MopperApp {
             Some("Cancel or confirm the pending cleanup first.")
         } else if self.retry.is_some() {
             Some("Available once measuring as administrator finishes.")
+        } else if self.largest_files_running() {
+            Some("Available once the largest-files scan finishes.")
         } else if self.uninstall_busy() {
             Some("Available once the app being uninstalled is done.")
         } else {
@@ -1738,6 +1959,8 @@ impl MopperApp {
             Some("Cancel or confirm the pending cleanup first.")
         } else if self.retry.is_some() {
             Some("Available once measuring as administrator finishes.")
+        } else if self.largest_files_running() {
+            Some("Available once the largest-files scan finishes.")
         } else if self.uninstall_busy() {
             Some("Available once the app being uninstalled is done.")
         } else {
@@ -1855,6 +2078,7 @@ impl MopperApp {
     fn can_retry(&self) -> bool {
         self.can_elevate
             && self.retry.is_none()
+            && !self.largest_files_running()
             && self.scans_running == 0
             && !self.restarting
             && matches!(self.clean_state, CleanState::Idle)
@@ -2121,15 +2345,15 @@ impl MopperApp {
         self.drives.clear();
         self.findings.clear();
         self.finding_drive.clear();
+        self.finding_search_text.clear();
+        self.findings_rev = self.findings_rev.wrapping_add(1);
         self.checked.clear();
         self.order = [vec![], vec![]];
         self.apps.clear();
         self.apps_loaded = false;
         self.folder_explanations.clear();
         self.folder_explanations_apps_loaded = false;
-        if let Some(insp) = self.inspected.as_mut() {
-            insp.cache = None;
-        }
+        self.close_inspect();
         self.phase = "Starting".into();
         self.auto_done = false;
         self.open_row = None;
@@ -2138,6 +2362,7 @@ impl MopperApp {
         self.include_personal.clear();
         self.open_folder.clear();
         self.largest_all = false;
+        self.reset_largest_files();
         self.drive_query.clear();
         self.drive_search_all = false;
         self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
@@ -2145,6 +2370,7 @@ impl MopperApp {
         self.folder_children_all.clear();
         self.show_more = [false, false];
         self.checklist_query.clear();
+        self.checklist_search_cache = None;
         self.outcome.clear();
         self.last_clean = None;
         self.unlisted.clear();
@@ -2193,6 +2419,7 @@ impl MopperApp {
                     self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                     self.drive_search_cache = None;
                     self.checklist_query.clear();
+                    self.checklist_search_cache = None;
                 }
                 continue;
             }
@@ -2224,6 +2451,8 @@ impl MopperApp {
                             .unwrap_or(0);
                     }
                     self.finding_drive = self.findings.iter().map(|f| self.drive_of(f)).collect();
+                    self.findings_rev = self.findings_rev.wrapping_add(1);
+                    self.checklist_search_cache = None;
                     for row in &mut self.apps_view {
                         row.drive_idx = row
                             .own_folder
@@ -2242,6 +2471,10 @@ impl MopperApp {
                         self.finding_drive =
                             self.findings.iter().map(|g| self.drive_of(g)).collect();
                     }
+                    if self.finding_search_text.len() < self.findings.len() {
+                        self.finding_search_text =
+                            self.findings.iter().map(finding_search_text).collect();
+                    }
                     if let Some(i) = self.findings.iter().enumerate().position(|(idx, g)| {
                         self.finding_drive_of(idx) == drive
                             && g.group == f.group
@@ -2251,14 +2484,18 @@ impl MopperApp {
                         self.checked[i] = f.default_selected();
                         self.outcome[i] = None;
                         self.include_personal.retain(|(j, _)| *j != i);
+                        self.finding_search_text[i] = finding_search_text(&f);
                         self.findings[i] = *f;
                     } else {
                         self.checked.push(f.default_selected());
                         self.outcome.push(None);
                         self.finding_drive.push(drive);
+                        self.finding_search_text.push(finding_search_text(&f));
                         self.order[f.group as usize].push(self.findings.len());
                         self.findings.push(*f);
                     }
+                    self.findings_rev = self.findings_rev.wrapping_add(1);
+                    self.checklist_search_cache = None;
                 }
                 ScanEvent::InstalledApps(a) => {
                     self.apps = a;
@@ -2396,6 +2633,7 @@ impl MopperApp {
                     self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                     self.drive_search_cache = None;
                     self.checklist_query.clear();
+                    self.checklist_search_cache = None;
                 }
             }
         }
@@ -2427,6 +2665,9 @@ impl MopperApp {
         if self.finding_drive.len() < self.findings.len() {
             self.finding_drive = self.findings.iter().map(|f| self.drive_of(f)).collect();
         }
+        if self.finding_search_text.len() < self.findings.len() {
+            self.finding_search_text = self.findings.iter().map(finding_search_text).collect();
+        }
         let mut remap: Vec<Option<usize>> = Vec::with_capacity(self.findings.len());
         let mut next = 0usize;
         for i in 0..self.findings.len() {
@@ -2445,6 +2686,12 @@ impl MopperApp {
         });
         let mut idx = 0usize;
         self.finding_drive.retain(|_| {
+            let keep = remap.get(idx).is_some_and(Option::is_some);
+            idx += 1;
+            keep
+        });
+        let mut idx = 0usize;
+        self.finding_search_text.retain(|_| {
             let keep = remap.get(idx).is_some_and(Option::is_some);
             idx += 1;
             keep
@@ -2507,6 +2754,8 @@ impl MopperApp {
                 lc.first_issue = lc.first_issue.and_then(|i| remap.get(i).copied().flatten());
             }
         }
+        self.findings_rev = self.findings_rev.wrapping_add(1);
+        self.checklist_search_cache = None;
     }
 
     fn on_drive_iter(&self, g: Group) -> impl Iterator<Item = usize> + '_ {
@@ -2520,11 +2769,94 @@ impl MopperApp {
         !self.checklist_query.trim().is_empty()
     }
 
-    fn matching_on_drive_iter(&self, g: Group) -> impl Iterator<Item = usize> + '_ {
-        let needle = self.checklist_query.trim().to_lowercase();
-        self.on_drive_iter(g).filter(move |&i| {
-            needle.is_empty() || finding_matches_needle(&self.findings[i], &needle)
-        })
+    fn finding_matches_lower(&self, i: usize, needle_lower: &str) -> bool {
+        if needle_lower.is_empty() {
+            return true;
+        }
+        if !needle_lower.contains('\0') {
+            if let Some(text) = self.finding_search_text.get(i) {
+                return text.contains(needle_lower);
+            }
+        }
+        finding_matches_needle(&self.findings[i], needle_lower)
+    }
+
+    fn checklist_search_cache_matches(&self, cache: &ChecklistSearchCache) -> bool {
+        cache.key.drive_sel == self.drive_sel
+            && cache.key.findings_rev == self.findings_rev
+            && cache.key.findings_len == self.findings.len()
+            && cache.key.findings_ptr == self.findings.as_ptr() as usize
+            && cache.key.order_len == [self.order[0].len(), self.order[1].len()]
+            && cache.key.order_ptr
+                == [
+                    self.order[0].as_ptr() as usize,
+                    self.order[1].as_ptr() as usize,
+                ]
+            && cache.key.query == self.checklist_query.trim()
+    }
+
+    fn checklist_search_key(&self) -> ChecklistSearchKey {
+        ChecklistSearchKey {
+            query: self.checklist_query.trim().to_string(),
+            drive_sel: self.drive_sel,
+            findings_rev: self.findings_rev,
+            findings_len: self.findings.len(),
+            findings_ptr: self.findings.as_ptr() as usize,
+            order_len: [self.order[0].len(), self.order[1].len()],
+            order_ptr: [
+                self.order[0].as_ptr() as usize,
+                self.order[1].as_ptr() as usize,
+            ],
+        }
+    }
+
+    /// Populates or refreshes `checklist_search_cache` when `checklist_query`
+    /// is active and the query, selected drive, or findings have changed.
+    fn sync_checklist_search(&mut self) {
+        let trimmed = self.checklist_query.trim();
+        if trimmed.is_empty() {
+            self.checklist_search_cache = None;
+            return;
+        }
+        if self
+            .checklist_search_cache
+            .as_ref()
+            .is_some_and(|c| self.checklist_search_cache_matches(c))
+        {
+            return;
+        }
+        let needle = trimmed.to_lowercase();
+        let mut matches = [Vec::new(), Vec::new()];
+        for g in [Group::CachesTemp, Group::Leftovers] {
+            let dst = &mut matches[g as usize];
+            for i in self.on_drive_iter(g) {
+                if self.finding_matches_lower(i, &needle) {
+                    dst.push(i);
+                }
+            }
+        }
+        let key = self.checklist_search_key();
+        self.checklist_search_cache = Some(ChecklistSearchCache { key, matches });
+    }
+
+    /// Borrows cached checklist matches for `g` when valid, falling back to an
+    /// on-demand filter when uninitialized or after direct mutation in tests.
+    fn checklist_matches_cached(&self, g: Group) -> std::borrow::Cow<'_, [usize]> {
+        let trimmed = self.checklist_query.trim();
+        if trimmed.is_empty() {
+            return std::borrow::Cow::Owned(self.on_drive_iter(g).collect());
+        }
+        if let Some(cache) = &self.checklist_search_cache {
+            if self.checklist_search_cache_matches(cache) {
+                return std::borrow::Cow::Borrowed(&cache.matches[g as usize]);
+            }
+        }
+        let needle = trimmed.to_lowercase();
+        std::borrow::Cow::Owned(
+            self.on_drive_iter(g)
+                .filter(|&i| self.finding_matches_lower(i, &needle))
+                .collect(),
+        )
     }
 
     /// Whether finding `i` can currently be ticked: its rule allows selection
@@ -2803,10 +3135,18 @@ impl MopperApp {
         let mut first_refused: Option<usize> = None;
         let mut first_problem: Option<usize> = None;
         let mut cleaned = Vec::new();
+        let mut cleaned_paths: Vec<PathBuf> = Vec::new();
         let mut removed_personal = result.removed_personal;
         for (i, res) in result.outcomes {
             match &res {
                 Ok(r) => {
+                    if r.deleted.files > 0
+                        || r.recycled.files > 0
+                        || r.deleted.bytes > 0
+                        || r.recycled.bytes > 0
+                    {
+                        cleaned_paths.extend(self.findings[i].paths.iter().cloned());
+                    }
                     cleaned.push((i, self.findings[i].bytes));
                     let removed = removed_personal.remove(&i).unwrap_or_default();
                     let d = self.after_clean(i, r, &removed);
@@ -2850,6 +3190,29 @@ impl MopperApp {
         self.set_leftovers_stopped(&logs, partial);
         self.last_clean = Some(sum);
         self.remember_cleaned(&cleaned);
+        if !cleaned_paths.is_empty() {
+            let refresh_target = self.inspected.as_ref().and_then(|insp| {
+                if !matches!(
+                    insp.stage,
+                    InspectStage::Ready { .. }
+                        | InspectStage::Measuring { .. }
+                        | InspectStage::File { .. }
+                ) {
+                    return None;
+                }
+                let current_path = insp.current_path();
+                let overlaps = cleaned_paths.iter().any(|p| {
+                    is_within(p, &insp.root_path)
+                        || is_within(&insp.root_path, p)
+                        || is_within(p, &current_path)
+                        || is_within(&current_path, p)
+                });
+                overlaps.then_some(current_path)
+            });
+            if let Some(target) = refresh_target {
+                self.start_inspect(target, true, false);
+            }
+        }
     }
 
     /// A finding after cleaning: it loses exactly what was deleted or
@@ -3592,7 +3955,7 @@ impl MopperApp {
             app: r.app.clone(),
             stage: Stage::Ask,
         });
-        self.visible_apps_cache = None;
+        self.request_focus(uninstall_cancel_id());
     }
 
     /// *Uninstall {app}* confirmed: starts its own uninstaller.
@@ -3831,11 +4194,17 @@ impl MopperApp {
                 // words of what left it, take its place unless it was cleaned.
                 if self.outcome[i].is_none() {
                     let drive = self.drive_of(&f);
+                    let search_text = finding_search_text(&f);
                     self.findings[i] = f;
                     if let Some(slot) = self.finding_drive.get_mut(i) {
                         *slot = drive;
                     }
+                    if let Some(slot) = self.finding_search_text.get_mut(i) {
+                        *slot = search_text;
+                    }
                     self.include_personal.retain(|(j, _)| *j != i);
+                    self.findings_rev = self.findings_rev.wrapping_add(1);
+                    self.checklist_search_cache = None;
                 }
                 rows.push(i);
                 continue;
@@ -3844,12 +4213,18 @@ impl MopperApp {
             if self.finding_drive.len() < self.findings.len() {
                 self.finding_drive = self.findings.iter().map(|g| self.drive_of(g)).collect();
             }
+            if self.finding_search_text.len() < self.findings.len() {
+                self.finding_search_text = self.findings.iter().map(finding_search_text).collect();
+            }
             rows.push(self.findings.len());
             self.checked.push(false);
             self.outcome.push(None);
             self.finding_drive.push(drive);
+            self.finding_search_text.push(finding_search_text(&f));
             self.order[Group::Leftovers as usize].push(self.findings.len());
             self.findings.push(f);
+            self.findings_rev = self.findings_rev.wrapping_add(1);
+            self.checklist_search_cache = None;
         }
         self.apps = left.apps;
         self.apps_loaded = true;
@@ -4022,6 +4397,39 @@ impl eframe::App for MopperApp {
 }
 
 impl MopperApp {
+    /// Queues keyboard focus for `id` to be applied at the end of `draw`.
+    fn request_focus(&mut self, id: egui::Id) {
+        self.pending_focus = Some(id);
+    }
+
+    /// Restores keyboard focus to `primary`, falling back to `fallback` when `primary` is `None`.
+    fn restore_focus(&mut self, primary: Option<egui::Id>, fallback: Option<egui::Id>) {
+        if let Some(id) = primary.or(fallback) {
+            self.pending_focus = Some(id);
+        }
+    }
+
+    /// Focus target when dismissing `uninstall_panel`: the app's `Uninstall` link
+    /// when its row action is still mounted, `apps_search` when the app is gone,
+    /// or nothing when the Installed apps card is collapsed or the row is no
+    /// longer listed (#171's persistent banner can outlive the row).
+    fn uninstall_return_focus(&self) -> Option<egui::Id> {
+        if !self.apps_open {
+            return None;
+        }
+        let job = self.uninstall.as_ref()?;
+        let (k, r) = self
+            .apps_view
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.app == job.app)?;
+        Some(if r.gone {
+            apps_search_id()
+        } else {
+            uninstall_link_id(k)
+        })
+    }
+
     /// One frame of the window. Separate from `ui` so tests can draw it
     /// without eframe.
     fn draw(&mut self, ui: &mut Ui) {
@@ -4057,7 +4465,6 @@ impl MopperApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
         }
-        let mut focus_after: Option<egui::Id> = None;
         let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
         match self.close_guard {
             CloseGuard::ReadyToClose => {}
@@ -4098,7 +4505,7 @@ impl MopperApp {
                         .close_guard_return_focus
                         .or_else(|| ui.ctx().memory(|m| m.focused()));
                     self.close_guard = CloseGuard::Prompt;
-                    focus_after = Some(close_guard_keep_id());
+                    self.request_focus(close_guard_keep_id());
                     ui.ctx().request_repaint();
                 }
             }
@@ -4107,7 +4514,9 @@ impl MopperApp {
         // so background widgets are interactive and egui's dead-man's-switch preserves focus.
         if matches!(self.close_guard, CloseGuard::Idle) && self.close_guard_return_focus.is_some() {
             if ui.ctx().memory(|m| m.top_modal_layer()).is_none() {
-                focus_after = self.close_guard_return_focus.take();
+                if let Some(id) = self.close_guard_return_focus.take() {
+                    self.request_focus(id);
+                }
             } else {
                 ui.ctx().request_repaint();
             }
@@ -4116,6 +4525,9 @@ impl MopperApp {
             ui.ctx().request_repaint_after(after);
         }
         if let Some(after) = self.poll_inspect() {
+            ui.ctx().request_repaint_after(after);
+        }
+        if let Some(after) = self.poll_largest_files() {
             ui.ctx().request_repaint_after(after);
         }
         if let Some((_, at)) = &self.copied {
@@ -4144,6 +4556,7 @@ impl MopperApp {
         self.sync_inspected_cache();
         self.sync_drive_search();
         self.sync_inspect_search();
+        self.sync_checklist_search();
         let sel = self.selection();
         let mut c = Clicks::default();
         let modal_open = matches!(
@@ -4295,27 +4708,25 @@ impl MopperApp {
         if can_escape && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if matches!(self.clean_state, CleanState::Confirm) {
                 c.clean = Some(CleanClick::Cancel);
-                focus_after = Some(dock_clean_id());
             } else if self.uninstall.is_some() && !self.uninstall_busy() {
-                if let Some(job) = self
-                    .uninstall
-                    .as_ref()
-                    .filter(|j| matches!(j.stage, Stage::Ask))
-                {
-                    if let Some(k) = self.apps_view.iter().position(|r| r.app == job.app) {
-                        focus_after = Some(uninstall_link_id(k));
-                    }
-                }
                 c.uninstall_close = true;
             } else if self.history.confirm_forget.is_some() {
                 c.history_forget_dismiss = true;
-            } else if self.open_row.is_some() {
-                self.open_row = None;
+            } else if let Some(row) = self.open_row.take() {
                 self.open_kept = false;
+                self.request_focus(finding_row_id(row));
             } else if self.directions.is_some() {
                 c.dismiss_directions = true;
             } else if !self.open_folder.is_empty() {
+                let return_id = self
+                    .open_folder
+                    .first()
+                    .map(|root| folder_row_id(self.drive_sel, &[], root));
                 self.open_folder.clear();
+                if self.inspect_return_focus != Some(choose_folder_id()) {
+                    self.inspect_return_focus = None;
+                }
+                self.restore_focus(return_id, None);
             } else if self.inspected.is_some() {
                 c.inspect_close = true;
             }
@@ -4323,28 +4734,9 @@ impl MopperApp {
         }
         // Consume any one-shot scroll target drawn this frame before applying new clicks.
         self.scroll_to_row = None;
-        // Restoring focus when Cancel buttons dismiss confirmation panels.
-        if focus_after.is_none() {
-            if matches!(c.clean, Some(CleanClick::Cancel))
-                && matches!(self.clean_state, CleanState::Confirm)
-            {
-                focus_after = Some(dock_clean_id());
-            } else if c.uninstall_close {
-                if let Some(job) = self
-                    .uninstall
-                    .as_ref()
-                    .filter(|j| matches!(j.stage, Stage::Ask))
-                {
-                    if let Some(k) = self.apps_view.iter().position(|r| r.app == job.app) {
-                        focus_after = Some(uninstall_link_id(k));
-                    }
-                }
-            } else if let Some(id) = c.focus_after {
-                focus_after = Some(id);
-            }
-        }
+        self.scroll_to_inspect = false;
         self.apply_with_ctx(c, Some(ui.ctx()));
-        if let Some(id) = focus_after {
+        if let Some(id) = self.pending_focus.take() {
             ui.ctx().memory_mut(|m| m.request_focus(id));
             ui.ctx().request_repaint();
         }
@@ -4704,7 +5096,8 @@ impl MopperApp {
                 self.clean_state = CleanState::Confirm
             }
             Some(CleanClick::Cancel) if matches!(self.clean_state, CleanState::Confirm) => {
-                self.clean_state = CleanState::Idle
+                self.clean_state = CleanState::Idle;
+                self.request_focus(dock_clean_id());
             }
             Some(CleanClick::Confirm)
                 if matches!(self.clean_state, CleanState::Confirm)
@@ -4754,8 +5147,10 @@ impl MopperApp {
                         self.drive_sel = d;
                         self.open_folder.clear();
                         self.checklist_query.clear();
+                        self.checklist_search_cache = None;
                     } else if !self.checklist_query.trim().is_empty() && !matches_filter {
                         self.checklist_query.clear();
+                        self.checklist_search_cache = None;
                     }
                     if first_size < SMALL_ROW {
                         self.show_more[group_idx] = true;
@@ -4784,7 +5179,9 @@ impl MopperApp {
         if let Some(g) = c.group_box {
             // The group box ticks verified, recommended, uncleaned visible items only.
             let idx: Vec<usize> = self
-                .matching_on_drive_iter(g)
+                .checklist_matches_cached(g)
+                .iter()
+                .copied()
                 .filter(|&i| self.findings[i].default_selected() && self.is_row_selectable(i))
                 .collect();
             let all = idx.iter().all(|&i| self.checked[i]);
@@ -4794,7 +5191,7 @@ impl MopperApp {
         }
         if !matches!(self.clean_state, CleanState::Running { .. }) {
             if let Some(g) = c.clear_group {
-                let visible: Vec<usize> = self.matching_on_drive_iter(g).collect();
+                let visible = self.checklist_matches_cached(g).into_owned();
                 for &i in &visible {
                     self.checked[i] = false;
                 }
@@ -4827,14 +5224,19 @@ impl MopperApp {
             self.show_more[g as usize] = !self.show_more[g as usize];
         }
         if let Some(q) = c.checklist_query {
-            self.checklist_query = q;
+            if q != self.checklist_query {
+                self.checklist_query = q;
+                self.sync_checklist_search();
+            }
         }
         if c.managed {
             self.managed_open = !self.managed_open;
             self.history.confirm_forget = None;
         }
         if c.dismiss_directions {
-            self.directions = None;
+            if let Some(text) = self.directions.take() {
+                self.request_focus(managed_directions_id(text));
+            }
         }
         if let Some(d) = c.directions {
             self.directions = if self.directions == Some(d) {
@@ -4879,11 +5281,16 @@ impl MopperApp {
             if d != self.drive_sel {
                 self.drive_sel = d;
                 self.open_folder.clear();
+                if self.inspect_return_focus != Some(choose_folder_id()) {
+                    self.inspect_return_focus = None;
+                }
                 self.largest_all = false;
+                self.reset_largest_files();
                 self.drive_query.clear();
                 self.drive_search_all = false;
                 self.drive_search_cache = None;
                 self.checklist_query.clear();
+                self.checklist_search_cache = None;
                 self.folder_children_all.clear();
                 self.open_row = None;
                 self.scroll_to_row = None;
@@ -4908,6 +5315,9 @@ impl MopperApp {
                         self.scans_running += 1;
                         self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                         self.drive_search_cache = None;
+                        if self.largest_files.drive_root.as_ref() == Some(&s.info.root) {
+                            self.reset_largest_files();
+                        }
                         self.clear_drive_findings(d);
                     }
                 }
@@ -5002,7 +5412,6 @@ impl MopperApp {
         }
         if let Some(r) = c.uninstall_ask {
             self.ask_uninstall(r);
-            visible_apps_dirty = true;
         }
         if c.uninstall_go {
             self.go_uninstall();
@@ -5029,9 +5438,12 @@ impl MopperApp {
         if c.uninstall_check {
             self.check_uninstall_again();
         }
-        if c.uninstall_close && !self.uninstall_busy() {
+        if c.uninstall_close && !self.uninstall_busy() && self.uninstall.is_some() {
+            let target = self.uninstall_return_focus();
             self.uninstall = None;
-            visible_apps_dirty = true;
+            if let Some(target) = target {
+                self.request_focus(target);
+            }
         }
         if visible_apps_dirty {
             self.sync_visible_apps();
@@ -5040,10 +5452,14 @@ impl MopperApp {
             self.clean_left();
         }
         if c.choose_folder {
+            self.inspect_return_focus = Some(choose_folder_id());
             self.start_pick_folder();
         }
         if let Some(path) = c.inspect {
             self.history.confirm_forget = None;
+            if let Some(trigger) = c.inspect_trigger {
+                self.inspect_return_focus = Some(trigger);
+            }
             self.open_inspect(path, false);
         }
         if c.inspect_confirm {
@@ -5051,9 +5467,11 @@ impl MopperApp {
                 self.open_inspect(path, true);
             }
         }
-        if c.inspect_close {
+        if c.inspect_close && self.inspected.is_some() {
             self.history.confirm_forget = None;
             self.close_inspect();
+            let trigger = self.inspect_return_focus.take();
+            self.restore_focus(trigger, Some(choose_folder_id()));
         }
         if let Some(child) = c.inspect_child {
             if let Some(insp) = self.inspected.as_mut() {
@@ -5094,6 +5512,36 @@ impl MopperApp {
         }
         if c.inspect_search_all {
             self.inspect_search_all = !self.inspect_search_all;
+        }
+        if c.largest_files_toggle {
+            if self.largest_files.open {
+                self.largest_files.open = false;
+                if self.largest_files_running()
+                    || matches!(
+                        self.largest_files.stage,
+                        LargestFilesStage::NeedConsent { .. }
+                    )
+                {
+                    self.cancel_largest_files();
+                }
+            } else {
+                self.largest_files.open = true;
+            }
+        }
+        if c.largest_files_scan {
+            self.start_largest_files_scan(false);
+        }
+        if c.largest_files_confirm {
+            self.start_largest_files_scan(true);
+        }
+        if c.largest_files_cancel {
+            self.cancel_largest_files();
+        }
+        if c.largest_files_show_all {
+            self.largest_files.show_all = !self.largest_files.show_all;
+        }
+        if let Some(id) = c.focus_after {
+            self.request_focus(id);
         }
     }
 
@@ -5901,6 +6349,8 @@ impl MopperApp {
         };
         let now = sel.can_now;
         ui.spacing_mut().item_spacing.y = 0.0;
+        let col_w = (ui.available_width() - 6.0).max(0.0);
+        ui.set_width(col_w);
         let headline = if d.info.total > 0 {
             format!("{} free", amount(d.info.free))
         } else {
@@ -5927,11 +6377,12 @@ impl MopperApp {
         );
         ui.add_space(14.0);
 
+        let largest_w = (col_w - 88.0 - 14.0).max(120.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             let drawn = self.tank(ui, d, now, Vec2::new(88.0, 320.0));
             ui.vertical(|ui| {
-                ui.set_width(198.0);
+                ui.set_width(largest_w);
                 self.largest(ui, d, c);
             });
             let _ = drawn;
@@ -5952,6 +6403,8 @@ impl MopperApp {
         };
         ui.add_space(2.0);
         tabular_label(ui, &cap, TypeRole::Caption, MIST);
+        ui.add_space(12.0);
+        self.largest_files_card(ui, d, c);
         ui.add_space(16.0);
         self.other_drives(ui, c);
         self.unlisted_note(ui);
@@ -6206,6 +6659,7 @@ impl MopperApp {
                                     full.push(seg);
                                 }
                                 c.inspect = Some(full);
+                                c.inspect_trigger = Some(id);
                             }
                         });
                     },
@@ -6291,8 +6745,11 @@ impl MopperApp {
                     } else {
                         0.0
                     };
-                    if folder_row(
+                    if folder_row_with_id(
                         ui,
+                        entry
+                            .is_dir
+                            .then(|| folder_row_id(self.drive_sel, &[], entry.name)),
                         FolderRow {
                             name: entry.name,
                             bytes: entry.bytes,
@@ -6342,10 +6799,65 @@ impl MopperApp {
                 }
             }
         }
+        if show_search {
+            let status_label = match &d.status {
+                DriveStatus::Done(_) => "Complete",
+                DriveStatus::Scanning(_) => "Scanning (partial)",
+                DriveStatus::Stopped => "Stopped (partial)",
+                DriveStatus::Queued => "Queued",
+                DriveStatus::NotScanned => "Not scanned",
+                DriveStatus::Failed(_) => "Failed",
+            };
+            let summary_key = format!("drive-summary:{}", self.drive_sel);
+            let csv_key = format!("drive-csv:{}", self.drive_sel);
+            let summary_copied = self.is_copied(&summary_key);
+            let csv_copied = self.is_copied(&csv_key);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let summary_clicked = copy_action_link(
+                    ui,
+                    &summary_key,
+                    "Copy summary",
+                    &format!("Copy summary: {letter}"),
+                    12.0,
+                    summary_copied,
+                );
+                ui.label(RichText::new("·").size(12.0).color(MIST));
+                let csv_clicked = copy_action_link(
+                    ui,
+                    &csv_key,
+                    "Copy CSV",
+                    &format!("Copy CSV: {letter}"),
+                    12.0,
+                    csv_copied,
+                );
+                if summary_clicked || csv_clicked {
+                    let exp = export::DriveExport {
+                        letter: &letter,
+                        info: &d.info,
+                        tree: &d.tree,
+                        root_files: &d.root_files,
+                        status_label,
+                    };
+                    if summary_clicked {
+                        c.copy = Some((summary_key, export::drive_summary(&exp)));
+                    } else {
+                        c.copy = Some((csv_key, export::drive_csv(&exp)));
+                    }
+                }
+            });
+        }
         ui.add_space(10.0);
         if self.picker.is_some() {
             ui.label(RichText::new("Choosing folder…").size(13.0).color(MIST));
-        } else if link(ui, "Choose folder…", 13.0) {
+        } else if link_labeled_with_id(
+            ui,
+            choose_folder_id(),
+            "Choose folder…",
+            "Choose folder…",
+            13.0,
+        ) {
             c.choose_folder = true;
         }
         ui.label(
@@ -6436,6 +6948,369 @@ impl MopperApp {
             let r = small_wrapped(ui, n, 0.0);
             a11y::live_status(&r, n);
         }
+    }
+
+    /// Collapsed, read-only *Largest files & types* card under *Largest on C:*.
+    /// Runs an on-demand, cancellable background walk only when requested by
+    /// the user, leaving default startup scans untouched.
+    fn largest_files_card(&self, ui: &mut Ui, d: &DriveState, c: &mut Clicks) {
+        const INITIAL_FILES_SHOWN: usize = 10;
+        let letter = d.letter();
+        let open = self.largest_files.open;
+        let m = self.motion();
+        let sub = match &self.largest_files.stage {
+            LargestFilesStage::Scanning(w) => {
+                let files = w.counters.files.load(Relaxed);
+                format!("Scanning {}…", files_text(files))
+            }
+            LargestFilesStage::Ready(res)
+                if self.largest_files.drive_root.as_ref() == Some(&d.info.root) =>
+            {
+                let prefix = if res.unreadable_dirs > 0 {
+                    "≥\u{a0}"
+                } else {
+                    ""
+                };
+                format!(
+                    "{} ≥ 50 MiB · {prefix}{}",
+                    plural(res.files.len() as u64, "file", "files"),
+                    amount(res.total_bytes)
+                )
+            }
+            _ => format!("On-demand scan of {letter}"),
+        };
+
+        Frame::new()
+            .fill(if open { CURRENT } else { DEEP })
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(8.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let header_w = ui.available_width();
+                let header_h = 42.0;
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(header_w, header_h), Sense::click());
+                let state = ControlState::of(ui, &resp, true);
+                paint_card_header(ui, rect, open, &resp, state);
+                let openness =
+                    motion::animate_bool(ui.ctx(), resp.id.with("chev"), open, m.chevron());
+                let p = ui.painter();
+                disclosure_rotated(
+                    p,
+                    Pos2::new(rect.min.x + 14.0, rect.min.y + 16.0),
+                    openness,
+                    0.9,
+                );
+                let title = "Largest files & types";
+                p.text(
+                    Pos2::new(rect.min.x + 26.0, rect.min.y + 16.0),
+                    Align2::LEFT_CENTER,
+                    title,
+                    FontId::new(13.0, semi()),
+                    FOAM,
+                );
+                let sub_w = (header_w - 34.0).max(40.0);
+                let sub_g = trunc(p, &sub, 11.5, MIST, sub_w, false);
+                p.galley(
+                    Pos2::new(rect.min.x + 26.0, rect.min.y + 24.0),
+                    sub_g,
+                    MIST,
+                );
+                let a11y_label = format!("{title} on {letter}, {sub}");
+                a11y::disclosure(&resp, &a11y_label, open);
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    c.largest_files_toggle = true;
+                }
+
+                reveal(ui, resp.id, open, m.disclosure(), |ui| {
+                    hline(ui);
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            let blocker = self.largest_files_blocker();
+                            match &self.largest_files.stage {
+                                LargestFilesStage::Idle => {
+                                    small_wrapped(
+                                        ui,
+                                        &format!(
+                                            "Find up to 50 files of 50 MiB or more and see space by file type on {letter}. Read-only; cloud-only files and unreadable folders are excluded."
+                                        ),
+                                        0.0,
+                                    );
+                                    if link_with_blocker(
+                                        ui,
+                                        ui.scope_id().with("largest-files-scan"),
+                                        "Scan largest files & types",
+                                        13.0,
+                                        blocker,
+                                    ) {
+                                        c.largest_files_scan = true;
+                                    }
+                                }
+                                LargestFilesStage::NeedConsent {
+                                    drive_label,
+                                    drive_kind,
+                                } => {
+                                    let where_text = match (drive_label, drive_kind) {
+                                        (Some(lbl), Some(DriveKind::Network)) => {
+                                            format!("network drive {lbl}")
+                                        }
+                                        (Some(lbl), Some(DriveKind::Removable)) => {
+                                            format!("removable drive {lbl}")
+                                        }
+                                        (Some(lbl), _) => format!("drive {lbl}"),
+                                        (None, _) => format!("drive {letter}"),
+                                    };
+                                    small_wrapped(
+                                        ui,
+                                        &format!(
+                                            "Mopper hasn't read any folders on {where_text} yet. Confirm to scan its largest files and file types (read-only)."
+                                        ),
+                                        0.0,
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        if button(ui, "Measure this drive", true, blocker.is_none())
+                                        {
+                                            c.largest_files_confirm = true;
+                                        }
+                                        if link(ui, "Cancel", 12.0) {
+                                            c.largest_files_cancel = true;
+                                        }
+                                    });
+                                }
+                                LargestFilesStage::Scanning(walk) => {
+                                    let files = walk.counters.files.load(Relaxed);
+                                    let bytes = walk.counters.bytes.load(Relaxed);
+                                    let status = format!(
+                                        "Scanning {letter}… {} ({})",
+                                        files_text(files),
+                                        amount(bytes)
+                                    );
+                                    let r = tabular_label_wrapped(ui, &status, TypeRole::Caption, FOAM);
+                                    a11y::live_status(&r, &status);
+                                    match (self.pace_reason)() {
+                                        crate::pace::INPUT => {
+                                            small_wrapped(
+                                                ui,
+                                                "Going slower while you use the PC.",
+                                                0.0,
+                                            );
+                                        }
+                                        crate::pace::DISK => {
+                                            small_wrapped(
+                                                ui,
+                                                "Going slower while another app writes to disk.",
+                                                0.0,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                    if link(ui, "Cancel", 12.0) {
+                                        c.largest_files_cancel = true;
+                                    }
+                                }
+                                LargestFilesStage::Error(msg) => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(msg).size(12.0).color(CAUTION),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if link_with_blocker(
+                                        ui,
+                                        ui.scope_id().with("largest-files-retry"),
+                                        "Scan largest files & types",
+                                        12.0,
+                                        blocker,
+                                    ) {
+                                        c.largest_files_scan = true;
+                                    }
+                                }
+                                LargestFilesStage::Ready(res) => {
+                                    let partial = res.unreadable_dirs > 0;
+                                    let prefix = if partial { "≥\u{a0}" } else { "" };
+                                    let summary = if partial {
+                                        format!(
+                                            "{prefix}{} across {} ({} unreadable). Cloud-only files and unreadable folders are excluded.",
+                                            amount(res.total_bytes),
+                                            files_text(res.total_files),
+                                            plural(res.unreadable_dirs, "folder", "folders"),
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} across {}. Cloud-only files and unreadable folders are excluded.",
+                                            amount(res.total_bytes),
+                                            files_text(res.total_files),
+                                        )
+                                    };
+                                    tabular_label_wrapped(ui, &summary, TypeRole::Caption, MIST);
+
+                                    // Largest files (>= 50 MiB)
+                                    let files_heading = format!("Largest files on {letter} (≥ 50 MiB)");
+                                    let fh = ui.label(
+                                        RichText::new(&files_heading)
+                                            .font(FontId::new(12.0, semi()))
+                                            .color(FOAM),
+                                    );
+                                    a11y::heading(&fh, &files_heading, 4);
+                                    if res.files.is_empty() {
+                                        small_wrapped(
+                                            ui,
+                                            "No local files of 50 MiB or more were found.",
+                                            0.0,
+                                        );
+                                    } else {
+                                        let shown = if self.largest_files.show_all {
+                                            res.files.len()
+                                        } else {
+                                            res.files.len().min(INITIAL_FILES_SHOWN)
+                                        };
+                                        for f in &res.files[..shown] {
+                                            let fname = f
+                                                .path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| f.path.display().to_string());
+                                            let size_txt = amount(f.size);
+                                            let row_w = ui.available_width();
+                                            let (sg, ng) = {
+                                                let p = ui.painter();
+                                                let sg = layout_tabular(
+                                                    p,
+                                                    &size_txt,
+                                                    FontId::proportional(12.0),
+                                                    MIST,
+                                                );
+                                                let name_w =
+                                                    (row_w - sg.size().x - 8.0).max(40.0);
+                                                let ng = trunc(p, &fname, 12.0, FOAM, name_w, false);
+                                                (sg, ng)
+                                            };
+                                            let row_h = ng.size().y.max(sg.size().y).max(16.0);
+                                            let (r_rect, r_resp) = ui.allocate_exact_size(
+                                                Vec2::new(row_w, row_h),
+                                                Sense::hover(),
+                                            );
+                                            let p = ui.painter();
+                                            p.galley(
+                                                Pos2::new(
+                                                    r_rect.min.x,
+                                                    r_rect.center().y - ng.size().y / 2.0,
+                                                ),
+                                                ng,
+                                                FOAM,
+                                            );
+                                            let s_rect = Align2::RIGHT_CENTER.anchor_size(
+                                                Pos2::new(r_rect.max.x, r_rect.center().y),
+                                                sg.size(),
+                                            );
+                                            p.galley(s_rect.min, sg, MIST);
+                                            r_resp.on_hover_text(f.path.display().to_string());
+
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing =
+                                                    Vec2::new(8.0, 2.0);
+                                                if link_labeled(
+                                                    ui,
+                                                    "Show in Explorer",
+                                                    &format!("Show in Explorer: {fname}"),
+                                                    11.5,
+                                                ) {
+                                                    c.explorer = Some(f.path.clone());
+                                                }
+                                                if let Some(parent) = f.path.parent() {
+                                                    let resp = link_color_labeled_response(
+                                                        ui,
+                                                        "Inspect folder",
+                                                        &format!("Inspect folder: {fname}"),
+                                                        11.5,
+                                                        SHALLOWS,
+                                                    );
+                                                    if resp.clicked() {
+                                                        c.inspect = Some(parent.to_path_buf());
+                                                        c.inspect_trigger = Some(resp.id);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        if res.files.len() > INITIAL_FILES_SHOWN {
+                                            let toggle_txt = if self.largest_files.show_all {
+                                                "Show fewer".to_string()
+                                            } else {
+                                                format!("Show all {}", res.files.len())
+                                            };
+                                            if link_labeled(
+                                                ui,
+                                                &toggle_txt,
+                                                &format!("{toggle_txt}: Largest files on {letter}"),
+                                                12.0,
+                                            ) {
+                                                c.largest_files_show_all = true;
+                                            }
+                                        }
+                                    }
+
+                                    // File-type breakdown (coarse categories + top extensions)
+                                    if !res.categories.is_empty() {
+                                        ui.add_space(4.0);
+                                        let types_heading = "File types";
+                                        let th = ui.label(
+                                            RichText::new(types_heading)
+                                                .font(FontId::new(12.0, semi()))
+                                                .color(FOAM),
+                                        );
+                                        a11y::heading(&th, types_heading, 4);
+                                        for cat in &res.categories {
+                                            let size_txt = format!("{prefix}{}", amount(cat.bytes));
+                                            paint_compact_size_row(
+                                                ui,
+                                                cat.category.label(),
+                                                &size_txt,
+                                            );
+                                        }
+                                    }
+
+                                    if !res.extensions.is_empty() {
+                                        ui.add_space(4.0);
+                                        let ext_heading = "Top extensions";
+                                        let eh = ui.label(
+                                            RichText::new(ext_heading)
+                                                .font(FontId::new(12.0, semi()))
+                                                .color(FOAM),
+                                        );
+                                        a11y::heading(&eh, ext_heading, 4);
+                                        for ext in &res.extensions {
+                                            let label = if ext.ext.is_empty() {
+                                                "(no extension)".to_string()
+                                            } else {
+                                                format!(".{}", ext.ext)
+                                            };
+                                            let size_txt = format!("{prefix}{}", amount(ext.bytes));
+                                            paint_compact_size_row(ui, &label, &size_txt);
+                                        }
+                                    }
+
+                                    ui.add_space(2.0);
+                                    if link_with_blocker(
+                                        ui,
+                                        ui.scope_id().with("largest-files-rescan"),
+                                        "Scan largest files & types",
+                                        12.0,
+                                        blocker,
+                                    ) {
+                                        c.largest_files_scan = true;
+                                    }
+                                }
+                            }
+                        });
+                });
+            });
     }
 
     /// Populates missing folder explanations for the active `open_folder`
@@ -6647,12 +7522,7 @@ impl MopperApp {
             }
         };
         if !ex.badge.is_empty() {
-            let color = match ex.verdict {
-                knowledge::Verdict::Keep => SHALLOWS,
-                knowledge::Verdict::Personal => SAFE,
-                knowledge::Verdict::AppData => FOAM,
-                knowledge::Verdict::Review => CAUTION,
-            };
+            let color = verdict_color(ex.verdict);
             ui.horizontal(|ui| {
                 ui.add_space(indent);
                 Frame::new()
@@ -6726,8 +7596,9 @@ impl MopperApp {
             } else {
                 0.0
             };
-            if folder_row(
+            if folder_row_with_id(
                 ui,
+                can_open.then(|| folder_row_id(self.drive_sel, path, &child.name)),
                 FolderRow {
                     name: &child.name,
                     bytes: child.bytes,
@@ -6831,8 +7702,16 @@ impl MopperApp {
         }
         ui.horizontal(|ui| {
             ui.add_space(indent);
-            if link_labeled(ui, "Inspect", &format!("Inspect: {folder_name}"), 12.0) {
+            let inspect_resp = link_color_labeled_response(
+                ui,
+                "Inspect",
+                &format!("Inspect: {folder_name}"),
+                12.0,
+                SHALLOWS,
+            );
+            if inspect_resp.clicked() {
                 c.inspect = Some(full.clone());
+                c.inspect_trigger = Some(inspect_resp.id);
             }
             ui.label(RichText::new("·").size(12.0).color(MIST));
             if link_labeled(
@@ -6945,7 +7824,7 @@ impl MopperApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(10.0);
-                        if link(ui, link_text, 13.0) {
+                        if disclosure_link(ui, link_text, 13.0, self.details_open) {
                             c.details = true;
                         }
                     });
@@ -6999,6 +7878,8 @@ impl MopperApp {
                         ui.vertical(|ui| {
                             ui.set_width(col_w);
                             self.largest(ui, d, c);
+                            ui.add_space(10.0);
+                            self.largest_files_card(ui, d, c);
                         });
                         ui.vertical(|ui| {
                             ui.set_width(col_w);
@@ -7064,8 +7945,8 @@ impl MopperApp {
                         + self.on_drive_iter(Group::Leftovers).count();
                     let filtering = self.checklist_filtering();
                     let total_matches = if filtering {
-                        self.matching_on_drive_iter(Group::CachesTemp).count()
-                            + self.matching_on_drive_iter(Group::Leftovers).count()
+                        self.checklist_matches_cached(Group::CachesTemp).len()
+                            + self.checklist_matches_cached(Group::Leftovers).len()
                     } else {
                         total_findings
                     };
@@ -7087,8 +7968,11 @@ impl MopperApp {
                         self.group(ui, Group::Leftovers, c, narrow);
                         ui.add_space(10.0);
                     }
-                    // Stays while open, so what an uninstalled last app left is shown.
-                    if self.apps_loaded && (self.apps_open || self.apps_count() > 0) {
+                    // Stays while open or while an uninstall job is active, so progress and
+                    // leftovers remain visible even if the last app is removed or the card collapses.
+                    if self.apps_loaded
+                        && (self.apps_open || self.apps_count() > 0 || self.uninstall.is_some())
+                    {
                         self.apps_block(ui, c);
                         ui.add_space(10.0);
                     }
@@ -7225,6 +8109,15 @@ impl MopperApp {
             }
         };
 
+        let eyebrow = match &insp.stage {
+            InspectStage::File { .. } => "Inspected file",
+            InspectStage::Link => "Inspected item",
+            InspectStage::NeedConsent { .. }
+            | InspectStage::Error(_)
+            | InspectStage::Measuring { .. }
+            | InspectStage::Ready { .. } => "Inspected folder",
+        };
+
         let card = Frame::new()
             .fill(DEEP)
             .stroke(Stroke::new(1.0, SHORE))
@@ -7236,12 +8129,12 @@ impl MopperApp {
 
                 // Row 1: Eyebrow label + Close link
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Inspected folder").size(12.0).color(MIST));
+                    ui.label(RichText::new(eyebrow).size(12.0).color(MIST));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if link_labeled(
                             ui,
                             "Close",
-                            &format!("Close: Inspected folder {title}"),
+                            &format!("Close: {eyebrow} {title}"),
                             13.0,
                         ) {
                             c.inspect_close = true;
@@ -7288,14 +8181,21 @@ impl MopperApp {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                             let title_resp = ui.add(egui::Label::new(role_text(&title, TypeRole::Heading, FOAM)).wrap());
                             a11y::heading(&title_resp, &title, 2);
-                            if matches!(insp.stage, InspectStage::Ready { .. } | InspectStage::Measuring { .. } | InspectStage::File { .. }) {
+                            if !ex.badge.is_empty()
+                                && matches!(
+                                    insp.stage,
+                                    InspectStage::Ready { .. }
+                                        | InspectStage::Measuring { .. }
+                                        | InspectStage::File { .. }
+                                )
+                            {
+                                let color = verdict_color(ex.verdict);
                                 Frame::new()
-                                    .fill(CURRENT)
-                                    .stroke(Stroke::new(1.0, SHORE))
-                                    .corner_radius(4.0)
-                                    .inner_margin(Margin::symmetric(8, 2))
+                                    .stroke(Stroke::new(1.0, color))
+                                    .corner_radius(10.0)
+                                    .inner_margin(Margin::symmetric(8, 1))
                                     .show(ui, |ui| {
-                                        ui.label(role_text(&ex.badge, TypeRole::Caption, MIST));
+                                        ui.label(role_text(&ex.badge, TypeRole::Caption, color));
                                     });
                             }
                         },
@@ -7337,7 +8237,7 @@ impl MopperApp {
                     InspectStage::Link => {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("This folder is a symbolic link or junction. Mopper does not follow links so nothing is counted twice, and read zero files inside its target.")
+                                RichText::new("This item is a symbolic link or junction. Mopper does not follow links so nothing is counted twice, and read zero files inside its target.")
                                     .size(13.0)
                                     .color(MIST),
                             )
@@ -7611,9 +8511,32 @@ impl MopperApp {
                 }
 
                 // Bottom action row: Show in Explorer (+ Inspect parent folder for dropped files)
+                // and read-only clipboard copy links when folder/file data is ready.
                 if !matches!(insp.stage, InspectStage::Error(_)) {
+                    let export_content = match &insp.stage {
+                        InspectStage::Ready { big_files, .. } => {
+                            insp.current_node(&self.drives).map(|node| export::InspectedContent::Folder {
+                                node,
+                                big_files,
+                            })
+                        }
+                        InspectStage::Measuring {
+                            preview: Some(_), ..
+                        } => insp.current_node(&self.drives).map(|node| export::InspectedContent::Folder {
+                            node,
+                            big_files: &[],
+                        }),
+                        InspectStage::File { size } => {
+                            Some(export::InspectedContent::File { size: *size })
+                        }
+                        InspectStage::NeedConsent { .. }
+                        | InspectStage::Link
+                        | InspectStage::Error(_)
+                        | InspectStage::Measuring { preview: None, .. } => None,
+                    };
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if link_labeled(
                             ui,
                             "Show in Explorer",
@@ -7621,6 +8544,19 @@ impl MopperApp {
                             13.0,
                         ) {
                             c.explorer = Some(current_path.clone());
+                        }
+                        let path_key = current_path.display().to_string();
+                        let copy_path_key = format!("inspect-path:{path_key}");
+                        ui.label(RichText::new("·").size(13.0).color(MIST));
+                        if copy_action_link(
+                            ui,
+                            &copy_path_key,
+                            "Copy path",
+                            &format!("Copy path: {title}"),
+                            13.0,
+                            self.is_copied(&copy_path_key),
+                        ) {
+                            c.copy = Some((copy_path_key, path_key.clone()));
                         }
                         if is_file {
                             if let Some(parent) = current_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -7630,9 +8566,49 @@ impl MopperApp {
                                 }
                             }
                         }
+                        if let Some(content) = export_content {
+                            let summary_key = format!("inspect-summary:{path_key}");
+                            let csv_key = format!("inspect-csv:{path_key}");
+                            let summary_copied = self.is_copied(&summary_key);
+                            let csv_copied = self.is_copied(&csv_key);
+                            ui.label(RichText::new("·").size(13.0).color(MIST));
+                            let summary_clicked = copy_action_link(
+                                ui,
+                                &summary_key,
+                                "Copy summary",
+                                &format!("Copy summary: {title}"),
+                                13.0,
+                                summary_copied,
+                            );
+                            ui.label(RichText::new("·").size(13.0).color(MIST));
+                            let csv_clicked = copy_action_link(
+                                ui,
+                                &csv_key,
+                                "Copy CSV",
+                                &format!("Copy CSV: {title}"),
+                                13.0,
+                                csv_copied,
+                            );
+                            if summary_clicked || csv_clicked {
+                                let exp = export::InspectedExport {
+                                    path: &current_path,
+                                    verdict: &ex.badge,
+                                    consequence: &ex.consequence,
+                                    content,
+                                };
+                                if summary_clicked {
+                                    c.copy = Some((summary_key, export::inspected_summary(&exp)));
+                                } else {
+                                    c.copy = Some((csv_key, export::inspected_csv(&exp)));
+                                }
+                            }
+                        }
                     });
                 }
             });
+        if self.scroll_to_inspect {
+            card.response.scroll_to_me(Some(egui::Align::TOP));
+        }
         let animate_sweep = self.sweep_animated(ui.ctx());
         let inspect_fade = if self.viewport_focused_and_visible(ui.ctx()) {
             self.motion().projection_fade()
@@ -8121,7 +9097,6 @@ impl MopperApp {
             && cache.key.apps_sort == self.apps_sort
             && cache.key.apps_all == self.apps_all
             && cache.key.apps_query == self.apps_query
-            && cache.key.uninstall_app.as_ref() == self.uninstall.as_ref().map(|j| &j.app)
             && cache.key.drives_pending_mask == self.drives_pending_mask()
     }
 
@@ -8133,21 +9108,16 @@ impl MopperApp {
             apps_query: self.apps_query.clone(),
             apps_sort: self.apps_sort,
             apps_all: self.apps_all,
-            uninstall_app: self.uninstall.as_ref().map(|j| j.app.clone()),
             drives_pending_mask: self.drives_pending_mask(),
         }
     }
 
     /// Computes filtered and sorted indices into `apps_view` using precomputed
-    /// lowercase row keys, keeping any active uninstall job visible.
+    /// lowercase row keys.
     fn compute_visible_apps(&self) -> VisibleApps {
         let total = self.apps_view.len();
         let needle = self.apps_query.trim().to_lowercase();
         let filtering = !needle.is_empty();
-        let job_row = self
-            .uninstall
-            .as_ref()
-            .and_then(|j| self.apps_view.iter().position(|r| r.app == j.app));
 
         let mut active_count = 0usize;
         let mut measured_bytes = 0u64;
@@ -8194,23 +9164,17 @@ impl MopperApp {
         }
 
         let matches = indices.len();
-        let mut rows = if filtering || self.apps_all {
+        let rows = if filtering || self.apps_all {
             indices
         } else {
             indices.into_iter().take(APPS_SHOWN).collect()
         };
-        if let Some(jr) = job_row {
-            if !rows.contains(&jr) {
-                rows.push(jr);
-            }
-        }
 
         VisibleApps {
             rows,
             matches,
             total,
             filtering,
-            job_row,
             active_count,
             measured_bytes,
             has_unmeasured_settled,
@@ -8280,7 +9244,7 @@ impl MopperApp {
                         let edit_resp = ui
                             .add(
                                 egui::TextEdit::singleline(&mut query)
-                                    .id_salt("apps_search")
+                                    .id(apps_search_id())
                                     .hint_text(
                                         RichText::new("Filter by name or publisher")
                                             .size(13.0)
@@ -8357,15 +9321,60 @@ impl MopperApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         search_controls(ui, input_w, c);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 14.0;
-                            for sort in AppSort::ALL.into_iter().rev() {
-                                sort_item(ui, sort, c);
-                            }
-                            if self.apps_sizes_updated && link(ui, "Sort by size", 13.0) {
-                                c.apps_sort_by_size = true;
-                            }
+                        // Compute right-aligned geometry without reversing interaction order so Tab
+                        // and AccessKit visit Sort by size, Largest, Name A-Z, Name Z-A left-to-right.
+                        let spacing = 14.0;
+                        let p = ui.painter();
+                        let sort_by_size_w = self.apps_sizes_updated.then(|| {
+                            let size = p
+                                .layout_no_wrap(
+                                    "Sort by size".into(),
+                                    FontId::proportional(13.0),
+                                    Color32::PLACEHOLDER,
+                                )
+                                .size();
+                            link_hit_size(size).x
                         });
+                        let sort_total_w: f32 = AppSort::ALL
+                            .into_iter()
+                            .map(|sort| {
+                                let font = if self.apps_sort == sort {
+                                    FontId::new(13.0, semi())
+                                } else {
+                                    FontId::proportional(13.0)
+                                };
+                                let size = p
+                                    .layout_no_wrap(sort.label().into(), font, Color32::PLACEHOLDER)
+                                    .size();
+                                link_hit_size(size).x
+                            })
+                            .sum();
+                        let item_count = AppSort::ALL.len() + usize::from(sort_by_size_w.is_some());
+                        let total_w = sort_by_size_w.unwrap_or(0.0)
+                            + sort_total_w
+                            + spacing * item_count.saturating_sub(1) as f32;
+                        let avail_rect = ui.available_rect_before_wrap();
+                        let right_rect = Rect::from_min_max(
+                            Pos2::new(
+                                (avail_rect.max.x - total_w).max(avail_rect.min.x),
+                                avail_rect.min.y,
+                            ),
+                            avail_rect.max,
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(right_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = spacing;
+                                if self.apps_sizes_updated && link(ui, "Sort by size", 13.0) {
+                                    c.apps_sort_by_size = true;
+                                }
+                                for sort in AppSort::ALL {
+                                    sort_item(ui, sort, c);
+                                }
+                            },
+                        );
                     });
                 } else {
                     let input_w = (avail - 185.0).clamp(140.0, 240.0);
@@ -8413,100 +9422,156 @@ impl MopperApp {
             size: size.as_deref(),
             a11y_label: &a11y_label,
         };
-        if collapsible_card(ui, self.motion(), open, &header, |ui| {
-            let fallback;
-            let visible: &VisibleApps = match &visible_open {
-                Some(v) => v.as_ref(),
-                None => {
-                    fallback = self.visible_apps_cached();
-                    fallback.as_ref()
-                }
-            };
-            hline(ui);
-            self.apps_toolbar(ui, visible, c);
-            if visible.filtering && visible.matches == 0 {
-                hline(ui);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.set_min_height(MIN_TARGET);
-                    ui.add_space(28.0);
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let q = self.apps_query.trim();
-                    ui.label(
-                        RichText::new(format!("No apps match \"{q}\""))
-                            .size(13.0)
-                            .color(MIST),
-                    );
-                    if link(ui, "Clear search", 13.0) {
-                        c.apps_query = Some(String::new());
-                    }
-                });
-                ui.add_space(10.0);
-            }
-            let ready = (self.auto_done || self.scan_stopped)
-                && self.scans_running == 0
-                && !self.restarting;
-            let stride = 1.0 + (ROW_H + 8.0) + 2.0 * ui.spacing().item_spacing.y;
-            let render_culled_rows = |ui: &mut Ui, slice: &[usize], c: &mut Clicks| {
-                cull_fixed_rows(
-                    ui,
-                    slice.len(),
-                    stride,
-                    |list_scope, idx, fid| {
-                        let k = slice[idx];
-                        fid == uninstall_link_id(k) || fid == app_row_id(list_scope, k)
-                    },
-                    |ui, idx| {
-                        let k = slice[idx];
-                        ui.push_id(k, |ui| {
-                            hline(ui);
-                            self.app_row(ui, k, &self.apps_view[k], ready, c);
-                        });
-                    },
-                );
-            };
-            let job_pos = visible
-                .job_row
-                .and_then(|jr| visible.rows.iter().position(|&k| k == jr));
-            if let Some(jp) = job_pos {
-                render_culled_rows(ui, &visible.rows[..jp], c);
-                let k = visible.rows[jp];
-                ui.push_id(k, |ui| {
+        let mut clicked = false;
+        let m = self.motion();
+        Frame::new()
+            .fill(if open { CURRENT } else { DEEP })
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(8.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let header_resp = disclosure_header(ui, m, open, &header);
+                clicked = header_resp.clicked();
+                if self.uninstall.is_some() {
                     hline(ui);
-                    self.app_row(ui, k, &self.apps_view[k], ready, c);
                     self.uninstall_panel(ui, c);
-                });
-                render_culled_rows(ui, &visible.rows[jp + 1..], c);
-            } else {
-                render_culled_rows(ui, &visible.rows, c);
-            }
-            if !visible.filtering && self.apps_view.len() > APPS_SHOWN {
-                hline(ui);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(28.0);
-                    let t = if self.apps_all {
-                        "Show fewer".to_string()
-                    } else {
-                        format!("Show all {}", fmt_count(self.apps_view.len() as u64))
+                }
+                reveal(ui, header_resp.id, open, m.disclosure(), |ui| {
+                    let fallback;
+                    let visible: &VisibleApps = match &visible_open {
+                        Some(v) => v.as_ref(),
+                        None => {
+                            fallback = self.visible_apps_cached();
+                            fallback.as_ref()
+                        }
                     };
-                    if link_labeled(ui, &t, &format!("{t}: Installed apps"), 13.0) {
-                        c.apps_all = true;
+                    hline(ui);
+                    self.apps_toolbar(ui, visible, c);
+                    if visible.filtering && visible.matches == 0 {
+                        hline(ui);
+                        ui.add_space(10.0);
+                        let q = self.apps_query.trim();
+                        let msg = format!("No apps match \"{q}\"");
+                        let clear_w = link_hit_size(
+                            ui.painter()
+                                .layout_no_wrap(
+                                    "Clear search".into(),
+                                    FontId::proportional(13.0),
+                                    SHALLOWS,
+                                )
+                                .size(),
+                        )
+                        .x;
+                        let avail = ui.available_width();
+                        let indent = 28.0;
+                        let gap = 12.0;
+                        let right_pad = 16.0;
+                        let max_text_w = (avail - indent - gap - clear_w - right_pad).max(0.0);
+                        if max_text_w >= 120.0 {
+                            let natural_w = ui
+                                .painter()
+                                .layout_no_wrap(msg.clone(), FontId::proportional(13.0), MIST)
+                                .size()
+                                .x;
+                            let text_w = natural_w.min(max_text_w);
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(MIN_TARGET);
+                                ui.add_space(indent);
+                                ui.spacing_mut().item_spacing.x = gap;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_width(text_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&msg).size(13.0).color(MIST),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                                if link(ui, "Clear search", 13.0) {
+                                    c.apps_query = Some(String::new());
+                                }
+                            });
+                        } else {
+                            let text_w = (avail - indent - right_pad).max(0.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(indent);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_width(text_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&msg).size(13.0).color(MIST),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(MIN_TARGET);
+                                ui.add_space(indent);
+                                if link(ui, "Clear search", 13.0) {
+                                    c.apps_query = Some(String::new());
+                                }
+                            });
+                        }
+                        ui.add_space(10.0);
+                    }
+                    let ready = (self.auto_done || self.scan_stopped)
+                        && self.scans_running == 0
+                        && !self.restarting;
+                    let stride = 1.0 + (ROW_H + 8.0) + 2.0 * ui.spacing().item_spacing.y;
+                    cull_fixed_rows(
+                        ui,
+                        visible.rows.len(),
+                        stride,
+                        |list_scope, idx, fid| {
+                            let k = visible.rows[idx];
+                            fid == uninstall_link_id(k) || fid == app_row_id(list_scope, k)
+                        },
+                        |ui, idx| {
+                            let k = visible.rows[idx];
+                            ui.push_id(k, |ui| {
+                                hline(ui);
+                                self.app_row(ui, k, &self.apps_view[k], ready, c);
+                            });
+                        },
+                    );
+                    if !visible.filtering && self.apps_view.len() > APPS_SHOWN {
+                        hline(ui);
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(28.0);
+                            let t = if self.apps_all {
+                                "Show fewer".to_string()
+                            } else {
+                                format!("Show all {}", fmt_count(self.apps_view.len() as u64))
+                            };
+                            if link_labeled(ui, &t, &format!("{t}: Installed apps"), 13.0) {
+                                c.apps_all = true;
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                    if visible.has_unmeasured_settled {
+                        hline(ui);
+                        ui.add_space(6.0);
+                        small_wrapped(
+                            ui,
+                            "Not measured: Windows doesn't say where the app is installed, it's on a drive Mopper hasn't scanned, or its folder is shared with other apps.",
+                            28.0,
+                        );
+                        ui.add_space(6.0);
                     }
                 });
-                ui.add_space(8.0);
-            }
-            if visible.has_unmeasured_settled {
-                hline(ui);
-                ui.add_space(6.0);
-                small_wrapped(
-                    ui,
-                    "Not measured: Windows doesn't say where the app is installed, it's on a drive Mopper hasn't scanned, or its folder is shared with other apps.",
-                    28.0,
-                );
-                ui.add_space(6.0);
-            }
-        }) {
+            });
+        if clicked {
             c.apps_open = true;
         }
     }
@@ -8637,7 +9702,23 @@ impl MopperApp {
     fn uninstall_panel(&self, ui: &mut Ui, c: &mut Clicks) {
         let Some(job) = &self.uninstall else { return };
         let name = job.app.name.as_str();
-        Frame::new().fill(ABYSS).inner_margin(Margin { left: 28, right: 40, top: 12, bottom: 14 }).show(ui, |ui| {
+        Frame::new()
+            .outer_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 12,
+                bottom: 14,
+            })
+            .fill(ABYSS)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(6.0)
+            .inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 12,
+                bottom: 14,
+            })
+            .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             let say = |ui: &mut Ui, t: &str| {
@@ -8649,20 +9730,43 @@ impl MopperApp {
                     say(ui, &format!("Mopper starts the uninstaller that came with {name}, the same one Windows Settings runs. Follow its steps; it decides what to remove."));
                     small(ui, &format!("Once Windows no longer lists {name}, Mopper looks for what it left in AppData, ProgramData and Program Files, and asks before cleaning any of it."));
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if button_with_blocker(
-                            ui,
-                            &format!("Uninstall {name}"),
-                            true,
-                            self.uninstall_blocker(),
-                        ) {
+                    let full_label = format!("Uninstall {name}");
+                    let blocker = self.uninstall_blocker();
+                    let cancel_w = ui
+                        .painter()
+                        .layout_no_wrap("Cancel".into(), FontId::proportional(15.0), FOAM)
+                        .size()
+                        .x
+                        + 40.0;
+                    let gap = 12.0;
+                    let avail = ui.available_width();
+                    let min_primary_w = 140.0;
+                    if avail >= cancel_w + gap + min_primary_w {
+                        let primary_max_w = (avail - cancel_w - gap).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if button_with_blocker_max_w(
+                                ui,
+                                &full_label,
+                                primary_max_w,
+                                true,
+                                blocker,
+                            ) {
+                                c.uninstall_go = true;
+                            }
+                            if button_with_id(ui, uninstall_cancel_id(), "Cancel", false, true) {
+                                c.uninstall_close = true;
+                            }
+                        });
+                    } else {
+                        if button_with_blocker_max_w(ui, &full_label, avail, true, blocker) {
                             c.uninstall_go = true;
                         }
-                        ui.add_space(12.0);
-                        if button(ui, "Cancel", false, true) {
+                        ui.add_space(6.0);
+                        if button_with_id(ui, uninstall_cancel_id(), "Cancel", false, true) {
                             c.uninstall_close = true;
                         }
-                    });
+                    }
                 }
                 Stage::Starting(_) => {
                     say(ui, &format!("Starting the uninstaller for {name}…"));
@@ -8790,17 +9894,44 @@ impl MopperApp {
             );
         } else if mine_running {
             let (d, r) = self.progress();
-            ui.horizontal(|ui| {
-                let msg = format!("Recycling what {name} left… {} so far.", amount(d + r));
+            let msg = format!("Recycling what {name} left… {} so far.", amount(d + r));
+            let stop_label = if stopping { "Stopping" } else { "Stop" };
+            let stop_w = ui
+                .painter()
+                .layout_no_wrap(stop_label.into(), FontId::proportional(15.0), FOAM)
+                .size()
+                .x
+                + 40.0;
+            let gap = 12.0;
+            let avail = ui.available_width();
+            if avail >= stop_w + gap + 160.0 {
+                let text_w = (avail - stop_w - gap).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(text_w);
+                            let resp = ui.add(
+                                egui::Label::new(RichText::new(&msg).size(15.0).color(FOAM)).wrap(),
+                            );
+                            a11y::live_status_throttled(&resp, 1, &msg, 2.0);
+                        },
+                    );
+                    if button(ui, stop_label, false, !stopping) {
+                        c.clean = Some(CleanClick::Stop);
+                    }
+                });
+            } else {
                 let resp =
                     ui.add(egui::Label::new(RichText::new(&msg).size(15.0).color(FOAM)).wrap());
                 a11y::live_status_throttled(&resp, 1, &msg, 2.0);
-                ui.add_space(12.0);
-                let stop_label = if stopping { "Stopping" } else { "Stop" };
+                ui.add_space(4.0);
                 if button(ui, stop_label, false, !stopping) {
                     c.clean = Some(CleanClick::Stop);
                 }
-            });
+            }
         } else {
             say(
                 ui,
@@ -9250,17 +10381,33 @@ impl MopperApp {
                 let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
                 size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
                 a11y::row_summary(&resp, &[m.name, m.consequence, &size]);
-                let r = link_in_rect(
-                    ui,
-                    hit,
-                    ui.scope_id().with(("act", m.name)),
-                    label,
-                    &format!("{label}, {}", m.name),
-                    13.0,
-                    SHALLOWS,
-                    true,
-                    None,
-                );
+                let action_id = match act {
+                    ManagedAction::Tool(_) => ui.scope_id().with(("act", m.name)),
+                    ManagedAction::Directions { text, .. } => managed_directions_id(text),
+                };
+                let action_label = format!("{label}, {}", m.name);
+                let r = match act {
+                    ManagedAction::Tool(_) => link_in_rect(
+                        ui,
+                        hit,
+                        action_id,
+                        label,
+                        &action_label,
+                        13.0,
+                        SHALLOWS,
+                        true,
+                        None,
+                    ),
+                    ManagedAction::Directions { text, .. } => disclosure_link_in_rect(
+                        ui,
+                        hit,
+                        action_id,
+                        label,
+                        &action_label,
+                        13.0,
+                        self.directions == Some(text),
+                    ),
+                };
                 if r.clicked() {
                     match act {
                         ManagedAction::Tool(t) => c.tool = Some(t),
@@ -9306,7 +10453,8 @@ impl MopperApp {
         let mut hidden = (0usize, 0u64, 0u64);
         let mut visible_rows: Vec<(usize, u64, u64)> =
             Vec::with_capacity(self.order[g as usize].len());
-        for i in self.matching_on_drive_iter(g) {
+        let cached_matches = filtering.then(|| self.checklist_matches_cached(g));
+        let mut visit = |i: usize| {
             has_items = true;
             let f = &self.findings[i];
             let (all_personal, kept, personal_hash) = if f.personal.is_empty() {
@@ -9348,10 +10496,19 @@ impl MopperApp {
                 if self.checked[i] && selectable {
                     hidden.2 += reclaimable;
                 }
-                continue;
+                return;
             }
             let fp = row_height_fingerprint(f, self.outcome[i].as_ref(), personal_hash);
             visible_rows.push((i, reclaimable, fp));
+        };
+        if let Some(matches) = &cached_matches {
+            for &i in matches.iter() {
+                visit(i);
+            }
+        } else {
+            for i in self.on_drive_iter(g) {
+                visit(i);
+            }
         }
         let (name, sub, stripe) = match g {
             Group::CachesTemp => (
@@ -9575,7 +10732,7 @@ impl MopperApp {
                 let is_focused = focused_id.is_some_and(|fid| {
                     // Match `ui.push_id(i, ...)`, which wraps `i` in `IdSalt::new(i)` before `scope_id.with(...)`.
                     let row_scope = list_scope.with(egui::IdSalt::new(i));
-                    fid == row_scope.with(("cb", i)) || fid == row_scope.with(("row", i))
+                    fid == row_scope.with(("cb", i)) || fid == finding_row_id(i)
                 });
                 let must_render = if clip_positive {
                     in_window
@@ -9724,7 +10881,11 @@ impl MopperApp {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let left_w = ui.available_width() - 220.0;
+                let avail = ui.available_width();
+                let receipt_w = (avail - 20.0 - 260.0)
+                    .clamp(240.0, 264.0)
+                    .min((avail - 20.0).max(0.0));
+                let left_w = (avail - 20.0 - receipt_w).max(0.0);
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
                     ui.spacing_mut().item_spacing.y = 4.0;
@@ -9768,30 +10929,101 @@ impl MopperApp {
                         bullet(ui, &format!("and {} more folders", f.paths.len() - 3));
                     }
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(MIN_TARGET);
-                        if !f.personal.is_empty() {
-                            let verb = if self.open_kept { "hide" } else { "show" };
-                            let summary = match (kept, included) {
-                                (k, 0) => format!("{} kept · {}", kept_label.unwrap_or("Personal data"), amount(k)),
-                                (0, n) => format!("Personal data included · {}", amount(n)),
-                                (k, n) => format!("Personal data · {} kept, {} included", amount(k), amount(n)),
-                            };
-                            if link_color(ui, &format!("{summary} · {verb}"), 13.0, FOAM) {
+                    let explorer_a11y = format!("Show in Explorer: {}", f.title);
+                    let explorer_w = link_hit_size(
+                        ui.painter()
+                            .layout_no_wrap(
+                                "Show in Explorer".into(),
+                                FontId::proportional(13.0),
+                                SHALLOWS,
+                            )
+                            .size(),
+                    )
+                    .x;
+                    if !f.personal.is_empty() {
+                        let verb = if self.open_kept { "hide" } else { "show" };
+                        let summary = match (kept, included) {
+                            (k, 0) => format!("{} kept · {}", kept_label.unwrap_or("Personal data"), amount(k)),
+                            (0, n) => format!("Personal data included · {}", amount(n)),
+                            (k, n) => format!("Personal data · {} kept, {} included", amount(k), amount(n)),
+                        };
+                        let summary_text = format!("{summary} · {verb}");
+                        let summary_w = link_hit_size(
+                            ui.painter()
+                                .layout_no_wrap(
+                                    summary_text.clone(),
+                                    FontId::proportional(13.0),
+                                    FOAM,
+                                )
+                                .size(),
+                        )
+                        .x;
+                        if summary_w + 12.0 + explorer_w <= left_w {
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(MIN_TARGET);
+                                if disclosure_link_color(
+                                    ui,
+                                    &summary_text,
+                                    13.0,
+                                    FOAM,
+                                    self.open_kept,
+                                ) {
+                                    c.kept = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if link_labeled(ui, "Show in Explorer", &explorer_a11y, 13.0)
+                                        {
+                                            c.explorer = Some(f.paths[0].clone());
+                                        }
+                                    },
+                                );
+                            });
+                        } else {
+                            if summary_w <= left_w {
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(MIN_TARGET);
+                                    if disclosure_link_color(
+                                        ui,
+                                        &summary_text,
+                                        13.0,
+                                        FOAM,
+                                        self.open_kept,
+                                    ) {
+                                        c.kept = true;
+                                    }
+                                });
+                            } else if disclosure_link_color_wrapped(
+                                ui,
+                                &summary_text,
+                                13.0,
+                                FOAM,
+                                left_w,
+                                self.open_kept,
+                            ) {
                                 c.kept = true;
                             }
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(MIN_TARGET);
+                                if link_labeled(ui, "Show in Explorer", &explorer_a11y, 13.0) {
+                                    c.explorer = Some(f.paths[0].clone());
+                                }
+                            });
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if link_labeled(
-                                ui,
-                                "Show in Explorer",
-                                &format!("Show in Explorer: {}", f.title),
-                                13.0,
-                            ) {
-                                c.explorer = Some(f.paths[0].clone());
-                            }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(MIN_TARGET);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if link_labeled(ui, "Show in Explorer", &explorer_a11y, 13.0) {
+                                        c.explorer = Some(f.paths[0].clone());
+                                    }
+                                },
+                            );
                         });
-                    });
+                    }
                     if self.open_kept && !f.personal.is_empty() {
                         let why = if f.cleanable() {
                             "This may be your only copy. Mopper leaves it in place unless you include it here; then it goes to the Recycle Bin with the rest."
@@ -9800,55 +11032,171 @@ impl MopperApp {
                         };
                         ui.add(egui::Label::new(RichText::new(why).size(12.0).color(MIST)).wrap());
                         let count = f.personal.len();
-                        let stride = MIN_TARGET + ui.spacing().item_spacing.y;
-                        cull_fixed_rows(
+                        let can_toggle = f.cleanable() && self.outcome[i].is_none();
+                        let gap = 8.0;
+                        let spacing_y = ui.spacing().item_spacing.y;
+                        let show_w = link_hit_size(
+                            ui.painter()
+                                .layout_no_wrap("Show".into(), FontId::proportional(12.0), SHALLOWS)
+                                .size(),
+                        )
+                        .x;
+                        let keep_w = link_hit_size(
+                            ui.painter()
+                                .layout_no_wrap(
+                                    "Keep it".into(),
+                                    FontId::proportional(12.0),
+                                    SHALLOWS,
+                                )
+                                .size(),
+                        )
+                        .x;
+                        let include_w = link_hit_size(
+                            ui.painter()
+                                .layout_no_wrap(
+                                    "Include it".into(),
+                                    FontId::proportional(12.0),
+                                    SHALLOWS,
+                                )
+                                .size(),
+                        )
+                        .x;
+                        let personal_row_layout = |k: usize| {
+                            let pd = &f.personal[k];
+                            let inc = self.include_personal.contains(&(i, k));
+                            let state = if inc { "to the Recycle Bin" } else { "kept" };
+                            let label_text =
+                                format!("{} · {} · {state}", pd.label, amount(pd.bytes));
+                            let toggle_w = if inc { keep_w } else { include_w };
+                            let actions_w = if can_toggle {
+                                toggle_w + gap + show_w
+                            } else {
+                                show_w
+                            };
+                            let label_max_w = (left_w - actions_w - gap).max(0.0);
+                            (inc, label_text, label_max_w)
+                        };
+                        let painter = ui.painter().clone();
+                        let measure_wrapped = |text: &str, max_w: f32| {
+                            let mut job = LayoutJob::single_section(
+                                text.to_string(),
+                                TextFormat {
+                                    font_id: FontId::proportional(12.0),
+                                    color: FOAM,
+                                    ..Default::default()
+                                },
+                            );
+                            job.wrap.max_width = max_w;
+                            painter.layout_job(job)
+                        };
+                        cull_variable_rows(
                             ui,
                             count,
-                            stride,
+                            |k| {
+                                let (_, label_text, label_max_w) = personal_row_layout(k);
+                                if label_max_w >= 80.0 {
+                                    let g = measure_wrapped(&label_text, label_max_w);
+                                    g.size().y.max(MIN_TARGET) + spacing_y
+                                } else {
+                                    let g = measure_wrapped(&label_text, left_w);
+                                    g.size().y + spacing_y + MIN_TARGET + spacing_y
+                                }
+                            },
                             |list_scope, k, fid| {
                                 fid == personal_toggle_link_id(list_scope, k)
                                     || fid == personal_show_link_id(list_scope, k)
                             },
                             |ui, k| {
                                 let pd = &f.personal[k];
-                                let inc = self.include_personal.contains(&(i, k));
+                                let (inc, label_text, label_max_w) = personal_row_layout(k);
+                                let toggle_text = if inc { "Keep it" } else { "Include it" };
+                                let label_color = if inc { CAUTION } else { FOAM };
                                 ui.push_id(k, |ui| {
                                     let row_scope = ui.scope_id();
-                                    ui.horizontal(|ui| {
-                                        ui.set_min_height(MIN_TARGET);
-                                        let state = if inc { "to the Recycle Bin" } else { "kept" };
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} · {} · {state}",
-                                                pd.label,
-                                                amount(pd.bytes)
-                                            ))
-                                            .size(12.0)
-                                            .color(if inc { CAUTION } else { FOAM }),
-                                        );
-                                        let toggle_text = if inc { "Keep it" } else { "Include it" };
-                                        if f.cleanable()
-                                            && self.outcome[i].is_none()
-                                            && link_labeled_with_id(
+                                    if label_max_w >= 80.0 {
+                                        let g = measure_wrapped(&label_text, label_max_w);
+                                        let single_line_pad = if g.rows.len() <= 1 {
+                                            ((MIN_TARGET - g.size().y) / 2.0).max(0.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        let label_w = g.size().x.min(label_max_w);
+                                        ui.horizontal_top(|ui| {
+                                            ui.set_min_height(MIN_TARGET);
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(label_w, 0.0),
+                                                egui::Layout::top_down(egui::Align::Min),
+                                                |ui| {
+                                                    ui.set_width(label_w);
+                                                    if single_line_pad > 0.0 {
+                                                        ui.add_space(single_line_pad);
+                                                    }
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&label_text)
+                                                                .size(12.0)
+                                                                .color(label_color),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                },
+                                            );
+                                            if can_toggle
+                                                && link_labeled_with_id(
+                                                    ui,
+                                                    row_scope.with("personal_toggle"),
+                                                    toggle_text,
+                                                    &format!("{toggle_text}: {}", pd.label),
+                                                    12.0,
+                                                )
+                                            {
+                                                c.personal = Some((i, k));
+                                            }
+                                            if link_labeled_with_id(
                                                 ui,
-                                                row_scope.with("personal_toggle"),
-                                                toggle_text,
-                                                &format!("{toggle_text}: {}", pd.label),
+                                                row_scope.with("personal_show"),
+                                                "Show",
+                                                &format!("Show: {} in Explorer", pd.label),
                                                 12.0,
+                                            ) {
+                                                c.explorer = Some(pd.path.clone());
+                                            }
+                                        });
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&label_text)
+                                                    .size(12.0)
+                                                    .color(label_color),
                                             )
-                                        {
-                                            c.personal = Some((i, k));
-                                        }
-                                        if link_labeled_with_id(
-                                            ui,
-                                            row_scope.with("personal_show"),
-                                            "Show",
-                                            &format!("Show: {} in Explorer", pd.label),
-                                            12.0,
-                                        ) {
-                                            c.explorer = Some(pd.path.clone());
-                                        }
-                                    });
+                                            .wrap(),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.set_min_height(MIN_TARGET);
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            if can_toggle
+                                                && link_labeled_with_id(
+                                                    ui,
+                                                    row_scope.with("personal_toggle"),
+                                                    toggle_text,
+                                                    &format!("{toggle_text}: {}", pd.label),
+                                                    12.0,
+                                                )
+                                            {
+                                                c.personal = Some((i, k));
+                                            }
+                                            if link_labeled_with_id(
+                                                ui,
+                                                row_scope.with("personal_show"),
+                                                "Show",
+                                                &format!("Show: {} in Explorer", pd.label),
+                                                12.0,
+                                            ) {
+                                                c.explorer = Some(pd.path.clone());
+                                            }
+                                        });
+                                    }
                                 });
                             },
                         );
@@ -9856,12 +11204,30 @@ impl MopperApp {
                 });
                 ui.add_space(20.0);
                 ui.vertical(|ui| {
-                    ui.set_width(200.0);
+                    ui.set_width(receipt_w);
                     match &self.outcome[i] {
                         Some(o) => {
                             let can_retry = matches!(self.clean_state, CleanState::Idle)
                                 && self.clean_blocker().is_none();
-                            what_happened(ui, i, o, &self.drives.get(self.finding_drive_of(i)).map(|d| d.letter()).unwrap_or_default(), can_retry, self.can_scan_again(), c);
+                            let letter = self
+                                .drives
+                                .get(self.finding_drive_of(i))
+                                .map(|d| d.letter())
+                                .unwrap_or_default();
+                            let receipt_key = format!("receipt:{i}");
+                            what_happened_with_copy(
+                                ui,
+                                WhatHappenedParams {
+                                    index: i,
+                                    title: &f.title,
+                                    outcome: o,
+                                    letter: &letter,
+                                    can_retry,
+                                    can_scan_again: self.can_scan_again(),
+                                    copied: self.is_copied(&receipt_key),
+                                },
+                                c,
+                            );
                         }
                         None => receipt(ui, f, reclaimable, kept, self.can_retry() && f.hold().is_some() && !f.denied.is_empty(), c),
                     }
@@ -10061,8 +11427,19 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c
     }
 }
 
+struct WhatHappenedParams<'a> {
+    index: usize,
+    title: &'a str,
+    outcome: &'a Result<Receipt, CleanError>,
+    letter: &'a str,
+    can_retry: bool,
+    can_scan_again: bool,
+    copied: bool,
+}
+
 /// The receipt after cleaning: what actually happened, next to what the
 /// scan measured.
+#[cfg(test)]
 fn what_happened(
     ui: &mut Ui,
     i: usize,
@@ -10072,8 +11449,28 @@ fn what_happened(
     can_scan_again: bool,
     c: &mut Clicks,
 ) {
+    what_happened_with_copy(
+        ui,
+        WhatHappenedParams {
+            index: i,
+            title: "",
+            outcome: o,
+            letter,
+            can_retry,
+            can_scan_again,
+            copied: false,
+        },
+        c,
+    );
+}
+
+fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Clicks) {
+    let i = p.index;
+    let letter = p.letter;
+    let can_retry = p.can_retry;
+    let can_scan_again = p.can_scan_again;
     let live_id = ui.scope_id().with(("what-happened-live", i));
-    let r = match o {
+    let r = match p.outcome {
         Ok(r) => r,
         Err(why) => {
             let title_r = ui.label(
@@ -10159,32 +11556,7 @@ fn what_happened(
         receipt_line(ui, &format!("{letter} free space"), &v, false);
     }
     ui.add_space(6.0);
-    let mut notes: Vec<String> = Vec::new();
-    if !r.recycled.is_empty() {
-        notes.push("Recycled files still take up space until the Recycle Bin is emptied. Until then you can restore them from there.".into());
-    }
-    if !r.in_use.is_empty() {
-        notes.push("Another program had some of these open, so they were left. They usually free up after a restart; then scan and clean again.".into());
-    }
-    if !r.denied.is_empty() {
-        notes.push("Windows refused some of these. They may still be in use, protected by permissions, or already being deleted; Mopper can't tell which and doesn't change permissions.".into());
-    }
-    if !r.changed.is_empty() {
-        notes.push("Some files were new, bigger, or no longer plain files when Mopper checked them, so they were left: Mopper never cleans more than it showed you. Scan again to include them.".into());
-    }
-    if !r.no_bin.is_empty() {
-        notes.push("Windows can't put some of these in the Recycle Bin: they're bigger than the Bin allows, or the Bin is turned off for this drive. Mopper left them rather than delete them for good.".into());
-    }
-    if r.free_gained()
-        .is_some_and(|g| (g - r.deleted.bytes as i64).unsigned_abs() > 64 * 1024 * 1024)
-    {
-        notes.push("Free space changed by a different amount than Mopper deleted, usually because other programs were writing to the drive at the same time.".into());
-    }
-    notes.extend(r.problems.iter().take(3).cloned());
-    if r.problems.len() > 3 {
-        notes.push(format!("…and {} more like these.", r.problems.len() - 3));
-    }
-    for n in notes {
+    for n in export::receipt_notes(r, Some(3)) {
         ui.add(egui::Label::new(RichText::new(n).size(12.0).color(MIST)).wrap());
         ui.add_space(4.0);
     }
@@ -10195,7 +11567,39 @@ fn what_happened(
     if can_scan_again && (!r.in_use.is_empty() || !r.changed.is_empty() || r.stopped) {
         actions.push(RecoveryAction::ScanAgain);
     }
-    recovery_links(ui, &actions, 12.0, c);
+    let receipt_key = format!("receipt:{i}");
+    let a11y_label = if p.title.is_empty() {
+        "Copy receipt".to_string()
+    } else {
+        format!("Copy receipt: {}", p.title)
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (idx, &action) in actions.iter().enumerate() {
+            if idx > 0 {
+                ui.label(RichText::new("·").size(12.0).color(MIST));
+            }
+            recovery_link(ui, action, 12.0, c);
+        }
+        if !actions.is_empty() {
+            ui.label(RichText::new("·").size(12.0).color(MIST));
+        }
+        if copy_action_link(
+            ui,
+            &receipt_key,
+            "Copy receipt",
+            &a11y_label,
+            12.0,
+            p.copied,
+        ) {
+            let payload = export::receipt_summary(&export::ReceiptExport {
+                title: p.title,
+                letter,
+                receipt: r,
+            });
+            c.copy = Some((receipt_key, payload));
+        }
+    });
 }
 
 fn files_text(n: u64) -> String {
@@ -10375,28 +11779,59 @@ fn receipt_rule(ui: &mut Ui) {
 }
 
 fn receipt_line(ui: &mut Ui, k: &str, v: &str, strong: bool) {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
-    let p = ui.painter();
-    p.text(
-        Pos2::new(r.min.x, r.center().y),
-        Align2::LEFT_CENTER,
-        k,
-        FontId::proportional(13.0),
-        MIST,
-    );
-    let font = if strong {
+    let width = ui.available_width().max(0.0);
+    let amount_font = if strong {
         FontId::new(13.0, semi())
     } else {
         FontId::proportional(13.0)
     };
-    paint_tabular(
-        p,
-        Pos2::new(r.max.x, r.center().y),
-        Align2::RIGHT_CENTER,
-        v,
-        font,
-        FOAM,
+    let vg = layout_tabular(ui.painter(), v, amount_font, FOAM);
+    let label_budget = width - vg.size().x - 8.0;
+    let stacked = label_budget < 80.0;
+    let kg = trunc(
+        ui.painter(),
+        k,
+        13.0,
+        MIST,
+        if stacked {
+            width.max(1.0)
+        } else {
+            label_budget
+        },
+        false,
     );
+    let cut = kg.elided;
+    let sense = if cut {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::hover()
+    };
+    let row_h = if stacked {
+        (kg.size().y + vg.size().y + 4.0).max(38.0)
+    } else {
+        22.0
+    };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), sense);
+    let p = ui.painter();
+    if stacked {
+        let label_y = r.min.y + 2.0;
+        let amount_y = label_y + kg.size().y + 2.0;
+        p.galley(Pos2::new(r.min.x, label_y), kg, MIST);
+        let v_rect = Align2::RIGHT_TOP.anchor_size(Pos2::new(r.max.x, amount_y), vg.size());
+        p.galley(v_rect.min, vg, FOAM);
+    } else {
+        p.galley(
+            Pos2::new(r.min.x, r.center().y - kg.size().y / 2.0),
+            kg,
+            MIST,
+        );
+        let v_rect = Align2::RIGHT_CENTER.anchor_size(Pos2::new(r.max.x, r.center().y), vg.size());
+        p.galley(v_rect.min, vg, FOAM);
+    }
+    if cut {
+        paint_focus_ring(ui, r, 4.0, &resp);
+        accessible_tooltip(&resp, k);
+    }
     a11y::static_text(&resp, &format!("{k}: {v}"));
 }
 
@@ -10752,6 +12187,30 @@ fn uninstall_link_id(k: usize) -> egui::Id {
     egui::Id::NULL.with(("mopper-uninstall", k))
 }
 
+fn uninstall_cancel_id() -> egui::Id {
+    egui::Id::NULL.with("mopper-uninstall-cancel")
+}
+
+fn apps_search_id() -> egui::Id {
+    egui::Id::NULL.with("mopper-apps-search")
+}
+
+fn finding_row_id(id_key: usize) -> egui::Id {
+    egui::Id::NULL.with(("mopper-finding-row", id_key))
+}
+
+fn managed_directions_id(text: &str) -> egui::Id {
+    egui::Id::NULL.with(("mopper-managed-directions", text))
+}
+
+fn folder_row_id(drive_sel: usize, parent: &[String], name: &str) -> egui::Id {
+    egui::Id::NULL.with(("mopper-folder-row", drive_sel, parent, name))
+}
+
+fn choose_folder_id() -> egui::Id {
+    egui::Id::NULL.with("mopper-choose-folder")
+}
+
 fn drive_search_row_id(list_scope: egui::Id, row_idx: usize) -> egui::Id {
     list_scope
         .with(egui::IdSalt::new(("drive_search_row", row_idx)))
@@ -11055,17 +12514,17 @@ fn disclosure_header(ui: &mut Ui, m: Motion, open: bool, h: &CardHeader<'_>) -> 
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
     let p = ui.painter();
     paint_card_header(ui, rect, open, &resp, ControlState::of(ui, &resp, true));
+    let w = (rect.width() - 16.0 - SIZE_COL - 40.0).max(1.0);
+    let title_g = two_tone_trunc(p, h.title, h.muted, 15.0, 13.0, w);
+    let title_cut = title_g.elided;
     p.galley(
         Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0),
-        p.layout_job(two_tone(h.title, h.muted, 15.0, 13.0)),
+        title_g,
         FOAM,
     );
-    let w = rect.width() - 16.0 - SIZE_COL - 40.0;
-    p.galley(
-        Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0),
-        trunc(p, h.sub, 13.0, MIST, w, false),
-        MIST,
-    );
+    let sub_g = trunc(p, h.sub, 13.0, MIST, w, false);
+    let sub_cut = sub_g.elided;
+    p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), sub_g, MIST);
     if let Some(s) = h.size {
         size_text(p, rect, s, FOAM);
     }
@@ -11075,6 +12534,17 @@ fn disclosure_header(ui: &mut Ui, m: Motion, open: bool, h: &CardHeader<'_>) -> 
         motion::animate_bool(ui.ctx(), resp.id.with("chev"), open, m.chevron()),
     );
     a11y::disclosure(&resp, h.a11y_label, open);
+    if title_cut || sub_cut {
+        let tip = match (title_cut, sub_cut && !h.sub.is_empty()) {
+            (true, true) => format!("{}{}\n{}", h.title, h.muted, h.sub),
+            (true, false) => format!("{}{}", h.title, h.muted),
+            (false, true) => h.sub.to_string(),
+            (false, false) => String::new(),
+        };
+        if !tip.is_empty() {
+            accessible_tooltip(&resp, &tip);
+        }
+    }
     resp
 }
 
@@ -11238,11 +12708,7 @@ fn finding_row(
             Sense::click(),
         )
     });
-    let row_resp = ui.interact(
-        row_rect,
-        ui.scope_id().with(("row", id_key)),
-        Sense::click(),
-    );
+    let row_resp = ui.interact(row_rect, finding_row_id(id_key), Sense::click());
 
     paint_row_bg(
         ui,
@@ -11357,8 +12823,10 @@ fn drive_row(
         d.info.label.clone()
     };
     let letter = d.letter();
-    let job = two_tone(&letter, &format!("  {label}"), 15.0, 13.0);
-    p.galley(Pos2::new(x, rect.min.y + 4.0), p.layout_job(job), FOAM);
+    let text_w = (row_rect.max.x - x - 6.0).max(1.0);
+    let title_g = two_tone_trunc(p, &letter, &format!("  {label}"), 15.0, 13.0, text_w);
+    let title_cut = title_g.elided;
+    p.galley(Pos2::new(x, rect.min.y + 4.0), title_g, FOAM);
     let sub = if d.info.total == 0 {
         match &d.status {
             DriveStatus::Failed(_) => "Couldn't be read".into(),
@@ -11368,16 +12836,32 @@ fn drive_row(
     } else {
         format!("{} free of {}", amount(d.info.free), amount(d.info.total))
     };
-    paint_tabular(
-        p,
-        Pos2::new(x, rect.min.y + 32.0),
-        Align2::LEFT_CENTER,
-        &sub,
-        role_font(TypeRole::Body),
-        MIST,
-    );
+    // Sizes are never cut (CLAUDE.md): when "free of total" doesn't fit, drop
+    // to "free" alone, and if even that doesn't fit let it run on uncut.
+    let mut sub_g = trunc_tabular(p, &sub, role_font(TypeRole::Body), MIST, text_w);
+    let sub_cut = sub_g.elided;
+    if sub_cut && d.info.total != 0 {
+        let short = format!("{} free", amount(d.info.free));
+        sub_g = trunc_tabular(p, &short, role_font(TypeRole::Body), MIST, text_w);
+        if sub_g.elided {
+            sub_g = trunc_tabular(p, &short, role_font(TypeRole::Body), MIST, f32::INFINITY);
+        }
+    }
+    let sub_rect = Align2::LEFT_CENTER.anchor_size(Pos2::new(x, rect.min.y + 32.0), sub_g.size());
+    p.galley(sub_rect.min, sub_g, MIST);
     let acc_label = format!("{letter} {label}, {sub}");
     a11y::toggle_button(&resp, &acc_label, false);
+    if title_cut || sub_cut {
+        let tip = match (title_cut, sub_cut) {
+            (true, true) => format!("{letter} {label}\n{sub}"),
+            (true, false) => format!("{letter} {label}"),
+            (false, true) => sub,
+            (false, false) => String::new(),
+        };
+        if !tip.is_empty() {
+            accessible_tooltip(&resp, &tip);
+        }
+    }
 
     if let Some(sr) = scan_rect {
         let lbl = if matches!(d.status, DriveStatus::Failed(_)) {
@@ -11626,6 +13110,15 @@ fn drive_search_row_inner(ui: &mut Ui, id: Option<egui::Id>, m: &FolderMatch) ->
     resp.clicked()
 }
 
+fn verdict_color(verdict: knowledge::Verdict) -> Color32 {
+    match verdict {
+        knowledge::Verdict::Keep => SHALLOWS,
+        knowledge::Verdict::Personal => SAFE,
+        knowledge::Verdict::AppData => FOAM,
+        knowledge::Verdict::Review => CAUTION,
+    }
+}
+
 /// Water-styled drop overlay shown while dragging files/folders over Mopper.
 fn drop_overlay(ctx: &egui::Context) {
     let screen = ctx.content_rect();
@@ -11652,14 +13145,14 @@ fn drop_overlay(ctx: &egui::Context) {
     p.text(
         Pos2::new(card.center().x, card.center().y - 12.0),
         Align2::CENTER_CENTER,
-        "Drop a folder to inspect it",
+        "Drop a file or folder to inspect it",
         role_font(TypeRole::Heading),
         FOAM,
     );
     p.text(
         Pos2::new(card.center().x, card.center().y + 16.0),
         Align2::CENTER_CENTER,
-        "Mopper measures only that folder and changes nothing.",
+        "Mopper measures only what you drop and changes nothing.",
         role_font(TypeRole::Body),
         MIST,
     );
@@ -11763,6 +13256,10 @@ struct FolderRow<'a> {
 
 /// One line of the largest-folders list. Returns true when clicked.
 fn folder_row(ui: &mut Ui, row: FolderRow<'_>) -> bool {
+    folder_row_with_id(ui, None, row)
+}
+
+fn folder_row_with_id(ui: &mut Ui, id: Option<egui::Id>, row: FolderRow<'_>) -> bool {
     let FolderRow {
         name,
         bytes,
@@ -11775,7 +13272,8 @@ fn folder_row(ui: &mut Ui, row: FolderRow<'_>) -> bool {
     let h = if depth == 0 { 30.0 } else { 24.0 };
     let width = ui.available_width();
     let prospective = Rect::from_min_size(ui.cursor().min, Vec2::new(width, h));
-    if !ui.is_rect_visible(prospective) {
+    let is_focused = id.is_some_and(|id| ui.ctx().memory(|m| m.has_focus(id)));
+    if !is_focused && !ui.is_rect_visible(prospective) {
         ui.allocate_space(Vec2::new(width, h));
         ui.skip_ahead_auto_ids(1);
         return false;
@@ -11811,7 +13309,14 @@ fn folder_row(ui: &mut Ui, row: FolderRow<'_>) -> bool {
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), sense);
+    let (rect, resp) = match id {
+        Some(id) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+            let resp = ui.interact(rect, id, sense);
+            (rect, resp)
+        }
+        None => ui.allocate_exact_size(Vec2::new(width, h), sense),
+    };
     let state = ControlState::of(ui, &resp, can_open);
     paint_row_bg(ui, rect, 6.0, open && depth == 0, can_open, &resp, state);
     let p = ui.painter();
@@ -11976,6 +13481,29 @@ fn add_measured(
     if add_measured_unsorted(tree, root, path, m) {
         sort_dir_tree(tree);
     }
+}
+
+/// Compact label + right-aligned non-truncating size row for the *Largest files & types* card.
+fn paint_compact_size_row(ui: &mut Ui, label: &str, size_txt: &str) {
+    let row_w = ui.available_width();
+    let (sg, lg) = {
+        let p = ui.painter();
+        let sg = layout_tabular(p, size_txt, FontId::proportional(12.0), MIST);
+        let label_w = (row_w - sg.size().x - 8.0).max(40.0);
+        let lg = trunc(p, label, 12.0, FOAM, label_w, false);
+        (sg, lg)
+    };
+    let row_h = lg.size().y.max(sg.size().y).max(16.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+    let p = ui.painter();
+    p.galley(
+        Pos2::new(rect.min.x, rect.center().y - lg.size().y / 2.0),
+        lg,
+        FOAM,
+    );
+    let s_rect =
+        Align2::RIGHT_CENTER.anchor_size(Pos2::new(rect.max.x, rect.center().y), sg.size());
+    p.galley(s_rect.min, sg, MIST);
 }
 
 fn small_note(ui: &mut Ui, text: &str, indent: f32) {
@@ -12204,6 +13732,36 @@ const SEARCH_LIVE_THROTTLE_SECS: f64 = 0.75;
 struct SearchLiveStatus<'a> {
     phase: u8,
     text: &'a str,
+}
+
+fn push_lowercase(out: &mut String, s: &str) {
+    if s.is_ascii() {
+        out.reserve(s.len());
+        for b in s.bytes() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        out.push_str(&s.to_lowercase());
+    }
+}
+
+/// Precomputes a `\0`-delimited lowercase searchable string for a `Finding`
+/// covering `title`, `app`, `consequence`, and every path.
+fn finding_search_text(f: &Finding) -> String {
+    let mut out = String::with_capacity(
+        f.title.len() + f.app.len() + f.consequence.len() + f.paths.len() * 32 + 3,
+    );
+    push_lowercase(&mut out, &f.title);
+    out.push('\0');
+    push_lowercase(&mut out, &f.app);
+    out.push('\0');
+    push_lowercase(&mut out, &f.consequence);
+    for p in &f.paths {
+        out.push('\0');
+        let lossy = p.to_string_lossy();
+        push_lowercase(&mut out, &lossy);
+    }
+    out
 }
 
 fn finding_matches_needle(f: &Finding, needle_lower: &str) -> bool {
@@ -12501,6 +14059,47 @@ fn wrap_mist(ui: &Ui, text: String, max_width: f32) -> Arc<egui::Galley> {
     ui.painter().layout_job(job)
 }
 
+struct ButtonStyle<'a> {
+    accessible_label: &'a str,
+    filled: bool,
+    enabled: bool,
+    description: Option<&'a str>,
+}
+
+fn button_in_rect_galley(
+    ui: &mut Ui,
+    b: Rect,
+    id: egui::Id,
+    g: Arc<egui::Galley>,
+    style: ButtonStyle<'_>,
+) -> egui::Response {
+    let r = ui.interact(
+        b,
+        id,
+        if style.enabled {
+            Sense::click()
+        } else if style.description.is_some() {
+            Sense::focusable_noninteractive()
+        } else {
+            Sense::hover()
+        },
+    );
+    paint_button(
+        ui,
+        b,
+        g,
+        style.filled,
+        style.enabled,
+        &r,
+        ControlState::of(ui, &r, style.enabled),
+    );
+    if !style.enabled && style.description.is_some() {
+        paint_focus_ring(ui, b, 8.0, &r);
+    }
+    a11y::button(&r, style.accessible_label, style.enabled, style.description);
+    r
+}
+
 /// Paints and interacts with a button inside a caller-chosen rect (used by the dock and `button`).
 fn button_in_rect(
     ui: &mut Ui,
@@ -12519,36 +14118,28 @@ fn button_in_rect(
     let g = ui
         .painter()
         .layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
-    let r = ui.interact(
-        b,
-        id,
-        if enabled {
-            Sense::click()
-        } else if description.is_some() {
-            Sense::focusable_noninteractive()
-        } else {
-            Sense::hover()
-        },
-    );
-    paint_button(
+    button_in_rect_galley(
         ui,
         b,
+        id,
         g,
-        filled,
-        enabled,
-        &r,
-        ControlState::of(ui, &r, enabled),
-    );
-    if !enabled && description.is_some() {
-        paint_focus_ring(ui, b, 8.0, &r);
-    }
-    a11y::button(&r, text, enabled, description);
-    r
+        ButtonStyle {
+            accessible_label: text,
+            filled,
+            enabled,
+            description,
+        },
+    )
 }
 
 /// A button as the dock draws them: filled for what goes ahead, outlined
 /// for the way back.
 fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
+    let id = ui.scope_id().with(("btn", text));
+    button_with_id(ui, id, text, filled, enabled)
+}
+
+fn button_with_id(ui: &mut Ui, id: egui::Id, text: &str, filled: bool, enabled: bool) -> bool {
     let font = if filled {
         FontId::new(15.0, semi())
     } else {
@@ -12558,7 +14149,6 @@ fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
         .painter()
         .layout_no_wrap(text.into(), font, if enabled { FOAM } else { MIST });
     let (b, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), Sense::hover());
-    let id = ui.scope_id().with(("btn", text));
     let r = button_in_rect(ui, b, id, text, filled, enabled, None);
     enabled && r.clicked()
 }
@@ -12578,6 +14168,65 @@ fn button_with_blocker(ui: &mut Ui, text: &str, filled: bool, blocker: Option<&s
     let r = button_in_rect(ui, b, id, text, filled, enabled, blocker);
     if let Some(reason) = blocker {
         accessible_tooltip(&r, reason);
+    }
+    enabled && r.clicked()
+}
+
+/// Like `button_with_blocker`, but caps the button width to `max_w`, eliding
+/// the visible label with `trunc()` while keeping `text` as the accessible
+/// label and attaching a tooltip with the full label when elided.
+fn button_with_blocker_max_w(
+    ui: &mut Ui,
+    text: &str,
+    max_w: f32,
+    filled: bool,
+    blocker: Option<&str>,
+) -> bool {
+    let enabled = blocker.is_none();
+    let font = if filled {
+        FontId::new(15.0, semi())
+    } else {
+        FontId::proportional(15.0)
+    };
+    let natural = ui
+        .painter()
+        .layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
+    let (g, elided, btn_w) = if natural.size().x + 40.0 <= max_w {
+        let w = natural.size().x + 40.0;
+        (natural, false, w)
+    } else {
+        let max_text_w = (max_w - 40.0).max(0.0);
+        let truncated = trunc(
+            ui.painter(),
+            text,
+            15.0,
+            Color32::PLACEHOLDER,
+            max_text_w,
+            filled,
+        );
+        let elided = truncated.elided;
+        let w = (truncated.size().x + 40.0).min(max_w).max(0.0);
+        (truncated, elided, w)
+    };
+    let (b, _) = ui.allocate_exact_size(Vec2::new(btn_w, 40.0), Sense::hover());
+    let id = ui.scope_id().with(("btn", text));
+    let r = button_in_rect_galley(
+        ui,
+        b,
+        id,
+        g,
+        ButtonStyle {
+            accessible_label: text,
+            filled,
+            enabled,
+            description: blocker,
+        },
+    );
+    match (elided, blocker) {
+        (true, Some(reason)) => accessible_tooltip(&r, &format!("{text}\n{reason}")),
+        (true, None) => accessible_tooltip(&r, text),
+        (false, Some(reason)) => accessible_tooltip(&r, reason),
+        (false, None) => {}
     }
     enabled && r.clicked()
 }
@@ -12636,6 +14285,35 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
     );
     a11y::live_status(&status_resp, if copied { "Copied" } else { "" });
     clicked
+}
+
+/// Inline copy action link that switches to `"Copied"` in `SAFE` and emits a
+/// polite AccessKit live status while active.
+fn copy_action_link(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    accessible_label: &str,
+    size: f32,
+    copied: bool,
+) -> bool {
+    let text = if copied { "Copied" } else { label };
+    let a11y_label = if copied {
+        format!("Copied: {accessible_label}")
+    } else {
+        accessible_label.to_string()
+    };
+    let color = if copied { SAFE } else { SHALLOWS };
+    let resp = link_color_labeled_response(ui, text, &a11y_label, size, color);
+    if copied {
+        let status_resp = ui.interact(
+            Rect::from_min_size(resp.rect.min, Vec2::ZERO),
+            ui.scope_id().with(("copy-action-status", id_salt)),
+            Sense::hover(),
+        );
+        a11y::live_status(&status_resp, "Copied");
+    }
+    resp.clicked()
 }
 
 /// Returns the allocated hit-box size for a text link, enforcing at least
@@ -12767,6 +14445,39 @@ fn link_in_rect(
     )
 }
 
+fn disclosure_link_in_rect(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+    expanded: bool,
+) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(
+        text.into(),
+        FontId::proportional(size),
+        Color32::PLACEHOLDER,
+    );
+    let r = ui.interact(rect, id, Sense::click());
+    let pos = rect.center() - g.size() / 2.0;
+    let text_rect = Rect::from_min_size(pos, g.size());
+    paint_link(
+        ui,
+        LinkRects {
+            hit: rect,
+            text: text_rect,
+        },
+        g,
+        SHALLOWS,
+        true,
+        &r,
+        ControlState::of(ui, &r, true),
+    );
+    a11y::disclosure(&r, accessible_label, expanded);
+    r
+}
+
 fn link_with_blocker(
     ui: &mut Ui,
     id: egui::Id,
@@ -12807,18 +14518,6 @@ fn recovery_link(ui: &mut Ui, action: RecoveryAction, size: f32, c: &mut Clicks)
     }
 }
 
-fn recovery_links(ui: &mut Ui, actions: &[RecoveryAction], size: f32, c: &mut Clicks) {
-    if actions.is_empty() {
-        return;
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        for &action in actions {
-            recovery_link(ui, action, size, c);
-        }
-    });
-}
-
 fn link_color(ui: &mut Ui, text: &str, size: f32, color: Color32) -> bool {
     link_color_response(ui, text, size, color).clicked()
 }
@@ -12847,11 +14546,10 @@ fn link_color_labeled_response(
     link_color_labeled_response_inner(ui, None, text, accessible_label, size, color)
 }
 
-fn link_color_labeled_response_inner(
+fn inline_link_response(
     ui: &mut Ui,
     id: Option<egui::Id>,
     text: &str,
-    accessible_label: &str,
     size: f32,
     color: Color32,
 ) -> egui::Response {
@@ -12869,7 +14567,6 @@ fn link_color_labeled_response_inner(
         }
         None => ui.allocate_exact_size(link_hit_size(text_size), Sense::click()),
     };
-    a11y::link(&resp, accessible_label);
     let text_x = if text_size.x < rect.width() {
         rect.center().x - text_size.x / 2.0
     } else {
@@ -12893,6 +14590,76 @@ fn link_color_labeled_response_inner(
         state,
     );
     resp
+}
+
+fn link_color_labeled_response_inner(
+    ui: &mut Ui,
+    id: Option<egui::Id>,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+    color: Color32,
+) -> egui::Response {
+    let resp = inline_link_response(ui, id, text, size, color);
+    a11y::link(&resp, accessible_label);
+    resp
+}
+
+fn disclosure_link(ui: &mut Ui, text: &str, size: f32, expanded: bool) -> bool {
+    disclosure_link_color(ui, text, size, SHALLOWS, expanded)
+}
+
+fn disclosure_link_color(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    expanded: bool,
+) -> bool {
+    let resp = inline_link_response(ui, None, text, size, color);
+    a11y::disclosure(&resp, text, expanded);
+    resp.clicked()
+}
+
+fn disclosure_link_color_wrapped(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_width: f32,
+    expanded: bool,
+) -> bool {
+    let mut job = LayoutJob::single_section(
+        text.to_string(),
+        TextFormat {
+            font_id: FontId::proportional(size),
+            color: Color32::PLACEHOLDER,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = max_width.max(0.0);
+    let galley = ui.painter().layout_job(job);
+    let text_size = galley.size();
+    let (rect, resp) = ui.allocate_exact_size(link_hit_size(text_size), Sense::click());
+    a11y::disclosure(&resp, text, expanded);
+    let text_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x, rect.center().y - text_size.y / 2.0),
+        text_size,
+    );
+    let state = ControlState::of(ui, &resp, true);
+    paint_link(
+        ui,
+        LinkRects {
+            hit: rect,
+            text: text_rect,
+        },
+        galley,
+        color,
+        true,
+        &resp,
+        state,
+    );
+    resp.clicked()
 }
 
 fn sort_link(ui: &mut Ui, text: &str, active: bool) -> bool {
@@ -12983,6 +14750,38 @@ fn two_tone(a: &str, b: &str, size_a: f32, size_b: f32) -> LayoutJob {
         },
     );
     job
+}
+
+/// Single-line two-tone text, cut with "…" to fit `max_w`.
+fn two_tone_trunc(
+    p: &egui::Painter,
+    a: &str,
+    b: &str,
+    size_a: f32,
+    size_b: f32,
+    max_w: f32,
+) -> Arc<egui::Galley> {
+    let mut job = two_tone(a, b, size_a, size_b);
+    job.wrap.max_width = max_w.max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job)
+}
+
+/// Single-line tabular text, cut with "…" to fit `max_w`.
+fn trunc_tabular(
+    p: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> Arc<egui::Galley> {
+    let mut job = tabular_layout_job(p, text, font, color, max_w.max(1.0));
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job)
 }
 
 /// Single-line text, cut with "…" to fit `max_w`.
@@ -14058,17 +15857,17 @@ mod tests {
             Some("Alpha Unmeasured")
         );
 
-        // Active-job pinning: changing query to a different app keeps the active uninstall row & panel visible.
+        // Persistent banner: changing query to a different app keeps the active uninstall panel
+        // visible above the filtered list without pinning the unrelated row into search results.
         app.apply(Clicks {
             apps_query: Some("delta".into()),
             ..Default::default()
         });
         let visible = app.visible_apps();
         assert_eq!(visible.matches, 1);
-        assert_eq!(visible.rows, vec![0, 2]);
+        assert_eq!(visible.rows, vec![0]);
         let pinned = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
         assert!(pinned.iter().any(|t| t == "Delta Tool"), "{pinned:?}");
-        assert!(pinned.iter().any(|t| t == "Alpha Unmeasured"), "{pinned:?}");
         assert!(
             pinned.iter().any(|t| t == "Uninstall Alpha Unmeasured"),
             "{pinned:?}"
@@ -14626,7 +16425,8 @@ mod tests {
         });
         assert_eq!(app.visible_apps_cached().matches, 1);
 
-        // Invalidation on uninstall start & close.
+        // Uninstall start & close do not invalidate visible_apps_cache since the
+        // persistent banner is decoupled from visible app rows.
         let target_row = app
             .apps_view
             .iter()
@@ -14636,14 +16436,19 @@ mod tests {
             uninstall_ask: Some(target_row),
             ..Default::default()
         });
-        assert_eq!(app.visible_apps_cached().job_row, Some(target_row));
-        assert!(app.visible_apps_cached().rows.contains(&target_row));
+        assert!(matches!(
+            app.visible_apps_cached(),
+            std::borrow::Cow::Borrowed(_)
+        ));
 
         app.apply(Clicks {
             uninstall_close: true,
             ..Default::default()
         });
-        assert_eq!(app.visible_apps_cached().job_row, None);
+        assert!(matches!(
+            app.visible_apps_cached(),
+            std::borrow::Cow::Borrowed(_)
+        ));
 
         // Invalidation on apps_view reorder via apps_sort_by_size.
         app.apps_view[target_row].size = Some((500 * MB_, false));
@@ -14988,15 +16793,14 @@ mod tests {
             "clip rect below list must keep non-boundary app rows culled"
         );
 
-        // Open uninstall_panel at row 100 (visible.job_row = Some(100)).
+        // Open uninstall_panel for row 100 as a persistent banner at the top of the card.
         app.apply(Clicks {
             uninstall_ask: Some(100),
             ..Default::default()
         });
-        assert_eq!(app.visible_apps_cached().job_row, Some(100));
 
-        // Even when scrolled to top (0.0), row 100 and its uninstall_panel are rendered
-        // unconditionally, while off-screen rows before (e.g. 50) and after (e.g. 150) are culled.
+        // Even when scrolled, the persistent uninstall_panel renders unconditionally,
+        // while off-screen app rows (including row 100) are culled normally.
         let render_at = |scroll_y: f32| -> Vec<String> {
             let mut out = ctx.run_ui(input.clone(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -15023,23 +16827,21 @@ mod tests {
         let top_texts = render_at(0.0);
         assert!(top_texts.iter().any(|t| t == "EdgeApp 000"));
         assert!(
-            top_texts.iter().any(|t| t == "EdgeApp 100"),
-            "job_row must render unconditionally even when off-screen"
-        );
-        assert!(
             top_texts.iter().any(|t| t == "Uninstall EdgeApp 100"),
-            "uninstall_panel must render unconditionally at job_row"
+            "persistent uninstall_panel must render unconditionally"
         );
         assert!(!top_texts.iter().any(|t| t == "EdgeApp 050"));
+        assert!(!top_texts.iter().any(|t| t == "EdgeApp 100"));
         assert!(!top_texts.iter().any(|t| t == "EdgeApp 150"));
 
-        // Scroll past row 100 + uninstall_panel to row 160: row 160 is visible,
-        // row 100 remains rendered, and rows 0 and 199 are culled.
+        // Scroll to row 160: row 160 is visible, the persistent banner still renders,
+        // and off-screen rows 0, 100, and 199 are culled.
         let _ = render_at(160.0 * STRIDE);
         let below_texts = render_at(160.0 * STRIDE);
         assert!(below_texts.iter().any(|t| t == "EdgeApp 160"));
-        assert!(below_texts.iter().any(|t| t == "EdgeApp 100"));
+        assert!(below_texts.iter().any(|t| t == "Uninstall EdgeApp 100"));
         assert!(!below_texts.iter().any(|t| t == "EdgeApp 000"));
+        assert!(!below_texts.iter().any(|t| t == "EdgeApp 100"));
         assert!(!below_texts.iter().any(|t| t == "EdgeApp 199"));
 
         // Empty visible.rows (search filter with zero matches) must not panic.
@@ -16594,6 +18396,392 @@ mod tests {
             eprintln!("LAYOUT PROBLEM: {p}");
         }
         assert!(problems.is_empty(), "{} layout problems", problems.len());
+    }
+
+    #[test]
+    fn inline_row_trailing_controls_stay_within_bounds() {
+        let mut keep_alive = Vec::new();
+        let long_app_name = "Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.40.33810 Enterprise Build Tools";
+        let unbroken_app_name = "MicrosoftVisualStudioEnterprise2022BuildToolsRedistributablePackageExtraLongUnbrokenApplicationName";
+        let long_query_hyphen = "microsoft-visual-studio-enterprise-2022-build-tools-redistributable-package-extra-long-query-string";
+        let long_query_unbroken = "a".repeat(110);
+
+        let assert_in_clip = |problems: &mut Vec<String>, at: &str, p: &Placed, w: f32| {
+            if p.rect.min.x < p.clip.min.x - 0.5
+                || p.rect.max.x > p.clip.max.x + 0.5
+                || p.rect.max.x > w + 0.5
+            {
+                problems.push(format!(
+                    "{at}: {:?} overflows clip/window: rect={:?}, clip={:?}, w={w}",
+                    p.text, p.rect, p.clip
+                ));
+            }
+        };
+
+        let assert_amount_intact = |problems: &mut Vec<String>, at: &str, p: &Placed| {
+            if has_size(&p.text) {
+                if p.elided {
+                    problems.push(format!("{at}: amount elided: {:?}", p.text));
+                }
+                for pair in p.rows.windows(2) {
+                    let end = pair[0].trim_end();
+                    let next = pair[1].trim_start();
+                    let unit = ["B", "KB", "MB", "GB", "TB"].iter().any(|u| {
+                        next == *u
+                            || next.starts_with(&format!("{u} "))
+                            || next.starts_with(&format!("{u}."))
+                            || next.starts_with(&format!("{u},"))
+                    });
+                    if end.ends_with(|c: char| c.is_ascii_digit()) && unit {
+                        problems.push(format!("{at}: amount split across lines: {:?}", p.text));
+                    }
+                }
+            }
+        };
+
+        let render_settled =
+            |app: &mut MopperApp, w: f32, h: f32, ppp: f32, a11y: bool, scroll_y: f32| {
+                let ctx = egui::Context::default();
+                if a11y {
+                    ctx.enable_accesskit();
+                }
+                setup_style(&ctx);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(ppp);
+                let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+                out.textures_delta.clear();
+                if scroll_y != 0.0 {
+                    let mut scroll_input = input.clone();
+                    let pos = Pos2::new(w * 0.65, h * 0.55);
+                    scroll_input.events.push(egui::Event::PointerMoved(pos));
+                    scroll_input.events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -scroll_y),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    let mut out = ctx.run_ui(scroll_input, |ui| app.draw(ui));
+                    out.textures_delta.clear();
+                }
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out
+            };
+
+        let mut problems = Vec::new();
+        let sizes = [(860.0f32, 560.0f32), (1100.0f32, 760.0f32)];
+        let scales = [1.0f32, 1.25, 1.5, 1.75, 2.0];
+
+        // 1. found_panel(): Stop and Stopping stay within bounds and never overlap recycling status.
+        for stopping in [false, true] {
+            let stop_label = if stopping { "Stopping" } else { "Stop" };
+            let mut app = uninstall_showcase(Stage::Found {
+                rows: vec![5],
+                shared: vec![],
+                elsewhere: None,
+                stopped: false,
+            });
+            app.apps_view[0].app.name = long_app_name.into();
+            if let Some(job) = &mut app.uninstall {
+                job.app.name = long_app_name.into();
+            }
+            // Hide checklist groups above Installed apps so uninstall_panel is visible without scrolling.
+            app.order = [vec![], vec![]];
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            keep_alive.push(tx);
+            let h_thread = std::thread::spawn(move || {
+                let _ = rx.recv();
+                CleanResult {
+                    outcomes: vec![],
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                }
+            });
+            let mut log = clean::Log::default();
+            log.recycled.add_many("OldApp".into(), 114 * MB_, 42);
+            app.clean_state = CleanState::Running {
+                handle: Some(h_thread),
+                logs: vec![(5, Arc::new(Mutex::new(log)))],
+                cancel: Arc::new(AtomicBool::new(stopping)),
+                stopping,
+            };
+
+            for &(w, h) in &sizes {
+                for &ppp in &scales {
+                    let at = format!("found_panel({stop_label}) at {w}x{h} @ {:.0}%", ppp * 100.0);
+                    let scroll_y = if h <= 560.0 { 420.0 } else { 0.0 };
+                    let out = render_settled(&mut app, w, h, ppp, false, scroll_y);
+                    let texts = placed(&out);
+                    let status = texts.iter().find(|t| t.text.starts_with("Recycling what "));
+                    let stop_btn = texts.iter().find(|t| {
+                        t.text == stop_label && t.clip.min.y < h - 68.5 && t.clip.max.y > 48.5
+                    });
+                    match (status, stop_btn) {
+                        (Some(st), Some(btn)) => {
+                            assert_in_clip(&mut problems, &at, st, w);
+                            assert_in_clip(&mut problems, &at, btn, w);
+                            assert_amount_intact(&mut problems, &at, st);
+                            if st.rect.shrink(0.5).intersects(btn.rect.shrink(0.5)) {
+                                problems.push(format!(
+                                    "{at}: status overlaps {stop_label}: {:?} vs {:?}",
+                                    st.rect, btn.rect
+                                ));
+                            }
+                        }
+                        _ => problems.push(format!(
+                            "{at}: missing status ({}) or {stop_label} ({})",
+                            status.is_some(),
+                            stop_btn.is_some()
+                        )),
+                    }
+                }
+            }
+        }
+
+        // 2. uninstall_panel() Stage::Ask: Uninstall {name} and Cancel fit and preserve full a11y label.
+        for (case_name, app_name) in [
+            ("long_words", long_app_name),
+            ("long_unbroken", unbroken_app_name),
+        ] {
+            let mut app = uninstall_showcase(Stage::Ask);
+            app.order = [vec![], vec![]];
+            app.apps_view[0].app.name = app_name.into();
+            if let Some(job) = &mut app.uninstall {
+                job.app.name = app_name.into();
+            }
+            let expected_a11y = format!("Uninstall {app_name}");
+
+            for &(w, h) in &sizes {
+                for &ppp in &scales {
+                    let at = format!("stage_ask({case_name}) at {w}x{h} @ {:.0}%", ppp * 100.0);
+                    let scroll_y = if h <= 560.0 { 260.0 } else { 0.0 };
+                    let out = render_settled(&mut app, w, h, ppp, true, scroll_y);
+                    let texts = placed(&out);
+                    let primary = texts
+                        .iter()
+                        .find(|t| t.text.starts_with("Uninstall ") && t.clip.max.y > 48.5);
+                    let cancel = texts.iter().find(|t| {
+                        t.text == "Cancel" && t.clip.min.y < h - 68.5 && t.clip.max.y > 48.5
+                    });
+                    match (primary, cancel) {
+                        (Some(p_btn), Some(c_btn)) => {
+                            assert_in_clip(&mut problems, &at, p_btn, w);
+                            assert_in_clip(&mut problems, &at, c_btn, w);
+                            if p_btn.rect.shrink(0.5).intersects(c_btn.rect.shrink(0.5)) {
+                                problems.push(format!(
+                                    "{at}: primary overlaps Cancel: {:?} vs {:?}",
+                                    p_btn.rect, c_btn.rect
+                                ));
+                            }
+                        }
+                        _ => problems.push(format!(
+                            "{at}: missing primary ({}) or Cancel ({})",
+                            primary.is_some(),
+                            cancel.is_some()
+                        )),
+                    }
+                    let has_full_a11y =
+                        out.platform_output
+                            .accesskit_update
+                            .as_ref()
+                            .is_some_and(|u| {
+                                u.nodes.iter().any(|(_, n)| {
+                                    n.role() == egui::accesskit::Role::Button
+                                        && n.label() == Some(expected_a11y.as_str())
+                                })
+                            });
+                    if !has_full_a11y {
+                        problems.push(format!(
+                            "{at}: missing full accessible label {expected_a11y:?}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 3. apps_block() empty search: Clear search stays inside bounds with long/unbroken queries.
+        for (case_name, query) in [
+            ("long_hyphenated", long_query_hyphen),
+            ("long_unbroken", long_query_unbroken.as_str()),
+        ] {
+            let mut app = showcase();
+            app.order = [vec![], vec![]];
+            app.apps_open = true;
+            app.apps_view = app.app_rows();
+            app.apps_query = query.into();
+
+            for &(w, h) in &sizes {
+                for &ppp in &scales {
+                    let at = format!("empty_search({case_name}) at {w}x{h} @ {:.0}%", ppp * 100.0);
+                    let scroll_y = if h <= 560.0 { 260.0 } else { 0.0 };
+                    let out = render_settled(&mut app, w, h, ppp, false, scroll_y);
+                    let texts = placed(&out);
+                    let msg = texts.iter().find(|t| t.text.starts_with("No apps match "));
+                    let clear = texts.iter().find(|t| t.text == "Clear search");
+                    match (msg, clear) {
+                        (Some(m), Some(cl)) => {
+                            assert_in_clip(&mut problems, &at, m, w);
+                            assert_in_clip(&mut problems, &at, cl, w);
+                            if m.rect.shrink(0.5).intersects(cl.rect.shrink(0.5)) {
+                                problems.push(format!(
+                                    "{at}: message overlaps Clear search: {:?} vs {:?}",
+                                    m.rect, cl.rect
+                                ));
+                            }
+                        }
+                        _ => problems.push(format!(
+                            "{at}: missing message ({}) or Clear search ({})",
+                            msg.is_some(),
+                            clear.is_some()
+                        )),
+                    }
+                }
+            }
+        }
+
+        // 4. opened() personal data summary + item rows stay inside left_w and clip bounds.
+        {
+            let mut app = showcase();
+            let mut f = app.findings[5].clone();
+            f.group = Group::CachesTemp;
+            f.evidence.clear();
+            f.inside.clear();
+            f.paths.truncate(1);
+            f.personal = vec![
+                PersonalData {
+                    label:
+                        "Saved project workspaces and local profiles with extra descriptive context"
+                            .into(),
+                    path: PathBuf::from(r"C:\Users\zzq\AppData\Roaming\OldApp\workspaces"),
+                    bytes: 1_150 * MB_,
+                },
+                PersonalData {
+                    label: "Offline media exports and user templates archive directory".into(),
+                    path: PathBuf::from(r"C:\Users\zzq\AppData\Roaming\OldApp\exports"),
+                    bytes: 806 * MB_,
+                },
+            ];
+            f.bytes = 2_500 * MB_;
+            app.findings = vec![f];
+            app.checked = vec![false];
+            app.outcome = vec![None];
+            app.order = [vec![0], vec![]];
+            app.open_row = Some(0);
+            app.open_kept = true;
+            app.include_personal.insert((0, 0));
+
+            for &(w, h) in &sizes {
+                for &ppp in &scales {
+                    let at = format!("opened_personal at {w}x{h} @ {:.0}%", ppp * 100.0);
+                    let scroll_y = if h <= 560.0 { 800.0 } else { 0.0 };
+                    let out = render_settled(&mut app, w, h, ppp, false, scroll_y);
+                    let texts = placed(&out);
+                    let receipt_heading = texts.iter().find(|t| {
+                        t.text == "If you clean it"
+                            || t.text == "What's here"
+                            || t.text == "To the Recycle Bin"
+                    });
+                    let Some(rh) = receipt_heading else {
+                        problems.push(format!("{at}: receipt heading not found"));
+                        continue;
+                    };
+                    let left_col_max_x = rh.rect.min.x - 20.0;
+                    let summary = texts.iter().find(|t| t.text.contains("Personal data"));
+                    let show_explorer = texts.iter().find(|t| t.text == "Show in Explorer");
+                    let keep_it = texts.iter().find(|t| t.text == "Keep it");
+                    let include_it = texts.iter().find(|t| t.text == "Include it");
+                    let shows: Vec<&Placed> = texts.iter().filter(|t| t.text == "Show").collect();
+
+                    for (name, item) in [
+                        ("Personal data summary", summary),
+                        ("Show in Explorer", show_explorer),
+                        ("Keep it", keep_it),
+                        ("Include it", include_it),
+                    ] {
+                        match item {
+                            Some(p) => {
+                                assert_in_clip(&mut problems, &at, p, w);
+                                assert_amount_intact(&mut problems, &at, p);
+                                if p.rect.max.x > left_col_max_x + 2.0 {
+                                    problems.push(format!(
+                                        "{at}: {name} exceeds left_w ({:.1} > {:.1}): {:?}",
+                                        p.rect.max.x, left_col_max_x, p.rect
+                                    ));
+                                }
+                            }
+                            None => problems.push(format!("{at}: missing {name}")),
+                        }
+                    }
+                    if shows.len() != 2 {
+                        problems.push(format!(
+                            "{at}: expected 2 Show links, found {}",
+                            shows.len()
+                        ));
+                    }
+                    for sh in &shows {
+                        assert_in_clip(&mut problems, &at, sh, w);
+                        if sh.rect.max.x > left_col_max_x + 2.0 {
+                            problems.push(format!(
+                                "{at}: Show exceeds left_w ({:.1} > {:.1}): {:?}",
+                                sh.rect.max.x, left_col_max_x, sh.rect
+                            ));
+                        }
+                    }
+                    if let (Some(s), Some(se)) = (summary, show_explorer) {
+                        if s.rect.shrink(0.5).intersects(se.rect.shrink(0.5)) {
+                            problems.push(format!(
+                                "{at}: summary overlaps Show in Explorer: {:?} vs {:?}",
+                                s.rect, se.rect
+                            ));
+                        }
+                    }
+                    for label in texts.iter().filter(|t| {
+                        t.rect.min.y >= rh.rect.min.y - 0.5
+                            && (t.text.contains("Saved project workspaces")
+                                || t.text.contains("Offline media exports"))
+                    }) {
+                        assert_in_clip(&mut problems, &at, label, w);
+                        assert_amount_intact(&mut problems, &at, label);
+                        if label.rect.max.x > left_col_max_x + 2.0 {
+                            problems.push(format!(
+                                "{at}: personal label exceeds left_w ({:.1} > {:.1}): {:?}",
+                                label.rect.max.x, left_col_max_x, label.rect
+                            ));
+                        }
+                        for ctrl in [keep_it, include_it]
+                            .into_iter()
+                            .flatten()
+                            .chain(shows.iter().copied())
+                        {
+                            if label.rect.shrink(0.5).intersects(ctrl.rect.shrink(0.5)) {
+                                problems.push(format!(
+                                    "{at}: personal label overlaps {:?}: {:?} vs {:?}",
+                                    ctrl.text, label.rect, ctrl.rect
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for p in &problems {
+            eprintln!("INLINE OVERFLOW PROBLEM: {p}");
+        }
+        assert!(
+            problems.is_empty(),
+            "{} inline layout problems",
+            problems.len()
+        );
     }
 
     #[test]
@@ -22358,7 +24546,7 @@ mod tests {
 
         // Tab to the WATER-filled Clean button (identified by its 44 px button height).
         let mut found_clean = false;
-        for _ in 0..12 {
+        for _ in 0..20 {
             let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Tab)], |ui| app.draw(ui));
             let out = run_keyboard_frame(&ctx, vec![], |ui| app.draw(ui));
             if focus_strokes(&out.shapes)
@@ -22452,6 +24640,486 @@ mod tests {
         assert!(
             app.uninstall.is_some(),
             "Escape must not dismiss a busy uninstall"
+        );
+    }
+
+    #[test]
+    fn wide_apps_toolbar_tab_order_matches_visual_left_to_right_order() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.apps_loaded = true;
+        app.apps_open = true;
+        app.apps_sizes_updated = true;
+        app.apps_view = vec![
+            AppRow::new(
+                InstalledApp {
+                    name: "Alpha Studio".into(),
+                    publisher: "Acme".into(),
+                    source: AppSource::Programs,
+                    removable: true,
+                    ..Default::default()
+                },
+                Some((300 << 20, false)),
+                &app.dirs,
+                &app.drives,
+            ),
+            AppRow::new(
+                InstalledApp {
+                    name: "Beta Player".into(),
+                    publisher: "Contoso".into(),
+                    source: AppSource::Programs,
+                    removable: true,
+                    ..Default::default()
+                },
+                Some((100 << 20, false)),
+                &app.dirs,
+                &app.drives,
+            ),
+        ];
+
+        let run_order_check = |app: &MopperApp, expected: &[&str]| {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            ctx.enable_accesskit();
+
+            let run_frame = |events: Vec<egui::Event>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 500.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    app.apps_block(ui, &mut Clicks::default());
+                });
+                out.textures_delta.clear();
+                out
+            };
+
+            // Prime layout and focus apps_search directly.
+            let _ = run_frame(vec![]);
+            ctx.memory_mut(|m| m.request_focus(apps_search_id()));
+            let initial = run_frame(vec![]);
+            let mut visited: Vec<(String, f64)> = Vec::new();
+            let record_focused = |out: &egui::FullOutput, visited: &mut Vec<(String, f64)>| {
+                let tree = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .expect("accesskit update");
+                let (_, node) = tree
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == tree.focus)
+                    .expect("focused AccessKit node");
+                let label = node.label().unwrap_or_default().to_string();
+                let x0 = node.bounds().expect("focused node bounds").x0;
+                visited.push((label, x0));
+            };
+            record_focused(&initial, &mut visited);
+
+            for _ in 1..expected.len() {
+                let _ = run_frame(vec![key_event(egui::Key::Tab)]);
+                let settled = run_frame(vec![]);
+                record_focused(&settled, &mut visited);
+            }
+
+            let labels: Vec<&str> = visited.iter().map(|(l, _)| l.as_str()).collect();
+            assert_eq!(
+                labels, expected,
+                "wide apps_toolbar Tab order must match left-to-right visual order"
+            );
+            for pair in visited.windows(2) {
+                assert!(
+                    pair[0].1 < pair[1].1,
+                    "visual x-coordinates must strictly increase left-to-right: {visited:?}"
+                );
+            }
+        };
+
+        // With "Sort by size" visible.
+        run_order_check(
+            &app,
+            &[
+                "Filter apps",
+                "Sort by size",
+                "Largest",
+                "Name A-Z",
+                "Name Z-A",
+            ],
+        );
+
+        // Without "Sort by size".
+        app.apps_sizes_updated = false;
+        run_order_check(&app, &["Filter apps", "Largest", "Name A-Z", "Name Z-A"]);
+    }
+
+    #[test]
+    fn uninstall_panel_focuses_cancel_on_open_and_restores_focus_across_dismissible_stages() {
+        let (mut app, _rx) = keyboard_test_app();
+        app.apps_loaded = true;
+        app.apps_open = true;
+        let alpha = InstalledApp {
+            name: "Alpha Studio".into(),
+            publisher: "Acme".into(),
+            source: AppSource::Programs,
+            removable: true,
+            ..Default::default()
+        };
+        let beta = InstalledApp {
+            name: "Beta Player".into(),
+            publisher: "Contoso".into(),
+            source: AppSource::Programs,
+            removable: true,
+            ..Default::default()
+        };
+        app.apps_view = vec![
+            AppRow::new(
+                alpha.clone(),
+                Some((300 << 20, false)),
+                &app.dirs,
+                &app.drives,
+            ),
+            AppRow::new(
+                beta.clone(),
+                Some((100 << 20, false)),
+                &app.dirs,
+                &app.drives,
+            ),
+        ];
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let run_wide = |app: &mut MopperApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            out
+        };
+
+        // Prime layout.
+        let _ = run_wide(&mut app, vec![]);
+
+        // 1. Activating Uninstall on row 0 opens Stage::Ask and focuses Cancel on the next frame.
+        ctx.memory_mut(|m| m.request_focus(uninstall_link_id(0)));
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(uninstall_link_id(0)));
+
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Enter)]);
+        assert!(matches!(
+            app.uninstall.as_ref().map(|j| &j.stage),
+            Some(Stage::Ask)
+        ));
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(uninstall_cancel_id()),
+            "opening uninstall_panel in Stage::Ask must move focus to Cancel"
+        );
+
+        // 2. Pressing Enter on Cancel dismisses Stage::Ask and returns focus to uninstall_link_id(0).
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Enter)]);
+        assert!(app.uninstall.is_none());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(uninstall_link_id(0)),
+            "Cancel in Stage::Ask must return focus to Uninstall link"
+        );
+
+        // 3. Pressing Escape in Stage::Ask returns focus to uninstall_link_id(0).
+        app.ask_uninstall(0);
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.uninstall.is_none());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(uninstall_link_id(0)),
+            "Escape in Stage::Ask must return focus to Uninstall link"
+        );
+
+        // 4. Stage::StillListed (row still mounted): Escape and Close return focus to uninstall_link_id(0).
+        for via_escape in [true, false] {
+            app.uninstall = Some(UninstallJob {
+                app: alpha.clone(),
+                stage: Stage::StillListed {
+                    checked_again: false,
+                },
+            });
+            let _ = run_wide(&mut app, vec![]);
+            if via_escape {
+                let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+            } else {
+                app.apply(Clicks {
+                    uninstall_close: true,
+                    ..Default::default()
+                });
+                let _ = run_wide(&mut app, vec![]);
+            }
+            assert!(app.uninstall.is_none());
+            let _ = run_wide(&mut app, vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(uninstall_link_id(0)),
+                "dismissing Stage::StillListed (via_escape={via_escape}) must return focus to Uninstall link"
+            );
+        }
+
+        // 5. Stage::Note when row is still mounted -> uninstall_link_id(1); when row is gone -> apps_search_id().
+        app.uninstall = Some(UninstallJob {
+            app: beta.clone(),
+            stage: Stage::Note {
+                text: "Nothing changed.".into(),
+                action: None,
+            },
+        });
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.uninstall.is_none());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(uninstall_link_id(1)),
+            "Stage::Note with mounted row must return focus to Uninstall link"
+        );
+
+        app.apps_view[0].gone = true;
+        app.uninstall = Some(UninstallJob {
+            app: alpha.clone(),
+            stage: Stage::Note {
+                text: "Already removed.".into(),
+                action: None,
+            },
+        });
+        let _ = run_wide(&mut app, vec![]);
+        app.apply(Clicks {
+            uninstall_close: true,
+            ..Default::default()
+        });
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(apps_search_id()),
+            "Stage::Note with gone row must fall back to apps_search"
+        );
+
+        // 6. Stage::Found (row gone): Escape and Keep them / Close fall back to apps_search_id().
+        for via_escape in [true, false] {
+            app.uninstall = Some(UninstallJob {
+                app: alpha.clone(),
+                stage: Stage::Found {
+                    rows: vec![0],
+                    shared: vec![],
+                    elsewhere: None,
+                    stopped: false,
+                },
+            });
+            let _ = run_wide(&mut app, vec![]);
+            if via_escape {
+                let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+            } else {
+                app.apply(Clicks {
+                    uninstall_close: true,
+                    ..Default::default()
+                });
+                let _ = run_wide(&mut app, vec![]);
+            }
+            assert!(app.uninstall.is_none());
+            let _ = run_wide(&mut app, vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(apps_search_id()),
+                "dismissing Stage::Found with gone row (via_escape={via_escape}) must fall back to apps_search"
+            );
+        }
+
+        // 7. Busy uninstall stages must not dismiss or move focus on Escape or uninstall_close.
+        app.uninstall = Some(UninstallJob {
+            app: beta.clone(),
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        ctx.memory_mut(|m| m.request_focus(choose_folder_id()));
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(choose_folder_id()));
+
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.uninstall.is_some());
+        assert!(
+            app.pending_focus.is_none(),
+            "ignored Escape during busy uninstall must not queue pending_focus"
+        );
+        let _ = run_wide(&mut app, vec![]);
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(uninstall_link_id(1)),
+            "ignored Escape during busy uninstall must not move focus to Uninstall link"
+        );
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(apps_search_id()),
+            "ignored Escape during busy uninstall must not move focus to apps_search"
+        );
+
+        ctx.memory_mut(|m| m.request_focus(choose_folder_id()));
+        let _ = run_wide(&mut app, vec![]);
+        app.apply(Clicks {
+            uninstall_close: true,
+            ..Default::default()
+        });
+        assert!(app.uninstall.is_some());
+        assert!(
+            app.pending_focus.is_none(),
+            "uninstall_close during busy uninstall must not queue pending_focus"
+        );
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(choose_folder_id()),
+            "uninstall_close during busy uninstall must preserve existing focus"
+        );
+    }
+
+    #[test]
+    fn inline_panels_restore_focus_on_escape_and_close() {
+        let (mut app, _rx) = keyboard_test_app();
+        // Add a folder tree on C: and a Hibernation managed item with Directions.
+        app.drives[0].tree.children.push(DirNode {
+            name: "Users".into(),
+            bytes: 20 << 30,
+            children: vec![DirNode {
+                name: "Alice".into(),
+                bytes: 10 << 30,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        app.drives[0]
+            .root_files
+            .push(("hiberfil.sys".into(), 4 << 30));
+        app.managed_open = true;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let run_wide = |app: &mut MopperApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            out
+        };
+
+        let _ = run_wide(&mut app, vec![]);
+
+        // 1. open_row -> Escape restores focus to finding_row_id(0).
+        app.open_row = Some(0);
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.open_row.is_none());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(finding_row_id(0)),
+            "Escape on open_row must return focus to its finding row"
+        );
+
+        // 2. managed_block directions -> Escape restores focus to managed_directions_id(text).
+        let dir_text =
+            "Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo.";
+        app.directions = Some(dir_text);
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.directions.is_none());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(managed_directions_id(dir_text)),
+            "Escape on directions must return focus to its How to turn off trigger"
+        );
+
+        // 3. open_folder (nested depth) -> Escape restores focus to root folder_row_id.
+        app.open_folder = vec!["Users".into(), "Alice".into()];
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.open_folder.is_empty());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(folder_row_id(0, &[], "Users")),
+            "Escape on open_folder must return focus to its root folder row"
+        );
+
+        // 4. inspected_block -> Escape and Close restore focus to choose_folder_id() fallback.
+        let make_inspected = || InspectedFolder {
+            root_path: PathBuf::from("/c/Users"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Users".into(),
+                    bytes: 20 << 30,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        };
+        for via_escape in [true, false] {
+            app.inspected = Some(make_inspected());
+            let _ = run_wide(&mut app, vec![]);
+            if via_escape {
+                let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+            } else {
+                app.apply(Clicks {
+                    inspect_close: true,
+                    ..Default::default()
+                });
+                let _ = run_wide(&mut app, vec![]);
+            }
+            assert!(app.inspected.is_none());
+            let _ = run_wide(&mut app, vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(choose_folder_id()),
+                "dismissing inspected_block (via_escape={via_escape}) must return focus to Choose folder"
+            );
+        }
+
+        // 5. inspected_block opened with a recorded trigger restores focus to that trigger on Close.
+        let custom_trigger = folder_row_id(0, &[], "Users");
+        app.inspect_return_focus = Some(custom_trigger);
+        app.inspected = Some(make_inspected());
+        let _ = run_wide(&mut app, vec![]);
+        app.apply(Clicks {
+            inspect_close: true,
+            ..Default::default()
+        });
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(custom_trigger),
+            "closing inspected_block must return focus to its recorded trigger when present"
         );
     }
 
@@ -24068,9 +26736,9 @@ mod tests {
                 .is_file
         );
 
-        // `scan_again` clears the cache.
+        // `scan_again` clears the open inspector card cleanly.
         app.scan_again();
-        assert!(app.inspected.as_ref().unwrap().cache.is_none());
+        assert!(app.inspected.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -27343,7 +30011,8 @@ mod tests {
         });
         assert_eq!(d_chip.toggled(), Some(a11y::Toggled::False));
         let details_link = find_a11y(&strip_tree, |n| n.label() == Some("Drive details"));
-        assert_eq!(details_link.role(), a11y::Role::Link);
+        assert_eq!(details_link.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(details_link.is_expanded(), Some(false));
 
         // Managed block disclosure + action button.
         app.managed_open = true;
@@ -27448,6 +30117,109 @@ mod tests {
                 && n.label().is_some_and(|l| l.starts_with("Users,"))
         });
         assert_eq!(f_row.is_expanded(), Some(true));
+    }
+
+    #[test]
+    fn a11y_inline_disclosure_links_report_expanded_state() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut d1 = test_drive(Path::new(r"C:\"));
+        d1.recycle_bin = 10 << 20;
+        tx.send(ScanEvent::Drives(vec![d1])).unwrap();
+        app.drain_events();
+        app.drives[0]
+            .root_files
+            .push(("hiberfil.sys".into(), 6 << 30));
+        app.auto_done = true;
+
+        // 1. narrow_strip_with: collapsed -> expanded.
+        app.details_open = false;
+        let collapsed_strip = a11y_tree(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+        let collapsed_details = find_a11y(&collapsed_strip, |n| n.label() == Some("Drive details"));
+        assert_eq!(collapsed_details.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(collapsed_details.is_expanded(), Some(false));
+
+        app.details_open = true;
+        let expanded_strip = a11y_tree(|ui| app.narrow_strip(ui, &mut Clicks::default()));
+        let expanded_details =
+            find_a11y(&expanded_strip, |n| n.label() == Some("Hide drive details"));
+        assert_eq!(expanded_details.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(expanded_details.is_expanded(), Some(true));
+
+        // 2. managed_block: ManagedAction::Directions exposes DisclosureTriangle + expanded,
+        //    while ManagedAction::Tool stays Role::Button.
+        app.managed_open = true;
+        let managed = app.managed();
+        let dir_text = managed
+            .iter()
+            .find_map(|m| match m.action {
+                ManagedAction::Directions { text, .. } => Some(text),
+                ManagedAction::Tool(_) => None,
+            })
+            .expect("hiberfil.sys should produce a Directions item");
+
+        app.directions = None;
+        let collapsed_managed =
+            a11y_tree(|ui| app.managed_block(ui, &managed, &mut Clicks::default()));
+        let collapsed_dir = find_a11y(&collapsed_managed, |n| {
+            n.label() == Some("How to turn off, Hibernation file")
+        });
+        assert_eq!(collapsed_dir.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(collapsed_dir.is_expanded(), Some(false));
+        let tool_btn = find_a11y(&collapsed_managed, |n| {
+            n.label().is_some_and(|l| l.contains("Recycle Bin"))
+        });
+        assert_eq!(tool_btn.role(), a11y::Role::Button);
+
+        app.directions = Some(dir_text);
+        let expanded_managed =
+            a11y_tree(|ui| app.managed_block(ui, &managed, &mut Clicks::default()));
+        let expanded_dir = find_a11y(&expanded_managed, |n| {
+            n.label() == Some("How to turn off, Hibernation file")
+        });
+        assert_eq!(expanded_dir.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(expanded_dir.is_expanded(), Some(true));
+
+        // 3. opened(): personal data toggle exposes DisclosureTriangle + expanded,
+        //    while Show in Explorer stays Role::Link.
+        let mut f = test_finding(
+            "Old game",
+            "Leftover files.",
+            Some("leftovers"),
+            200 << 20,
+            r"C:\OldGame",
+        );
+        f.personal.push(PersonalData {
+            label: "Saved games".into(),
+            path: PathBuf::from(r"C:\OldGame\Saves"),
+            bytes: 20 << 20,
+        });
+        app.findings.push(f);
+        app.checked.push(false);
+        app.order[0].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+
+        app.open_kept = false;
+        let collapsed_opened = a11y_tree(|ui| app.opened(ui, 0, &mut Clicks::default()));
+        let collapsed_kept = find_a11y(&collapsed_opened, |n| {
+            n.label()
+                .is_some_and(|l| l.starts_with("Saved games kept") && l.ends_with("· show"))
+        });
+        assert_eq!(collapsed_kept.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(collapsed_kept.is_expanded(), Some(false));
+        let show_link = find_a11y(&collapsed_opened, |n| {
+            n.label() == Some("Show in Explorer: Old game")
+        });
+        assert_eq!(show_link.role(), a11y::Role::Link);
+
+        app.open_kept = true;
+        let expanded_opened = a11y_tree(|ui| app.opened(ui, 0, &mut Clicks::default()));
+        let expanded_kept = find_a11y(&expanded_opened, |n| {
+            n.label()
+                .is_some_and(|l| l.starts_with("Saved games kept") && l.ends_with("· hide"))
+        });
+        assert_eq!(expanded_kept.role(), a11y::Role::DisclosureTriangle);
+        assert_eq!(expanded_kept.is_expanded(), Some(true));
     }
 
     #[test]
@@ -34680,9 +37452,7 @@ mod tests {
             .rev()
             .find(|&idx| texts_top.iter().any(|t| t == &format!("Cache {idx:02}")))
             .expect("at least one CachesTemp row visible at top");
-        let last_cache_row = scope
-            .with(egui::IdSalt::new(last_mounted_cache))
-            .with(("row", last_mounted_cache));
+        let last_cache_row = finding_row_id(last_mounted_cache);
         ctx.memory_mut(|m| m.request_focus(last_cache_row));
         let (_, y_before_tab) = run_frame(&ctx, 0.016, vec![], Some(0.0), &mut list_scope);
 
@@ -34744,9 +37514,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::SHIFT,
         };
-        let cache_last_row = scope
-            .with(egui::IdSalt::new(19usize))
-            .with(("row", 19usize));
+        let cache_last_row = finding_row_id(19usize);
         let _ = run_frame(&ctx, 0.016, vec![shift_tab], None, &mut list_scope);
         // Frame where Cache 19 gains focus and queues scroll_to_rect,
         // followed by a settle frame after the scroll animation finishes.
@@ -34827,7 +37595,7 @@ mod tests {
         let _ = run_at(0.0, &mut list_scope);
         let scope = list_scope.expect("captured list scope");
         let item0_cb = scope.with(egui::IdSalt::new(0usize)).with(("cb", 0usize));
-        let item0_row = scope.with(egui::IdSalt::new(0usize)).with(("row", 0usize));
+        let item0_row = finding_row_id(0usize);
 
         // 1. Focus Item 00's checkbox, then scroll far past it: Item 00 must stay mounted and focused.
         ctx.memory_mut(|m| m.request_focus(item0_cb));
@@ -38939,6 +41707,414 @@ mod tests {
     }
 
     #[test]
+    fn checklist_search_cache_reuses_across_frames_and_invalidates_on_mutations() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![
+            test_drive(Path::new(r"C:\")),
+            test_drive(Path::new(r"D:\")),
+        ]))
+        .unwrap();
+        let f_c0 = test_finding(
+            "Alpha cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\alpha_cache",
+        );
+        let f_c1 = test_finding(
+            "Beta cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\beta_cache",
+        );
+        let mut f_c2 = test_finding(
+            "Alpha leftover",
+            "Old files.",
+            Some("leftover"),
+            50 << 20,
+            r"C:\alpha_leftover",
+        );
+        f_c2.group = Group::Leftovers;
+        let f_d0 = test_finding(
+            "Alpha on D",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"D:\alpha_d",
+        );
+        for f in [f_c0, f_c1, f_c2, f_d0] {
+            tx.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        }
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert_eq!(app.finding_search_text.len(), app.findings.len());
+        assert!(app.checklist_search_cache.is_none());
+
+        // Setting checklist_query via apply() populates the cache immediately.
+        app.apply(Clicks {
+            checklist_query: Some("  ALPHA ".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        assert!(matches!(
+            app.checklist_matches_cached(Group::CachesTemp),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[0]
+        );
+        assert_eq!(
+            app.checklist_matches_cached(Group::Leftovers).as_ref(),
+            &[2]
+        );
+
+        // Steady-state draw frames reuse the cached match vectors without rebuilding.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let draw_once = |app: &mut MopperApp| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0))),
+                    ..Default::default()
+                },
+                |ui| app.draw(ui),
+            );
+            out.textures_delta.clear();
+        };
+        draw_once(&mut app);
+        let ptr_cache_1 = app
+            .checklist_search_cache
+            .as_ref()
+            .expect("cache populated")
+            .matches[Group::CachesTemp as usize]
+            .as_ptr();
+        let ptr_left_1 = app
+            .checklist_search_cache
+            .as_ref()
+            .expect("cache populated")
+            .matches[Group::Leftovers as usize]
+            .as_ptr();
+        draw_once(&mut app);
+        let ptr_cache_2 = app
+            .checklist_search_cache
+            .as_ref()
+            .expect("cache populated")
+            .matches[Group::CachesTemp as usize]
+            .as_ptr();
+        let ptr_left_2 = app
+            .checklist_search_cache
+            .as_ref()
+            .expect("cache populated")
+            .matches[Group::Leftovers as usize]
+            .as_ptr();
+        assert_eq!(
+            ptr_cache_1, ptr_cache_2,
+            "steady-state frames must reuse cached CachesTemp matches"
+        );
+        assert_eq!(
+            ptr_left_1, ptr_left_2,
+            "steady-state frames must reuse cached Leftovers matches"
+        );
+
+        // Query change recomputes the cache; whitespace-only clears it.
+        app.apply(Clicks {
+            checklist_query: Some("beta".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[1]
+        );
+        assert!(app.checklist_matches_cached(Group::Leftovers).is_empty());
+
+        app.apply(Clicks {
+            checklist_query: Some("   ".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_none());
+
+        // ScanEvent::Finding (append + in-place replacement) invalidates cache and updates search text.
+        app.apply(Clicks {
+            checklist_query: Some("gamma".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        assert!(app.checklist_matches_cached(Group::CachesTemp).is_empty());
+
+        let f_gamma = test_finding(
+            "Gamma cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            100 << 20,
+            r"C:\gamma_cache",
+        );
+        tx.send(ScanEvent::Finding(Box::new(f_gamma))).unwrap();
+        app.drain_events();
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "ScanEvent::Finding append must invalidate checklist_search_cache"
+        );
+        app.sync_checklist_search();
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[4]
+        );
+
+        // In-place replacement via ScanEvent::Finding updates finding_search_text and invalidates cache.
+        let f_gamma_replaced = test_finding(
+            "Renamed cache",
+            "Now mentions delta.",
+            Some("thumbnails"),
+            120 << 20,
+            r"C:\gamma_cache",
+        );
+        tx.send(ScanEvent::Finding(Box::new(f_gamma_replaced)))
+            .unwrap();
+        app.drain_events();
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "ScanEvent::Finding replacement must invalidate checklist_search_cache"
+        );
+        app.apply(Clicks {
+            checklist_query: Some("delta".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[4]
+        );
+
+        // found() append and in-place replacement update finding_search_text and invalidate cache.
+        let dummy_app = InstalledApp {
+            name: "DummyApp".into(),
+            publisher: "Vendor".into(),
+            removable: true,
+            ..Default::default()
+        };
+        let mut lo_new = test_finding(
+            "Epsilon leftover",
+            "Left after uninstall.",
+            Some("leftover"),
+            80 << 20,
+            r"C:\epsilon_leftover",
+        );
+        lo_new.group = Group::Leftovers;
+        app.apply(Clicks {
+            checklist_query: Some("epsilon".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        let _ = app.found(
+            &dummy_app,
+            uninstall::Left {
+                findings: vec![lo_new],
+                apps: vec![],
+                shared: vec![],
+                elsewhere: None,
+            },
+        );
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "found() append must invalidate checklist_search_cache"
+        );
+        app.sync_checklist_search();
+        assert_eq!(
+            app.checklist_matches_cached(Group::Leftovers).as_ref(),
+            &[5]
+        );
+
+        let mut lo_replaced = test_finding(
+            "Zeta leftover",
+            "Updated leftover.",
+            Some("leftover"),
+            90 << 20,
+            r"C:\epsilon_leftover",
+        );
+        lo_replaced.group = Group::Leftovers;
+        let _ = app.found(
+            &dummy_app,
+            uninstall::Left {
+                findings: vec![lo_replaced],
+                apps: vec![],
+                shared: vec![],
+                elsewhere: None,
+            },
+        );
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "found() replacement must invalidate checklist_search_cache"
+        );
+        app.apply(Clicks {
+            checklist_query: Some("zeta".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.checklist_matches_cached(Group::Leftovers).as_ref(),
+            &[5]
+        );
+
+        // ScanEvent::Drives invalidates checklist_search_cache.
+        assert!(app.checklist_search_cache.is_some());
+        tx.send(ScanEvent::Drives(vec![
+            test_drive(Path::new(r"C:\")),
+            test_drive(Path::new(r"D:\")),
+        ]))
+        .unwrap();
+        app.drain_events();
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "ScanEvent::Drives must invalidate checklist_search_cache"
+        );
+
+        // clear_drive_findings invalidates cache and keeps finding_search_text aligned.
+        app.sync_checklist_search();
+        assert!(app.checklist_search_cache.is_some());
+        app.clear_drive_findings(1);
+        assert!(
+            app.checklist_search_cache.is_none(),
+            "clear_drive_findings must invalidate checklist_search_cache"
+        );
+        assert_eq!(app.finding_search_text.len(), app.findings.len());
+        app.sync_checklist_search();
+        assert_eq!(
+            app.checklist_matches_cached(Group::Leftovers).as_ref(),
+            &[4]
+        );
+
+        // Switching drive via c.drive clears query and cache.
+        app.apply(Clicks {
+            drive: Some(1),
+            ..Default::default()
+        });
+        assert!(app.checklist_query.is_empty());
+        assert!(app.checklist_search_cache.is_none());
+
+        // scroll_to_open to a non-matching row clears query and cache.
+        app.apply(Clicks {
+            drive: Some(0),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            checklist_query: Some("alpha".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        app.apply(Clicks {
+            toggle_open: Some(1),
+            scroll_to_open: true,
+            ..Default::default()
+        });
+        assert!(app.checklist_query.is_empty());
+        assert!(app.checklist_search_cache.is_none());
+
+        // ScanEvent::Restarted and scan_again() clear query and cache.
+        app.apply(Clicks {
+            checklist_query: Some("alpha".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        tx.send(ScanEvent::Restarted).unwrap();
+        app.drain_events();
+        assert!(app.checklist_query.is_empty());
+        assert!(app.checklist_search_cache.is_none());
+
+        app.apply(Clicks {
+            checklist_query: Some("alpha".into()),
+            ..Default::default()
+        });
+        assert!(app.checklist_search_cache.is_some());
+        app.scan_again();
+        assert!(app.checklist_query.is_empty());
+        assert!(app.checklist_search_cache.is_none());
+        assert!(app.finding_search_text.is_empty());
+    }
+
+    #[test]
+    fn checklist_search_cache_fallback_handles_direct_test_mutations_and_field_boundaries() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.5),
+            denied: vec![],
+        });
+
+        let mut f0 = test_finding(
+            "Foo",
+            "Rebuilt in München.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\foo_dir",
+        );
+        f0.app = "Bar".into();
+
+        // Directly mutate findings/order without populating finding_search_text or calling draw().
+        app.order[Group::CachesTemp as usize].push(0);
+        app.checked.push(false);
+        app.outcome.push(None);
+        app.finding_drive.push(0);
+        app.findings.push(f0);
+        app.checklist_query = "münchen".into();
+
+        // Fallback matches Unicode case-insensitively even when cache is empty and finding_search_text is empty.
+        assert!(app.checklist_search_cache.is_none());
+        assert!(app.finding_search_text.is_empty());
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[0]
+        );
+
+        // Sync cache, then directly mutate findings and checklist_query without calling sync/draw.
+        app.sync_checklist_search();
+        assert!(app.checklist_search_cache.is_some());
+        app.checklist_query = "MÜNCHEN".into();
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[0]
+        );
+
+        // Push a second finding directly; findings_len/order_len mismatch forces on-demand fallback.
+        let f1 = test_finding(
+            "Second München cache",
+            "Rebuilt.",
+            Some("thumbnails"),
+            200 << 20,
+            r"C:\second",
+        );
+        app.order[Group::CachesTemp as usize].push(1);
+        app.checked.push(false);
+        app.outcome.push(None);
+        app.finding_drive.push(0);
+        app.findings.push(f1);
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[0, 1]
+        );
+
+        // Precomputed `\0`-delimited search text must not allow cross-field substring matches ("foo" + "bar").
+        app.finding_search_text = app.findings.iter().map(finding_search_text).collect();
+        app.apply(Clicks {
+            checklist_query: Some("foobar".into()),
+            ..Default::default()
+        });
+        assert!(
+            app.checklist_matches_cached(Group::CachesTemp).is_empty(),
+            "cross-field substring across title and app must not match"
+        );
+        app.apply(Clicks {
+            checklist_query: Some("MÜNCHEN".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.checklist_matches_cached(Group::CachesTemp).as_ref(),
+            &[0, 1]
+        );
+    }
+
+    #[test]
     fn inline_clear_restores_focus_to_search_input_across_all_search_surfaces() {
         let (mut app, _tx) = bare_app(KnownDirs::default());
         app.drives.push(DriveState {
@@ -39784,6 +42960,389 @@ mod tests {
     }
 
     #[test]
+    fn opened_what_happened_receipt_lines_do_not_overlap_at_860_and_1100() {
+        fn collect(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| collect(c, out)),
+                _ => {}
+            }
+        }
+
+        for width in [860.0f32, 1100.0f32] {
+            let mut app = showcase();
+            app.open_row = Some(0);
+            app.outcome[0] = Some(Ok(busy_receipt()));
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let viewport = Vec2::new(width, 960.0);
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, viewport)),
+                        ..Default::default()
+                    },
+                    |ui| app.draw(ui),
+                );
+                out.textures_delta.clear();
+                texts.clear();
+                out.shapes
+                    .iter()
+                    .for_each(|c| collect(&c.shape, &mut texts));
+            }
+
+            let heading = texts
+                .iter()
+                .find(|(t, _)| t == "What happened")
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("missing 'What happened' heading at width {width}"));
+            let measured = texts
+                .iter()
+                .find(|(t, _)| t == "The scan measured")
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("missing 'The scan measured' at width {width}"));
+
+            // Collect all text shapes in the receipt column from the heading through the footer.
+            let receipt_items: Vec<&(String, Rect)> = texts
+                .iter()
+                .filter(|(_, r)| {
+                    r.min.x >= heading.min.x - 4.0
+                        && r.min.y >= heading.max.y
+                        && r.max.y <= measured.max.y + 30.0
+                })
+                .collect();
+
+            for prefix in [
+                "Left, Windows",
+                "Left, changed",
+                "Left, the Bin",
+                "The scan measured",
+            ] {
+                assert!(
+                    receipt_items.iter().any(|(t, _)| t.starts_with(prefix)),
+                    "expected receipt label starting with {prefix:?} at width {width}, got: {receipt_items:?}"
+                );
+            }
+
+            // No two text shapes on the same row in the receipt column may overlap horizontally.
+            for (i, (ta, ra)) in receipt_items.iter().enumerate() {
+                for (tb, rb) in receipt_items.iter().skip(i + 1) {
+                    let y_overlap = ra.min.y < rb.max.y - 1.0 && rb.min.y < ra.max.y - 1.0;
+                    if y_overlap {
+                        let (left, right) = if ra.min.x <= rb.min.x {
+                            ((ta, ra), (tb, rb))
+                        } else {
+                            ((tb, rb), (ta, ra))
+                        };
+                        assert!(
+                            left.1.max.x + 7.5 <= right.1.min.x,
+                            "receipt overlap at width {width}: {:?} ({:?}) overlaps {:?} ({:?})",
+                            left.0,
+                            left.1,
+                            right.0,
+                            right.1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_line_stacks_below_80px_budget_and_exposes_focusable_tooltip() {
+        fn collect(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| collect(c, out)),
+                _ => {}
+            }
+        }
+
+        let label = "Left, changed since the scan · 12";
+        let amount_str = "112.4 MB";
+
+        // Very narrow container where available_width - amount_w - 8.0 < 80.0 stacks vertically.
+        let stacked_texts = painted_text_rects(Vec2::new(120.0, 100.0), |ui| {
+            ui.set_width(120.0);
+            receipt_line(ui, label, amount_str, false);
+        });
+        let lbl_rect = stacked_texts
+            .iter()
+            .find(|(t, _)| t.starts_with("Left,"))
+            .map(|(_, r)| *r)
+            .expect("stacked label");
+        let amt_rect = stacked_texts
+            .iter()
+            .find(|(t, _)| t == amount_str)
+            .map(|(_, r)| *r)
+            .expect("stacked amount");
+        assert!(
+            lbl_rect.max.y <= amt_rect.min.y,
+            "narrow receipt_line must stack amount below label: label={lbl_rect:?}, amount={amt_rect:?}"
+        );
+
+        // Elided single-line receipt_line is focusable and reveals the full label via accessible_tooltip.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 120.0)));
+        let mut focus_id = None;
+        for frame in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: screen,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(200.0);
+                    receipt_line(ui, label, amount_str, false);
+                    if frame == 0 {
+                        // Find the focusable receipt_line widget by pressing Tab next frame.
+                    }
+                },
+            );
+            if frame == 0 {
+                // Focus via Tab on next frame.
+                out.textures_delta.clear();
+                let mut tab_out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: screen,
+                        events: vec![egui::Event::Key {
+                            key: egui::Key::Tab,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_width(200.0);
+                        receipt_line(ui, label, amount_str, false);
+                    },
+                );
+                tab_out.textures_delta.clear();
+                focus_id = ctx.memory(|m| m.focused());
+            } else {
+                let mut texts = Vec::new();
+                out.shapes
+                    .iter()
+                    .for_each(|c| collect(&c.shape, &mut texts));
+                out.textures_delta.clear();
+                if frame == 2 {
+                    assert!(
+                        focus_id.is_some(),
+                        "elided receipt_line must be keyboard focusable"
+                    );
+                    assert!(
+                        texts.iter().any(|(t, _)| t == label),
+                        "focused elided receipt_line must show full label in accessible_tooltip, got: {texts:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn left_column_folder_sizes_stay_inset_inside_solid_scroll_area() {
+        fn collect(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| collect(c, out)),
+                _ => {}
+            }
+        }
+
+        let app = showcase();
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 360.0)));
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: screen,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(300.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("left_test")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let mut clicks = Clicks::default();
+                            app.left_column(ui, &mut clicks);
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            texts.clear();
+            out.shapes
+                .iter()
+                .for_each(|c| collect(&c.shape, &mut texts));
+        }
+
+        // Folder sizes in showcase() (e.g. "Users", "Windows") must stay inset from the solid scrollbar.
+        let mut checked_sizes = 0usize;
+        for child in app.drives[0].tree.children.iter().take(5) {
+            let size_str = amount(child.bytes);
+            if let Some((_, rect)) = texts.iter().find(|(t, _)| t == &size_str) {
+                checked_sizes += 1;
+                assert!(
+                    rect.max.x <= 288.0,
+                    "folder size {size_str:?} clipped near solid scrollbar edge: max.x = {} (viewport 300px)",
+                    rect.max.x
+                );
+            }
+        }
+        assert!(
+            checked_sizes > 0,
+            "expected at least one folder size to be rendered in left_column_with"
+        );
+    }
+
+    #[test]
+    fn drive_row_and_disclosure_header_truncate_long_two_tone_titles() {
+        fn collect_elided(s: &egui::Shape, out: &mut Vec<(String, Rect, bool)>) {
+            match s {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    t.galley.elided,
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| collect_elided(c, out)),
+                _ => {}
+            }
+        }
+
+        // 1. drive_row truncates long volume label clear of the right-aligned Scan link.
+        let d = DriveState {
+            info: Drive {
+                root: PathBuf::from(r"D:\"),
+                label: "Media Archive Backup External Storage Volume 2026".into(),
+                kind: DriveKind::Removable,
+                total: 2_000_000_000_000,
+                free: 812_400_000_000,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            },
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::NotScanned,
+            denied: vec![],
+        };
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 80.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(280.0);
+                let _ = drive_row(ui, 1, &d, None);
+            },
+        );
+        out.textures_delta.clear();
+        let mut drive_texts = Vec::new();
+        out.shapes
+            .iter()
+            .for_each(|c| collect_elided(&c.shape, &mut drive_texts));
+
+        let (title_text, title_rect, title_elided) = drive_texts
+            .iter()
+            .find(|(t, _, _)| t.starts_with("D:"))
+            .expect("drive_row title");
+        let (_, scan_rect, _) = drive_texts
+            .iter()
+            .find(|(t, _, _)| t == "Scan")
+            .expect("drive_row Scan link");
+        assert!(
+            *title_elided,
+            "long drive_row title must elide, got: {title_text:?} ({title_rect:?})"
+        );
+        assert!(
+            title_rect.max.x <= scan_rect.min.x - 4.0,
+            "drive_row title ({title_rect:?}) must stay clear of Scan link ({scan_rect:?})"
+        );
+
+        // 2. disclosure_header truncates long two-tone title clear of size_text and exposes tooltip.
+        let long_title = "What grew across this unusually verbose drive summary header";
+        let long_muted = " · since November 27, 2026";
+        let full_title = format!("{long_title}{long_muted}");
+        for card_w in [420.0f32, 520.0f32] {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(card_w, 120.0)));
+            let mut header_rect = Rect::NOTHING;
+            let mut texts = Vec::new();
+            for frame in 0..3 {
+                let mut input = egui::RawInput {
+                    screen_rect: screen,
+                    ..Default::default()
+                };
+                if frame >= 1 {
+                    input
+                        .events
+                        .push(egui::Event::PointerMoved(header_rect.center()));
+                }
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.set_width(card_w);
+                    let resp = disclosure_header(
+                        ui,
+                        Motion::new(true),
+                        false,
+                        &CardHeader {
+                            title: long_title,
+                            muted: long_muted,
+                            sub: "Subtitle text",
+                            size: Some("12.4 GB"),
+                            a11y_label: "What grew, 12.4 GB",
+                        },
+                    );
+                    header_rect = resp.rect;
+                });
+                out.textures_delta.clear();
+                texts.clear();
+                out.shapes
+                    .iter()
+                    .for_each(|c| collect_elided(&c.shape, &mut texts));
+            }
+            let (hdr_title, hdr_rect, _) = texts
+                .iter()
+                .find(|(t, _, elided)| t.starts_with("What grew") && *elided)
+                .unwrap_or_else(|| {
+                    panic!("long disclosure_header title must elide at width {card_w}: {texts:?}")
+                });
+            let (_, size_rect, _) = texts
+                .iter()
+                .find(|(t, _, _)| t == "12.4 GB")
+                .expect("disclosure_header size_text");
+            assert!(
+                hdr_rect.max.x <= size_rect.min.x - 4.0,
+                "disclosure_header title {hdr_title:?} ({hdr_rect:?}) overlapped size_text ({size_rect:?}) at width {card_w}"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _, elided)| t == &full_title && !*elided),
+                "hovered elided disclosure_header must show full title in accessible_tooltip at width {card_w}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn largest_search_culling_retains_boundary_and_focused_mixed_height_rows() {
         const COUNT: usize = 80;
         const MB: u64 = 1024 * 1024;
@@ -40273,38 +43832,38 @@ mod tests {
         );
         assert_eq!(ctx.memory(|m| m.focused()), Some(tooltip_id));
 
-        // 3. With job_row active at row 40, both slices (before and after job_row) retain
-        // boundary rows and focused rows when off-screen.
+        // 3. With an active uninstall job for row 40, the persistent banner renders
+        // unconditionally while contiguous culling still retains focused off-screen rows.
         app.apply(Clicks {
             uninstall_ask: Some(40),
             ..Default::default()
         });
         ctx.memory_mut(|m| m.request_focus(uninstall_link_id(60)));
         let _ = run_scroll(&app, 0.0, vec![]);
-        let (texts_split_top, _) = run_scroll(&app, 0.0, vec![]);
+        let (texts_top, _) = run_scroll(&app, 0.0, vec![]);
         assert!(
-            texts_split_top.iter().any(|t| t == "App 041"),
-            "slice after job_row below viewport must retain its first boundary row (App 041)"
+            texts_top.iter().any(|t| t == "Uninstall App 040"),
+            "persistent uninstall banner must render unconditionally when scrolled to top"
         );
         assert!(
-            texts_split_top.iter().any(|t| t == "App 060"),
-            "slice after job_row must retain focused off-screen row (App 060)"
+            texts_top.iter().any(|t| t == "App 060"),
+            "culled list must retain focused off-screen row (App 060)"
         );
         assert_eq!(ctx.memory(|m| m.focused()), Some(uninstall_link_id(60)));
-        assert!(!texts_split_top.iter().any(|t| t == "App 075"));
+        assert!(!texts_top.iter().any(|t| t == "App 075"));
 
-        // Scroll below job_row: slice before job_row retains its last boundary row (App 039)
-        // and any focused row (App 005).
+        // Scroll far down: persistent banner still renders and focused off-screen row (App 005)
+        // remains mounted.
         ctx.memory_mut(|m| m.request_focus(uninstall_link_id(5)));
         let _ = run_scroll(&app, 2400.0, vec![]);
-        let (texts_split_bot, _) = run_scroll(&app, 2400.0, vec![]);
+        let (texts_bot, _) = run_scroll(&app, 2400.0, vec![]);
         assert!(
-            texts_split_bot.iter().any(|t| t == "App 039"),
-            "slice before job_row above viewport must retain its last boundary row (App 039)"
+            texts_bot.iter().any(|t| t == "Uninstall App 040"),
+            "persistent uninstall banner must render unconditionally when scrolled down"
         );
         assert!(
-            texts_split_bot.iter().any(|t| t == "App 005"),
-            "slice before job_row must retain focused off-screen row (App 005)"
+            texts_bot.iter().any(|t| t == "App 005"),
+            "culled list must retain focused off-screen row (App 005)"
         );
         assert_eq!(ctx.memory(|m| m.focused()), Some(uninstall_link_id(5)));
     }
@@ -40507,6 +44066,1471 @@ mod tests {
                 .iter()
                 .any(|l| l == "Show: Save Slot 00 in Explorer"),
             "off-screen personal row must be culled again once focus is surrendered"
+        );
+    }
+
+    #[test]
+    fn drive_copy_links_respect_status_visibility_and_emit_copy_text_with_live_status() {
+        use egui::accesskit::{Live, Role};
+
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Temp")], "thumbnails");
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.drives[0].info.label = "System".into();
+        app.drives[0].tree = DirNode {
+            name: r"C:\".into(),
+            bytes: 200 << 30,
+            files: 50_000,
+            newest: 0,
+            children: vec![DirNode {
+                name: "Users".into(),
+                bytes: 150 << 30,
+                files: 40_000,
+                newest: 0,
+                children: vec![],
+                other_bytes: 0,
+                denied: false,
+                unreadable: 1,
+            }],
+            other_bytes: 0,
+            denied: false,
+            unreadable: 1,
+        };
+        app.drives[0].root_files = vec![("hiberfil.sys".into(), 12 << 30)];
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1280.0, 900.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // Hidden for NotScanned and Failed.
+        for status in [
+            DriveStatus::NotScanned,
+            DriveStatus::Failed("Offline".into()),
+        ] {
+            app.drives[0].status = status;
+            let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+            out.textures_delta.clear();
+            let texts: Vec<String> = placed(&out).into_iter().map(|p| p.text).collect();
+            assert!(
+                !texts.iter().any(|t| t == "Copy summary" || t == "Copy CSV"),
+                "drive copy links must be hidden for NotScanned/Failed: {texts:?}"
+            );
+        }
+
+        // Visible for Done; clicking Copy summary and Copy CSV emits CopyText + Copied live status.
+        app.drives[0].status = DriveStatus::Done(5.0);
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let texts = placed(&out);
+        let summary_pos = texts
+            .iter()
+            .find(|p| p.text == "Copy summary")
+            .expect("expected Copy summary link under Largest on C:")
+            .rect
+            .center();
+        assert!(
+            texts.iter().any(|p| p.text == "Copy CSV"),
+            "expected Copy CSV link under Largest on C:"
+        );
+
+        let out = click_at(&ctx, size, summary_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t)
+                    if t.contains("Drive C:")
+                        && t.contains("Users")
+                        && t.contains(">= 150 GB")
+                        && t.contains("hiberfil.sys")
+            )),
+            "expected drive summary CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after.textures_delta.clear();
+        let after_texts: Vec<String> = placed(&after).into_iter().map(|p| p.text).collect();
+        assert!(after_texts.iter().any(|t| t == "Copied"), "{after_texts:?}");
+        let update = after
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update expected");
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == Role::Status
+                    && n.live() == Some(Live::Polite)
+                    && n.label() == Some("Copied")
+            }),
+            "expected polite Role::Status Copied announcement"
+        );
+
+        let csv_pos = placed(&after)
+            .into_iter()
+            .find(|p| p.text == "Copy CSV")
+            .expect("expected Copy CSV link after Copy summary changed to Copied")
+            .rect
+            .center();
+        let out = click_at(&ctx, size, csv_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t)
+                    if t.starts_with("path,name,kind,size_bytes,size,lower_bound,files,unreadable_folders\n")
+                        && t.contains("C:\\Users,Users,folder,")
+                        && t.contains("C:\\hiberfil.sys,hiberfil.sys,file,")
+            )),
+            "expected drive CSV CopyText, got {:?}",
+            out.platform_output.commands
+        );
+    }
+
+    #[test]
+    fn inspected_folder_copy_links_respect_stage_visibility_and_copy_without_walking() {
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Temp")], "thumbnails");
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        // Keep drive NotScanned so drive copy links don't collide with inspected copy links.
+        app.drives[0].status = DriveStatus::NotScanned;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(1280.0, 900.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        let path = PathBuf::from(r"C:\Users\alex\AppData\Local");
+        // Hidden for NeedConsent, Link, and Error.
+        for stage in [
+            InspectStage::NeedConsent {
+                drive_label: Some("E:".into()),
+                drive_kind: Some(DriveKind::Removable),
+            },
+            InspectStage::Link,
+            InspectStage::Error("Not found".into()),
+        ] {
+            app.inspected = Some(InspectedFolder {
+                root_path: path.clone(),
+                rel_path: vec![],
+                show_all: false,
+                stage,
+                cache: None,
+                big_files_gen: 0,
+                big_files_refresh: None,
+            });
+            let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+            out.textures_delta.clear();
+            let texts: Vec<String> = placed(&out).into_iter().map(|p| p.text).collect();
+            assert!(
+                !texts.iter().any(|t| t == "Copy summary" || t == "Copy CSV"),
+                "inspected copy links must be hidden in NeedConsent/Link/Error: {texts:?}"
+            );
+        }
+
+        // Visible for Ready; clicking Copy summary and Copy CSV copies in-memory breakdown without starting a walk.
+        let node = DirNode {
+            name: "Local".into(),
+            bytes: 48 << 30,
+            files: 4_000,
+            newest: 0,
+            children: vec![DirNode {
+                name: "Temp".into(),
+                bytes: 14 << 30,
+                files: 1_200,
+                newest: 0,
+                children: vec![],
+                other_bytes: 0,
+                denied: false,
+                unreadable: 0,
+            }],
+            other_bytes: 3 << 30,
+            denied: false,
+            unreadable: 1,
+        };
+        app.inspected = Some(InspectedFolder {
+            root_path: path.clone(),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: node,
+                big_files: vec![("blob.bin".into(), 1 << 30)],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let texts = placed(&out);
+        let summary_pos = texts
+            .iter()
+            .find(|p| p.text == "Copy summary")
+            .expect("expected Copy summary link in Inspected folder")
+            .rect
+            .center();
+        let csv_pos = texts
+            .iter()
+            .find(|p| p.text == "Copy CSV")
+            .expect("expected Copy CSV link in Inspected folder")
+            .rect
+            .center();
+
+        let out = click_at(&ctx, size, summary_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t)
+                    if t.contains(r"Inspected: C:\Users\alex\AppData\Local")
+                        && t.contains("Verdict:")
+                        && t.contains(">= 48.0 GB")
+                        && t.contains("Temp")
+                        && t.contains("blob.bin")
+                        && t.contains("Files and small folders: 2.00 GB")
+            )),
+            "expected inspected summary CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Ready { .. })
+            ),
+            "copying inspected folder must not start a new walk"
+        );
+
+        let out = click_at(&ctx, size, csv_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t)
+                    if t.starts_with("path,name,kind,size_bytes,size,lower_bound,files,unreadable_folders,verdict\n")
+                        && t.contains("Temp,folder,")
+                        && t.contains("blob.bin,file,")
+                        && t.contains("Files and small folders,other,")
+            )),
+            "expected inspected CSV CopyText, got {:?}",
+            out.platform_output.commands
+        );
+    }
+
+    #[test]
+    fn cleanup_receipt_copy_link_emits_copy_text_and_live_status() {
+        use egui::accesskit::{Live, Role};
+
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Temp")], "thumbnails");
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.open_row = Some(0);
+
+        let mut receipt = Receipt {
+            measured: 452 << 20,
+            free_before: Some(100 << 30),
+            free_after: Some((100 << 30) + (440 << 20)),
+            ..Default::default()
+        };
+        receipt.deleted.add_many("thumb.db".into(), 452 << 20, 1240);
+        app.outcome[0] = Some(Ok(receipt));
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1280.0, 900.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let copy_pos = placed(&out)
+            .into_iter()
+            .find(|p| p.text == "Copy receipt")
+            .expect("expected Copy receipt link in What happened")
+            .rect
+            .center();
+
+        let out = click_at(&ctx, size, copy_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t)
+                    if t.contains("What happened")
+                        && t.contains("Deleted (1,240 files): 452 MB")
+                        && t.contains("The scan measured: 452 MB")
+                        && t.contains("C: free space: +440 MB")
+            )),
+            "expected receipt CopyText, got {:?}",
+            out.platform_output.commands
+        );
+
+        let mut after = ctx.run_ui(input, |ui| app.draw(ui));
+        after.textures_delta.clear();
+        let after_texts: Vec<String> = placed(&after).into_iter().map(|p| p.text).collect();
+        assert!(after_texts.iter().any(|t| t == "Copied"), "{after_texts:?}");
+        let update = after
+            .platform_output
+            .accesskit_update
+            .expect("accesskit update expected");
+        assert!(
+            update.nodes.iter().any(|(_, n)| {
+                n.role() == Role::Status
+                    && n.live() == Some(Live::Polite)
+                    && n.label() == Some("Copied")
+            }),
+            "expected polite Role::Status Copied announcement for receipt"
+        );
+    }
+
+    #[test]
+    fn largest_files_enforces_drive_consent_before_listing_external_drive() {
+        let root = std::env::temp_dir().join(format!("mopper-lf-consent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("sample.mp4"), vec![0u8; 1024]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut ext_drive = test_drive(&root);
+        ext_drive.kind = DriveKind::Removable;
+        ext_drive.label = "Backup USB".into();
+        tx.send(ScanEvent::Drives(vec![ext_drive])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert_eq!(app.drives[0].status, DriveStatus::NotScanned);
+
+        crate::walk::LISTED.lock().unwrap().clear();
+        app.apply(Clicks {
+            largest_files_scan: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(
+                app.largest_files.stage,
+                LargestFilesStage::NeedConsent { .. }
+            ),
+            "unscanned removable drive must require explicit consent"
+        );
+        assert!(
+            crate::walk::LISTED.lock().unwrap().is_empty(),
+            "no directory listing may run before consent"
+        );
+        assert!(app.poll_largest_files().is_none());
+
+        // Explicit confirmation starts the background worker and completes cleanly.
+        app.apply(Clicks {
+            largest_files_confirm: true,
+            ..Default::default()
+        });
+        assert!(app.largest_files_running());
+        for _ in 0..200 {
+            if app.poll_largest_files().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.largest_files_running());
+        match &app.largest_files.stage {
+            LargestFilesStage::Ready(res) => {
+                assert_eq!(res.total_files, 1);
+                assert_eq!(res.total_bytes, 1024);
+            }
+            other => panic!(
+                "expected Ready after consent, got {:?}",
+                std::mem::discriminant(other)
+            ),
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn largest_files_cancels_on_card_close_cancel_click_and_drive_switch() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let d0 = test_drive(Path::new("/c"));
+        let d1 = test_drive(Path::new("/d"));
+        tx.send(ScanEvent::Drives(vec![d0, d1])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let make_running = || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let c_worker = cancel.clone();
+            let handle = std::thread::spawn(move || {
+                while !c_worker.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                walk::LargestFilesScan {
+                    cancelled: true,
+                    ..Default::default()
+                }
+            });
+            (
+                cancel.clone(),
+                LargestFilesWalk {
+                    handle: Some(handle),
+                    cancel,
+                    counters: Arc::new(walk::Counters::default()),
+                },
+            )
+        };
+
+        // 1) Closing the card cancels the worker and stops idle repaints.
+        let (cancel1, walk1) = make_running();
+        app.largest_files.open = true;
+        app.largest_files.stage = LargestFilesStage::Scanning(walk1);
+        assert!(app.poll_largest_files().is_some());
+        app.apply(Clicks {
+            largest_files_toggle: true,
+            ..Default::default()
+        });
+        assert!(!app.largest_files.open);
+        assert!(cancel1.load(Relaxed));
+        assert!(!app.largest_files_running());
+        assert!(app.poll_largest_files().is_none());
+
+        // 2) Clicking Cancel cancels the worker and leaves UI idle.
+        let (cancel2, walk2) = make_running();
+        app.largest_files.open = true;
+        app.largest_files.stage = LargestFilesStage::Scanning(walk2);
+        app.apply(Clicks {
+            largest_files_cancel: true,
+            ..Default::default()
+        });
+        assert!(cancel2.load(Relaxed));
+        assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+        assert!(app.poll_largest_files().is_none());
+
+        // 3) Switching drives cancels the worker and clears results.
+        let (cancel3, walk3) = make_running();
+        app.largest_files.open = true;
+        app.largest_files.drive_root = Some(PathBuf::from("/c"));
+        app.largest_files.stage = LargestFilesStage::Scanning(walk3);
+        app.apply(Clicks {
+            drive: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(app.drive_sel, 1);
+        assert!(cancel3.load(Relaxed));
+        assert!(!app.largest_files.open);
+        assert!(app.largest_files.drive_root.is_none());
+        assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+    }
+
+    #[test]
+    fn largest_files_clears_on_scan_again_and_coordinates_with_retry() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.can_elevate = true;
+        app.drives[0].denied.push(PathBuf::from("/c/System"));
+
+        // While running, Scan again and Retry as administrator are blocked.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_worker = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            while !c_worker.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            walk::LargestFilesScan {
+                cancelled: true,
+                ..Default::default()
+            }
+        });
+        app.largest_files.open = true;
+        app.largest_files.drive_root = Some(PathBuf::from("/c"));
+        app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+            handle: Some(handle),
+            cancel: cancel.clone(),
+            counters: Arc::new(walk::Counters::default()),
+        });
+        assert!(!app.can_scan_again());
+        assert!(!app.can_retry());
+        assert!(app.scan_drive_blocker().is_some());
+
+        // Once finished, cached results are cleared by Scan again.
+        app.largest_files.stage = LargestFilesStage::Ready(walk::LargestFilesScan {
+            total_files: 3,
+            total_bytes: 200 << 20,
+            ..Default::default()
+        });
+        assert!(cancel.load(Relaxed));
+        assert!(app.can_scan_again());
+        assert!(app.can_retry());
+
+        app.scan_again();
+        assert!(!app.largest_files.open);
+        assert!(app.largest_files.drive_root.is_none());
+        assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+    }
+
+    #[test]
+    fn largest_files_card_renders_results_actions_and_unreadable_prefix_read_only() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let files: Vec<walk::LargeFile> = (0..12)
+            .map(|i| walk::LargeFile {
+                path: PathBuf::from(format!("/c/Videos/clip_{i:02}.mp4")),
+                size: (120 - i as u64) << 20,
+            })
+            .collect();
+        app.largest_files.open = true;
+        app.largest_files.drive_root = Some(PathBuf::from("/c"));
+        app.largest_files.stage = LargestFilesStage::Ready(walk::LargestFilesScan {
+            files,
+            categories: vec![walk::CategoryTotal {
+                category: walk::FileCategory::Videos,
+                bytes: 2 << 30,
+                files: 12,
+            }],
+            extensions: vec![walk::ExtensionTotal {
+                ext: "mp4".into(),
+                bytes: 2 << 30,
+                files: 12,
+            }],
+            total_bytes: 2 << 30,
+            total_files: 12,
+            unreadable_dirs: 2,
+            cloud_files_skipped: 1,
+            cancelled: false,
+        });
+
+        let texts = painted(|ui| {
+            ui.set_width(300.0);
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        let joined = texts.join("\n");
+        assert!(joined.contains("Largest files & types"), "{joined}");
+        assert!(
+            joined.contains("≥ 2.00 GB"),
+            "unreadable prefix missing: {joined}"
+        );
+        assert!(
+            joined.contains("Cloud-only files and unreadable folders are excluded."),
+            "{joined}"
+        );
+        assert!(joined.contains("clip_00.mp4"), "{joined}");
+        assert!(joined.contains("Show all 12"), "{joined}");
+        assert!(
+            !joined.contains("clip_11.mp4"),
+            "top 10 shown initially: {joined}"
+        );
+        assert!(joined.contains("Videos"), "{joined}");
+        assert!(joined.contains(".mp4"), "{joined}");
+
+        // Strictly read-only: no checkboxes in the a11y tree.
+        let tree = a11y_tree(|ui| {
+            ui.set_width(300.0);
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == a11y::Role::CheckBox),
+            "Largest files & types card must never contain checkboxes"
+        );
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Link && n.label() == Some("Show in Explorer: clip_00.mp4")
+            }),
+            "missing Show in Explorer link"
+        );
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Link && n.label() == Some("Inspect folder: clip_00.mp4")
+            }),
+            "missing Inspect folder link"
+        );
+    }
+
+    #[test]
+    fn persistent_uninstall_banner_stays_visible_when_collapsed_across_busy_stages() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let editor = InstalledApp {
+            name: "Sample Editor".into(),
+            publisher: "Acme".into(),
+            location: Some(PathBuf::from(r"C:\Program Files\Sample Editor")),
+            removable: true,
+            ..Default::default()
+        };
+        let viewer = InstalledApp {
+            name: "Other Viewer".into(),
+            publisher: "Beta".into(),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps = vec![editor.clone(), viewer];
+        app.apps_loaded = true;
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        // Open, start waiting, then collapse Installed apps.
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(app.apps_open);
+
+        // Stage::Starting while collapsed
+        app.uninstall = Some(UninstallJob {
+            app: editor.clone(),
+            stage: Stage::Starting(std::thread::spawn(|| Ok(None))),
+        });
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(!app.apps_open);
+        assert!(app.scan_again_blocker().is_some());
+        assert!(app.clean_blocker().is_some());
+        let starting_texts = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            starting_texts.contains("Starting the uninstaller for Sample Editor"),
+            "Starting stage banner must stay visible when collapsed: {starting_texts}"
+        );
+        assert!(
+            !starting_texts.contains("Filter apps") && !starting_texts.contains("Other Viewer"),
+            "Toolbar and app rows must remain collapsed: {starting_texts}"
+        );
+
+        // Stage::Waiting while collapsed
+        app.uninstall = Some(UninstallJob {
+            app: editor.clone(),
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        let waiting_texts = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            waiting_texts.contains("Waiting for Sample Editor to be uninstalled."),
+            "Waiting stage banner must stay visible when collapsed: {waiting_texts}"
+        );
+        assert!(
+            waiting_texts.contains("Stop waiting"),
+            "Stop waiting link must stay visible when collapsed: {waiting_texts}"
+        );
+        assert!(
+            !waiting_texts.contains("Filter apps") && !waiting_texts.contains("Other Viewer"),
+            "Toolbar and app rows must remain collapsed during Waiting: {waiting_texts}"
+        );
+        let waiting_a11y = a11y_tree(|ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(
+            waiting_a11y
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Waiting for Sample Editor to be uninstalled.")),
+            "Live status announcement must fire when collapsed"
+        );
+
+        // Stage::Looking while collapsed
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.uninstall = Some(UninstallJob {
+            app: editor,
+            stage: Stage::Looking {
+                handle: std::thread::spawn(|| uninstall::Left {
+                    apps: vec![],
+                    findings: vec![],
+                    shared: vec![],
+                    elsewhere: None,
+                }),
+                cancel,
+                stopping: false,
+            },
+        });
+        let looking_texts = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            looking_texts
+                .contains("Windows no longer lists Sample Editor. Looking for what it left"),
+            "Looking stage banner must stay visible when collapsed: {looking_texts}"
+        );
+        assert!(
+            looking_texts.contains("Stop looking"),
+            "Stop looking link must stay visible when collapsed: {looking_texts}"
+        );
+        assert!(
+            !looking_texts.contains("Filter apps") && !looking_texts.contains("Other Viewer"),
+            "Toolbar and app rows must remain collapsed during Looking: {looking_texts}"
+        );
+    }
+
+    #[test]
+    fn persistent_uninstall_banner_survives_collapse_reopen_and_last_app_removal() {
+        let root = PathBuf::from(r"C:\");
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        });
+        let solo = InstalledApp {
+            name: "Solo App".into(),
+            publisher: "Acme".into(),
+            location: Some(PathBuf::from(r"D:\Apps\Solo App")),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps = vec![solo.clone()];
+        app.apps_loaded = true;
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        // Open Installed apps so apps_view contains Solo App.
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert_eq!(app.apps_count(), 1);
+
+        // Complete uninstall: self.apps becomes empty (last removable app removed).
+        let mut leftover = scanned(vec![root.join(r"Users\Test\AppData\Roaming\Solo App")]);
+        leftover.group = Group::Leftovers;
+        leftover.title = "Solo App".into();
+        leftover.bytes = 4 * MB_;
+        let stage = app.found(
+            &solo,
+            uninstall::Left {
+                apps: vec![],
+                findings: vec![leftover],
+                shared: vec![(
+                    PathBuf::from(r"C:\ProgramData\Acme"),
+                    "shared with Acme Suite".into(),
+                )],
+                elsewhere: Some(PathBuf::from(r"D:\Apps\Solo App")),
+            },
+        );
+        app.uninstall = Some(UninstallJob {
+            app: solo.clone(),
+            stage,
+        });
+        assert_eq!(app.apps.len(), 0);
+
+        // Collapse Installed apps: apps_count() == 0 and apps_open == false,
+        // yet the card and leftover banner must stay rendered in draw().
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(!app.apps_open);
+        assert_eq!(app.apps_count(), 0);
+
+        let draw_texts = |app: &mut MopperApp| -> String {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            collect_texts(&out.shapes).join(" ")
+        };
+
+        let collapsed_draw = draw_texts(&mut app);
+        assert!(
+            collapsed_draw.contains("Installed apps"),
+            "Installed apps card must stay rendered when last app is removed and uninstall is active: {collapsed_draw}"
+        );
+        assert!(
+            collapsed_draw.contains("Solo App is uninstalled."),
+            "Stage::Found headline must stay visible when collapsed: {collapsed_draw}"
+        );
+        assert!(
+            collapsed_draw.contains("shared with Acme Suite")
+                && collapsed_draw.contains("Show in Explorer")
+                && collapsed_draw.contains("Recycle")
+                && collapsed_draw.contains("Keep them"),
+            "All leftover controls must stay visible when collapsed: {collapsed_draw}"
+        );
+
+        // Reopen Installed apps: apps_view rebuilds from empty self.apps, dropping Solo App.
+        // Stage::Found controls must still remain visible!
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(app.apps_open);
+        assert!(app.apps_view.is_empty());
+        let reopened_texts = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            reopened_texts.contains("Solo App is uninstalled.")
+                && reopened_texts.contains("shared with Acme Suite")
+                && reopened_texts.contains("Show in Explorer")
+                && reopened_texts.contains("Recycle")
+                && reopened_texts.contains("Keep them"),
+            "Reopening Installed apps must preserve Stage::Found controls after apps_view rebuild: {reopened_texts}"
+        );
+
+        // Also verify Stage::Note survives collapse & reopen after apps_view rebuild.
+        app.uninstall = Some(UninstallJob {
+            app: solo,
+            stage: Stage::Note {
+                text: "Windows no longer lists Solo App. Stopped looking for what it left. Scan again looks again.".into(),
+                action: Some(RecoveryAction::ScanAgain),
+            },
+        });
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        assert!(!app.apps_open);
+        let note_collapsed = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            note_collapsed.contains("Windows no longer lists Solo App.")
+                && note_collapsed.contains("Close"),
+            "Stage::Note must stay visible when collapsed: {note_collapsed}"
+        );
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        let note_reopened = painted(|ui| app.apps_block(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            note_reopened.contains("Windows no longer lists Solo App.")
+                && note_reopened.contains("Close"),
+            "Stage::Note must stay visible when reopened: {note_reopened}"
+        );
+
+        // Collapse and close the uninstall job: card should now hide since apps_count() == 0.
+        app.apply(Clicks {
+            apps_open: true,
+            uninstall_close: true,
+            ..Default::default()
+        });
+        assert!(!app.apps_open);
+        assert!(app.uninstall.is_none());
+        let after_close = draw_texts(&mut app);
+        assert!(
+            !after_close.contains("Installed apps"),
+            "Installed apps card should hide once uninstall is closed and no removable apps remain: {after_close}"
+        );
+    }
+
+    #[test]
+    fn escape_closes_non_busy_uninstall_banner_whether_collapsed_or_expanded() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        let sample = InstalledApp {
+            name: "Sample Editor".into(),
+            publisher: "Acme".into(),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps = vec![sample.clone()];
+        app.apps_loaded = true;
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        let press_escape = |app: &mut MopperApp| {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+                events: vec![tooltip_key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            ctx.memory(|m| m.focused())
+        };
+
+        // Non-busy stages while collapsed (apps_open == false) and with apps_view empty:
+        // Escape must dismiss self.uninstall cleanly without focusing a hidden row link.
+        for stage in [
+            Stage::Ask,
+            Stage::StillListed {
+                checked_again: false,
+            },
+            Stage::Found {
+                rows: vec![],
+                shared: vec![],
+                elsewhere: None,
+                stopped: false,
+            },
+            Stage::Note {
+                text: "Stopped waiting while Windows still lists Sample Editor.".into(),
+                action: None,
+            },
+        ] {
+            app.apps_open = false;
+            app.apps_view.clear();
+            app.uninstall = Some(UninstallJob {
+                app: sample.clone(),
+                stage,
+            });
+            let focused = press_escape(&mut app);
+            assert!(
+                app.uninstall.is_none(),
+                "Escape must dismiss non-busy uninstall banner while collapsed"
+            );
+            assert!(
+                focused.is_none(),
+                "Escape while collapsed must not request focus on a hidden app row"
+            );
+        }
+
+        // Busy stage (Waiting) while collapsed: Escape must NOT dismiss self.uninstall.
+        app.apps_open = false;
+        app.uninstall = Some(UninstallJob {
+            app: sample.clone(),
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        let _ = press_escape(&mut app);
+        assert!(
+            app.uninstall.is_some(),
+            "Escape must not dismiss busy Stage::Waiting banner"
+        );
+
+        // Expanded with Stage::Ask when app row is absent from apps_view: still closes cleanly.
+        app.apps_open = true;
+        app.apps_view.clear();
+        app.uninstall = Some(UninstallJob {
+            app: sample,
+            stage: Stage::Ask,
+        });
+        let focused = press_escape(&mut app);
+        assert!(
+            app.uninstall.is_none(),
+            "Escape must dismiss Stage::Ask even if app row is no longer in apps_view"
+        );
+        assert!(focused.is_none());
+    }
+
+    #[test]
+    fn scan_again_clears_inspected_and_scroll_flag() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-inspect-scan-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let folder = base.join("Logs");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.log"), vec![0u8; 512]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        app.open_inspect(folder.clone(), false);
+        assert!(app.scroll_to_inspect);
+        wait_inspect(&mut app);
+        assert!(app.inspected.is_some());
+
+        app.scan_again();
+        assert!(
+            app.inspected.is_none(),
+            "scan_again must clear stale inspected folder"
+        );
+        assert!(
+            !app.scroll_to_inspect,
+            "scan_again must clear scroll_to_inspect"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn finish_cleaning_refreshes_overlapping_inspected_and_preserves_unrelated() {
+        let base = std::env::temp_dir().join(format!(
+            "mopper-inspect-clean-refresh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let usb_root = base.join("usb");
+        let inspected_root = usb_root.join("AppData");
+        let cleaned_sub = inspected_root.join("Cache");
+        let unrelated_dir = usb_root.join("Other");
+        std::fs::create_dir_all(&cleaned_sub).unwrap();
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+        let gone_file = cleaned_sub.join("old.tmp");
+        let kept_file = inspected_root.join("keep.dat");
+        std::fs::write(&gone_file, vec![0u8; 4096]).unwrap();
+        std::fs::write(&kept_file, vec![0u8; 1024]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let mut usb = test_drive(&usb_root);
+        usb.kind = DriveKind::Removable;
+        usb.label = "Work USB".into();
+        tx.send(ScanEvent::Drives(vec![usb])).unwrap();
+        let make_finding = |title: &str, path: PathBuf, bytes: u64| {
+            Box::new(Finding {
+                group: Group::CachesTemp,
+                title: title.into(),
+                app: "Test".into(),
+                paths: vec![path],
+                bytes,
+                files: 1,
+                newest: 0,
+                confidence: Confidence::Verified,
+                action: Action::DeleteNow,
+                consequence: String::new(),
+                evidence: vec![],
+                personal: vec![],
+                inside: vec![],
+                preselect: true,
+                rebuilt: true,
+                rule: None,
+                scope: Scope::default(),
+                seen: vec![],
+                measured_at: 0,
+                unreadable: 0,
+                exclude: vec![],
+                denied: vec![],
+                left_by: None,
+            })
+        };
+        tx.send(ScanEvent::Finding(make_finding(
+            "unrelated",
+            unrelated_dir.clone(),
+            2048,
+        )))
+        .unwrap();
+        tx.send(ScanEvent::Finding(make_finding(
+            "overlap",
+            cleaned_sub.clone(),
+            4096,
+        )))
+        .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Grant consent once on the removable drive and let the initial walk finish.
+        app.open_inspect(inspected_root.clone(), false);
+        assert!(matches!(
+            app.inspected.as_ref().map(|i| &i.stage),
+            Some(InspectStage::NeedConsent { .. })
+        ));
+        app.open_inspect(inspected_root.clone(), true);
+        wait_inspect(&mut app);
+        assert_eq!(
+            app.inspected
+                .as_ref()
+                .and_then(|i| i.current_node(&app.drives))
+                .map(|n| n.bytes),
+            Some(5120)
+        );
+
+        let run_finish = |app: &mut MopperApp, finding_idx: usize, bytes: u64| {
+            let mut receipt = Receipt::default();
+            receipt.deleted.bytes = bytes;
+            receipt.deleted.files = 1;
+            let result = CleanResult {
+                outcomes: vec![(finding_idx, Ok(receipt))],
+                removed_personal: Default::default(),
+                bin: None,
+                stopped: false,
+            };
+            let handle = std::thread::spawn(move || result);
+            app.clean_state = CleanState::Running {
+                handle: Some(handle),
+                logs: vec![(finding_idx, Arc::new(Mutex::new(clean::Log::default())))],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+        };
+
+        // 1. Cleaning a non-overlapping finding must leave self.inspected undisturbed (still Ready).
+        run_finish(&mut app, 0, 2048);
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Ready { .. })
+            ),
+            "non-overlapping clean must not restart inspection"
+        );
+
+        // 2. Remove the file on disk and finish cleaning the overlapping finding:
+        //    must refresh in place (preserving consent) and reflect the new smaller size.
+        std::fs::remove_file(&gone_file).unwrap();
+        app.scroll_to_inspect = false;
+        run_finish(&mut app, 1, 4096);
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Measuring { preview: None, .. })
+            ),
+            "overlapping clean must start a fresh measurement without stale preview"
+        );
+        assert!(
+            !app.scroll_to_inspect,
+            "background clean refresh must not hijack scroll position"
+        );
+        wait_inspect(&mut app);
+        assert_eq!(
+            app.inspected
+                .as_ref()
+                .and_then(|i| i.current_node(&app.drives))
+                .map(|n| n.bytes),
+            Some(1024),
+            "refreshed inspected folder must reflect post-clean disk size"
+        );
+
+        // 3. Unconfirmed NeedConsent stage must NOT start measuring on overlapping clean.
+        app.open_inspect(inspected_root.clone(), false);
+        assert!(matches!(
+            app.inspected.as_ref().map(|i| &i.stage),
+            Some(InspectStage::NeedConsent { .. })
+        ));
+        run_finish(&mut app, 1, 1024);
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::NeedConsent { .. })
+            ),
+            "NeedConsent must not bypass consent on clean completion"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_inspect_sets_scroll_flag_scrolls_into_view_and_clears_after_render() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-inspect-scroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let folder = base.join("TargetFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("item.bin"), vec![0u8; 256]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        // Add enough findings so ScrollArea("list") can scroll down far past the top.
+        for i in 0..30 {
+            tx.send(ScanEvent::Finding(Box::new(Finding {
+                group: Group::CachesTemp,
+                title: format!("Cache item {i}"),
+                app: "App".into(),
+                paths: vec![base.join(format!("f{i}"))],
+                bytes: 10 << 20,
+                files: 1,
+                newest: 0,
+                confidence: Confidence::Verified,
+                action: Action::DeleteNow,
+                consequence: String::new(),
+                evidence: vec![],
+                personal: vec![],
+                inside: vec![],
+                preselect: false,
+                rebuilt: true,
+                rule: None,
+                scope: Scope::default(),
+                seen: vec![],
+                measured_at: 0,
+                unreadable: 0,
+                exclude: vec![],
+                denied: vec![],
+                left_by: None,
+            })))
+            .unwrap();
+        }
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.show_more = [true, true];
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(960.0, 520.0);
+        let mut t = 0.0f64;
+        let mut next_input = || {
+            t += 0.25;
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(t),
+                ..Default::default()
+            }
+        };
+
+        // Initial render, then scroll the list down.
+        let mut out = ctx.run_ui(next_input(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let mut wheel_input = next_input();
+        wheel_input
+            .events
+            .push(egui::Event::PointerMoved(Pos2::new(600.0, 300.0)));
+        wheel_input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -600.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        let mut out = ctx.run_ui(wheel_input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(next_input(), |ui| app.draw(ui));
+            out.textures_delta.clear();
+        }
+
+        // Open inspect while scrolled down: flag must be set.
+        app.open_inspect(folder.clone(), false);
+        wait_inspect(&mut app);
+        assert!(
+            app.scroll_to_inspect,
+            "open_inspect must set scroll_to_inspect"
+        );
+
+        // Render one frame: inspected_block requests scroll_to_me(TOP) and draw() clears the flag.
+        let mut out = ctx.run_ui(next_input(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert!(
+            !app.scroll_to_inspect,
+            "scroll_to_inspect must clear after inspected_block renders"
+        );
+
+        // Advance time for ScrollArea to settle at the top and verify the card is on-screen.
+        let mut out = ctx.run_ui(next_input(), |ui| app.draw(ui));
+        out.textures_delta.clear();
+        for _ in 0..4 {
+            out = ctx.run_ui(next_input(), |ui| app.draw(ui));
+            out.textures_delta.clear();
+        }
+        let texts = placed(&out);
+        let eyebrow = texts
+            .iter()
+            .find(|p| p.text == "Inspected folder")
+            .expect("Inspected folder card must be visible after scrolling to top");
+        assert!(
+            eyebrow.rect.min.y >= 0.0 && eyebrow.rect.max.y <= size.y,
+            "Inspected folder eyebrow must be on-screen, got {:?}",
+            eyebrow.rect
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inspected_block_verdict_badge_colors_and_copy_path() {
+        let dirs = KnownDirs {
+            windir: Some(PathBuf::from(r"C:\Windows")),
+            userprofile: Some(PathBuf::from(r"C:\Users\alex")),
+            appdata: Some(PathBuf::from(r"C:\Users\alex\AppData\Roaming")),
+            local_appdata: Some(PathBuf::from(r"C:\Users\alex\AppData\Local")),
+            ..Default::default()
+        };
+        let (mut app, tx) = bare_app(dirs);
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        tx.send(ScanEvent::InstalledApps(vec![InstalledApp {
+            name: "Blender".into(),
+            publisher: "Blender Foundation".into(),
+            location: Some(PathBuf::from(r"C:\Program Files\Blender Foundation")),
+            ..Default::default()
+        }]))
+        .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let cases = [
+            (r"C:\Windows\WinSxS", "Part of Windows", SHALLOWS),
+            (r"C:\Users\alex\Documents", "Your files", SAFE),
+            (
+                r"C:\Users\alex\AppData\Roaming\Blender Foundation",
+                "Blender data",
+                FOAM,
+            ),
+            (
+                r"C:\Users\alex\AppData\Roaming\OldMysteryApp",
+                "Possibly left behind",
+                CAUTION,
+            ),
+        ];
+
+        for (raw, expected_badge, expected_color) in cases {
+            app.inspected = Some(InspectedFolder {
+                root_path: PathBuf::from(raw),
+                rel_path: vec![],
+                show_all: false,
+                stage: InspectStage::Ready {
+                    root_node: node("folder", GB),
+                    big_files: vec![],
+                },
+                cache: None,
+                big_files_gen: 0,
+                big_files_refresh: None,
+            });
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.inspected_block(ui, &mut Clicks::default());
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            let shapes = flatten_shapes(&out);
+            let has_colored_badge_stroke = shapes.iter().any(|s| {
+                matches!(
+                    s,
+                    egui::Shape::Rect(r)
+                        if r.stroke.color == expected_color && (r.corner_radius.nw as f32 - 10.0).abs() < 0.5
+                )
+            });
+            assert!(
+                has_colored_badge_stroke,
+                "{raw} ({expected_badge}) must paint verdict pill stroke {expected_color:?} with radius 10"
+            );
+            let has_colored_badge_text = shapes.iter().any(|s| {
+                matches!(
+                    s,
+                    egui::Shape::Text(t)
+                        if t.galley.job.text == expected_badge
+                            && t.galley
+                                .job
+                                .sections
+                                .iter()
+                                .any(|sec| sec.format.color == expected_color)
+                )
+            });
+            assert!(
+                has_colored_badge_text,
+                "{raw} ({expected_badge}) must paint badge text in {expected_color:?}"
+            );
+        }
+
+        // Verify Copy path action copies the current path and shows Copied feedback.
+        let path_str = r"C:\Users\alex\Documents";
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(path_str),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: node("Documents", GB),
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(960.0, 600.0);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        out.textures_delta.clear();
+        let copy_path_pos = placed(&out)
+            .iter()
+            .find(|p| p.text == "Copy path")
+            .expect("expected Copy path link in inspected_block")
+            .rect
+            .center();
+
+        let out = click_at(&ctx, size, copy_path_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == path_str
+            )),
+            "clicking Copy path must copy exact path, got {:?}",
+            out.platform_output.commands
+        );
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        out.textures_delta.clear();
+        assert!(
+            placed(&out).iter().any(|p| p.text == "Copied"),
+            "Copy path should show Copied confirmation"
+        );
+    }
+
+    #[test]
+    fn inspected_block_and_drop_overlay_use_file_and_item_accurate_copy() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // 1. File stage: "Inspected file" eyebrow + Close a11y label.
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/report.pdf"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::File { size: 4096 },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let file_text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(file_text.contains("Inspected file"), "{file_text}");
+        assert!(!file_text.contains("Inspected folder"), "{file_text}");
+        let file_tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        assert!(
+            file_tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Close: Inspected file report.pdf")),
+            "expected file-accurate Close label"
+        );
+
+        // 2. Link stage: "Inspected item" eyebrow + "This item is a symbolic link or junction".
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/shortcut"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Link,
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let link_text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(link_text.contains("Inspected item"), "{link_text}");
+        assert!(
+            link_text.contains("This item is a symbolic link or junction"),
+            "{link_text}"
+        );
+        assert!(
+            !link_text.contains("This folder is a symbolic link or junction"),
+            "{link_text}"
+        );
+
+        // 3. drop_overlay mentions both files and folders.
+        let overlay_text = painted(|ui| drop_overlay(ui.ctx())).join("\n");
+        assert!(
+            overlay_text.contains("Drop a file or folder to inspect it"),
+            "{overlay_text}"
+        );
+        assert!(
+            overlay_text.contains("Mopper measures only what you drop and changes nothing."),
+            "{overlay_text}"
         );
     }
 }

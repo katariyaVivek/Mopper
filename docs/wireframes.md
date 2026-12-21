@@ -73,7 +73,10 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   larger", and the largest 10 matches (name, size reserved on the right,
   relative path below when nested) with *Show N more* / *Show fewer*;
   clicking a match opens it in *Inspected folder*. The query clears when
-  the drive changes or a scan restarts.
+  the drive changes or a scan restarts. Beneath the list (hidden when the
+  drive is `NotScanned`, `Failed`, or `Queued`), inline *Copy summary* and
+  *Copy CSV* links copy the in-memory drive tree and large root files to the
+  clipboard and briefly show *Copied* for two seconds.
 - **Checklist search.** When the selected drive has findings (or an active
   query), a single-line *Filter checklist* input ("Filter by name, app, or
   path…", with an inline *Clear* link and a polite live `N of M items` match
@@ -105,7 +108,7 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   changed / the Bin can't take it · The scan measured · C: free space, with
   a plain note for each kind of left file and, after recycling, that the
   space comes back when the Bin is emptied plus an *Open Recycle Bin* link
-  (decision 18). A cleaned row keeps its
+  (decision 18) and an inline *Copy receipt* (briefly *Copied*) link. A cleaned row keeps its
   place (decision 12) and its line reads "Cleaned: 440 MB deleted…".
   When cleaning was refused because a program is running (`AppRunning` or
   `RunningInside`), the collapsed row names the running app ("Not cleaned:
@@ -120,8 +123,10 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   link: clickable ancestor breadcrumbs, folder name + verdict badge with a
   fixed 112 px size column, consequence first, a *Why Mopper thinks this*
   evidence box on Abyss, sorted child folders (clickable to any depth, paged
-  with *Show all*), top `big_files`, *Files and small folders*, and *Show in
-  Explorer*. A *Filter subfolders…* input (with *Clear* and a match count)
+  with *Show all*), top `big_files`, *Files and small folders*, and an action
+  row with *Show in Explorer* alongside inline *Copy summary* and *Copy CSV*
+  links (briefly *Copied*, hidden during `NeedConsent`, `Link`, `Error`, or
+  preview-less `Measuring`). A *Filter subfolders…* input (with *Clear* and a match count)
   sits above the child folders once a measurement or preview with
   subfolders is shown; while it has text, the rows become every matching
   descendant folder (relative path, largest first, 12 until *Show all*),
