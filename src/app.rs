@@ -9212,7 +9212,11 @@ impl MopperApp {
                         let msg = format!("No apps match \"{q}\"");
                         let clear_w = link_hit_size(
                             ui.painter()
-                                .layout_no_wrap("Clear search".into(), FontId::proportional(13.0), SHALLOWS)
+                                .layout_no_wrap(
+                                    "Clear search".into(),
+                                    FontId::proportional(13.0),
+                                    SHALLOWS,
+                                )
                                 .size(),
                         )
                         .x;
@@ -9238,8 +9242,10 @@ impl MopperApp {
                                     |ui| {
                                         ui.set_width(text_w);
                                         ui.add(
-                                            egui::Label::new(RichText::new(&msg).size(13.0).color(MIST))
-                                                .wrap(),
+                                            egui::Label::new(
+                                                RichText::new(&msg).size(13.0).color(MIST),
+                                            )
+                                            .wrap(),
                                         );
                                     },
                                 );
@@ -9257,8 +9263,10 @@ impl MopperApp {
                                     |ui| {
                                         ui.set_width(text_w);
                                         ui.add(
-                                            egui::Label::new(RichText::new(&msg).size(13.0).color(MIST))
-                                                .wrap(),
+                                            egui::Label::new(
+                                                RichText::new(&msg).size(13.0).color(MIST),
+                                            )
+                                            .wrap(),
                                         );
                                     },
                                 );
