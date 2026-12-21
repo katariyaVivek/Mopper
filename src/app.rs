@@ -326,6 +326,7 @@ struct Clicks {
     uninstall_clean: bool,
     choose_folder: bool,
     inspect: Option<PathBuf>,
+    inspect_trigger: Option<egui::Id>,
     inspect_confirm: bool,
     inspect_close: bool,
     inspect_child: Option<String>,
@@ -1202,6 +1203,10 @@ pub struct MopperApp {
     /// Widget that held keyboard focus before `CloseGuard::Prompt` opened,
     /// restored when the prompt dismisses back to `CloseGuard::Idle`.
     close_guard_return_focus: Option<egui::Id>,
+    /// Next widget to receive keyboard focus at the end of `draw`.
+    pending_focus: Option<egui::Id>,
+    /// Trigger widget that opened `inspected_block`, restored when it closes.
+    inspect_return_focus: Option<egui::Id>,
     retry_only: Option<usize>,
     last_clean: Option<Cleaned>,
     /// Drive roots whose Recycle Bin size a finished clean re-measured since
@@ -1392,6 +1397,8 @@ impl MopperApp {
             inspect_search_cache: None,
             picker: None,
             pick_fn: platform::pick_folder,
+            pending_focus: None,
+            inspect_return_focus: None,
         }
     }
 
@@ -3904,6 +3911,7 @@ impl MopperApp {
             app: r.app.clone(),
             stage: Stage::Ask,
         });
+        self.request_focus(uninstall_cancel_id());
     }
 
     /// *Uninstall {app}* confirmed: starts its own uninstaller.
@@ -4345,6 +4353,39 @@ impl eframe::App for MopperApp {
 }
 
 impl MopperApp {
+    /// Queues keyboard focus for `id` to be applied at the end of `draw`.
+    fn request_focus(&mut self, id: egui::Id) {
+        self.pending_focus = Some(id);
+    }
+
+    /// Restores keyboard focus to `primary`, falling back to `fallback` when `primary` is `None`.
+    fn restore_focus(&mut self, primary: Option<egui::Id>, fallback: Option<egui::Id>) {
+        if let Some(id) = primary.or(fallback) {
+            self.pending_focus = Some(id);
+        }
+    }
+
+    /// Focus target when dismissing `uninstall_panel`: the app's `Uninstall` link
+    /// when its row action is still mounted, `apps_search` when the app is gone,
+    /// or nothing when the Installed apps card is collapsed or the row is no
+    /// longer listed (#171's persistent banner can outlive the row).
+    fn uninstall_return_focus(&self) -> Option<egui::Id> {
+        if !self.apps_open {
+            return None;
+        }
+        let job = self.uninstall.as_ref()?;
+        let (k, r) = self
+            .apps_view
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.app == job.app)?;
+        Some(if r.gone {
+            apps_search_id()
+        } else {
+            uninstall_link_id(k)
+        })
+    }
+
     /// One frame of the window. Separate from `ui` so tests can draw it
     /// without eframe.
     fn draw(&mut self, ui: &mut Ui) {
@@ -4380,7 +4421,6 @@ impl MopperApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
         }
-        let mut focus_after: Option<egui::Id> = None;
         let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
         match self.close_guard {
             CloseGuard::ReadyToClose => {}
@@ -4421,7 +4461,7 @@ impl MopperApp {
                         .close_guard_return_focus
                         .or_else(|| ui.ctx().memory(|m| m.focused()));
                     self.close_guard = CloseGuard::Prompt;
-                    focus_after = Some(close_guard_keep_id());
+                    self.request_focus(close_guard_keep_id());
                     ui.ctx().request_repaint();
                 }
             }
@@ -4430,7 +4470,9 @@ impl MopperApp {
         // so background widgets are interactive and egui's dead-man's-switch preserves focus.
         if matches!(self.close_guard, CloseGuard::Idle) && self.close_guard_return_focus.is_some() {
             if ui.ctx().memory(|m| m.top_modal_layer()).is_none() {
-                focus_after = self.close_guard_return_focus.take();
+                if let Some(id) = self.close_guard_return_focus.take() {
+                    self.request_focus(id);
+                }
             } else {
                 ui.ctx().request_repaint();
             }
@@ -4621,27 +4663,23 @@ impl MopperApp {
         if can_escape && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if matches!(self.clean_state, CleanState::Confirm) {
                 c.clean = Some(CleanClick::Cancel);
-                focus_after = Some(dock_clean_id());
             } else if self.uninstall.is_some() && !self.uninstall_busy() {
-                if self.apps_open {
-                    if let Some(job) = self
-                        .uninstall
-                        .as_ref()
-                        .filter(|j| matches!(j.stage, Stage::Ask))
-                    {
-                        if let Some(k) = self.apps_view.iter().position(|r| r.app == job.app) {
-                            focus_after = Some(uninstall_link_id(k));
-                        }
-                    }
-                }
                 c.uninstall_close = true;
-            } else if self.open_row.is_some() {
-                self.open_row = None;
+            } else if let Some(row) = self.open_row.take() {
                 self.open_kept = false;
+                self.request_focus(finding_row_id(row));
             } else if self.directions.is_some() {
                 c.dismiss_directions = true;
             } else if !self.open_folder.is_empty() {
+                let return_id = self
+                    .open_folder
+                    .first()
+                    .map(|root| folder_row_id(self.drive_sel, &[], root));
                 self.open_folder.clear();
+                if self.inspect_return_focus != Some(choose_folder_id()) {
+                    self.inspect_return_focus = None;
+                }
+                self.restore_focus(return_id, None);
             } else if self.inspected.is_some() {
                 c.inspect_close = true;
             }
@@ -4650,30 +4688,8 @@ impl MopperApp {
         // Consume any one-shot scroll target drawn this frame before applying new clicks.
         self.scroll_to_row = None;
         self.scroll_to_inspect = false;
-        // Restoring focus when Cancel buttons dismiss confirmation panels.
-        if focus_after.is_none() {
-            if matches!(c.clean, Some(CleanClick::Cancel))
-                && matches!(self.clean_state, CleanState::Confirm)
-            {
-                focus_after = Some(dock_clean_id());
-            } else if c.uninstall_close {
-                if self.apps_open {
-                    if let Some(job) = self
-                        .uninstall
-                        .as_ref()
-                        .filter(|j| matches!(j.stage, Stage::Ask))
-                    {
-                        if let Some(k) = self.apps_view.iter().position(|r| r.app == job.app) {
-                            focus_after = Some(uninstall_link_id(k));
-                        }
-                    }
-                }
-            } else if let Some(id) = c.focus_after {
-                focus_after = Some(id);
-            }
-        }
         self.apply_with_ctx(c, Some(ui.ctx()));
-        if let Some(id) = focus_after {
+        if let Some(id) = self.pending_focus.take() {
             ui.ctx().memory_mut(|m| m.request_focus(id));
             ui.ctx().request_repaint();
         }
@@ -5033,7 +5049,8 @@ impl MopperApp {
                 self.clean_state = CleanState::Confirm
             }
             Some(CleanClick::Cancel) if matches!(self.clean_state, CleanState::Confirm) => {
-                self.clean_state = CleanState::Idle
+                self.clean_state = CleanState::Idle;
+                self.request_focus(dock_clean_id());
             }
             Some(CleanClick::Confirm)
                 if matches!(self.clean_state, CleanState::Confirm)
@@ -5169,7 +5186,9 @@ impl MopperApp {
             self.managed_open = !self.managed_open;
         }
         if c.dismiss_directions {
-            self.directions = None;
+            if let Some(text) = self.directions.take() {
+                self.request_focus(managed_directions_id(text));
+            }
         }
         if let Some(d) = c.directions {
             self.directions = if self.directions == Some(d) {
@@ -5214,6 +5233,9 @@ impl MopperApp {
             if d != self.drive_sel {
                 self.drive_sel = d;
                 self.open_folder.clear();
+                if self.inspect_return_focus != Some(choose_folder_id()) {
+                    self.inspect_return_focus = None;
+                }
                 self.largest_all = false;
                 self.reset_largest_files();
                 self.drive_query.clear();
@@ -5358,8 +5380,12 @@ impl MopperApp {
         if c.uninstall_check {
             self.check_uninstall_again();
         }
-        if c.uninstall_close && !self.uninstall_busy() {
+        if c.uninstall_close && !self.uninstall_busy() && self.uninstall.is_some() {
+            let target = self.uninstall_return_focus();
             self.uninstall = None;
+            if let Some(target) = target {
+                self.request_focus(target);
+            }
         }
         if visible_apps_dirty {
             self.sync_visible_apps();
@@ -5368,9 +5394,13 @@ impl MopperApp {
             self.clean_left();
         }
         if c.choose_folder {
+            self.inspect_return_focus = Some(choose_folder_id());
             self.start_pick_folder();
         }
         if let Some(path) = c.inspect {
+            if let Some(trigger) = c.inspect_trigger {
+                self.inspect_return_focus = Some(trigger);
+            }
             self.open_inspect(path, false);
         }
         if c.inspect_confirm {
@@ -5378,8 +5408,10 @@ impl MopperApp {
                 self.open_inspect(path, true);
             }
         }
-        if c.inspect_close {
+        if c.inspect_close && self.inspected.is_some() {
             self.close_inspect();
+            let trigger = self.inspect_return_focus.take();
+            self.restore_focus(trigger, Some(choose_folder_id()));
         }
         if let Some(child) = c.inspect_child {
             if let Some(insp) = self.inspected.as_mut() {
@@ -5447,6 +5479,9 @@ impl MopperApp {
         }
         if c.largest_files_show_all {
             self.largest_files.show_all = !self.largest_files.show_all;
+        }
+        if let Some(id) = c.focus_after {
+            self.request_focus(id);
         }
     }
 
@@ -6564,6 +6599,7 @@ impl MopperApp {
                                     full.push(seg);
                                 }
                                 c.inspect = Some(full);
+                                c.inspect_trigger = Some(id);
                             }
                         });
                     },
@@ -6649,8 +6685,11 @@ impl MopperApp {
                     } else {
                         0.0
                     };
-                    if folder_row(
+                    if folder_row_with_id(
                         ui,
+                        entry
+                            .is_dir
+                            .then(|| folder_row_id(self.drive_sel, &[], entry.name)),
                         FolderRow {
                             name: entry.name,
                             bytes: entry.bytes,
@@ -6752,7 +6791,13 @@ impl MopperApp {
         ui.add_space(10.0);
         if self.picker.is_some() {
             ui.label(RichText::new("Choosing folder…").size(13.0).color(MIST));
-        } else if link(ui, "Choose folder…", 13.0) {
+        } else if link_labeled_with_id(
+            ui,
+            choose_folder_id(),
+            "Choose folder…",
+            "Choose folder…",
+            13.0,
+        ) {
             c.choose_folder = true;
         }
         ui.label(
@@ -7120,13 +7165,16 @@ impl MopperApp {
                                                     c.explorer = Some(f.path.clone());
                                                 }
                                                 if let Some(parent) = f.path.parent() {
-                                                    if link_labeled(
+                                                    let resp = link_color_labeled_response(
                                                         ui,
                                                         "Inspect folder",
                                                         &format!("Inspect folder: {fname}"),
                                                         11.5,
-                                                    ) {
+                                                        SHALLOWS,
+                                                    );
+                                                    if resp.clicked() {
                                                         c.inspect = Some(parent.to_path_buf());
+                                                        c.inspect_trigger = Some(resp.id);
                                                     }
                                                 }
                                             });
@@ -7488,8 +7536,9 @@ impl MopperApp {
             } else {
                 0.0
             };
-            if folder_row(
+            if folder_row_with_id(
                 ui,
+                can_open.then(|| folder_row_id(self.drive_sel, path, &child.name)),
                 FolderRow {
                     name: &child.name,
                     bytes: child.bytes,
@@ -7593,8 +7642,16 @@ impl MopperApp {
         }
         ui.horizontal(|ui| {
             ui.add_space(indent);
-            if link_labeled(ui, "Inspect", &format!("Inspect: {folder_name}"), 12.0) {
+            let inspect_resp = link_color_labeled_response(
+                ui,
+                "Inspect",
+                &format!("Inspect: {folder_name}"),
+                12.0,
+                SHALLOWS,
+            );
+            if inspect_resp.clicked() {
                 c.inspect = Some(full.clone());
+                c.inspect_trigger = Some(inspect_resp.id);
             }
             ui.label(RichText::new("·").size(12.0).color(MIST));
             if link_labeled(
@@ -9047,7 +9104,7 @@ impl MopperApp {
                         let edit_resp = ui
                             .add(
                                 egui::TextEdit::singleline(&mut query)
-                                    .id_salt("apps_search")
+                                    .id(apps_search_id())
                                     .hint_text(
                                         RichText::new("Filter by name or publisher")
                                             .size(13.0)
@@ -9124,15 +9181,60 @@ impl MopperApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         search_controls(ui, input_w, c);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 14.0;
-                            for sort in AppSort::ALL.into_iter().rev() {
-                                sort_item(ui, sort, c);
-                            }
-                            if self.apps_sizes_updated && link(ui, "Sort by size", 13.0) {
-                                c.apps_sort_by_size = true;
-                            }
+                        // Compute right-aligned geometry without reversing interaction order so Tab
+                        // and AccessKit visit Sort by size, Largest, Name A-Z, Name Z-A left-to-right.
+                        let spacing = 14.0;
+                        let p = ui.painter();
+                        let sort_by_size_w = self.apps_sizes_updated.then(|| {
+                            let size = p
+                                .layout_no_wrap(
+                                    "Sort by size".into(),
+                                    FontId::proportional(13.0),
+                                    Color32::PLACEHOLDER,
+                                )
+                                .size();
+                            link_hit_size(size).x
                         });
+                        let sort_total_w: f32 = AppSort::ALL
+                            .into_iter()
+                            .map(|sort| {
+                                let font = if self.apps_sort == sort {
+                                    FontId::new(13.0, semi())
+                                } else {
+                                    FontId::proportional(13.0)
+                                };
+                                let size = p
+                                    .layout_no_wrap(sort.label().into(), font, Color32::PLACEHOLDER)
+                                    .size();
+                                link_hit_size(size).x
+                            })
+                            .sum();
+                        let item_count = AppSort::ALL.len() + usize::from(sort_by_size_w.is_some());
+                        let total_w = sort_by_size_w.unwrap_or(0.0)
+                            + sort_total_w
+                            + spacing * item_count.saturating_sub(1) as f32;
+                        let avail_rect = ui.available_rect_before_wrap();
+                        let right_rect = Rect::from_min_max(
+                            Pos2::new(
+                                (avail_rect.max.x - total_w).max(avail_rect.min.x),
+                                avail_rect.min.y,
+                            ),
+                            avail_rect.max,
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(right_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = spacing;
+                                if self.apps_sizes_updated && link(ui, "Sort by size", 13.0) {
+                                    c.apps_sort_by_size = true;
+                                }
+                                for sort in AppSort::ALL {
+                                    sort_item(ui, sort, c);
+                                }
+                            },
+                        );
                     });
                 } else {
                     let input_w = (avail - 185.0).clamp(140.0, 240.0);
@@ -9512,7 +9614,7 @@ impl MopperApp {
                             ) {
                                 c.uninstall_go = true;
                             }
-                            if button(ui, "Cancel", false, true) {
+                            if button_with_id(ui, uninstall_cancel_id(), "Cancel", false, true) {
                                 c.uninstall_close = true;
                             }
                         });
@@ -9521,7 +9623,7 @@ impl MopperApp {
                             c.uninstall_go = true;
                         }
                         ui.add_space(6.0);
-                        if button(ui, "Cancel", false, true) {
+                        if button_with_id(ui, uninstall_cancel_id(), "Cancel", false, true) {
                             c.uninstall_close = true;
                         }
                     }
@@ -10126,7 +10228,10 @@ impl MopperApp {
                 let size = m.bytes.map(amount).unwrap_or_else(|| "not measured".into());
                 size_text(p, rect, &size, if m.bytes.is_some() { FOAM } else { MIST });
                 a11y::row_summary(&resp, &[m.name, m.consequence, &size]);
-                let action_id = ui.scope_id().with(("act", m.name));
+                let action_id = match act {
+                    ManagedAction::Tool(_) => ui.scope_id().with(("act", m.name)),
+                    ManagedAction::Directions { text, .. } => managed_directions_id(text),
+                };
                 let action_label = format!("{label}, {}", m.name);
                 let r = match act {
                     ManagedAction::Tool(_) => link_in_rect(
@@ -10474,7 +10579,7 @@ impl MopperApp {
                 let is_focused = focused_id.is_some_and(|fid| {
                     // Match `ui.push_id(i, ...)`, which wraps `i` in `IdSalt::new(i)` before `scope_id.with(...)`.
                     let row_scope = list_scope.with(egui::IdSalt::new(i));
-                    fid == row_scope.with(("cb", i)) || fid == row_scope.with(("row", i))
+                    fid == row_scope.with(("cb", i)) || fid == finding_row_id(i)
                 });
                 let must_render = if clip_positive {
                     in_window
@@ -11929,6 +12034,30 @@ fn uninstall_link_id(k: usize) -> egui::Id {
     egui::Id::NULL.with(("mopper-uninstall", k))
 }
 
+fn uninstall_cancel_id() -> egui::Id {
+    egui::Id::NULL.with("mopper-uninstall-cancel")
+}
+
+fn apps_search_id() -> egui::Id {
+    egui::Id::NULL.with("mopper-apps-search")
+}
+
+fn finding_row_id(id_key: usize) -> egui::Id {
+    egui::Id::NULL.with(("mopper-finding-row", id_key))
+}
+
+fn managed_directions_id(text: &str) -> egui::Id {
+    egui::Id::NULL.with(("mopper-managed-directions", text))
+}
+
+fn folder_row_id(drive_sel: usize, parent: &[String], name: &str) -> egui::Id {
+    egui::Id::NULL.with(("mopper-folder-row", drive_sel, parent, name))
+}
+
+fn choose_folder_id() -> egui::Id {
+    egui::Id::NULL.with("mopper-choose-folder")
+}
+
 fn drive_search_row_id(list_scope: egui::Id, row_idx: usize) -> egui::Id {
     list_scope
         .with(egui::IdSalt::new(("drive_search_row", row_idx)))
@@ -12426,11 +12555,7 @@ fn finding_row(
             Sense::click(),
         )
     });
-    let row_resp = ui.interact(
-        row_rect,
-        ui.scope_id().with(("row", id_key)),
-        Sense::click(),
-    );
+    let row_resp = ui.interact(row_rect, finding_row_id(id_key), Sense::click());
 
     paint_row_bg(
         ui,
@@ -12978,6 +13103,10 @@ struct FolderRow<'a> {
 
 /// One line of the largest-folders list. Returns true when clicked.
 fn folder_row(ui: &mut Ui, row: FolderRow<'_>) -> bool {
+    folder_row_with_id(ui, None, row)
+}
+
+fn folder_row_with_id(ui: &mut Ui, id: Option<egui::Id>, row: FolderRow<'_>) -> bool {
     let FolderRow {
         name,
         bytes,
@@ -12990,7 +13119,8 @@ fn folder_row(ui: &mut Ui, row: FolderRow<'_>) -> bool {
     let h = if depth == 0 { 30.0 } else { 24.0 };
     let width = ui.available_width();
     let prospective = Rect::from_min_size(ui.cursor().min, Vec2::new(width, h));
-    if !ui.is_rect_visible(prospective) {
+    let is_focused = id.is_some_and(|id| ui.ctx().memory(|m| m.has_focus(id)));
+    if !is_focused && !ui.is_rect_visible(prospective) {
         ui.allocate_space(Vec2::new(width, h));
         ui.skip_ahead_auto_ids(1);
         return false;
@@ -13026,7 +13156,14 @@ fn folder_row(ui: &mut Ui, row: FolderRow<'_>) -> bool {
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), sense);
+    let (rect, resp) = match id {
+        Some(id) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+            let resp = ui.interact(rect, id, sense);
+            (rect, resp)
+        }
+        None => ui.allocate_exact_size(Vec2::new(width, h), sense),
+    };
     let state = ControlState::of(ui, &resp, can_open);
     paint_row_bg(ui, rect, 6.0, open && depth == 0, can_open, &resp, state);
     let p = ui.painter();
@@ -13845,6 +13982,11 @@ fn button_in_rect(
 /// A button as the dock draws them: filled for what goes ahead, outlined
 /// for the way back.
 fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
+    let id = ui.scope_id().with(("btn", text));
+    button_with_id(ui, id, text, filled, enabled)
+}
+
+fn button_with_id(ui: &mut Ui, id: egui::Id, text: &str, filled: bool, enabled: bool) -> bool {
     let font = if filled {
         FontId::new(15.0, semi())
     } else {
@@ -13854,7 +13996,6 @@ fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
         .painter()
         .layout_no_wrap(text.into(), font, if enabled { FOAM } else { MIST });
     let (b, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), Sense::hover());
-    let id = ui.scope_id().with(("btn", text));
     let r = button_in_rect(ui, b, id, text, filled, enabled, None);
     enabled && r.clicked()
 }
@@ -24124,6 +24265,486 @@ mod tests {
         assert!(
             app.uninstall.is_some(),
             "Escape must not dismiss a busy uninstall"
+        );
+    }
+
+    #[test]
+    fn wide_apps_toolbar_tab_order_matches_visual_left_to_right_order() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.apps_loaded = true;
+        app.apps_open = true;
+        app.apps_sizes_updated = true;
+        app.apps_view = vec![
+            AppRow::new(
+                InstalledApp {
+                    name: "Alpha Studio".into(),
+                    publisher: "Acme".into(),
+                    source: AppSource::Programs,
+                    removable: true,
+                    ..Default::default()
+                },
+                Some((300 << 20, false)),
+                &app.dirs,
+                &app.drives,
+            ),
+            AppRow::new(
+                InstalledApp {
+                    name: "Beta Player".into(),
+                    publisher: "Contoso".into(),
+                    source: AppSource::Programs,
+                    removable: true,
+                    ..Default::default()
+                },
+                Some((100 << 20, false)),
+                &app.dirs,
+                &app.drives,
+            ),
+        ];
+
+        let run_order_check = |app: &MopperApp, expected: &[&str]| {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            ctx.enable_accesskit();
+
+            let run_frame = |events: Vec<egui::Event>| -> egui::FullOutput {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 500.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    app.apps_block(ui, &mut Clicks::default());
+                });
+                out.textures_delta.clear();
+                out
+            };
+
+            // Prime layout and focus apps_search directly.
+            let _ = run_frame(vec![]);
+            ctx.memory_mut(|m| m.request_focus(apps_search_id()));
+            let initial = run_frame(vec![]);
+            let mut visited: Vec<(String, f64)> = Vec::new();
+            let record_focused = |out: &egui::FullOutput, visited: &mut Vec<(String, f64)>| {
+                let tree = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .expect("accesskit update");
+                let (_, node) = tree
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == tree.focus)
+                    .expect("focused AccessKit node");
+                let label = node.label().unwrap_or_default().to_string();
+                let x0 = node.bounds().expect("focused node bounds").x0;
+                visited.push((label, x0));
+            };
+            record_focused(&initial, &mut visited);
+
+            for _ in 1..expected.len() {
+                let _ = run_frame(vec![key_event(egui::Key::Tab)]);
+                let settled = run_frame(vec![]);
+                record_focused(&settled, &mut visited);
+            }
+
+            let labels: Vec<&str> = visited.iter().map(|(l, _)| l.as_str()).collect();
+            assert_eq!(
+                labels, expected,
+                "wide apps_toolbar Tab order must match left-to-right visual order"
+            );
+            for pair in visited.windows(2) {
+                assert!(
+                    pair[0].1 < pair[1].1,
+                    "visual x-coordinates must strictly increase left-to-right: {visited:?}"
+                );
+            }
+        };
+
+        // With "Sort by size" visible.
+        run_order_check(
+            &app,
+            &[
+                "Filter apps",
+                "Sort by size",
+                "Largest",
+                "Name A-Z",
+                "Name Z-A",
+            ],
+        );
+
+        // Without "Sort by size".
+        app.apps_sizes_updated = false;
+        run_order_check(&app, &["Filter apps", "Largest", "Name A-Z", "Name Z-A"]);
+    }
+
+    #[test]
+    fn uninstall_panel_focuses_cancel_on_open_and_restores_focus_across_dismissible_stages() {
+        let (mut app, _rx) = keyboard_test_app();
+        app.apps_loaded = true;
+        app.apps_open = true;
+        let alpha = InstalledApp {
+            name: "Alpha Studio".into(),
+            publisher: "Acme".into(),
+            source: AppSource::Programs,
+            removable: true,
+            ..Default::default()
+        };
+        let beta = InstalledApp {
+            name: "Beta Player".into(),
+            publisher: "Contoso".into(),
+            source: AppSource::Programs,
+            removable: true,
+            ..Default::default()
+        };
+        app.apps_view = vec![
+            AppRow::new(
+                alpha.clone(),
+                Some((300 << 20, false)),
+                &app.dirs,
+                &app.drives,
+            ),
+            AppRow::new(
+                beta.clone(),
+                Some((100 << 20, false)),
+                &app.dirs,
+                &app.drives,
+            ),
+        ];
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let run_wide = |app: &mut MopperApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            out
+        };
+
+        // Prime layout.
+        let _ = run_wide(&mut app, vec![]);
+
+        // 1. Activating Uninstall on row 0 opens Stage::Ask and focuses Cancel on the next frame.
+        ctx.memory_mut(|m| m.request_focus(uninstall_link_id(0)));
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(uninstall_link_id(0)));
+
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Enter)]);
+        assert!(matches!(
+            app.uninstall.as_ref().map(|j| &j.stage),
+            Some(Stage::Ask)
+        ));
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(uninstall_cancel_id()),
+            "opening uninstall_panel in Stage::Ask must move focus to Cancel"
+        );
+
+        // 2. Pressing Enter on Cancel dismisses Stage::Ask and returns focus to uninstall_link_id(0).
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Enter)]);
+        assert!(app.uninstall.is_none());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(uninstall_link_id(0)),
+            "Cancel in Stage::Ask must return focus to Uninstall link"
+        );
+
+        // 3. Pressing Escape in Stage::Ask returns focus to uninstall_link_id(0).
+        app.ask_uninstall(0);
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.uninstall.is_none());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(uninstall_link_id(0)),
+            "Escape in Stage::Ask must return focus to Uninstall link"
+        );
+
+        // 4. Stage::StillListed (row still mounted): Escape and Close return focus to uninstall_link_id(0).
+        for via_escape in [true, false] {
+            app.uninstall = Some(UninstallJob {
+                app: alpha.clone(),
+                stage: Stage::StillListed {
+                    checked_again: false,
+                },
+            });
+            let _ = run_wide(&mut app, vec![]);
+            if via_escape {
+                let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+            } else {
+                app.apply(Clicks {
+                    uninstall_close: true,
+                    ..Default::default()
+                });
+                let _ = run_wide(&mut app, vec![]);
+            }
+            assert!(app.uninstall.is_none());
+            let _ = run_wide(&mut app, vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(uninstall_link_id(0)),
+                "dismissing Stage::StillListed (via_escape={via_escape}) must return focus to Uninstall link"
+            );
+        }
+
+        // 5. Stage::Note when row is still mounted -> uninstall_link_id(1); when row is gone -> apps_search_id().
+        app.uninstall = Some(UninstallJob {
+            app: beta.clone(),
+            stage: Stage::Note {
+                text: "Nothing changed.".into(),
+                action: None,
+            },
+        });
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.uninstall.is_none());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(uninstall_link_id(1)),
+            "Stage::Note with mounted row must return focus to Uninstall link"
+        );
+
+        app.apps_view[0].gone = true;
+        app.uninstall = Some(UninstallJob {
+            app: alpha.clone(),
+            stage: Stage::Note {
+                text: "Already removed.".into(),
+                action: None,
+            },
+        });
+        let _ = run_wide(&mut app, vec![]);
+        app.apply(Clicks {
+            uninstall_close: true,
+            ..Default::default()
+        });
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(apps_search_id()),
+            "Stage::Note with gone row must fall back to apps_search"
+        );
+
+        // 6. Stage::Found (row gone): Escape and Keep them / Close fall back to apps_search_id().
+        for via_escape in [true, false] {
+            app.uninstall = Some(UninstallJob {
+                app: alpha.clone(),
+                stage: Stage::Found {
+                    rows: vec![0],
+                    shared: vec![],
+                    elsewhere: None,
+                    stopped: false,
+                },
+            });
+            let _ = run_wide(&mut app, vec![]);
+            if via_escape {
+                let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+            } else {
+                app.apply(Clicks {
+                    uninstall_close: true,
+                    ..Default::default()
+                });
+                let _ = run_wide(&mut app, vec![]);
+            }
+            assert!(app.uninstall.is_none());
+            let _ = run_wide(&mut app, vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(apps_search_id()),
+                "dismissing Stage::Found with gone row (via_escape={via_escape}) must fall back to apps_search"
+            );
+        }
+
+        // 7. Busy uninstall stages must not dismiss or move focus on Escape or uninstall_close.
+        app.uninstall = Some(UninstallJob {
+            app: beta.clone(),
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        ctx.memory_mut(|m| m.request_focus(choose_folder_id()));
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(choose_folder_id()));
+
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.uninstall.is_some());
+        assert!(
+            app.pending_focus.is_none(),
+            "ignored Escape during busy uninstall must not queue pending_focus"
+        );
+        let _ = run_wide(&mut app, vec![]);
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(uninstall_link_id(1)),
+            "ignored Escape during busy uninstall must not move focus to Uninstall link"
+        );
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(apps_search_id()),
+            "ignored Escape during busy uninstall must not move focus to apps_search"
+        );
+
+        ctx.memory_mut(|m| m.request_focus(choose_folder_id()));
+        let _ = run_wide(&mut app, vec![]);
+        app.apply(Clicks {
+            uninstall_close: true,
+            ..Default::default()
+        });
+        assert!(app.uninstall.is_some());
+        assert!(
+            app.pending_focus.is_none(),
+            "uninstall_close during busy uninstall must not queue pending_focus"
+        );
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(choose_folder_id()),
+            "uninstall_close during busy uninstall must preserve existing focus"
+        );
+    }
+
+    #[test]
+    fn inline_panels_restore_focus_on_escape_and_close() {
+        let (mut app, _rx) = keyboard_test_app();
+        // Add a folder tree on C: and a Hibernation managed item with Directions.
+        app.drives[0].tree.children.push(DirNode {
+            name: "Users".into(),
+            bytes: 20 << 30,
+            children: vec![DirNode {
+                name: "Alice".into(),
+                bytes: 10 << 30,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        app.drives[0]
+            .root_files
+            .push(("hiberfil.sys".into(), 4 << 30));
+        app.managed_open = true;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let run_wide = |app: &mut MopperApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            out
+        };
+
+        let _ = run_wide(&mut app, vec![]);
+
+        // 1. open_row -> Escape restores focus to finding_row_id(0).
+        app.open_row = Some(0);
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.open_row.is_none());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(finding_row_id(0)),
+            "Escape on open_row must return focus to its finding row"
+        );
+
+        // 2. managed_block directions -> Escape restores focus to managed_directions_id(text).
+        let dir_text =
+            "Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo.";
+        app.directions = Some(dir_text);
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.directions.is_none());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(managed_directions_id(dir_text)),
+            "Escape on directions must return focus to its How to turn off trigger"
+        );
+
+        // 3. open_folder (nested depth) -> Escape restores focus to root folder_row_id.
+        app.open_folder = vec!["Users".into(), "Alice".into()];
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+        assert!(app.open_folder.is_empty());
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(folder_row_id(0, &[], "Users")),
+            "Escape on open_folder must return focus to its root folder row"
+        );
+
+        // 4. inspected_block -> Escape and Close restore focus to choose_folder_id() fallback.
+        let make_inspected = || InspectedFolder {
+            root_path: PathBuf::from("/c/Users"),
+            rel_path: vec![],
+            show_all: false,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Users".into(),
+                    bytes: 20 << 30,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        };
+        for via_escape in [true, false] {
+            app.inspected = Some(make_inspected());
+            let _ = run_wide(&mut app, vec![]);
+            if via_escape {
+                let _ = run_wide(&mut app, vec![key_event(egui::Key::Escape)]);
+            } else {
+                app.apply(Clicks {
+                    inspect_close: true,
+                    ..Default::default()
+                });
+                let _ = run_wide(&mut app, vec![]);
+            }
+            assert!(app.inspected.is_none());
+            let _ = run_wide(&mut app, vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(choose_folder_id()),
+                "dismissing inspected_block (via_escape={via_escape}) must return focus to Choose folder"
+            );
+        }
+
+        // 5. inspected_block opened with a recorded trigger restores focus to that trigger on Close.
+        let custom_trigger = folder_row_id(0, &[], "Users");
+        app.inspect_return_focus = Some(custom_trigger);
+        app.inspected = Some(make_inspected());
+        let _ = run_wide(&mut app, vec![]);
+        app.apply(Clicks {
+            inspect_close: true,
+            ..Default::default()
+        });
+        let _ = run_wide(&mut app, vec![]);
+        let _ = run_wide(&mut app, vec![]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(custom_trigger),
+            "closing inspected_block must return focus to its recorded trigger when present"
         );
     }
 
@@ -36456,9 +37077,7 @@ mod tests {
             .rev()
             .find(|&idx| texts_top.iter().any(|t| t == &format!("Cache {idx:02}")))
             .expect("at least one CachesTemp row visible at top");
-        let last_cache_row = scope
-            .with(egui::IdSalt::new(last_mounted_cache))
-            .with(("row", last_mounted_cache));
+        let last_cache_row = finding_row_id(last_mounted_cache);
         ctx.memory_mut(|m| m.request_focus(last_cache_row));
         let (_, y_before_tab) = run_frame(&ctx, 0.016, vec![], Some(0.0), &mut list_scope);
 
@@ -36520,9 +37139,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::SHIFT,
         };
-        let cache_last_row = scope
-            .with(egui::IdSalt::new(19usize))
-            .with(("row", 19usize));
+        let cache_last_row = finding_row_id(19usize);
         let _ = run_frame(&ctx, 0.016, vec![shift_tab], None, &mut list_scope);
         // Frame where Cache 19 gains focus and queues scroll_to_rect,
         // followed by a settle frame after the scroll animation finishes.
@@ -36603,7 +37220,7 @@ mod tests {
         let _ = run_at(0.0, &mut list_scope);
         let scope = list_scope.expect("captured list scope");
         let item0_cb = scope.with(egui::IdSalt::new(0usize)).with(("cb", 0usize));
-        let item0_row = scope.with(egui::IdSalt::new(0usize)).with(("row", 0usize));
+        let item0_row = finding_row_id(0usize);
 
         // 1. Focus Item 00's checkbox, then scroll far past it: Item 00 must stay mounted and focused.
         ctx.memory_mut(|m| m.request_focus(item0_cb));
