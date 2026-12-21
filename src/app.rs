@@ -8981,20 +8981,69 @@ impl MopperApp {
             if visible.filtering && visible.matches == 0 {
                 hline(ui);
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.set_min_height(MIN_TARGET);
-                    ui.add_space(28.0);
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let q = self.apps_query.trim();
-                    ui.label(
-                        RichText::new(format!("No apps match \"{q}\""))
-                            .size(13.0)
-                            .color(MIST),
-                    );
-                    if link(ui, "Clear search", 13.0) {
-                        c.apps_query = Some(String::new());
-                    }
-                });
+                let q = self.apps_query.trim();
+                let msg = format!("No apps match \"{q}\"");
+                let clear_w = link_hit_size(
+                    ui.painter()
+                        .layout_no_wrap("Clear search".into(), FontId::proportional(13.0), SHALLOWS)
+                        .size(),
+                )
+                .x;
+                let avail = ui.available_width();
+                let indent = 28.0;
+                let gap = 12.0;
+                let right_pad = 16.0;
+                let max_text_w = (avail - indent - gap - clear_w - right_pad).max(0.0);
+                if max_text_w >= 120.0 {
+                    let natural_w = ui
+                        .painter()
+                        .layout_no_wrap(msg.clone(), FontId::proportional(13.0), MIST)
+                        .size()
+                        .x;
+                    let text_w = natural_w.min(max_text_w);
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(MIN_TARGET);
+                        ui.add_space(indent);
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(text_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(text_w);
+                                ui.add(
+                                    egui::Label::new(RichText::new(&msg).size(13.0).color(MIST))
+                                        .wrap(),
+                                );
+                            },
+                        );
+                        if link(ui, "Clear search", 13.0) {
+                            c.apps_query = Some(String::new());
+                        }
+                    });
+                } else {
+                    let text_w = (avail - indent - right_pad).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(text_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(text_w);
+                                ui.add(
+                                    egui::Label::new(RichText::new(&msg).size(13.0).color(MIST))
+                                        .wrap(),
+                                );
+                            },
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(MIN_TARGET);
+                        ui.add_space(indent);
+                        if link(ui, "Clear search", 13.0) {
+                            c.apps_query = Some(String::new());
+                        }
+                    });
+                }
                 ui.add_space(10.0);
             }
             let ready = (self.auto_done || self.scan_stopped)
@@ -9203,20 +9252,43 @@ impl MopperApp {
                     say(ui, &format!("Mopper starts the uninstaller that came with {name}, the same one Windows Settings runs. Follow its steps; it decides what to remove."));
                     small(ui, &format!("Once Windows no longer lists {name}, Mopper looks for what it left in AppData, ProgramData and Program Files, and asks before cleaning any of it."));
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if button_with_blocker(
-                            ui,
-                            &format!("Uninstall {name}"),
-                            true,
-                            self.uninstall_blocker(),
-                        ) {
+                    let full_label = format!("Uninstall {name}");
+                    let blocker = self.uninstall_blocker();
+                    let cancel_w = ui
+                        .painter()
+                        .layout_no_wrap("Cancel".into(), FontId::proportional(15.0), FOAM)
+                        .size()
+                        .x
+                        + 40.0;
+                    let gap = 12.0;
+                    let avail = ui.available_width();
+                    let min_primary_w = 140.0;
+                    if avail >= cancel_w + gap + min_primary_w {
+                        let primary_max_w = (avail - cancel_w - gap).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if button_with_blocker_max_w(
+                                ui,
+                                &full_label,
+                                primary_max_w,
+                                true,
+                                blocker,
+                            ) {
+                                c.uninstall_go = true;
+                            }
+                            if button(ui, "Cancel", false, true) {
+                                c.uninstall_close = true;
+                            }
+                        });
+                    } else {
+                        if button_with_blocker_max_w(ui, &full_label, avail, true, blocker) {
                             c.uninstall_go = true;
                         }
-                        ui.add_space(12.0);
+                        ui.add_space(6.0);
                         if button(ui, "Cancel", false, true) {
                             c.uninstall_close = true;
                         }
-                    });
+                    }
                 }
                 Stage::Starting(_) => {
                     say(ui, &format!("Starting the uninstaller for {name}…"));
@@ -9344,17 +9416,44 @@ impl MopperApp {
             );
         } else if mine_running {
             let (d, r) = self.progress();
-            ui.horizontal(|ui| {
-                let msg = format!("Recycling what {name} left… {} so far.", amount(d + r));
+            let msg = format!("Recycling what {name} left… {} so far.", amount(d + r));
+            let stop_label = if stopping { "Stopping" } else { "Stop" };
+            let stop_w = ui
+                .painter()
+                .layout_no_wrap(stop_label.into(), FontId::proportional(15.0), FOAM)
+                .size()
+                .x
+                + 40.0;
+            let gap = 12.0;
+            let avail = ui.available_width();
+            if avail >= stop_w + gap + 160.0 {
+                let text_w = (avail - stop_w - gap).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(text_w);
+                            let resp = ui.add(
+                                egui::Label::new(RichText::new(&msg).size(15.0).color(FOAM)).wrap(),
+                            );
+                            a11y::live_status_throttled(&resp, 1, &msg, 2.0);
+                        },
+                    );
+                    if button(ui, stop_label, false, !stopping) {
+                        c.clean = Some(CleanClick::Stop);
+                    }
+                });
+            } else {
                 let resp =
                     ui.add(egui::Label::new(RichText::new(&msg).size(15.0).color(FOAM)).wrap());
                 a11y::live_status_throttled(&resp, 1, &msg, 2.0);
-                ui.add_space(12.0);
-                let stop_label = if stopping { "Stopping" } else { "Stop" };
+                ui.add_space(4.0);
                 if button(ui, stop_label, false, !stopping) {
                     c.clean = Some(CleanClick::Stop);
                 }
-            });
+            }
         } else {
             say(
                 ui,
@@ -10313,30 +10412,82 @@ impl MopperApp {
                         bullet(ui, &format!("and {} more folders", f.paths.len() - 3));
                     }
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(MIN_TARGET);
-                        if !f.personal.is_empty() {
-                            let verb = if self.open_kept { "hide" } else { "show" };
-                            let summary = match (kept, included) {
-                                (k, 0) => format!("{} kept · {}", kept_label.unwrap_or("Personal data"), amount(k)),
-                                (0, n) => format!("Personal data included · {}", amount(n)),
-                                (k, n) => format!("Personal data · {} kept, {} included", amount(k), amount(n)),
-                            };
-                            if link_color(ui, &format!("{summary} · {verb}"), 13.0, FOAM) {
+                    let explorer_a11y = format!("Show in Explorer: {}", f.title);
+                    let explorer_w = link_hit_size(
+                        ui.painter()
+                            .layout_no_wrap(
+                                "Show in Explorer".into(),
+                                FontId::proportional(13.0),
+                                SHALLOWS,
+                            )
+                            .size(),
+                    )
+                    .x;
+                    if !f.personal.is_empty() {
+                        let verb = if self.open_kept { "hide" } else { "show" };
+                        let summary = match (kept, included) {
+                            (k, 0) => format!("{} kept · {}", kept_label.unwrap_or("Personal data"), amount(k)),
+                            (0, n) => format!("Personal data included · {}", amount(n)),
+                            (k, n) => format!("Personal data · {} kept, {} included", amount(k), amount(n)),
+                        };
+                        let summary_text = format!("{summary} · {verb}");
+                        let summary_w = link_hit_size(
+                            ui.painter()
+                                .layout_no_wrap(
+                                    summary_text.clone(),
+                                    FontId::proportional(13.0),
+                                    FOAM,
+                                )
+                                .size(),
+                        )
+                        .x;
+                        if summary_w + 12.0 + explorer_w <= left_w {
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(MIN_TARGET);
+                                if link_color(ui, &summary_text, 13.0, FOAM) {
+                                    c.kept = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if link_labeled(ui, "Show in Explorer", &explorer_a11y, 13.0)
+                                        {
+                                            c.explorer = Some(f.paths[0].clone());
+                                        }
+                                    },
+                                );
+                            });
+                        } else {
+                            if summary_w <= left_w {
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(MIN_TARGET);
+                                    if link_color(ui, &summary_text, 13.0, FOAM) {
+                                        c.kept = true;
+                                    }
+                                });
+                            } else if link_color_wrapped(ui, &summary_text, 13.0, FOAM, left_w) {
                                 c.kept = true;
                             }
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(MIN_TARGET);
+                                if link_labeled(ui, "Show in Explorer", &explorer_a11y, 13.0) {
+                                    c.explorer = Some(f.paths[0].clone());
+                                }
+                            });
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if link_labeled(
-                                ui,
-                                "Show in Explorer",
-                                &format!("Show in Explorer: {}", f.title),
-                                13.0,
-                            ) {
-                                c.explorer = Some(f.paths[0].clone());
-                            }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(MIN_TARGET);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if link_labeled(ui, "Show in Explorer", &explorer_a11y, 13.0) {
+                                        c.explorer = Some(f.paths[0].clone());
+                                    }
+                                },
+                            );
                         });
-                    });
+                    }
                     if self.open_kept && !f.personal.is_empty() {
                         let why = if f.cleanable() {
                             "This may be your only copy. Mopper leaves it in place unless you include it here; then it goes to the Recycle Bin with the rest."
@@ -10345,55 +10496,171 @@ impl MopperApp {
                         };
                         ui.add(egui::Label::new(RichText::new(why).size(12.0).color(MIST)).wrap());
                         let count = f.personal.len();
-                        let stride = MIN_TARGET + ui.spacing().item_spacing.y;
-                        cull_fixed_rows(
+                        let can_toggle = f.cleanable() && self.outcome[i].is_none();
+                        let gap = 8.0;
+                        let spacing_y = ui.spacing().item_spacing.y;
+                        let show_w = link_hit_size(
+                            ui.painter()
+                                .layout_no_wrap("Show".into(), FontId::proportional(12.0), SHALLOWS)
+                                .size(),
+                        )
+                        .x;
+                        let keep_w = link_hit_size(
+                            ui.painter()
+                                .layout_no_wrap(
+                                    "Keep it".into(),
+                                    FontId::proportional(12.0),
+                                    SHALLOWS,
+                                )
+                                .size(),
+                        )
+                        .x;
+                        let include_w = link_hit_size(
+                            ui.painter()
+                                .layout_no_wrap(
+                                    "Include it".into(),
+                                    FontId::proportional(12.0),
+                                    SHALLOWS,
+                                )
+                                .size(),
+                        )
+                        .x;
+                        let personal_row_layout = |k: usize| {
+                            let pd = &f.personal[k];
+                            let inc = self.include_personal.contains(&(i, k));
+                            let state = if inc { "to the Recycle Bin" } else { "kept" };
+                            let label_text =
+                                format!("{} · {} · {state}", pd.label, amount(pd.bytes));
+                            let toggle_w = if inc { keep_w } else { include_w };
+                            let actions_w = if can_toggle {
+                                toggle_w + gap + show_w
+                            } else {
+                                show_w
+                            };
+                            let label_max_w = (left_w - actions_w - gap).max(0.0);
+                            (inc, label_text, label_max_w)
+                        };
+                        let painter = ui.painter().clone();
+                        let measure_wrapped = |text: &str, max_w: f32| {
+                            let mut job = LayoutJob::single_section(
+                                text.to_string(),
+                                TextFormat {
+                                    font_id: FontId::proportional(12.0),
+                                    color: FOAM,
+                                    ..Default::default()
+                                },
+                            );
+                            job.wrap.max_width = max_w;
+                            painter.layout_job(job)
+                        };
+                        cull_variable_rows(
                             ui,
                             count,
-                            stride,
+                            |k| {
+                                let (_, label_text, label_max_w) = personal_row_layout(k);
+                                if label_max_w >= 80.0 {
+                                    let g = measure_wrapped(&label_text, label_max_w);
+                                    g.size().y.max(MIN_TARGET) + spacing_y
+                                } else {
+                                    let g = measure_wrapped(&label_text, left_w);
+                                    g.size().y + spacing_y + MIN_TARGET + spacing_y
+                                }
+                            },
                             |list_scope, k, fid| {
                                 fid == personal_toggle_link_id(list_scope, k)
                                     || fid == personal_show_link_id(list_scope, k)
                             },
                             |ui, k| {
                                 let pd = &f.personal[k];
-                                let inc = self.include_personal.contains(&(i, k));
+                                let (inc, label_text, label_max_w) = personal_row_layout(k);
+                                let toggle_text = if inc { "Keep it" } else { "Include it" };
+                                let label_color = if inc { CAUTION } else { FOAM };
                                 ui.push_id(k, |ui| {
                                     let row_scope = ui.scope_id();
-                                    ui.horizontal(|ui| {
-                                        ui.set_min_height(MIN_TARGET);
-                                        let state = if inc { "to the Recycle Bin" } else { "kept" };
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} · {} · {state}",
-                                                pd.label,
-                                                amount(pd.bytes)
-                                            ))
-                                            .size(12.0)
-                                            .color(if inc { CAUTION } else { FOAM }),
-                                        );
-                                        let toggle_text = if inc { "Keep it" } else { "Include it" };
-                                        if f.cleanable()
-                                            && self.outcome[i].is_none()
-                                            && link_labeled_with_id(
+                                    if label_max_w >= 80.0 {
+                                        let g = measure_wrapped(&label_text, label_max_w);
+                                        let single_line_pad = if g.rows.len() <= 1 {
+                                            ((MIN_TARGET - g.size().y) / 2.0).max(0.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        let label_w = g.size().x.min(label_max_w);
+                                        ui.horizontal_top(|ui| {
+                                            ui.set_min_height(MIN_TARGET);
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(label_w, 0.0),
+                                                egui::Layout::top_down(egui::Align::Min),
+                                                |ui| {
+                                                    ui.set_width(label_w);
+                                                    if single_line_pad > 0.0 {
+                                                        ui.add_space(single_line_pad);
+                                                    }
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&label_text)
+                                                                .size(12.0)
+                                                                .color(label_color),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                },
+                                            );
+                                            if can_toggle
+                                                && link_labeled_with_id(
+                                                    ui,
+                                                    row_scope.with("personal_toggle"),
+                                                    toggle_text,
+                                                    &format!("{toggle_text}: {}", pd.label),
+                                                    12.0,
+                                                )
+                                            {
+                                                c.personal = Some((i, k));
+                                            }
+                                            if link_labeled_with_id(
                                                 ui,
-                                                row_scope.with("personal_toggle"),
-                                                toggle_text,
-                                                &format!("{toggle_text}: {}", pd.label),
+                                                row_scope.with("personal_show"),
+                                                "Show",
+                                                &format!("Show: {} in Explorer", pd.label),
                                                 12.0,
+                                            ) {
+                                                c.explorer = Some(pd.path.clone());
+                                            }
+                                        });
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&label_text)
+                                                    .size(12.0)
+                                                    .color(label_color),
                                             )
-                                        {
-                                            c.personal = Some((i, k));
-                                        }
-                                        if link_labeled_with_id(
-                                            ui,
-                                            row_scope.with("personal_show"),
-                                            "Show",
-                                            &format!("Show: {} in Explorer", pd.label),
-                                            12.0,
-                                        ) {
-                                            c.explorer = Some(pd.path.clone());
-                                        }
-                                    });
+                                            .wrap(),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.set_min_height(MIN_TARGET);
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            if can_toggle
+                                                && link_labeled_with_id(
+                                                    ui,
+                                                    row_scope.with("personal_toggle"),
+                                                    toggle_text,
+                                                    &format!("{toggle_text}: {}", pd.label),
+                                                    12.0,
+                                                )
+                                            {
+                                                c.personal = Some((i, k));
+                                            }
+                                            if link_labeled_with_id(
+                                                ui,
+                                                row_scope.with("personal_show"),
+                                                "Show",
+                                                &format!("Show: {} in Explorer", pd.label),
+                                                12.0,
+                                            ) {
+                                                c.explorer = Some(pd.path.clone());
+                                            }
+                                        });
+                                    }
                                 });
                             },
                         );
@@ -13185,6 +13452,47 @@ fn wrap_mist(ui: &Ui, text: String, max_width: f32) -> Arc<egui::Galley> {
     ui.painter().layout_job(job)
 }
 
+struct ButtonStyle<'a> {
+    accessible_label: &'a str,
+    filled: bool,
+    enabled: bool,
+    description: Option<&'a str>,
+}
+
+fn button_in_rect_galley(
+    ui: &mut Ui,
+    b: Rect,
+    id: egui::Id,
+    g: Arc<egui::Galley>,
+    style: ButtonStyle<'_>,
+) -> egui::Response {
+    let r = ui.interact(
+        b,
+        id,
+        if style.enabled {
+            Sense::click()
+        } else if style.description.is_some() {
+            Sense::focusable_noninteractive()
+        } else {
+            Sense::hover()
+        },
+    );
+    paint_button(
+        ui,
+        b,
+        g,
+        style.filled,
+        style.enabled,
+        &r,
+        ControlState::of(ui, &r, style.enabled),
+    );
+    if !style.enabled && style.description.is_some() {
+        paint_focus_ring(ui, b, 8.0, &r);
+    }
+    a11y::button(&r, style.accessible_label, style.enabled, style.description);
+    r
+}
+
 /// Paints and interacts with a button inside a caller-chosen rect (used by the dock and `button`).
 fn button_in_rect(
     ui: &mut Ui,
@@ -13203,31 +13511,18 @@ fn button_in_rect(
     let g = ui
         .painter()
         .layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
-    let r = ui.interact(
-        b,
-        id,
-        if enabled {
-            Sense::click()
-        } else if description.is_some() {
-            Sense::focusable_noninteractive()
-        } else {
-            Sense::hover()
-        },
-    );
-    paint_button(
+    button_in_rect_galley(
         ui,
         b,
+        id,
         g,
-        filled,
-        enabled,
-        &r,
-        ControlState::of(ui, &r, enabled),
-    );
-    if !enabled && description.is_some() {
-        paint_focus_ring(ui, b, 8.0, &r);
-    }
-    a11y::button(&r, text, enabled, description);
-    r
+        ButtonStyle {
+            accessible_label: text,
+            filled,
+            enabled,
+            description,
+        },
+    )
 }
 
 /// A button as the dock draws them: filled for what goes ahead, outlined
@@ -13262,6 +13557,65 @@ fn button_with_blocker(ui: &mut Ui, text: &str, filled: bool, blocker: Option<&s
     let r = button_in_rect(ui, b, id, text, filled, enabled, blocker);
     if let Some(reason) = blocker {
         accessible_tooltip(&r, reason);
+    }
+    enabled && r.clicked()
+}
+
+/// Like `button_with_blocker`, but caps the button width to `max_w`, eliding
+/// the visible label with `trunc()` while keeping `text` as the accessible
+/// label and attaching a tooltip with the full label when elided.
+fn button_with_blocker_max_w(
+    ui: &mut Ui,
+    text: &str,
+    max_w: f32,
+    filled: bool,
+    blocker: Option<&str>,
+) -> bool {
+    let enabled = blocker.is_none();
+    let font = if filled {
+        FontId::new(15.0, semi())
+    } else {
+        FontId::proportional(15.0)
+    };
+    let natural = ui
+        .painter()
+        .layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
+    let (g, elided, btn_w) = if natural.size().x + 40.0 <= max_w {
+        let w = natural.size().x + 40.0;
+        (natural, false, w)
+    } else {
+        let max_text_w = (max_w - 40.0).max(0.0);
+        let truncated = trunc(
+            ui.painter(),
+            text,
+            15.0,
+            Color32::PLACEHOLDER,
+            max_text_w,
+            filled,
+        );
+        let elided = truncated.elided;
+        let w = (truncated.size().x + 40.0).min(max_w).max(0.0);
+        (truncated, elided, w)
+    };
+    let (b, _) = ui.allocate_exact_size(Vec2::new(btn_w, 40.0), Sense::hover());
+    let id = ui.scope_id().with(("btn", text));
+    let r = button_in_rect_galley(
+        ui,
+        b,
+        id,
+        g,
+        ButtonStyle {
+            accessible_label: text,
+            filled,
+            enabled,
+            description: blocker,
+        },
+    );
+    match (elided, blocker) {
+        (true, Some(reason)) => accessible_tooltip(&r, &format!("{text}\n{reason}")),
+        (true, None) => accessible_tooltip(&r, text),
+        (false, Some(reason)) => accessible_tooltip(&r, reason),
+        (false, None) => {}
     }
     enabled && r.clicked()
 }
@@ -13522,6 +13876,40 @@ fn recovery_link(ui: &mut Ui, action: RecoveryAction, size: f32, c: &mut Clicks)
 
 fn link_color(ui: &mut Ui, text: &str, size: f32, color: Color32) -> bool {
     link_color_response(ui, text, size, color).clicked()
+}
+
+fn link_color_wrapped(ui: &mut Ui, text: &str, size: f32, color: Color32, max_width: f32) -> bool {
+    let mut job = LayoutJob::single_section(
+        text.to_string(),
+        TextFormat {
+            font_id: FontId::proportional(size),
+            color: Color32::PLACEHOLDER,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = max_width.max(0.0);
+    let galley = ui.painter().layout_job(job);
+    let text_size = galley.size();
+    let (rect, resp) = ui.allocate_exact_size(link_hit_size(text_size), Sense::click());
+    a11y::link(&resp, text);
+    let text_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x, rect.center().y - text_size.y / 2.0),
+        text_size,
+    );
+    let state = ControlState::of(ui, &resp, true);
+    paint_link(
+        ui,
+        LinkRects {
+            hit: rect,
+            text: text_rect,
+        },
+        galley,
+        color,
+        true,
+        &resp,
+        state,
+    );
+    resp.clicked()
 }
 
 fn link_color_labeled(
@@ -17327,6 +17715,392 @@ mod tests {
             eprintln!("LAYOUT PROBLEM: {p}");
         }
         assert!(problems.is_empty(), "{} layout problems", problems.len());
+    }
+
+    #[test]
+    fn inline_row_trailing_controls_stay_within_bounds() {
+        let mut keep_alive = Vec::new();
+        let long_app_name = "Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.40.33810 Enterprise Build Tools";
+        let unbroken_app_name = "MicrosoftVisualStudioEnterprise2022BuildToolsRedistributablePackageExtraLongUnbrokenApplicationName";
+        let long_query_hyphen = "microsoft-visual-studio-enterprise-2022-build-tools-redistributable-package-extra-long-query-string";
+        let long_query_unbroken = "a".repeat(110);
+
+        let assert_in_clip = |problems: &mut Vec<String>, at: &str, p: &Placed, w: f32| {
+            if p.rect.min.x < p.clip.min.x - 0.5
+                || p.rect.max.x > p.clip.max.x + 0.5
+                || p.rect.max.x > w + 0.5
+            {
+                problems.push(format!(
+                    "{at}: {:?} overflows clip/window: rect={:?}, clip={:?}, w={w}",
+                    p.text, p.rect, p.clip
+                ));
+            }
+        };
+
+        let assert_amount_intact = |problems: &mut Vec<String>, at: &str, p: &Placed| {
+            if has_size(&p.text) {
+                if p.elided {
+                    problems.push(format!("{at}: amount elided: {:?}", p.text));
+                }
+                for pair in p.rows.windows(2) {
+                    let end = pair[0].trim_end();
+                    let next = pair[1].trim_start();
+                    let unit = ["B", "KB", "MB", "GB", "TB"].iter().any(|u| {
+                        next == *u
+                            || next.starts_with(&format!("{u} "))
+                            || next.starts_with(&format!("{u}."))
+                            || next.starts_with(&format!("{u},"))
+                    });
+                    if end.ends_with(|c: char| c.is_ascii_digit()) && unit {
+                        problems.push(format!("{at}: amount split across lines: {:?}", p.text));
+                    }
+                }
+            }
+        };
+
+        let render_settled =
+            |app: &mut MopperApp, w: f32, h: f32, ppp: f32, a11y: bool, scroll_y: f32| {
+                let ctx = egui::Context::default();
+                if a11y {
+                    ctx.enable_accesskit();
+                }
+                setup_style(&ctx);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(ppp);
+                let mut out = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+                out.textures_delta.clear();
+                if scroll_y != 0.0 {
+                    let mut scroll_input = input.clone();
+                    let pos = Pos2::new(w * 0.65, h * 0.55);
+                    scroll_input.events.push(egui::Event::PointerMoved(pos));
+                    scroll_input.events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -scroll_y),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    let mut out = ctx.run_ui(scroll_input, |ui| app.draw(ui));
+                    out.textures_delta.clear();
+                }
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out
+            };
+
+        let mut problems = Vec::new();
+        let sizes = [(860.0f32, 560.0f32), (1100.0f32, 760.0f32)];
+        let scales = [1.0f32, 1.25, 1.5, 1.75, 2.0];
+
+        // 1. found_panel(): Stop and Stopping stay within bounds and never overlap recycling status.
+        for stopping in [false, true] {
+            let stop_label = if stopping { "Stopping" } else { "Stop" };
+            let mut app = uninstall_showcase(Stage::Found {
+                rows: vec![5],
+                shared: vec![],
+                elsewhere: None,
+                stopped: false,
+            });
+            app.apps_view[0].app.name = long_app_name.into();
+            if let Some(job) = &mut app.uninstall {
+                job.app.name = long_app_name.into();
+            }
+            // Hide checklist groups above Installed apps so uninstall_panel is visible without scrolling.
+            app.order = [vec![], vec![]];
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            keep_alive.push(tx);
+            let h_thread = std::thread::spawn(move || {
+                let _ = rx.recv();
+                CleanResult {
+                    outcomes: vec![],
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                }
+            });
+            let mut log = clean::Log::default();
+            log.recycled.add_many("OldApp".into(), 114 * MB_, 42);
+            app.clean_state = CleanState::Running {
+                handle: Some(h_thread),
+                logs: vec![(5, Arc::new(Mutex::new(log)))],
+                cancel: Arc::new(AtomicBool::new(stopping)),
+                stopping,
+            };
+
+            for &(w, h) in &sizes {
+                for &ppp in &scales {
+                    let at = format!("found_panel({stop_label}) at {w}x{h} @ {:.0}%", ppp * 100.0);
+                    let scroll_y = if h <= 560.0 { 420.0 } else { 0.0 };
+                    let out = render_settled(&mut app, w, h, ppp, false, scroll_y);
+                    let texts = placed(&out);
+                    let status = texts.iter().find(|t| t.text.starts_with("Recycling what "));
+                    let stop_btn = texts.iter().find(|t| {
+                        t.text == stop_label && t.clip.min.y < h - 68.5 && t.clip.max.y > 48.5
+                    });
+                    match (status, stop_btn) {
+                        (Some(st), Some(btn)) => {
+                            assert_in_clip(&mut problems, &at, st, w);
+                            assert_in_clip(&mut problems, &at, btn, w);
+                            assert_amount_intact(&mut problems, &at, st);
+                            if st.rect.shrink(0.5).intersects(btn.rect.shrink(0.5)) {
+                                problems.push(format!(
+                                    "{at}: status overlaps {stop_label}: {:?} vs {:?}",
+                                    st.rect, btn.rect
+                                ));
+                            }
+                        }
+                        _ => problems.push(format!(
+                            "{at}: missing status ({}) or {stop_label} ({})",
+                            status.is_some(),
+                            stop_btn.is_some()
+                        )),
+                    }
+                }
+            }
+        }
+
+        // 2. uninstall_panel() Stage::Ask: Uninstall {name} and Cancel fit and preserve full a11y label.
+        for (case_name, app_name) in [
+            ("long_words", long_app_name),
+            ("long_unbroken", unbroken_app_name),
+        ] {
+            let mut app = uninstall_showcase(Stage::Ask);
+            app.order = [vec![], vec![]];
+            app.apps_view[0].app.name = app_name.into();
+            if let Some(job) = &mut app.uninstall {
+                job.app.name = app_name.into();
+            }
+            let expected_a11y = format!("Uninstall {app_name}");
+
+            for &(w, h) in &sizes {
+                for &ppp in &scales {
+                    let at = format!("stage_ask({case_name}) at {w}x{h} @ {:.0}%", ppp * 100.0);
+                    let scroll_y = if h <= 560.0 { 260.0 } else { 0.0 };
+                    let out = render_settled(&mut app, w, h, ppp, true, scroll_y);
+                    let texts = placed(&out);
+                    let primary = texts
+                        .iter()
+                        .find(|t| t.text.starts_with("Uninstall ") && t.clip.max.y > 48.5);
+                    let cancel = texts.iter().find(|t| {
+                        t.text == "Cancel" && t.clip.min.y < h - 68.5 && t.clip.max.y > 48.5
+                    });
+                    match (primary, cancel) {
+                        (Some(p_btn), Some(c_btn)) => {
+                            assert_in_clip(&mut problems, &at, p_btn, w);
+                            assert_in_clip(&mut problems, &at, c_btn, w);
+                            if p_btn.rect.shrink(0.5).intersects(c_btn.rect.shrink(0.5)) {
+                                problems.push(format!(
+                                    "{at}: primary overlaps Cancel: {:?} vs {:?}",
+                                    p_btn.rect, c_btn.rect
+                                ));
+                            }
+                        }
+                        _ => problems.push(format!(
+                            "{at}: missing primary ({}) or Cancel ({})",
+                            primary.is_some(),
+                            cancel.is_some()
+                        )),
+                    }
+                    let has_full_a11y =
+                        out.platform_output
+                            .accesskit_update
+                            .as_ref()
+                            .is_some_and(|u| {
+                                u.nodes.iter().any(|(_, n)| {
+                                    n.role() == egui::accesskit::Role::Button
+                                        && n.label() == Some(expected_a11y.as_str())
+                                })
+                            });
+                    if !has_full_a11y {
+                        problems.push(format!(
+                            "{at}: missing full accessible label {expected_a11y:?}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 3. apps_block() empty search: Clear search stays inside bounds with long/unbroken queries.
+        for (case_name, query) in [
+            ("long_hyphenated", long_query_hyphen),
+            ("long_unbroken", long_query_unbroken.as_str()),
+        ] {
+            let mut app = showcase();
+            app.order = [vec![], vec![]];
+            app.apps_open = true;
+            app.apps_view = app.app_rows();
+            app.apps_query = query.into();
+
+            for &(w, h) in &sizes {
+                for &ppp in &scales {
+                    let at = format!("empty_search({case_name}) at {w}x{h} @ {:.0}%", ppp * 100.0);
+                    let scroll_y = if h <= 560.0 { 260.0 } else { 0.0 };
+                    let out = render_settled(&mut app, w, h, ppp, false, scroll_y);
+                    let texts = placed(&out);
+                    let msg = texts.iter().find(|t| t.text.starts_with("No apps match "));
+                    let clear = texts.iter().find(|t| t.text == "Clear search");
+                    match (msg, clear) {
+                        (Some(m), Some(cl)) => {
+                            assert_in_clip(&mut problems, &at, m, w);
+                            assert_in_clip(&mut problems, &at, cl, w);
+                            if m.rect.shrink(0.5).intersects(cl.rect.shrink(0.5)) {
+                                problems.push(format!(
+                                    "{at}: message overlaps Clear search: {:?} vs {:?}",
+                                    m.rect, cl.rect
+                                ));
+                            }
+                        }
+                        _ => problems.push(format!(
+                            "{at}: missing message ({}) or Clear search ({})",
+                            msg.is_some(),
+                            clear.is_some()
+                        )),
+                    }
+                }
+            }
+        }
+
+        // 4. opened() personal data summary + item rows stay inside left_w and clip bounds.
+        {
+            let mut app = showcase();
+            let mut f = app.findings[5].clone();
+            f.group = Group::CachesTemp;
+            f.evidence.clear();
+            f.inside.clear();
+            f.paths.truncate(1);
+            f.personal = vec![
+                PersonalData {
+                    label:
+                        "Saved project workspaces and local profiles with extra descriptive context"
+                            .into(),
+                    path: PathBuf::from(r"C:\Users\zzq\AppData\Roaming\OldApp\workspaces"),
+                    bytes: 1_150 * MB_,
+                },
+                PersonalData {
+                    label: "Offline media exports and user templates archive directory".into(),
+                    path: PathBuf::from(r"C:\Users\zzq\AppData\Roaming\OldApp\exports"),
+                    bytes: 806 * MB_,
+                },
+            ];
+            f.bytes = 2_500 * MB_;
+            app.findings = vec![f];
+            app.checked = vec![false];
+            app.outcome = vec![None];
+            app.order = [vec![0], vec![]];
+            app.open_row = Some(0);
+            app.open_kept = true;
+            app.include_personal.insert((0, 0));
+
+            for &(w, h) in &sizes {
+                for &ppp in &scales {
+                    let at = format!("opened_personal at {w}x{h} @ {:.0}%", ppp * 100.0);
+                    let scroll_y = if h <= 560.0 { 340.0 } else { 0.0 };
+                    let out = render_settled(&mut app, w, h, ppp, false, scroll_y);
+                    let texts = placed(&out);
+                    let receipt_heading = texts.iter().find(|t| {
+                        t.text == "If you clean it"
+                            || t.text == "What's here"
+                            || t.text == "To the Recycle Bin"
+                    });
+                    let Some(rh) = receipt_heading else {
+                        problems.push(format!("{at}: receipt heading not found"));
+                        continue;
+                    };
+                    let left_col_max_x = rh.rect.min.x - 20.0;
+                    let summary = texts.iter().find(|t| t.text.contains("Personal data"));
+                    let show_explorer = texts.iter().find(|t| t.text == "Show in Explorer");
+                    let keep_it = texts.iter().find(|t| t.text == "Keep it");
+                    let include_it = texts.iter().find(|t| t.text == "Include it");
+                    let shows: Vec<&Placed> = texts.iter().filter(|t| t.text == "Show").collect();
+
+                    for (name, item) in [
+                        ("Personal data summary", summary),
+                        ("Show in Explorer", show_explorer),
+                        ("Keep it", keep_it),
+                        ("Include it", include_it),
+                    ] {
+                        match item {
+                            Some(p) => {
+                                assert_in_clip(&mut problems, &at, p, w);
+                                assert_amount_intact(&mut problems, &at, p);
+                                if p.rect.max.x > left_col_max_x + 0.5 {
+                                    problems.push(format!(
+                                        "{at}: {name} exceeds left_w ({:.1} > {:.1}): {:?}",
+                                        p.rect.max.x, left_col_max_x, p.rect
+                                    ));
+                                }
+                            }
+                            None => problems.push(format!("{at}: missing {name}")),
+                        }
+                    }
+                    if shows.len() != 2 {
+                        problems.push(format!(
+                            "{at}: expected 2 Show links, found {}",
+                            shows.len()
+                        ));
+                    }
+                    for sh in &shows {
+                        assert_in_clip(&mut problems, &at, sh, w);
+                        if sh.rect.max.x > left_col_max_x + 0.5 {
+                            problems.push(format!(
+                                "{at}: Show exceeds left_w ({:.1} > {:.1}): {:?}",
+                                sh.rect.max.x, left_col_max_x, sh.rect
+                            ));
+                        }
+                    }
+                    if let (Some(s), Some(se)) = (summary, show_explorer) {
+                        if s.rect.shrink(0.5).intersects(se.rect.shrink(0.5)) {
+                            problems.push(format!(
+                                "{at}: summary overlaps Show in Explorer: {:?} vs {:?}",
+                                s.rect, se.rect
+                            ));
+                        }
+                    }
+                    for label in texts.iter().filter(|t| {
+                        t.rect.min.y >= rh.rect.min.y - 0.5
+                            && (t.text.contains("Saved project workspaces")
+                                || t.text.contains("Offline media exports"))
+                    }) {
+                        assert_in_clip(&mut problems, &at, label, w);
+                        assert_amount_intact(&mut problems, &at, label);
+                        if label.rect.max.x > left_col_max_x + 0.5 {
+                            problems.push(format!(
+                                "{at}: personal label exceeds left_w ({:.1} > {:.1}): {:?}",
+                                label.rect.max.x, left_col_max_x, label.rect
+                            ));
+                        }
+                        for ctrl in [keep_it, include_it]
+                            .into_iter()
+                            .flatten()
+                            .chain(shows.iter().copied())
+                        {
+                            if label.rect.shrink(0.5).intersects(ctrl.rect.shrink(0.5)) {
+                                problems.push(format!(
+                                    "{at}: personal label overlaps {:?}: {:?} vs {:?}",
+                                    ctrl.text, label.rect, ctrl.rect
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for p in &problems {
+            eprintln!("INLINE OVERFLOW PROBLEM: {p}");
+        }
+        assert!(
+            problems.is_empty(),
+            "{} inline layout problems",
+            problems.len()
+        );
     }
 
     #[test]
