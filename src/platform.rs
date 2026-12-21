@@ -926,13 +926,14 @@ fn pin_with(dir: &Path, refuse_any_reparse: bool) -> Result<Held, PinError> {
     }
 }
 
-/// Development fallback (Linux): the folder resolves to itself, with no link
-/// anywhere on the way. Nothing is held open.
+/// Development fallback (Linux): same as [`pin`].
 #[cfg(all(not(windows), test))]
 pub fn pin_no_links(dir: &Path) -> Result<Held, PinError> {
     pin(dir)
 }
 
+/// Development fallback (Linux): the folder resolves to itself, with no link
+/// anywhere on the way. Nothing is held open.
 #[cfg(not(windows))]
 pub fn pin(dir: &Path) -> Result<Held, PinError> {
     let real = std::fs::canonicalize(dir).map_err(PinError::Open)?;
