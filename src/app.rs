@@ -306,6 +306,8 @@ struct Clicks {
     retry: bool,
     retry_cancel: bool,
     history_on: bool,
+    history_forget_ask: Option<ForgetConfirm>,
+    history_forget_dismiss: bool,
     history_forget: bool,
     history_cancel_forget: bool,
     history_open: bool,
@@ -1004,6 +1006,13 @@ enum HistoryError {
     Delete(String),
 }
 
+/// Which surface opened the inline two-step confirmation for *Forget history*.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForgetConfirm {
+    WarningCard,
+    HistoryBlock,
+}
+
 /// Opt-in history (decision 19): where its file lives, what is in it, and
 /// what this scan found changed.
 struct HistoryState {
@@ -1028,6 +1037,12 @@ struct HistoryState {
     note: Option<String>,
     /// *What grew* is open.
     open: bool,
+    /// Inline two-step confirmation state for *Forget history*.
+    confirm_forget: Option<ForgetConfirm>,
+    /// Cleanup records whose background save failed, kept staged outside
+    /// `state` so live memory matches disk while *Try again* can still persist
+    /// them once disk access succeeds.
+    unsaved_cleaned: Vec<(u64, history::Cleaned)>,
     /// Single-writer background worker for history disk I/O.
     worker: history::HistoryWorker,
     /// Monotonic generation of the latest dispatched history job.
@@ -1280,6 +1295,8 @@ impl MopperApp {
                 error: None,
                 note: None,
                 open: false,
+                confirm_forget: None,
+                unsaved_cleaned: vec![],
                 worker: history::HistoryWorker::new(repaint_window()),
                 op_gen: 0,
                 pending: None,
@@ -3052,6 +3069,19 @@ impl MopperApp {
         self.history.worker.enqueue(job(op_gen));
     }
 
+    /// Replays any cleanup records staged from an earlier failed save into
+    /// `next`, returning them so they stay attached to the outgoing save job.
+    fn take_unsaved_cleaned(
+        &mut self,
+        next: &mut history::History,
+    ) -> Vec<(u64, history::Cleaned)> {
+        let staged = std::mem::take(&mut self.history.unsaved_cleaned);
+        for (at, c) in &staged {
+            next.record_cleaned(*at, self.cal, c.clone());
+        }
+        staged
+    }
+
     /// Puts this scan's complete sizes in the history, tracking recorded keys
     /// per scan session so *Retry as administrator* or scanning another drive
     /// can add newly complete measurements without duplicating comparisons.
@@ -3069,16 +3099,19 @@ impl MopperApp {
             Some(p) => (p.snapshot.clone(), p.keys.clone()),
             None => (committed.clone(), Vec::new()),
         };
-        let Some((next, keys, new_changes)) = self.prepare_scan_measurements(&base, &extra_kept)
+        let Some((mut next, keys, new_changes)) =
+            self.prepare_scan_measurements(&base, &extra_kept)
         else {
             return;
         };
-        if keys.is_empty() {
+        if keys.is_empty() && self.history.unsaved_cleaned.is_empty() {
             return;
         }
+        let staged_cleaned = self.take_unsaved_cleaned(&mut next);
         let mut pending = self.merge_pending_save(next.clone(), SaveKind::Scan);
         pending.keys.extend(keys);
         pending.changes.extend(new_changes);
+        pending.cleaned.extend(staged_cleaned);
         self.dispatch_history_op(PendingOp::Save(pending), |op_gen| {
             history::HistoryJob::Save {
                 op_gen,
@@ -3103,6 +3136,7 @@ impl MopperApp {
         let mut next = self
             .pending_save()
             .map_or_else(|| committed.clone(), |p| p.snapshot.clone());
+        let staged_cleaned = self.take_unsaved_cleaned(&mut next);
         let now = (self.clock)();
         let mut recorded = Vec::new();
         let mut skipped = 0usize;
@@ -3133,8 +3167,9 @@ impl MopperApp {
                 format!("{skipped} cleaned items weren't saved to history because Windows refused some subfolders inside them.")
             }
         });
-        if !recorded.is_empty() {
+        if !recorded.is_empty() || !staged_cleaned.is_empty() {
             let mut pending = self.merge_pending_save(next.clone(), SaveKind::Cleaned);
+            pending.cleaned.extend(staged_cleaned);
             pending.cleaned.extend(recorded);
             if skip_note.is_some() {
                 pending.note_on_ok = skip_note;
@@ -3192,6 +3227,7 @@ impl MopperApp {
     /// valid, or retries saving if a previous write failed (never overwriting
     /// an unreadable file, decision 19).
     fn retry_history(&mut self) {
+        self.history.confirm_forget = None;
         if self.history.recording_paused() {
             self.forget_history();
             return;
@@ -3211,16 +3247,18 @@ impl MopperApp {
                 });
             }
             history::Loaded::On(committed) => {
-                let (base, extra_kept) = match self.pending_save() {
+                let (mut base, extra_kept) = match self.pending_save() {
                     Some(p) => (p.snapshot.clone(), p.keys.clone()),
                     None => (committed.clone(), Vec::new()),
                 };
+                let staged_cleaned = self.take_unsaved_cleaned(&mut base);
                 let (next, keys, new_changes) = self
                     .prepare_scan_measurements(&base, &extra_kept)
                     .unwrap_or((base, Vec::new(), Vec::new()));
                 let mut pending = self.merge_pending_save(next.clone(), SaveKind::Retry);
                 pending.keys.extend(keys);
                 pending.changes.extend(new_changes);
+                pending.cleaned.extend(staged_cleaned);
                 self.dispatch_history_op(PendingOp::RetryOn(pending), |op_gen| {
                     history::HistoryJob::LoadOrRetrySave {
                         op_gen,
@@ -3234,6 +3272,7 @@ impl MopperApp {
 
     /// *Forget history*: deletes the file; history is off afterwards.
     fn forget_history(&mut self) {
+        self.history.confirm_forget = None;
         let Some(dir) = self.history.dir.clone() else {
             return;
         };
@@ -3241,6 +3280,7 @@ impl MopperApp {
         self.history.kept_keys.clear();
         self.history.recorded_once = false;
         self.history.skipped.clear();
+        self.history.unsaved_cleaned.clear();
         self.history.open = false;
         self.dispatch_history_op(PendingOp::Forget, |op_gen| history::HistoryJob::Forget {
             op_gen,
@@ -3326,17 +3366,15 @@ impl MopperApp {
                             self.history.state = history::Loaded::Off;
                             self.history.recorded_once = false;
                             self.history.skipped.clear();
+                            self.history.unsaved_cleaned.clear();
+                            self.history.confirm_forget = None;
                             self.history.error = Some(HistoryError::Save(format!(
                                 "Mopper couldn't turn history on: {e}. History stays off."
                             )));
                         } else {
-                            if !p.cleaned.is_empty() {
-                                if let history::Loaded::On(h) = &mut self.history.state {
-                                    for (at, c) in p.cleaned {
-                                        h.record_cleaned(at, self.cal, c);
-                                    }
-                                }
-                            }
+                            // Keep live history identical to disk; stage failed
+                            // cleanup records separately so Try again persists them.
+                            self.history.unsaved_cleaned.extend(p.cleaned);
                             let msg = match p.kind {
                                 SaveKind::Cleaned => format!(
                                     "Mopper couldn't save this cleaning to its history: {e}."
@@ -3355,6 +3393,8 @@ impl MopperApp {
                 (PendingOp::RetryOn(_), history::HistoryResult::RetryUnreadable { why, .. }) => {
                     self.history.state = history::Loaded::Unreadable(why);
                     self.history.error = None;
+                    self.history.confirm_forget = None;
+                    self.history.unsaved_cleaned.clear();
                 }
                 (
                     PendingOp::Load { was_unreadable },
@@ -3364,10 +3404,12 @@ impl MopperApp {
                         self.history.state = loaded;
                         self.history.error = None;
                         self.history.note = None;
+                        self.history.confirm_forget = None;
                         self.history.changes.clear();
                         self.history.kept_keys.clear();
                         self.history.recorded_once = false;
                         self.history.skipped.clear();
+                        self.history.unsaved_cleaned.clear();
                         if matches!(self.history.state, history::Loaded::On(_)) {
                             self.remember();
                         }
@@ -3392,10 +3434,12 @@ impl MopperApp {
                     }
                 }
                 (PendingOp::Forget, history::HistoryResult::Forgotten { result, .. }) => {
+                    self.history.confirm_forget = None;
                     match result {
                         Ok(()) => {
                             self.history.state = history::Loaded::Off;
                             self.history.error = None;
+                            self.history.unsaved_cleaned.clear();
                             self.history.note = Some(
                                 "History forgotten: Mopper deleted its history file, and history is off."
                                     .into(),
@@ -4243,6 +4287,7 @@ impl MopperApp {
         let can_escape = !modal_open
             && (matches!(self.clean_state, CleanState::Confirm)
                 || (self.uninstall.is_some() && !self.uninstall_busy())
+                || self.history.confirm_forget.is_some()
                 || self.open_row.is_some()
                 || self.directions.is_some()
                 || !self.open_folder.is_empty()
@@ -4262,6 +4307,8 @@ impl MopperApp {
                     }
                 }
                 c.uninstall_close = true;
+            } else if self.history.confirm_forget.is_some() {
+                c.history_forget_dismiss = true;
             } else if self.open_row.is_some() {
                 self.open_row = None;
                 self.open_kept = false;
@@ -4784,6 +4831,7 @@ impl MopperApp {
         }
         if c.managed {
             self.managed_open = !self.managed_open;
+            self.history.confirm_forget = None;
         }
         if c.dismiss_directions {
             self.directions = None;
@@ -4839,6 +4887,7 @@ impl MopperApp {
                 self.folder_children_all.clear();
                 self.open_row = None;
                 self.scroll_to_row = None;
+                self.history.confirm_forget = None;
             }
         }
         if let Some(d) = c.scan_drive {
@@ -4866,11 +4915,13 @@ impl MopperApp {
         }
         if c.details {
             self.details_open = !self.details_open;
+            self.history.confirm_forget = None;
         }
         if c.stop_scan {
             self.stop_scan();
         }
         if c.scan_again {
+            self.history.confirm_forget = None;
             self.scan_again();
         }
         if let Some((key, text)) = c.copy {
@@ -4888,6 +4939,12 @@ impl MopperApp {
         }
         if c.history_on {
             self.turn_history_on();
+        }
+        if let Some(where_) = c.history_forget_ask {
+            self.history.confirm_forget = Some(where_);
+        }
+        if c.history_forget_dismiss {
+            self.history.confirm_forget = None;
         }
         if c.history_forget {
             self.forget_history();
@@ -4909,6 +4966,7 @@ impl MopperApp {
         let mut visible_apps_dirty = false;
         if c.apps_open {
             self.apps_open = !self.apps_open;
+            self.history.confirm_forget = None;
             self.apps_query.clear();
             self.apps_sort = AppSort::Largest;
             self.apps_sizes_updated = false;
@@ -4985,6 +5043,7 @@ impl MopperApp {
             self.start_pick_folder();
         }
         if let Some(path) = c.inspect {
+            self.history.confirm_forget = None;
             self.open_inspect(path, false);
         }
         if c.inspect_confirm {
@@ -4993,6 +5052,7 @@ impl MopperApp {
             }
         }
         if c.inspect_close {
+            self.history.confirm_forget = None;
             self.close_inspect();
         }
         if let Some(child) = c.inspect_child {
@@ -7697,6 +7757,68 @@ impl MopperApp {
         }
     }
 
+    /// Plain-language confirmation copy naming what *Forget history* will delete.
+    fn forget_confirm_text(&self) -> String {
+        let now = (self.clock)();
+        match &self.history.state {
+            history::Loaded::On(h) => {
+                let since = history::date_text(h.since, now, self.cal);
+                let days = h.saved_days(self.cal);
+                match days {
+                    0 => format!(
+                        "Delete Mopper's history file (kept since {since})? This permanently removes saved history and turns history off."
+                    ),
+                    1 => format!(
+                        "Delete Mopper's history file (1 saved day since {since})? This permanently removes saved history and turns history off."
+                    ),
+                    n => format!(
+                        "Delete Mopper's history file ({n} saved days since {since})? This permanently removes saved history and turns history off."
+                    ),
+                }
+            }
+            history::Loaded::Unreadable(_) => {
+                "Delete the unreadable history file? This permanently removes history.txt and turns history off."
+                    .to_string()
+            }
+            history::Loaded::Off => {
+                "Delete Mopper's history file? This permanently removes saved history and turns history off."
+                    .to_string()
+            }
+        }
+    }
+
+    /// Inline two-step confirmation prompt for *Forget history*.
+    fn forget_confirm_panel(&self, ui: &mut Ui, c: &mut Clicks, indent: f32) {
+        let prompt = self.forget_confirm_text();
+        Frame::new()
+            .fill(ABYSS)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(6.0)
+            .outer_margin(Margin {
+                left: indent.round() as i8,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            })
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(0.0));
+                let prompt_r =
+                    ui.add(egui::Label::new(RichText::new(&prompt).size(13.0).color(FOAM)).wrap());
+                a11y::live_status(&prompt_r, &prompt);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if button(ui, "Delete history", true, true) {
+                        c.history_forget = true;
+                    }
+                    ui.add_space(12.0);
+                    if button(ui, "Cancel", false, true) {
+                        c.history_forget_dismiss = true;
+                    }
+                });
+            });
+    }
+
     /// Inline Caution-accented warning card at the top of the checklist when
     /// `history.txt` can't be read, saved, or forgotten.
     fn history_warning_card(&self, ui: &mut Ui, c: &mut Clicks) {
@@ -7781,6 +7903,9 @@ impl MopperApp {
                     text_rect = text_rect.union(err_r.rect);
                 }
                 ui.add_space(10.0);
+                let confirming_forget = matches!(third_action, ThirdAction::Forget)
+                    && !self.history.forget_in_flight()
+                    && self.history.confirm_forget == Some(ForgetConfirm::WarningCard);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
                     if self.history.dir.is_some() && link(ui, "Open folder", 13.0) {
@@ -7792,8 +7917,19 @@ impl MopperApp {
                     match third_action {
                         ThirdAction::None => {}
                         ThirdAction::Forget => {
-                            if link(ui, "Forget history", 13.0) {
-                                c.history_forget = true;
+                            if !self.history.forget_in_flight() && !confirming_forget {
+                                // Visually separate destructive Forget history from recovery actions.
+                                ui.add_space(8.0);
+                                let (sep_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                                ui.painter().line_segment(
+                                    [sep_rect.center_top(), sep_rect.center_bottom()],
+                                    Stroke::new(1.0, SHORE),
+                                );
+                                ui.add_space(8.0);
+                                if link_color(ui, "Forget history", 13.0, CAUTION) {
+                                    c.history_forget_ask = Some(ForgetConfirm::WarningCard);
+                                }
                             }
                         }
                         ThirdAction::KeepHistory => {
@@ -7808,6 +7944,10 @@ impl MopperApp {
                         }
                     }
                 });
+                if confirming_forget {
+                    ui.add_space(8.0);
+                    self.forget_confirm_panel(ui, c, 0.0);
+                }
             });
         let mut alert_text = format!("{title}. {body}");
         if let Some(err) = secondary_err.filter(|s| !s.is_empty()) {
@@ -8988,14 +9128,20 @@ impl MopperApp {
                             c.history_cancel_forget = true;
                         }
                     });
+                } else if self.history.forget_in_flight() {
+                } else if self.history.confirm_forget == Some(ForgetConfirm::HistoryBlock) {
+                    self.forget_confirm_panel(ui, c, indent);
                 } else if action(ui, "Forget history") {
-                    c.history_forget = true;
+                    c.history_forget_ask = Some(ForgetConfirm::HistoryBlock);
                 }
             }
             (Some(_), history::Loaded::Unreadable(why)) => {
                 title(ui, "History · can't be read");
                 small_wrapped(ui, &format!("Mopper found a history file it can't use: {why}. The file was left as it is."), indent);
                 ui.add_space(4.0);
+                let confirming_forget = !self.history.has_delete_error()
+                    && !self.history.forget_in_flight()
+                    && self.history.confirm_forget == Some(ForgetConfirm::HistoryBlock);
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(indent);
                     ui.spacing_mut().item_spacing.x = 16.0;
@@ -9009,10 +9155,17 @@ impl MopperApp {
                         if link(ui, "Dismiss", 13.0) {
                             c.history_cancel_forget = true;
                         }
-                    } else if link(ui, "Forget history", 13.0) {
-                        c.history_forget = true;
+                    } else if !self.history.forget_in_flight()
+                        && !confirming_forget
+                        && link(ui, "Forget history", 13.0)
+                    {
+                        c.history_forget_ask = Some(ForgetConfirm::HistoryBlock);
                     }
                 });
+                if confirming_forget {
+                    ui.add_space(6.0);
+                    self.forget_confirm_panel(ui, c, indent);
+                }
             }
         }
         if let Some(err) = self.history.error_message() {
@@ -18672,6 +18825,228 @@ mod tests {
         assert!(app.history.error.is_none());
         assert!(matches!(app.history.state, history::Loaded::On(_)));
         assert!(mopper.join(history::FILE).is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forget_history_in_warning_card_requires_inline_confirmation_and_resets_on_cancel_retry_and_view_switch(
+    ) {
+        let (base, dirs, ex) = setup("history-warn-confirm");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 220 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        app.turn_history_on();
+        app.flush_history();
+        assert!(mopper.join(history::FILE).is_file());
+        let saved_before = match &app.history.state {
+            history::Loaded::On(h) => h.clone(),
+            other => panic!("expected Loaded::On, got {other:?}"),
+        };
+
+        // Surface history_warning_card via a save error.
+        app.history.error = Some(HistoryError::Save("disk busy".into()));
+
+        // Clicking Forget history opens inline confirmation instead of deleting history.txt.
+        let click = click_text(900.0, "Forget history", |ui, c| {
+            app.history_warning_card(ui, c);
+        });
+        assert!(!click.history_forget);
+        assert_eq!(click.history_forget_ask, Some(ForgetConfirm::WarningCard));
+        app.apply(click);
+        app.flush_history();
+        assert!(mopper.join(history::FILE).is_file());
+        assert_eq!(app.history.state, history::Loaded::On(saved_before.clone()));
+        assert_eq!(app.history.confirm_forget, Some(ForgetConfirm::WarningCard));
+
+        let confirm_text =
+            painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(confirm_text.contains("1 saved day"), "{confirm_text}");
+        assert!(confirm_text.contains("Delete history"), "{confirm_text}");
+        assert!(confirm_text.contains("Cancel"), "{confirm_text}");
+
+        // Clicking Cancel clears confirmation and leaves history.txt and state untouched.
+        let cancel = click_text(900.0, "Cancel", |ui, c| {
+            app.history_warning_card(ui, c);
+        });
+        assert!(cancel.history_forget_dismiss);
+        assert!(!cancel.history_forget);
+        app.apply(cancel);
+        app.flush_history();
+        assert!(app.history.confirm_forget.is_none());
+        assert!(mopper.join(history::FILE).is_file());
+        assert_eq!(app.history.state, history::Loaded::On(saved_before.clone()));
+
+        // Switching views (switching drives) resets pending confirmation.
+        app.history.confirm_forget = Some(ForgetConfirm::WarningCard);
+        app.apply(Clicks {
+            drive: Some(1),
+            ..Default::default()
+        });
+        assert!(app.history.confirm_forget.is_none());
+        app.drive_sel = 0;
+
+        // Clicking Try again resets pending confirmation.
+        app.history.confirm_forget = Some(ForgetConfirm::WarningCard);
+        app.apply(Clicks {
+            history_retry: true,
+            ..Default::default()
+        });
+        assert!(app.history.confirm_forget.is_none());
+        app.flush_history();
+
+        // Also verify Unreadable state shows unreadable-file confirmation and deletes only on Delete history.
+        app.history.state = history::Loaded::Unreadable("damaged".into());
+        let click_unreadable = click_text(900.0, "Forget history", |ui, c| {
+            app.history_warning_card(ui, c);
+        });
+        assert!(!click_unreadable.history_forget);
+        assert_eq!(
+            click_unreadable.history_forget_ask,
+            Some(ForgetConfirm::WarningCard)
+        );
+        app.apply(click_unreadable);
+        let unreadable_prompt =
+            painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            unreadable_prompt.contains("unreadable history file"),
+            "{unreadable_prompt}"
+        );
+        assert!(mopper.join(history::FILE).is_file());
+
+        let confirm_delete = click_text(900.0, "Delete history", |ui, c| {
+            app.history_warning_card(ui, c);
+        });
+        assert!(confirm_delete.history_forget);
+        app.apply(confirm_delete);
+        app.flush_history();
+        assert!(!mopper.join(history::FILE).exists());
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        assert!(app.history.confirm_forget.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forget_history_in_history_block_requires_inline_confirmation() {
+        let (base, dirs, ex) = setup("history-block-confirm");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 220 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        app.turn_history_on();
+        app.flush_history();
+        assert!(mopper.join(history::FILE).is_file());
+        let saved_before = match &app.history.state {
+            history::Loaded::On(h) => h.clone(),
+            other => panic!("expected Loaded::On, got {other:?}"),
+        };
+
+        // First click on Forget history in history_block only opens inline confirmation.
+        let ask = click_text(900.0, "Forget history", |ui, c| {
+            app.history_block(ui, c);
+        });
+        assert!(!ask.history_forget);
+        assert_eq!(ask.history_forget_ask, Some(ForgetConfirm::HistoryBlock));
+        app.apply(ask);
+        app.flush_history();
+        assert!(mopper.join(history::FILE).is_file());
+        assert_eq!(app.history.state, history::Loaded::On(saved_before.clone()));
+
+        let block_text = painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(block_text.contains("1 saved day"), "{block_text}");
+        assert!(block_text.contains("Delete history"), "{block_text}");
+        assert!(block_text.contains("Cancel"), "{block_text}");
+
+        // Clicking Cancel leaves history intact.
+        let cancel = click_text(900.0, "Cancel", |ui, c| {
+            app.history_block(ui, c);
+        });
+        app.apply(cancel);
+        app.flush_history();
+        assert!(app.history.confirm_forget.is_none());
+        assert!(mopper.join(history::FILE).is_file());
+        assert_eq!(app.history.state, history::Loaded::On(saved_before));
+
+        // Re-open and confirm with Delete history.
+        app.history.confirm_forget = Some(ForgetConfirm::HistoryBlock);
+        let del = click_text(900.0, "Delete history", |ui, c| {
+            app.history_block(ui, c);
+        });
+        assert!(del.history_forget);
+        app.apply(del);
+        app.flush_history();
+        assert!(!mopper.join(history::FILE).exists());
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        assert!(app.history.confirm_forget.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remember_cleaned_save_failure_keeps_live_history_unchanged_and_try_again_persists() {
+        let (base, dirs, ex) = setup("history-cleaned-staged-save");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        f.bytes = 200 * MB_;
+        let mut app = app_with(dirs, base.clone(), f);
+        (app.clock, app.cal, app.auto_done, app.scans_running) =
+            (|| 1_765_000_000, history::utc_date, true, 0);
+
+        app.turn_history_on();
+        app.flush_history();
+        let pre_clean = match &app.history.state {
+            history::Loaded::On(h) => h.clone(),
+            other => panic!("expected Loaded::On, got {other:?}"),
+        };
+        assert!(pre_clean.cleaned.is_empty());
+
+        // Block history.tmp with a directory so history::save fails.
+        std::fs::create_dir(mopper.join("history.tmp")).unwrap();
+        app.findings[0].bytes = 0;
+        app.remember_cleaned(&[(0, 200 * MB_)]);
+        app.flush_history();
+
+        // Save error is reported, and live in-memory history is unchanged (matches disk).
+        assert!(matches!(app.history.error, Some(HistoryError::Save(_))));
+        assert_eq!(app.history.state, history::Loaded::On(pre_clean));
+        let disk_during_err = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+        assert!(
+            !disk_during_err
+                .lines()
+                .any(|l| l.starts_with("c\t") && l.ends_with("\trule:thumbnails")),
+            "{disk_during_err}"
+        );
+
+        // Once disk access succeeds, Try again persists the staged cleanup record.
+        std::fs::remove_dir(mopper.join("history.tmp")).unwrap();
+        app.apply(Clicks {
+            history_retry: true,
+            ..Default::default()
+        });
+        app.flush_history();
+
+        assert!(app.history.error.is_none());
+        let disk_after_retry = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+        assert!(
+            disk_after_retry
+                .lines()
+                .any(|l| l.starts_with("c\t") && l.ends_with("\trule:thumbnails")),
+            "{disk_after_retry}"
+        );
+        match &app.history.state {
+            history::Loaded::On(h) => {
+                assert_eq!(h.cleaned.len(), 1);
+                assert_eq!(h.cleaned[0].key, "rule:thumbnails");
+                assert_eq!(h.cleaned[0].before, 200 * MB_);
+                assert_eq!(h.cleaned[0].left, 0);
+            }
+            other => panic!("expected Loaded::On, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

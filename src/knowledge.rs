@@ -507,6 +507,7 @@ mod tests {
             programdata: Some(r"C:\ProgramData".into()),
             program_files: Some(r"C:\Program Files".into()),
             program_files_x86: Some(r"C:\Program Files (x86)".into()),
+            ..Default::default()
         }
     }
 
