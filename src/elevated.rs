@@ -352,6 +352,30 @@ pub fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
     (0..n).map(|_| read_one_result(r)).collect()
 }
 
+/// Validates that `path` and every ancestor on the way to it is a real local
+/// directory (not a symlink or NTFS junction; cloud placeholders are allowed) and pins an open directory handle
+/// to close the TOCTOU window before walking.
+#[cfg(any(windows, test))]
+fn pin_local_job_dir(path: &std::path::Path) -> Option<crate::platform::Held> {
+    if !is_local_job_path(path) {
+        return None;
+    }
+    // Refuse junctions and links only, like the scan: a OneDrive or other
+    // cloud placeholder folder is a reparse point too, and the scan measures
+    // inside it, so the helper must be able to as well.
+    crate::platform::check_link_chain(path).ok()?;
+    let held = crate::platform::pin_no_links(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let real = crate::platform::final_path(held.as_raw_handle())?;
+        if !is_local_job_path(&real) {
+            return None;
+        }
+    }
+    Some(held)
+}
+
 /// Lists each folder the way the scan does, streaming each completed folder to
 /// `on_measured` and checking `cancel` between folders and inside `Walker::walk`.
 /// Never emits a half-walked folder if `cancel` is triggered mid-walk.
@@ -366,16 +390,31 @@ pub fn measure_streaming(
         if cancel.load(Relaxed) {
             break;
         }
-        let counters = Counters::default();
-        let w = Walker {
-            cancel,
-            counters: &counters,
-            keep_min: u64::MAX,
-            max_depth: usize::MAX,
-            older_than: j.older_than,
-            denied: None,
+        let Some(held) = pin_local_job_dir(&j.path) else {
+            on_measured(
+                idx,
+                Measured {
+                    unreadable: 1,
+                    listed: false,
+                    ..Default::default()
+                },
+            )?;
+            completed += 1;
+            continue;
         };
-        let n = w.walk(&j.path, String::new());
+        let n = {
+            let _held = held;
+            let counters = Counters::default();
+            let w = Walker {
+                cancel,
+                counters: &counters,
+                keep_min: u64::MAX,
+                max_depth: usize::MAX,
+                older_than: j.older_than,
+                denied: None,
+            };
+            w.walk(&j.path, String::new())
+        };
         if cancel.load(Relaxed) {
             break;
         }
@@ -1503,5 +1542,109 @@ pub(crate) mod tests {
         assert_eq!(got[0].1.bytes, 250);
         assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn link_dir(link: &std::path::Path, target: &std::path::Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn measure_streaming_refuses_symlink_root_and_symlink_ancestor() {
+        let fixture = std::env::temp_dir().join(format!("mopper-elev-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&fixture);
+        let target_root = fixture.join("target_root");
+        let target_ancestor = fixture.join("target_ancestor");
+        let real_dir = fixture.join("real_dir");
+        fs::create_dir_all(&target_root).unwrap();
+        fs::create_dir_all(target_ancestor.join("nested")).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::write(target_root.join("a.bin"), vec![1u8; 100]).unwrap();
+        fs::write(target_root.join("b.bin"), vec![2u8; 146]).unwrap();
+        fs::write(
+            target_ancestor.join("nested").join("secret.bin"),
+            vec![3u8; 123],
+        )
+        .unwrap();
+        fs::write(real_dir.join("ok.bin"), vec![4u8; 50]).unwrap();
+
+        link_dir(&fixture.join("link_root"), &target_root);
+        link_dir(&fixture.join("link_ancestor"), &target_ancestor);
+
+        let jobs = vec![
+            Job {
+                path: fixture.join("link_root"),
+                older_than: 0,
+            },
+            Job {
+                path: fixture.join("link_ancestor").join("nested"),
+                older_than: 0,
+            },
+            Job {
+                path: real_dir.clone(),
+                older_than: 0,
+            },
+        ];
+        let cancel = AtomicBool::new(false);
+        let mut results = Vec::new();
+        let count = measure_streaming(&jobs, &cancel, |idx, m| {
+            results.push((idx, m));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(count, 3);
+        assert_eq!(results.len(), 3);
+        assert_eq!(
+            results[0],
+            (
+                0,
+                Measured {
+                    bytes: 0,
+                    files: 0,
+                    newest: 0,
+                    unreadable: 1,
+                    listed: false,
+                }
+            )
+        );
+        assert_eq!(
+            results[1],
+            (
+                1,
+                Measured {
+                    bytes: 0,
+                    files: 0,
+                    newest: 0,
+                    unreadable: 1,
+                    listed: false,
+                }
+            )
+        );
+        assert_eq!(results[2].0, 2);
+        assert_eq!(
+            (
+                results[2].1.bytes,
+                results[2].1.files,
+                results[2].1.unreadable,
+                results[2].1.listed
+            ),
+            (50, 1, 0, true)
+        );
+        let _ = fs::remove_dir_all(&fixture);
     }
 }

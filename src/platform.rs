@@ -994,6 +994,20 @@ pub fn is_reparse(m: &std::fs::Metadata) -> bool {
 /// the way to it, from the drive down, is a real folder and not a link. This
 /// includes %LOCALAPPDATA% itself: if it is redirected, Mopper refuses.
 pub fn check_chain(p: &Path) -> Result<(), ChainError> {
+    check_chain_with(p, is_reparse)
+}
+
+/// Like [`check_chain`], but refuses only junctions and symbolic links
+/// (name-surrogate reparse points), not cloud placeholders such as OneDrive
+/// Files On-Demand folders. This is the same test the scan uses to decide
+/// what is a link, so the elevated helper can measure every folder the scan
+/// found. Read-only callers only: cleanup keeps the stricter [`check_chain`].
+#[cfg(any(windows, test))]
+pub fn check_link_chain(p: &Path) -> Result<(), ChainError> {
+    check_chain_with(p, |m| m.file_type().is_symlink())
+}
+
+fn check_chain_with(p: &Path, linked: fn(&std::fs::Metadata) -> bool) -> Result<(), ChainError> {
     use std::path::Component;
     let mut cur = PathBuf::new();
     for c in p.components() {
@@ -1002,7 +1016,7 @@ pub fn check_chain(p: &Path) -> Result<(), ChainError> {
             Component::Normal(n) => {
                 cur.push(n);
                 match std::fs::symlink_metadata(&cur) {
-                    Ok(m) if is_reparse(&m) => return Err(ChainError::Linked),
+                    Ok(m) if linked(&m) => return Err(ChainError::Linked),
                     Ok(m) if m.file_type().is_dir() => {}
                     Ok(_) => return Err(ChainError::NotDir),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1044,6 +1058,20 @@ pub enum PinError {
 /// open folder really is. Fails with [`PinError::Moved`] if it isn't exactly `dir`.
 #[cfg(windows)]
 pub fn pin(dir: &Path) -> Result<Held, PinError> {
+    pin_with(dir, true)
+}
+
+/// Like [`pin`], but accepts a folder that is a cloud placeholder (a reparse
+/// point that is not a junction or symbolic link), for read-only measuring.
+/// Junctions and links are still refused, and the open folder must still be
+/// exactly `dir`.
+#[cfg(windows)]
+pub fn pin_no_links(dir: &Path) -> Result<Held, PinError> {
+    pin_with(dir, false)
+}
+
+#[cfg(windows)]
+fn pin_with(dir: &Path, refuse_any_reparse: bool) -> Result<Held, PinError> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     const FILE_LIST_DIRECTORY: u32 = 0x1;
@@ -1060,7 +1088,14 @@ pub fn pin(dir: &Path) -> Result<Held, PinError> {
         .open(dir)
         .map_err(PinError::Open)?;
     let m = h.metadata().map_err(PinError::Open)?;
-    if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    // std reports `is_symlink` only for name-surrogate reparse tags
+    // (junctions and symbolic links), not for cloud placeholders.
+    let refused = if refuse_any_reparse {
+        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    } else {
+        m.file_type().is_symlink()
+    };
+    if !m.is_dir() || refused {
         return Err(PinError::Moved);
     }
     let real = final_path(h.as_raw_handle()).ok_or(PinError::Moved)?;
@@ -1069,6 +1104,12 @@ pub fn pin(dir: &Path) -> Result<Held, PinError> {
     } else {
         Err(PinError::Moved)
     }
+}
+
+/// Development fallback (Linux): same as [`pin`].
+#[cfg(all(not(windows), test))]
+pub fn pin_no_links(dir: &Path) -> Result<Held, PinError> {
+    pin(dir)
 }
 
 /// Development fallback (Linux): the folder resolves to itself, with no link

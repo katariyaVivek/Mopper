@@ -211,9 +211,12 @@ writes no file. If you decline, nothing changes and the note says so.
   sends nothing until the pipe belongs to the Mopper that started it (its
   process ID is on the helper's command line), and it lets Mopper identify
   but not act as it. A malformed request (wrong header, too many folders,
-  an over-long or relative path) is refused. If the helper doesn't connect
-  within a minute, or stops without answering, the note says Mopper
-  couldn't measure.
+  an over-long or relative path) is refused. Before measuring a folder
+  the helper checks that it is on a local drive and that neither it nor
+  any folder above it is a junction or symbolic link, and holds it open
+  while measuring so it can't be swapped; a folder that fails this stays
+  marked ≥. If the helper doesn't connect within a minute, or stops
+  without answering, the note says Mopper couldn't measure.
 - What hasn't been checked: the Windows CI runner runs the tests as
   administrator, so the pipe, both process checks and the `runas` start
   are tested there without a prompt. The prompt itself, and a standard
