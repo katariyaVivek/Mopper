@@ -235,7 +235,7 @@ pub enum ScanEvent {
     /// denied). Sent instead of `DriveDone`.
     DriveFailed {
         drive: usize,
-        reason: String,
+        reason: crate::errors::UserError,
     },
     InstalledApps(Vec<crate::platform::InstalledApp>),
     /// A drive's Recycle Bin, measured asynchronously for internal drives

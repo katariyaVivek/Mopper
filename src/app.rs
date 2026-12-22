@@ -158,7 +158,7 @@ enum DriveStatus {
     Scanning(Instant),
     Stopped,
     Done(f32),
-    Failed(String),
+    Failed(crate::errors::UserError),
 }
 
 struct DriveState {
@@ -313,6 +313,10 @@ struct Clicks {
     scan_again: bool,
     /// Clipboard copy request: (target key, text to copy).
     copy: Option<(String, String)>,
+    /// Toggle a collapsed "Technical details" disclosure by key.
+    toggle_tech_details: Option<String>,
+    /// Dismiss the inline tool/Explorer launch failure notice.
+    dismiss_launch_notice: bool,
     retry: bool,
     retry_cancel: bool,
     history_on: bool,
@@ -1120,16 +1124,21 @@ type CleanLog = Arc<Mutex<clean::Log>>;
 #[derive(Debug, PartialEq, Eq)]
 enum CleanError {
     Refused(clean::Refused),
-    SpawnFailed(String),
+    SpawnFailed(crate::errors::UserError),
 }
 
 impl CleanError {
     fn text(&self) -> String {
         match self {
             CleanError::Refused(r) => r.text(),
-            CleanError::SpawnFailed(e) => {
-                format!("Mopper couldn't start cleaning ({e}). Nothing was cleaned.")
-            }
+            CleanError::SpawnFailed(e) => e.message(),
+        }
+    }
+
+    fn technical(&self) -> Option<&str> {
+        match self {
+            CleanError::Refused(r) => r.technical(),
+            CleanError::SpawnFailed(e) => e.technical(),
         }
     }
 
@@ -1381,10 +1390,20 @@ pub struct MopperApp {
     /// Monotonic counter incremented when a new administrator retry starts so
     /// its progress bar animation resets cleanly instead of easing backward.
     retry_gen: u64,
-    /// What the last retry did, in words.
+    /// What the last retry did, in plain English.
     retry_note: Option<String>,
+    /// Optional raw technical details for `retry_note`, kept collapsed by default.
+    retry_technical: Option<String>,
     /// How to measure as administrator: `elevated::retry_streaming_dyn`; tests swap it.
     retry_fn: RetryFn,
+    /// Inline notice shown when File Explorer or a Windows Settings tool fails to launch.
+    launch_notice: Option<platform::LaunchError>,
+    /// Expanded "Technical details" disclosures keyed by stable UI slot id.
+    open_tech_details: std::collections::HashSet<String>,
+    /// How to open a Windows Settings tool: `platform::open_tool`; tests swap it.
+    open_tool_fn: fn(WinTool) -> Result<(), Box<platform::LaunchError>>,
+    /// How to open a folder in File Explorer: `platform::show_in_explorer`; tests swap it.
+    show_in_explorer_fn: fn(&Path) -> Result<(), Box<platform::LaunchError>>,
     history: HistoryState,
     /// The time now and a time's calendar date on this PC; tests fix both.
     clock: fn() -> u64,
@@ -1504,7 +1523,12 @@ impl MopperApp {
             retry: None,
             retry_gen: 0,
             retry_note: None,
+            retry_technical: None,
             retry_fn: elevated::retry_streaming_dyn,
+            launch_notice: None,
+            open_tech_details: std::collections::HashSet::new(),
+            open_tool_fn: platform::open_tool,
+            show_in_explorer_fn: platform::show_in_explorer,
             history: HistoryState {
                 dir: history_dir,
                 state: history_state,
@@ -2166,6 +2190,39 @@ impl MopperApp {
             .is_some_and(|(k, at)| k == key && at.elapsed() < COPIED_FOR)
     }
 
+    fn copied_key(&self) -> Option<&str> {
+        self.copied
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < COPIED_FOR)
+            .map(|(k, _)| k.as_str())
+    }
+
+    fn launch_tool(&mut self, tool: WinTool) {
+        match (self.open_tool_fn)(tool) {
+            Ok(()) => {
+                self.launch_notice = None;
+                self.open_tech_details.remove("launch-notice");
+            }
+            Err(err) => {
+                self.open_tech_details.remove("launch-notice");
+                self.launch_notice = Some(*err);
+            }
+        }
+    }
+
+    fn launch_explorer(&mut self, path: &Path) {
+        match (self.show_in_explorer_fn)(path) {
+            Ok(()) => {
+                self.launch_notice = None;
+                self.open_tech_details.remove("launch-notice");
+            }
+            Err(err) => {
+                self.open_tech_details.remove("launch-notice");
+                self.launch_notice = Some(*err);
+            }
+        }
+    }
+
     /// The folders *Retry as administrator* measures (decision 20): every
     /// folder Windows refused outright, on the scanned drives and in rows
     /// Mopper never cleans. A row Mopper cleans keeps the size it can clean:
@@ -2273,11 +2330,15 @@ impl MopperApp {
                     cancelling: false,
                 });
                 self.retry_note = None;
+                self.retry_technical = None;
             }
             Err(e) => {
-                self.retry_note = Some(format!(
-                "Mopper couldn't start measuring ({e}). Sizes marked ≥ are still at least that."
-            ))
+                let err = crate::errors::classify_io_error(
+                    &e,
+                    crate::errors::IoContext::StartRetryThread,
+                );
+                self.retry_technical = err.technical().map(str::to_string);
+                self.retry_note = Some(err.message());
             }
         }
     }
@@ -2309,9 +2370,14 @@ impl MopperApp {
         let Some(handle) = state.handle.take() else {
             return;
         };
-        let result = handle
-            .join()
-            .unwrap_or_else(|_| Err(elevated::Failure::Failed("it stopped unexpectedly".into())));
+        let result = handle.join().unwrap_or_else(|_| {
+            Err(elevated::Failure::Failed(
+                crate::errors::UserError::with_next_step(
+                    "Measuring as administrator stopped unexpectedly.",
+                    "Sizes marked ≥ are still at least that.",
+                ),
+            ))
+        });
         while let Ok((idx, m)) = state.rx.try_recv() {
             if let Some(slot) = state.results.get_mut(idx) {
                 if slot.is_none() {
@@ -2332,6 +2398,7 @@ impl MopperApp {
             ) => state.done > 0,
             Err(elevated::Failure::Declined) => false,
         };
+        self.retry_technical = None;
         self.retry_note = Some(match result {
             Ok(completed) if completed == total && results.iter().all(Option::is_some) => {
                 let all: Vec<elevated::Measured> = results.into_iter().map(Option::unwrap).collect();
@@ -2341,12 +2408,16 @@ impl MopperApp {
             Err(elevated::Failure::Declined) => "Windows didn't get permission, so nothing was measured. Sizes marked ≥ are still at least that.".into(),
             Err(elevated::Failure::Cancelled) => self.apply_retry_partial(&jobs, &results, "Cancelled measuring as administrator"),
             Err(elevated::Failure::TimedOut) => self.apply_retry_partial(&jobs, &results, "Measuring as administrator timed out"),
-            Err(elevated::Failure::Failed(e)) => {
+            Err(elevated::Failure::Failed(err)) => {
+                self.retry_technical = err.technical().map(str::to_string);
                 if state.done > 0 {
-                    let prefix = format!("Measuring as administrator stopped early ({e})");
+                    let prefix = format!(
+                        "Measuring as administrator stopped early ({})",
+                        err.summary.trim_end_matches('.')
+                    );
                     self.apply_retry_partial(&jobs, &results, &prefix)
                 } else {
-                    format!("Mopper couldn't measure as administrator: {e}. Sizes marked ≥ are still at least that.")
+                    err.message()
                 }
             }
         });
@@ -2519,6 +2590,7 @@ impl MopperApp {
         self.last_clean = None;
         self.unlisted.clear();
         self.retry_note = None;
+        self.retry_technical = None;
         self.copied = None;
         self.history.changes.clear();
         self.history.kept_keys.clear();
@@ -3246,7 +3318,12 @@ impl MopperApp {
                     ..Default::default()
                 });
                 if let Some(&(i, _)) = logs.first() {
-                    self.outcome[i] = Some(Err(CleanError::SpawnFailed(e.to_string())));
+                    self.outcome[i] = Some(Err(CleanError::SpawnFailed(
+                        crate::errors::classify_io_error(
+                            &e,
+                            crate::errors::IoContext::StartCleanThread,
+                        ),
+                    )));
                 }
             }
         }
@@ -4116,7 +4193,7 @@ impl MopperApp {
         };
         if r.app.source == AppSource::Store {
             // Store apps are uninstalled in Settings (decision 18 lets Mopper open it).
-            platform::open_tool(WinTool::InstalledApps);
+            self.launch_tool(WinTool::InstalledApps);
             return;
         }
         self.uninstall = Some(UninstallJob {
@@ -4150,10 +4227,13 @@ impl MopperApp {
             }) {
             Ok(h) => Stage::Starting(h),
             Err(e) => Stage::Note {
-                text: format!(
-                    "Mopper couldn't start the uninstaller for {} ({e}). Nothing changed.",
-                    job.app.name
-                ),
+                text: crate::errors::classify_io_error(
+                    &e,
+                    crate::errors::IoContext::StartUninstallThread {
+                        app: job.app.name.clone(),
+                    },
+                )
+                .message(),
                 action: Some(RecoveryAction::Tool(WinTool::InstalledApps)),
             },
         };
@@ -5418,10 +5498,10 @@ impl MopperApp {
             };
         }
         if let Some(t) = c.tool {
-            platform::open_tool(t);
+            self.launch_tool(t);
         }
         if let Some(p) = c.explorer {
-            platform::show_in_explorer(&p);
+            self.launch_explorer(&p);
         }
         if let Some(p) = c.folder {
             // Clicking the open folder closes it; clicking another opens that one.
@@ -5518,6 +5598,15 @@ impl MopperApp {
             }
             self.copied = Some((key, Instant::now()));
         }
+        if let Some(key) = c.toggle_tech_details {
+            if !self.open_tech_details.remove(&key) {
+                self.open_tech_details.insert(key);
+            }
+        }
+        if c.dismiss_launch_notice {
+            self.launch_notice = None;
+            self.open_tech_details.remove("launch-notice");
+        }
         if c.retry {
             self.start_retry();
         }
@@ -5543,8 +5632,8 @@ impl MopperApp {
             self.history.open = !self.history.open;
         }
         if c.history_open_folder {
-            if let Some(dir) = &self.history.dir {
-                platform::show_in_explorer(dir);
+            if let Some(dir) = self.history.dir.clone() {
+                self.launch_explorer(&dir);
             }
         }
         if c.history_retry {
@@ -6823,7 +6912,20 @@ impl MopperApp {
                 return;
             }
             DriveStatus::Failed(reason) => {
-                ui.add(egui::Label::new(RichText::new(reason).size(13.0).color(MIST)).wrap());
+                let msg = reason.message();
+                ui.add(egui::Label::new(RichText::new(&msg).size(13.0).color(MIST)).wrap());
+                if let Some(tech) = reason.technical() {
+                    ui.add_space(4.0);
+                    let key = format!("drive-panel:{}", self.drive_sel);
+                    technical_details_disclosure(
+                        ui,
+                        &key,
+                        tech,
+                        &self.open_tech_details,
+                        self.copied_key(),
+                        c,
+                    );
+                }
                 ui.add_space(4.0);
                 if link_with_blocker(
                     ui,
@@ -7203,6 +7305,17 @@ impl MopperApp {
             ui.add_space(4.0);
             let r = small_wrapped(ui, n, 0.0);
             a11y::live_status(&r, n);
+            if let Some(tech) = &self.retry_technical {
+                ui.add_space(4.0);
+                technical_details_disclosure(
+                    ui,
+                    "retry-note",
+                    tech,
+                    &self.open_tech_details,
+                    self.copied_key(),
+                    c,
+                );
+            }
         }
     }
 
@@ -8202,6 +8315,10 @@ impl MopperApp {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.set_width(ui.available_width() - 6.0);
+                    if self.launch_notice.is_some() {
+                        self.launch_notice_card(ui, c);
+                        ui.add_space(10.0);
+                    }
                     if self.inspected.is_some() {
                         self.inspected_block(ui, c);
                         ui.add_space(10.0);
@@ -8984,27 +9101,108 @@ impl MopperApp {
         }
     }
 
+    /// Dismissible inline notice when File Explorer or a Windows Settings tool
+    /// fails to launch, offering a one-click Copy fallback and screen-reader
+    /// status announcement.
+    fn launch_notice_card(&self, ui: &mut Ui, c: &mut Clicks) {
+        let Some(notice) = &self.launch_notice else {
+            return;
+        };
+        let title = format!("Couldn't open {}", notice.tool);
+        let body = notice.error.message();
+        let copy_key = format!("launch-fallback:{}", notice.tool);
+        let copied = self.is_copied(&copy_key);
+        let copy_label = if copied {
+            "Copied"
+        } else {
+            notice.fallback_label
+        };
+        let copy_color = if copied { SAFE } else { SHALLOWS };
+        let mut text_rect = Rect::NOTHING;
+        let resp = Frame::new()
+            .fill(DEEP)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(8.0)
+            .inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 12,
+                bottom: 12,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let title_r = ui.label(RichText::new(&title).size(15.0).family(semi()).color(FOAM));
+                a11y::heading(&title_r, &title, 2);
+                ui.add_space(4.0);
+                let body_r =
+                    ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
+                text_rect = title_r.rect.union(body_r.rect);
+                if let Some(tech) = notice.error.technical() {
+                    ui.add_space(4.0);
+                    technical_details_disclosure(
+                        ui,
+                        "launch-notice",
+                        tech,
+                        &self.open_tech_details,
+                        self.copied_key(),
+                        c,
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    if link_color(ui, copy_label, 13.0, copy_color) {
+                        c.copy = Some((copy_key, notice.fallback.clone()));
+                    }
+                    if link(ui, "Dismiss", 13.0) {
+                        c.dismiss_launch_notice = true;
+                    }
+                });
+            });
+        let status_text = format!("{title}. {body}");
+        let status_resp = ui.interact(
+            text_rect,
+            ui.scope_id().with("launch-notice-status"),
+            Sense::hover(),
+        );
+        a11y::live_status(&status_resp, &status_text);
+        let r = resp.response.rect;
+        ui.painter().rect_filled(
+            Rect::from_min_size(r.min, Vec2::new(3.0, r.height())),
+            CornerRadius {
+                nw: 8,
+                sw: 8,
+                ne: 0,
+                se: 0,
+            },
+            CAUTION,
+        );
+    }
+
     /// In-place prompt at the top of the checklist when the selected drive
     /// hasn't been scanned yet (decision 7) or couldn't be read at the root.
     fn drive_prompt_card(&self, ui: &mut Ui, d: &DriveState, c: &mut Clicks) {
         let letter = d.letter();
-        let (heading, heading_color, body, cta) = match &d.status {
+        let (heading, heading_color, body, technical, cta) = match &d.status {
             DriveStatus::NotScanned => (
                 format!("{letter} hasn't been scanned yet"),
                 FOAM,
-                "USB and network drives are scanned only when you ask. Mopper reads sizes and folders only after you click Scan.",
+                "USB and network drives are scanned only when you ask. Mopper reads sizes and folders only after you click Scan.".to_string(),
+                None,
                 format!("Scan {letter}"),
             ),
             DriveStatus::Failed(reason) => (
                 format!("{letter} couldn't be read"),
                 CAUTION,
-                reason.as_str(),
+                reason.message(),
+                reason.technical(),
                 "Try scanning again".to_string(),
             ),
             DriveStatus::Stopped => (
                 format!("Scan of {letter} was stopped"),
                 FOAM,
-                "Mopper stopped before finishing this drive. Scan it again to see its folders, or use Scan again in the header for a full scan.",
+                "Mopper stopped before finishing this drive. Scan it again to see its folders, or use Scan again in the header for a full scan.".to_string(),
+                None,
                 format!("Scan {letter}"),
             ),
             _ => return,
@@ -9012,6 +9210,7 @@ impl MopperApp {
         let is_failed = matches!(d.status, DriveStatus::Failed(_));
         let scan_blocker = self.scan_drive_blocker();
         let mut text_rect = Rect::NOTHING;
+        let tech_key = format!("drive-card:{}", self.drive_sel);
         Frame::new()
             .fill(ABYSS)
             .stroke(Stroke::new(1.0, SHORE))
@@ -9040,8 +9239,19 @@ impl MopperApp {
                             );
                             a11y::heading(&h_resp, &heading, 2);
                             ui.add(
-                                egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
+                                egui::Label::new(RichText::new(&body).size(13.0).color(MIST))
+                                    .wrap(),
                             );
+                            if let Some(tech) = technical {
+                                technical_details_disclosure(
+                                    ui,
+                                    &tech_key,
+                                    tech,
+                                    &self.open_tech_details,
+                                    self.copied_key(),
+                                    c,
+                                );
+                            }
                         });
                         text_rect = text_col.response.rect;
                         if button_with_blocker(ui, &cta, ButtonTone::Standard, scan_blocker) {
@@ -9059,9 +9269,19 @@ impl MopperApp {
                         );
                         a11y::heading(&h_resp, &heading, 2);
                         let b_resp = ui.add(
-                            egui::Label::new(RichText::new(body).size(13.0).color(MIST)).wrap(),
+                            egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap(),
                         );
                         text_rect = h_resp.rect.union(b_resp.rect);
+                        if let Some(tech) = technical {
+                            technical_details_disclosure(
+                                ui,
+                                &tech_key,
+                                tech,
+                                &self.open_tech_details,
+                                self.copied_key(),
+                                c,
+                            );
+                        }
                         ui.add_space(6.0);
                         if button_with_blocker(ui, &cta, ButtonTone::Standard, scan_blocker) {
                             c.scan_drive = Some(self.drive_sel);
@@ -11646,6 +11866,10 @@ impl MopperApp {
                                 .map(|d| d.letter())
                                 .unwrap_or_default();
                             let receipt_key = format!("receipt:{i}");
+                            let details = TechDetailsCtx {
+                                open: &self.open_tech_details,
+                                copied_key: self.copied_key(),
+                            };
                             what_happened_with_copy(
                                 ui,
                                 WhatHappenedParams {
@@ -11656,6 +11880,7 @@ impl MopperApp {
                                     can_retry,
                                     can_scan_again: self.can_scan_again(),
                                     copied: self.is_copied(&receipt_key),
+                                    details,
                                 },
                                 c,
                             );
@@ -11858,6 +12083,69 @@ fn receipt(ui: &mut Ui, f: &Finding, reclaimable: u64, kept: u64, retry: bool, c
     }
 }
 
+/// Collapsed inline disclosure for raw OS/COM technical details, with a
+/// one-click Copy action when expanded.
+fn technical_details_disclosure(
+    ui: &mut Ui,
+    key: &str,
+    details: &str,
+    open_set: &std::collections::HashSet<String>,
+    copied_key: Option<&str>,
+    c: &mut Clicks,
+) {
+    if details.is_empty() {
+        return;
+    }
+    let is_open = open_set.contains(key);
+    let toggle_label = if is_open {
+        "▾ Technical details"
+    } else {
+        "▸ Technical details"
+    };
+    let toggle_resp = ui
+        .add(
+            egui::Label::new(RichText::new(toggle_label).size(11.5).color(SHALLOWS))
+                .sense(Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    paint_focus_ring(ui, toggle_resp.rect.expand(2.0), 4.0, &toggle_resp);
+    a11y::disclosure(&toggle_resp, "Technical details", is_open);
+    if toggle_resp.clicked() {
+        c.toggle_tech_details = Some(key.to_string());
+    }
+    if is_open {
+        ui.add_space(4.0);
+        let copy_id = format!("tech:{key}");
+        let copied = copied_key == Some(copy_id.as_str());
+        let copy_label = if copied { "Copied" } else { "Copy details" };
+        let copy_color = if copied { SAFE } else { SHALLOWS };
+        Frame::new()
+            .fill(ABYSS)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(6.0)
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(RichText::new(details).size(11.5).color(MIST))
+                        .wrap()
+                        .selectable(true),
+                );
+                ui.add_space(4.0);
+                if link_color(ui, copy_label, 11.5, copy_color) {
+                    c.copy = Some((copy_id, details.to_string()));
+                }
+            });
+    }
+}
+
+/// Shared state passed to `what_happened_with_copy` for collapsed
+/// *Technical details* disclosures and their Copy buttons.
+struct TechDetailsCtx<'a> {
+    open: &'a std::collections::HashSet<String>,
+    copied_key: Option<&'a str>,
+}
+
 struct WhatHappenedParams<'a> {
     index: usize,
     title: &'a str,
@@ -11866,6 +12154,7 @@ struct WhatHappenedParams<'a> {
     can_retry: bool,
     can_scan_again: bool,
     copied: bool,
+    details: TechDetailsCtx<'a>,
 }
 
 /// The receipt after cleaning: what actually happened, next to what the
@@ -11880,6 +12169,11 @@ fn what_happened(
     can_scan_again: bool,
     c: &mut Clicks,
 ) {
+    let empty = std::collections::HashSet::new();
+    let details = TechDetailsCtx {
+        open: &empty,
+        copied_key: None,
+    };
     what_happened_with_copy(
         ui,
         WhatHappenedParams {
@@ -11890,6 +12184,33 @@ fn what_happened(
             can_retry,
             can_scan_again,
             copied: false,
+            details,
+        },
+        c,
+    );
+}
+
+#[cfg(test)]
+fn what_happened_with_details(
+    ui: &mut Ui,
+    i: usize,
+    o: &Result<Receipt, CleanError>,
+    letter: &str,
+    (can_retry, can_scan_again): (bool, bool),
+    details: TechDetailsCtx<'_>,
+    c: &mut Clicks,
+) {
+    what_happened_with_copy(
+        ui,
+        WhatHappenedParams {
+            index: i,
+            title: "",
+            outcome: o,
+            letter,
+            can_retry,
+            can_scan_again,
+            copied: false,
+            details,
         },
         c,
     );
@@ -11900,6 +12221,8 @@ fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Click
     let letter = p.letter;
     let can_retry = p.can_retry;
     let can_scan_again = p.can_scan_again;
+    let open_tech_details = p.details.open;
+    let copied_key = p.details.copied_key;
     let live_id = ui.scope_id().with(("what-happened-live", i));
     let r = match p.outcome {
         Ok(r) => r,
@@ -11916,6 +12239,11 @@ fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Click
             let alert_text = format!("Nothing was cleaned. {why_text}");
             let alert_resp = ui.interact(title_r.rect.union(body_r.rect), live_id, Sense::hover());
             a11y::live_alert(&alert_resp, &alert_text);
+            if let Some(tech) = why.technical() {
+                ui.add_space(4.0);
+                let key = format!("receipt:{i}");
+                technical_details_disclosure(ui, &key, tech, open_tech_details, copied_key, c);
+            }
             if why.can_retry_inline() {
                 ui.add_space(8.0);
                 if button(ui, "Try again", ButtonTone::Standard, can_retry) {
@@ -11989,6 +12317,17 @@ fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Click
     ui.add_space(6.0);
     for n in export::receipt_notes(r, Some(3)) {
         ui.add(egui::Label::new(RichText::new(n).size(12.0).color(MIST)).wrap());
+        ui.add_space(4.0);
+    }
+    let tech_lines: Vec<&str> = r
+        .problems
+        .iter()
+        .filter_map(crate::errors::UserError::technical)
+        .collect();
+    if !tech_lines.is_empty() {
+        let joined = tech_lines.join("\n");
+        let key = format!("receipt:{i}");
+        technical_details_disclosure(ui, &key, &joined, open_tech_details, copied_key, c);
         ui.add_space(4.0);
     }
     let mut actions = Vec::new();
@@ -38831,6 +39170,367 @@ mod tests {
         assert_eq!(
             a11y_100, a11y_500,
             "AccessKit node count must be independent of total finding count"
+        );
+    }
+
+    #[test]
+    fn what_happened_hides_technical_details_by_default_and_reveals_with_copy() {
+        let raw_com = "Unspecified COM error (0x80004005)";
+        let com_problem = crate::errors::classify_io_error(
+            &std::io::Error::other(raw_com),
+            crate::errors::IoContext::CleanItem {
+                name: "shader.bin".into(),
+            },
+        );
+        let receipt_outcome: Result<Receipt, CleanError> = Ok(Receipt {
+            measured: 1024,
+            problems: vec![com_problem],
+            ..Default::default()
+        });
+
+        let mut open_set = std::collections::HashSet::new();
+        let collapsed = painted(|ui| {
+            what_happened_with_details(
+                ui,
+                0,
+                &receipt_outcome,
+                "C:",
+                (true, true),
+                TechDetailsCtx {
+                    open: &open_set,
+                    copied_key: None,
+                },
+                &mut Clicks::default(),
+            );
+        })
+        .join("\n");
+        assert!(
+            collapsed.contains("shader.bin was left"),
+            "expected plain-English problem summary: {collapsed}"
+        );
+        assert!(
+            !collapsed.contains("0x80004005") && !collapsed.contains("Unspecified COM error"),
+            "raw COM hex leaked in default receipt text: {collapsed}"
+        );
+        assert!(
+            collapsed.contains("Technical details"),
+            "expected collapsed Technical details toggle: {collapsed}"
+        );
+
+        let toggle_clicks = click_text(500.0, "▸ Technical details", |ui, c| {
+            what_happened_with_details(
+                ui,
+                0,
+                &receipt_outcome,
+                "C:",
+                (true, true),
+                TechDetailsCtx {
+                    open: &open_set,
+                    copied_key: None,
+                },
+                c,
+            );
+        });
+        assert_eq!(
+            toggle_clicks.toggle_tech_details.as_deref(),
+            Some("receipt:0")
+        );
+        open_set.insert("receipt:0".into());
+
+        let expanded = painted(|ui| {
+            what_happened_with_details(
+                ui,
+                0,
+                &receipt_outcome,
+                "C:",
+                (true, true),
+                TechDetailsCtx {
+                    open: &open_set,
+                    copied_key: None,
+                },
+                &mut Clicks::default(),
+            );
+        })
+        .join("\n");
+        assert!(
+            expanded.contains(raw_com),
+            "expected raw COM detail when expanded: {expanded}"
+        );
+        assert!(
+            expanded.contains("Copy details"),
+            "expected Copy details link when expanded: {expanded}"
+        );
+
+        let copy_clicks = click_text(500.0, "Copy details", |ui, c| {
+            what_happened_with_details(
+                ui,
+                0,
+                &receipt_outcome,
+                "C:",
+                (true, true),
+                TechDetailsCtx {
+                    open: &open_set,
+                    copied_key: None,
+                },
+                c,
+            );
+        });
+        assert_eq!(
+            copy_clicks.copy,
+            Some(("tech:receipt:0".into(), raw_com.into()))
+        );
+
+        // Refused / SpawnFailed error receipts also hide raw OS strings by default.
+        let raw_spawn = "os error 12: Cannot allocate memory";
+        let spawn_outcome: Result<Receipt, CleanError> =
+            Err(CleanError::SpawnFailed(crate::errors::classify_io_error(
+                &std::io::Error::other(raw_spawn),
+                crate::errors::IoContext::StartCleanThread,
+            )));
+        let empty = std::collections::HashSet::new();
+        let spawn_collapsed = painted(|ui| {
+            what_happened_with_details(
+                ui,
+                1,
+                &spawn_outcome,
+                "C:",
+                (true, true),
+                TechDetailsCtx {
+                    open: &empty,
+                    copied_key: None,
+                },
+                &mut Clicks::default(),
+            );
+        })
+        .join("\n");
+        assert!(
+            !spawn_collapsed.contains("os error 12")
+                && !spawn_collapsed.contains("Cannot allocate memory"),
+            "raw spawn error leaked in default refusal copy: {spawn_collapsed}"
+        );
+        assert!(spawn_collapsed.contains("Technical details"));
+    }
+
+    #[test]
+    fn drive_error_and_retry_note_hide_raw_details_until_expanded() {
+        let mut app = showcase();
+        let raw_drive = "os error 1117: I/O device error";
+        app.drives[0].status = DriveStatus::Failed(crate::errors::classify_io_error(
+            &std::io::Error::other(raw_drive),
+            crate::errors::IoContext::DriveRead,
+        ));
+        app.drive_sel = 0;
+
+        let card_collapsed = painted(|ui| {
+            app.drive_prompt_card(ui, &app.drives[0], &mut Clicks::default());
+        })
+        .join("\n");
+        assert!(
+            !card_collapsed.contains("1117") && !card_collapsed.contains("I/O device error"),
+            "raw drive error leaked in prompt card: {card_collapsed}"
+        );
+        assert!(card_collapsed.contains("Technical details"));
+
+        let panel_collapsed = painted(|ui| {
+            app.largest(ui, &app.drives[0], &mut Clicks::default());
+        })
+        .join("\n");
+        assert!(
+            !panel_collapsed.contains("1117") && !panel_collapsed.contains("I/O device error"),
+            "raw drive error leaked in drive panel: {panel_collapsed}"
+        );
+
+        app.apply(Clicks {
+            toggle_tech_details: Some("drive-card:0".into()),
+            ..Default::default()
+        });
+        let card_expanded = painted(|ui| {
+            app.drive_prompt_card(ui, &app.drives[0], &mut Clicks::default());
+        })
+        .join("\n");
+        assert!(card_expanded.contains(raw_drive), "{card_expanded}");
+        assert!(card_expanded.contains("Copy details"), "{card_expanded}");
+
+        // Retry note with raw pipe error hides detail by default and reveals on toggle.
+        let raw_pipe = "write: broken pipe (os error 109)";
+        let pipe_err = crate::errors::classify_io_error(
+            &std::io::Error::new(std::io::ErrorKind::BrokenPipe, raw_pipe),
+            crate::errors::IoContext::ElevatedPipe,
+        );
+        app.retry_note = Some(pipe_err.message());
+        app.retry_technical = pipe_err.technical().map(str::to_string);
+
+        let retry_collapsed = painted(|ui| app.retry_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            retry_collapsed.contains("Sizes marked ≥"),
+            "{retry_collapsed}"
+        );
+        assert!(
+            !retry_collapsed.contains("109") && !retry_collapsed.contains("broken pipe"),
+            "raw pipe error leaked in retry_block: {retry_collapsed}"
+        );
+        assert!(retry_collapsed.contains("Technical details"));
+
+        app.apply(Clicks {
+            toggle_tech_details: Some("retry-note".into()),
+            ..Default::default()
+        });
+        let retry_expanded = painted(|ui| app.retry_block(ui, &mut Clicks::default())).join("\n");
+        assert!(retry_expanded.contains(raw_pipe), "{retry_expanded}");
+        assert!(retry_expanded.contains("Copy details"), "{retry_expanded}");
+    }
+
+    #[test]
+    fn launch_failures_show_inline_notice_copy_fallback_and_live_status() {
+        fn fail_explorer(path: &Path) -> Result<(), Box<platform::LaunchError>> {
+            Err(Box::new(platform::LaunchError::explorer(
+                crate::errors::classify_io_error(
+                    &std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "os error 2: explorer.exe not found",
+                    ),
+                    crate::errors::IoContext::LaunchTool {
+                        tool: "File Explorer".into(),
+                    },
+                ),
+                path.display().to_string(),
+            )))
+        }
+        fn fail_tool(tool: WinTool) -> Result<(), Box<platform::LaunchError>> {
+            Err(Box::new(platform::LaunchError::for_tool(
+                tool,
+                crate::errors::classify_io_error(
+                    &std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "os error 5: access denied launching tool",
+                    ),
+                    crate::errors::IoContext::LaunchTool {
+                        tool: tool.tool_name().into(),
+                    },
+                ),
+            )))
+        }
+
+        let mut app = showcase();
+        app.show_in_explorer_fn = fail_explorer;
+        app.open_tool_fn = fail_tool;
+
+        // 1. Explorer launch failure via c.explorer
+        let folder = PathBuf::from(r"C:\Users\Demo\AppData\Local\Temp");
+        app.apply(Clicks {
+            explorer: Some(folder.clone()),
+            ..Default::default()
+        });
+        assert!(app.launch_notice.is_some());
+
+        let notice_text = painted(|ui| app.checklist(ui, &mut Clicks::default(), false)).join("\n");
+        assert!(
+            notice_text.contains("Couldn't open File Explorer"),
+            "{notice_text}"
+        );
+        assert!(notice_text.contains("Copy folder path"), "{notice_text}");
+        assert!(notice_text.contains("Dismiss"), "{notice_text}");
+        assert!(
+            !notice_text.contains("os error 2"),
+            "raw launch error leaked into default notice: {notice_text}"
+        );
+
+        // Clicking Copy folder path emits a clipboard copy with the exact folder path.
+        let copy_clicks = click_text(760.0, "Copy folder path", |ui, c| {
+            app.launch_notice_card(ui, c);
+        });
+        assert_eq!(
+            copy_clicks.copy,
+            Some((
+                "launch-fallback:File Explorer".into(),
+                folder.display().to_string()
+            ))
+        );
+
+        // Live status announcement is emitted via a11y::live_status (Role::Status, Live::Polite).
+        let tree = a11y_tree(|ui| app.launch_notice_card(ui, &mut Clicks::default()));
+        let has_live_status = tree.nodes.iter().any(|(_, node)| {
+            node.role() == a11y::Role::Status
+                && node.live() == Some(a11y::Live::Polite)
+                && node.is_live_atomic()
+                && node
+                    .label()
+                    .is_some_and(|l| l.contains("Couldn't open File Explorer"))
+        });
+        assert!(
+            has_live_status,
+            "expected polite atomic Role::Status live region for launch notice"
+        );
+
+        // Dismiss clears the notice.
+        let dismiss_clicks = click_text(760.0, "Dismiss", |ui, c| {
+            app.launch_notice_card(ui, c);
+        });
+        assert!(dismiss_clicks.dismiss_launch_notice);
+        app.apply(dismiss_clicks);
+        assert!(app.launch_notice.is_none());
+
+        // 2. Windows tool launch failure via c.tool
+        app.apply(Clicks {
+            tool: Some(WinTool::StorageSettings),
+            ..Default::default()
+        });
+        let tool_notice =
+            painted(|ui| app.launch_notice_card(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            tool_notice.contains("Couldn't open Storage settings"),
+            "{tool_notice}"
+        );
+        assert!(tool_notice.contains("Copy Settings link"), "{tool_notice}");
+        assert!(
+            !tool_notice.contains("os error 5"),
+            "raw tool launch error leaked: {tool_notice}"
+        );
+        let tool_copy = click_text(760.0, "Copy Settings link", |ui, c| {
+            app.launch_notice_card(ui, c);
+        });
+        assert_eq!(
+            tool_copy.copy,
+            Some((
+                "launch-fallback:Storage settings".into(),
+                "ms-settings:storagesense".into()
+            ))
+        );
+
+        // 3. History open-folder launch failure via c.history_open_folder
+        app.launch_notice = None;
+        app.history.dir = Some(PathBuf::from(r"C:\Users\Demo\AppData\Local\Mopper"));
+        app.apply(Clicks {
+            history_open_folder: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            app.launch_notice.as_ref().map(|n| n.tool.as_str()),
+            Some("File Explorer")
+        );
+
+        // 4. Store app uninstall launch failure via ask_uninstall
+        app.launch_notice = None;
+        app.apps_view = vec![AppRow {
+            app: platform::InstalledApp {
+                name: "StoreApp".into(),
+                publisher: "Demo".into(),
+                location: None,
+                source: AppSource::Store,
+                entry: None,
+                removable: true,
+            },
+            name_lower: "storeapp".into(),
+            publisher_lower: "demo".into(),
+            drive_idx: Some(0),
+            own_folder: None,
+            size: Some((10 * GB, false)),
+            gone: false,
+        }];
+        app.ask_uninstall(0);
+        assert_eq!(
+            app.launch_notice.as_ref().map(|n| n.tool.as_str()),
+            Some("Installed apps")
         );
     }
 

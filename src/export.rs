@@ -452,7 +452,12 @@ pub fn receipt_notes(r: &Receipt, max_problems: Option<usize>) -> Vec<String> {
     }
     match max_problems {
         Some(limit) => {
-            notes.extend(r.problems.iter().take(limit).cloned());
+            notes.extend(
+                r.problems
+                    .iter()
+                    .take(limit)
+                    .map(crate::errors::UserError::message),
+            );
             if r.problems.len() > limit {
                 notes.push(format!(
                     "…and {} more like these.",
@@ -460,7 +465,7 @@ pub fn receipt_notes(r: &Receipt, max_problems: Option<usize>) -> Vec<String> {
                 ));
             }
         }
-        None => notes.extend(r.problems.iter().cloned()),
+        None => notes.extend(r.problems.iter().map(crate::errors::UserError::message)),
     }
     notes
 }
@@ -800,7 +805,8 @@ mod tests {
         r.denied.add("perm.dat".into(), 5 << 20);
         r.changed.add("grew.dat".into(), 8 << 20);
         r.no_bin.add("huge.bin".into(), 7 << 20);
-        r.problems.push("Couldn't list subfolder.".into());
+        r.problems
+            .push(crate::errors::UserError::plain("Couldn't list subfolder."));
 
         let text = receipt_summary(&ReceiptExport {
             title: "Thumbnails",

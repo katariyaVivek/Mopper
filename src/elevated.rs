@@ -56,8 +56,8 @@ pub enum Failure {
     /// The helper stopped responding before finishing.
     #[cfg_attr(not(windows), allow(dead_code))]
     TimedOut,
-    /// Anything else, in words.
-    Failed(String),
+    /// Anything else, in plain English with optional collapsed technical details.
+    Failed(crate::errors::UserError),
 }
 
 /// Cooperative cancel handle shared between the UI thread and an in-flight
@@ -555,9 +555,10 @@ fn retry_streaming_with(
     _args: impl Fn(&str, u32) -> Vec<String>,
     _on_measured: &mut dyn FnMut(usize, Measured),
 ) -> Result<usize, Failure> {
-    Err(Failure::Failed(
-        "measuring as administrator only works on Windows".into(),
-    ))
+    Err(Failure::Failed(crate::errors::UserError::with_next_step(
+        "Measuring as administrator only works on Windows.",
+        "Sizes marked ≥ are still at least that.",
+    )))
 }
 
 #[cfg(windows)]
@@ -592,12 +593,10 @@ mod win {
     /// The helper ending before it answered (it refused the pipe, or it
     /// failed) reads as a closed pipe or a short answer.
     fn lost(e: io::Error) -> Failure {
-        Failure::Failed(match e.kind() {
-            io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => {
-                "the measuring helper stopped before it answered".into()
-            }
-            _ => e.to_string(),
-        })
+        Failure::Failed(crate::errors::classify_io_error(
+            &e,
+            crate::errors::IoContext::ElevatedPipe,
+        ))
     }
 
     /// Owns a handle and closes it.
@@ -1083,17 +1082,18 @@ mod win {
                 return Err(if GetLastError() == ERROR_CANCELLED {
                     Failure::Declined
                 } else {
-                    Failure::Failed(format!(
-                        "Windows didn't start it: {}",
-                        io::Error::last_os_error()
+                    Failure::Failed(crate::errors::classify_io_error(
+                        &io::Error::last_os_error(),
+                        crate::errors::IoContext::ElevatedStart,
                     ))
                 });
             }
         }
         if info.hProcess.is_null() {
-            return Err(Failure::Failed(
-                "Windows started it without saying which process it is".into(),
-            ));
+            return Err(Failure::Failed(crate::errors::UserError::with_next_step(
+                "Windows started the administrator helper without saying which process it is.",
+                "Sizes marked ≥ are still at least that.",
+            )));
         }
         Ok(Owned(info.hProcess))
     }
@@ -1118,7 +1118,12 @@ mod win {
         if cancel.is_cancelled() {
             return Err(Failure::Cancelled);
         }
-        let fail = |e: io::Error| Failure::Failed(e.to_string());
+        let fail = |e: io::Error| {
+            Failure::Failed(crate::errors::classify_io_error(
+                &e,
+                crate::errors::IoContext::ElevatedStart,
+            ))
+        };
         let exe = std::env::current_exe().map_err(fail)?;
         let name = pipe_name();
         // Created before the helper starts, as the only instance allowed:
@@ -1163,9 +1168,10 @@ mod win {
                 .accept(helper.0, cancel, IO_TIMEOUT_MS)
                 .map_err(|e| map_io_err(e, cancel))?;
             if expected == 0 || client != expected {
-                return Err(Failure::Failed(
-                    "a different program connected, so Mopper sent it nothing".into(),
-                ));
+                return Err(Failure::Failed(crate::errors::UserError::with_next_step(
+                    "A different program connected to the administrator helper, so Mopper sent it nothing.",
+                    "Sizes marked ≥ are still at least that.",
+                )));
             }
             let mut s = ServerIo {
                 server: &server,
