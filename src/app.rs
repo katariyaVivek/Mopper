@@ -12666,22 +12666,22 @@ fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Click
     if !r.kept.is_empty() {
         receipt_line(ui, "Kept", &amount(r.kept.bytes), false);
     }
-    // After a stop, what was left is unknown, so no "left" line is shown.
-    if !r.stopped {
+    // For stopped runs, only show left tallies recorded before the stop.
+    if !r.stopped || !r.in_use.is_empty() {
         receipt_line(
             ui,
             &format!("Left, in use · {}", r.in_use.count),
             &amount(r.in_use.bytes),
             false,
         );
-        for (label, t) in [
-            ("Left, Windows refused · ", &r.denied),
-            ("Left, changed since the scan · ", &r.changed),
-            ("Left, the Bin can't take it · ", &r.no_bin),
-        ] {
-            if !t.is_empty() {
-                receipt_line(ui, &format!("{label}{}", t.count), &amount(t.bytes), false);
-            }
+    }
+    for (label, t) in [
+        ("Left, Windows refused · ", &r.denied),
+        ("Left, changed since the scan · ", &r.changed),
+        ("Left, the Bin can't take it · ", &r.no_bin),
+    ] {
+        if !t.is_empty() {
+            receipt_line(ui, &format!("{label}{}", t.count), &amount(t.bytes), false);
         }
     }
     receipt_rule(ui);
@@ -30534,6 +30534,94 @@ mod tests {
                 .count(),
             1,
             "{both_texts:?}"
+        );
+    }
+
+    #[test]
+    fn what_happened_stopped_receipt_renders_only_non_empty_left_tallies() {
+        // Stopped receipt with no left tallies omits all "Left, ..." lines.
+        let empty_stopped = Ok(Receipt {
+            measured: 1_000,
+            stopped: true,
+            ..Default::default()
+        });
+        let empty_texts = painted(|ui| {
+            ui.set_width(280.0);
+            what_happened(
+                ui,
+                0,
+                &empty_stopped,
+                "C:",
+                true,
+                true,
+                &mut Clicks::default(),
+            );
+        });
+        assert!(
+            empty_texts.iter().any(|t| t == "Cleaning stopped partway"),
+            "{empty_texts:?}"
+        );
+        assert!(
+            !empty_texts.iter().any(|t| t.starts_with("Left, ")),
+            "{empty_texts:?}"
+        );
+
+        // Stopped receipt with pre-stop left tallies renders each non-empty line.
+        let mut diag_stopped = Receipt {
+            measured: 4_000,
+            stopped: true,
+            ..Default::default()
+        };
+        diag_stopped.in_use.add("lock.dat".into(), 100);
+        diag_stopped.denied.add("perm.dat".into(), 200);
+        diag_stopped.changed.add("grew.dat".into(), 300);
+        diag_stopped.no_bin.add("huge.dat".into(), 400);
+        let diag_outcome: Result<Receipt, CleanError> = Ok(diag_stopped);
+        let diag_texts = painted(|ui| {
+            ui.set_width(280.0);
+            what_happened(
+                ui,
+                0,
+                &diag_outcome,
+                "C:",
+                true,
+                true,
+                &mut Clicks::default(),
+            );
+        });
+        assert!(
+            diag_texts.iter().any(|t| t == "Left, in use · 1"),
+            "{diag_texts:?}"
+        );
+        assert!(
+            diag_texts.iter().any(|t| t == "Left, Windows refused · 1"),
+            "{diag_texts:?}"
+        );
+        assert!(
+            diag_texts
+                .iter()
+                .any(|t| t == "Left, changed since the scan · 1"),
+            "{diag_texts:?}"
+        );
+        assert!(
+            diag_texts
+                .iter()
+                .any(|t| t == "Left, the Bin can't take it · 1"),
+            "{diag_texts:?}"
+        );
+
+        // Non-stopped receipt still shows "Left, in use · 0" even when empty.
+        let completed = Ok(Receipt {
+            measured: 500,
+            ..Default::default()
+        });
+        let completed_texts = painted(|ui| {
+            ui.set_width(280.0);
+            what_happened(ui, 0, &completed, "C:", true, true, &mut Clicks::default());
+        });
+        assert!(
+            completed_texts.iter().any(|t| t == "Left, in use · 0"),
+            "{completed_texts:?}"
         );
     }
 

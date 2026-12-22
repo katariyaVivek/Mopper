@@ -495,19 +495,15 @@ impl CleanBatch {
             Action::Recycle => run.recycle(),
         }
         drop(pins);
-        if cancel.load(Relaxed) {
-            let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let mut r = Receipt::stopped_partway(f.bytes, done);
-            r.free_before = run.r.free_before;
-            r.free_after = platform::free_space(drive_root);
-            r.problems = vec![USER_STOPPED.into()];
-            return Ok(r);
-        }
         let mut r = run.r;
         for t in [&mut r.in_use, &mut r.denied, &mut r.changed, &mut r.no_bin] {
             t.names.sort_by_key(|a| std::cmp::Reverse(a.1));
         }
         r.free_after = platform::free_space(drive_root);
+        if cancel.load(Relaxed) {
+            r.stopped = true;
+            r.problems.insert(0, USER_STOPPED.into());
+        }
         Ok(r)
     }
 }
@@ -713,6 +709,9 @@ impl Run<'_> {
 
     /// Sorts a refusal from Windows into the receipt.
     fn failed(&mut self, name: String, n: u64, files: u64, err: std::io::Error) {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return;
+        }
         if in_use(&err) {
             self.r.in_use.add_many(name, n, files);
         } else if denied(&err) {
@@ -1262,6 +1261,8 @@ impl Run<'_> {
                 )));
                 self.deleted(shown, bytes, files);
             }
+            platform::Recycled::Failed(ref err)
+                if !still_there && err.kind() == std::io::ErrorKind::NotFound => {}
             _ if !still_there => {
                 self.r.problems.push(crate::errors::UserError::plain(format!(
                     "Windows reported a problem with {shown}, but it's gone; Mopper can't tell whether it's in the Recycle Bin, so it's counted as deleted."
@@ -7449,23 +7450,113 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn recycle_unit_counts_vanished_target_as_deleted_with_problem() {
+        fn recycle_unit_ignores_vanished_target_without_problem_or_deleted_count() {
             let (r, base, lo, _) = swap_before_recycle("rvanish", |p, _| {
                 fs::remove_file(p).unwrap();
                 "removed before recycle".into()
             });
 
             assert_eq!(r.recycled.files, 0);
-            assert_eq!(r.deleted.files, 1);
-            assert_eq!(r.deleted.bytes, 50);
-            assert_eq!(
-                r.problems,
-                vec![
-                    "Windows reported a problem with target.bin, but it's gone; Mopper can't tell whether it's in the Recycle Bin, so it's counted as deleted."
-                ]
-            );
+            assert_eq!(r.deleted.files, 0);
+            assert_eq!(r.deleted.bytes, 0);
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
             assert!(!lo.join("target.bin").exists());
             assert!(lo.join("Saves").join("slot.sav").exists());
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn cooperative_cancel_preserves_pre_stop_diagnostics_and_prepends_stop_note() {
+            let (base, dirs, roaming) = leftover_setup("cancel-diag");
+            let lo = roaming.join("QzxvCancelDiag");
+            write(&lo.join("changed_small.bin"), 40);
+            write(&lo.join("changed_big.bin"), 60);
+            let outside = base.join("outside_link.bin");
+            write(&outside, 50);
+            fs::hard_link(&outside, lo.join("linked.bin")).unwrap();
+            write(&lo.join("Saves").join("slot.sav"), 10);
+            write(&lo.join("sub1").join("x.bin"), 30);
+            write(&lo.join("sub2").join("y.bin"), 35);
+            settle();
+
+            let saves = crate::model::PersonalData {
+                label: "Saved progress".into(),
+                path: lo.join("Saves"),
+                bytes: 10,
+            };
+            let f = leftover(&lo, vec![saves]);
+            settle();
+
+            // Grow two top-level files after the scan so recycle_unit records them in r.changed.
+            write(&lo.join("changed_small.bin"), 150);
+            write(&lo.join("changed_big.bin"), 300);
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_in_hook = Arc::clone(&cancel);
+            set_hook(move |stage, _, shown| {
+                if stage == "before recycle" && (shown == "sub1" || shown == "sub2") {
+                    cancel_in_hook.store(true, Relaxed);
+                }
+            });
+            let log = Mutex::new(Log::default());
+            let r = clean_logged(&f, &dirs, &base, &log, &cancel).unwrap();
+            clear_faults();
+
+            assert!(r.stopped, "expected stopped receipt");
+            assert!(r.free_before.is_some() && r.free_after.is_some());
+            assert_eq!(r.changed.count, 2);
+            assert_eq!(
+                r.changed.names,
+                vec![
+                    ("changed_big.bin".to_string(), 300),
+                    ("changed_small.bin".to_string(), 150),
+                ]
+            );
+            assert_eq!(r.problems.len(), 2, "{:?}", r.problems);
+            assert_eq!(r.problems[0], USER_STOPPED);
+            assert!(
+                r.problems[1].contains("linked.bin"),
+                "expected pre-stop hard-link problem preserved after stop note: {:?}",
+                r.problems
+            );
+            assert!(lo.join("sub1").join("x.bin").exists());
+            assert!(lo.join("sub2").join("y.bin").exists());
+            assert!(lo.join("Saves").join("slot.sav").exists());
+
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn concurrent_not_found_during_delete_is_not_logged_as_problem() {
+            let (base, dirs, ex) = setup("del-notfound");
+            write(&ex.join("thumbcache_16.db"), 40);
+            write(&ex.join("thumbcache_32.db"), 60);
+            let f = scanned(vec![ex.clone()]);
+
+            let removed_in_hook = Arc::new(AtomicBool::new(false));
+            let removed_flag = Arc::clone(&removed_in_hook);
+            set_hook(move |stage, dir, name| {
+                if stage == "listed" && name == "thumbcache_32.db" {
+                    fs::remove_file(dir.join(name)).unwrap();
+                    removed_flag.store(true, Relaxed);
+                }
+            });
+            let res = clean(&f, &dirs, &base);
+            clear_faults();
+            let r = res.unwrap();
+
+            assert!(
+                removed_in_hook.load(Relaxed),
+                "listed hook must have removed thumbcache_32.db before remove_checked"
+            );
+            assert_eq!(r.deleted.files, 1);
+            assert_eq!(r.deleted.bytes, 40);
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            assert!(r.in_use.is_empty());
+            assert!(r.denied.is_empty());
+            assert!(r.changed.is_empty());
+            assert!(listing(&ex).is_empty());
+
             fs::remove_dir_all(&base).unwrap();
         }
 

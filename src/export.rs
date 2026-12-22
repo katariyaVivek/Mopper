@@ -605,25 +605,25 @@ pub fn receipt_summary(exp: &ReceiptExport<'_>) -> String {
         write_bytes(&mut out, r.kept.bytes);
         out.push('\n');
     }
-    if !r.stopped {
+    if !r.stopped || !r.in_use.is_empty() {
         out.push_str("Left, in use (");
         write_count(&mut out, r.in_use.count);
         out.push_str("): ");
         write_bytes(&mut out, r.in_use.bytes);
         out.push('\n');
-        for (label, t) in [
-            ("Left, Windows refused", &r.denied),
-            ("Left, changed since the scan", &r.changed),
-            ("Left, the Bin can't take it", &r.no_bin),
-        ] {
-            if !t.is_empty() {
-                out.push_str(label);
-                out.push_str(" (");
-                write_count(&mut out, t.count);
-                out.push_str("): ");
-                write_bytes(&mut out, t.bytes);
-                out.push('\n');
-            }
+    }
+    for (label, t) in [
+        ("Left, Windows refused", &r.denied),
+        ("Left, changed since the scan", &r.changed),
+        ("Left, the Bin can't take it", &r.no_bin),
+    ] {
+        if !t.is_empty() {
+            out.push_str(label);
+            out.push_str(" (");
+            write_count(&mut out, t.count);
+            out.push_str("): ");
+            write_bytes(&mut out, t.bytes);
+            out.push('\n');
         }
     }
     out.push_str("The scan measured: ");
@@ -982,6 +982,33 @@ mod tests {
         assert!(text.contains("Deleted (3 files): 50.0 MB"), "{text}");
         assert!(!text.contains("Left, in use"), "{text}");
         assert!(text.contains("C: free space: -10.0 MB"), "{text}");
+
+        // Stopped receipts with pre-stop left tallies include each non-empty line.
+        r.in_use.add("lock.tmp".into(), 4 << 20);
+        r.denied.add("perm.tmp".into(), 2 << 20);
+        r.changed.add("grew.tmp".into(), 3 << 20);
+        r.no_bin.add("huge.tmp".into(), 5 << 20);
+        let text_with_left = receipt_summary(&ReceiptExport {
+            title: "Temp files",
+            letter: "C:",
+            receipt: &r,
+        });
+        assert!(
+            text_with_left.contains("Left, in use (1): 4.00 MB"),
+            "{text_with_left}"
+        );
+        assert!(
+            text_with_left.contains("Left, Windows refused (1): 2.00 MB"),
+            "{text_with_left}"
+        );
+        assert!(
+            text_with_left.contains("Left, changed since the scan (1): 3.00 MB"),
+            "{text_with_left}"
+        );
+        assert!(
+            text_with_left.contains("Left, the Bin can't take it (1): 5.00 MB"),
+            "{text_with_left}"
+        );
     }
 
     #[test]
