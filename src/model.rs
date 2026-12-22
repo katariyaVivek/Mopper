@@ -272,24 +272,35 @@ pub enum ScanEvent {
     Restarted,
 }
 
+/// Append `fmt_bytes(b)` directly into `out` without an intermediate allocation.
+pub fn write_bytes(out: &mut String, b: u64) {
+    write_size_with(out, b, ' ');
+}
+
 /// A size as Windows writes it: three significant digits ("452 MB",
 /// "12.0 GB", "1.50 KB", "0.98 TB"), rounded before the precision is chosen
 /// so 99.99 GB reads "100 GB", not "100.0 GB". For text files and logs; the
 /// window uses `amount`.
 pub fn fmt_bytes(b: u64) -> String {
-    size_with(b, ' ')
+    let mut out = String::with_capacity(12);
+    write_bytes(&mut out, b);
+    out
 }
 
 /// `fmt_bytes` for the window: a no-break space keeps the number and unit
 /// on one line wherever text wraps.
 pub fn amount(b: u64) -> String {
-    size_with(b, '\u{a0}')
+    let mut out = String::with_capacity(13);
+    write_size_with(&mut out, b, '\u{a0}');
+    out
 }
 
-fn size_with(b: u64, sep: char) -> String {
+fn write_size_with(out: &mut String, b: u64, sep: char) {
+    use std::fmt::Write;
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     if b < 1000 {
-        return format!("{b}{sep}B");
+        let _ = write!(out, "{b}{sep}B");
+        return;
     }
     let mut v = b as f64;
     let mut u = 0;
@@ -299,23 +310,42 @@ fn size_with(b: u64, sep: char) -> String {
         u += 1;
     }
     if v >= 99.95 {
-        format!("{v:.0}{sep}{}", UNITS[u])
+        let _ = write!(out, "{v:.0}{sep}{}", UNITS[u]);
     } else if v >= 9.995 {
-        format!("{v:.1}{sep}{}", UNITS[u])
+        let _ = write!(out, "{v:.1}{sep}{}", UNITS[u]);
     } else {
-        format!("{v:.2}{sep}{}", UNITS[u])
+        let _ = write!(out, "{v:.2}{sep}{}", UNITS[u]);
+    }
+}
+
+/// Append `fmt_count(n)` directly into `out` without an intermediate allocation.
+pub fn write_count(out: &mut String, mut n: u64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    // u64::MAX is 20 digits + 6 commas = 26 ASCII bytes.
+    let mut buf = [0u8; 26];
+    let mut idx = buf.len();
+    let mut digits = 0usize;
+    while n > 0 {
+        if digits > 0 && digits.is_multiple_of(3) {
+            idx -= 1;
+            buf[idx] = b',';
+        }
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        digits += 1;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
     }
 }
 
 pub fn fmt_count(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
+    let mut out = String::with_capacity(26);
+    write_count(&mut out, n);
     out
 }
 
@@ -370,6 +400,46 @@ mod tests {
         assert_eq!(amount(452 * 1024 * 1024), "452\u{a0}MB");
         assert_eq!(fmt_count(1234567), "1,234,567");
         assert_eq!(fmt_count(12), "12");
+    }
+
+    #[test]
+    fn streaming_write_bytes_and_write_count_match_allocating_helpers() {
+        let gb = 1024u64 * 1024 * 1024;
+        for b in [
+            0,
+            1,
+            512,
+            999,
+            1000,
+            1536,
+            gb * 9999 / 100,
+            gb * 9999 / 1000,
+            gb * 9997 / 10,
+            gb * 999,
+            u64::MAX,
+        ] {
+            let mut buf = String::from("size=");
+            write_bytes(&mut buf, b);
+            assert_eq!(buf, format!("size={}", fmt_bytes(b)));
+        }
+
+        let count_cases = [
+            (0u64, "0"),
+            (1, "1"),
+            (12, "12"),
+            (999, "999"),
+            (1_000, "1,000"),
+            (999_999, "999,999"),
+            (1_000_000, "1,000,000"),
+            (1_234_567, "1,234,567"),
+            (u64::MAX, "18,446,744,073,709,551,615"),
+        ];
+        for (n, expected) in count_cases {
+            let mut buf = String::from("n=");
+            write_count(&mut buf, n);
+            assert_eq!(buf, format!("n={expected}"));
+            assert_eq!(fmt_count(n), expected);
+        }
     }
 
     #[test]

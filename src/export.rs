@@ -2,7 +2,7 @@
 //! and cleanup receipts. Writes nothing to disk.
 
 use crate::clean::Receipt;
-use crate::model::{fmt_bytes, fmt_count, DirNode, Drive};
+use crate::model::{write_bytes, write_count, DirNode, Drive};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -45,38 +45,59 @@ pub struct ReceiptExport<'a> {
     pub receipt: &'a Receipt,
 }
 
+fn write_size_bound(out: &mut String, bytes: u64, unreadable: u32) {
+    if unreadable > 0 {
+        out.push_str(">= ");
+    }
+    write_bytes(out, bytes);
+}
+
 /// Format a byte count with an ASCII `>= ` lower-bound prefix when any
 /// subfolder could not be read.
+#[cfg(test)]
 pub fn fmt_size_bound(bytes: u64, unreadable: u32) -> String {
-    if unreadable > 0 {
-        format!(">= {}", fmt_bytes(bytes))
+    let mut out = String::with_capacity(16);
+    write_size_bound(&mut out, bytes, unreadable);
+    out
+}
+
+fn write_csv_escape_text(out: &mut String, raw: &str) {
+    let needs_guard = raw
+        .as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'));
+    if !needs_guard {
+        write_csv_escape(out, raw);
+        return;
+    }
+    if raw.contains([',', '"', '\n', '\r']) {
+        out.push('"');
+        out.push('\'');
+        for ch in raw.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
     } else {
-        fmt_bytes(bytes)
+        out.push('\'');
+        out.push_str(raw);
     }
 }
 
 /// Neutralize spreadsheet formula-injection prefixes (`=`, `+`, `-`, `@`,
 /// tab, carriage return) in user-controlled text cells (paths, names, labels)
 /// before RFC 4180 quoting.
+#[cfg(test)]
 pub fn csv_escape_text(raw: &str) -> String {
-    let needs_guard = raw
-        .chars()
-        .next()
-        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'));
-    if needs_guard {
-        let mut guarded = String::with_capacity(raw.len() + 1);
-        guarded.push('\'');
-        guarded.push_str(raw);
-        csv_escape(&guarded)
-    } else {
-        csv_escape(raw)
-    }
+    let mut out = String::with_capacity(raw.len());
+    write_csv_escape_text(&mut out, raw);
+    out
 }
 
-/// RFC 4180 quoting for a single CSV cell.
-pub fn csv_escape(raw: &str) -> String {
+fn write_csv_escape(out: &mut String, raw: &str) {
     if raw.contains([',', '"', '\n', '\r']) {
-        let mut out = String::with_capacity(raw.len() + 2);
         out.push('"');
         for ch in raw.chars() {
             if ch == '"' {
@@ -85,132 +106,168 @@ pub fn csv_escape(raw: &str) -> String {
             out.push(ch);
         }
         out.push('"');
-        out
     } else {
-        raw.to_string()
+        out.push_str(raw);
     }
 }
 
-/// Join a display path with a child segment without mixing `/` into Windows
-/// paths when running tests on Linux.
-fn join_display_path(parent: &str, child: &str) -> String {
-    if parent.is_empty() {
-        return child.to_string();
-    }
-    let sep = if parent.contains('\\') || (parent.len() == 2 && parent.ends_with(':')) {
-        '\\'
-    } else {
-        '/'
-    };
-    if parent.ends_with('\\') || parent.ends_with('/') {
-        format!("{parent}{child}")
-    } else {
-        format!("{parent}{sep}{child}")
-    }
+/// RFC 4180 quoting for a single CSV cell.
+#[cfg(test)]
+pub fn csv_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    write_csv_escape(&mut out, raw);
+    out
 }
 
-fn plural_word(n: u64, one: &str, many: &str) -> String {
+/// Append a child segment to a display path buffer without mixing `/` into
+/// Windows paths when running tests on Linux.
+fn push_display_path(path_buf: &mut String, child: &str) {
+    if !path_buf.is_empty() && !path_buf.ends_with('\\') && !path_buf.ends_with('/') {
+        let sep = if path_buf.contains('\\') || (path_buf.len() == 2 && path_buf.ends_with(':')) {
+            '\\'
+        } else {
+            '/'
+        };
+        path_buf.push(sep);
+    }
+    path_buf.push_str(child);
+}
+
+fn write_plural_word(out: &mut String, n: u64, one: &str, many: &str) {
     if n == 1 {
-        format!("1 {one}")
+        out.push_str("1 ");
+        out.push_str(one);
     } else {
-        format!("{} {many}", fmt_count(n))
+        write_count(out, n);
+        out.push(' ');
+        out.push_str(many);
     }
+}
+
+fn write_indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
+}
+
+fn count_dir_nodes(nodes: &[DirNode]) -> usize {
+    let mut total = 0usize;
+    for node in nodes {
+        total = total
+            .saturating_add(1)
+            .saturating_add(count_dir_nodes(&node.children));
+    }
+    total
 }
 
 fn write_dir_tree_summary(out: &mut String, node: &DirNode, depth: usize) {
-    let indent = "  ".repeat(depth);
-    let size = fmt_size_bound(node.bytes, node.unreadable);
+    write_indent(out, depth);
+    out.push_str(&node.name);
+    out.push_str("  ");
+    write_size_bound(out, node.bytes, node.unreadable);
     if node.unreadable > 0 {
-        let _ = writeln!(
-            out,
-            "{indent}{}  {}  ({} unreadable)",
-            node.name,
-            size,
-            plural_word(u64::from(node.unreadable), "folder", "folders"),
-        );
-    } else {
-        let _ = writeln!(out, "{indent}{}  {}", node.name, size);
+        out.push_str("  (");
+        write_plural_word(out, u64::from(node.unreadable), "folder", "folders");
+        out.push_str(" unreadable)");
     }
+    out.push('\n');
     for child in &node.children {
         write_dir_tree_summary(out, child, depth + 1);
     }
 }
 
-fn write_dir_tree_csv(out: &mut String, parent_path: &str, node: &DirNode) {
-    let full_path = join_display_path(parent_path, &node.name);
-    let lower = node.unreadable > 0;
-    let _ = writeln!(
-        out,
-        "{},{},folder,{},{},{},{},{}",
-        csv_escape_text(&full_path),
-        csv_escape_text(&node.name),
-        node.bytes,
-        csv_escape(&fmt_size_bound(node.bytes, node.unreadable)),
-        lower,
-        node.files,
-        node.unreadable,
-    );
+fn write_dir_tree_csv(out: &mut String, path_buf: &mut String, node: &DirNode) {
+    let saved_len = path_buf.len();
+    push_display_path(path_buf, &node.name);
+    write_csv_escape_text(out, path_buf);
+    out.push(',');
+    write_csv_escape_text(out, &node.name);
+    out.push_str(",folder,");
+    let _ = write!(out, "{},", node.bytes);
+    write_size_bound(out, node.bytes, node.unreadable);
+    out.push(',');
+    out.push_str(if node.unreadable > 0 { "true" } else { "false" });
+    let _ = writeln!(out, ",{},{}", node.files, node.unreadable);
     for child in &node.children {
-        write_dir_tree_csv(out, &full_path, child);
+        write_dir_tree_csv(out, path_buf, child);
     }
+    path_buf.truncate(saved_len);
 }
 
 /// Format an in-memory scanned drive overview as a plain-text summary.
 pub fn drive_summary(drive: &DriveExport<'_>) -> String {
-    let mut out = String::new();
-    let root_display = drive.info.root.display().to_string();
+    let node_count = count_dir_nodes(&drive.tree.children);
+    let large_root_count = drive
+        .root_files
+        .iter()
+        .filter(|(_, bytes)| *bytes >= MIN_DRIVE_ROOT_FILE_BYTES)
+        .count();
+    let cap = 256usize
+        .saturating_add(node_count.saturating_mul(48))
+        .saturating_add(large_root_count.saturating_mul(40));
+    let mut out = String::with_capacity(cap);
     if drive.info.label.is_empty() {
-        let _ = writeln!(out, "Drive {} ({root_display})", drive.letter);
+        let _ = writeln!(
+            out,
+            "Drive {} ({})",
+            drive.letter,
+            drive.info.root.display()
+        );
     } else {
         let _ = writeln!(
             out,
-            "Drive {} ({root_display}) - {}",
-            drive.letter, drive.info.label
+            "Drive {} ({}) - {}",
+            drive.letter,
+            drive.info.root.display(),
+            drive.info.label
         );
     }
     let used = drive.info.total.saturating_sub(drive.info.free);
-    let _ = writeln!(
-        out,
-        "Status: {} | Total: {} | Used: {} | Free: {}",
-        drive.status_label,
-        fmt_bytes(drive.info.total),
-        fmt_bytes(used),
-        fmt_bytes(drive.info.free),
-    );
-    let scanned_size = fmt_size_bound(drive.tree.bytes, drive.tree.unreadable);
+    out.push_str("Status: ");
+    out.push_str(drive.status_label);
+    out.push_str(" | Total: ");
+    write_bytes(&mut out, drive.info.total);
+    out.push_str(" | Used: ");
+    write_bytes(&mut out, used);
+    out.push_str(" | Free: ");
+    write_bytes(&mut out, drive.info.free);
+    out.push('\n');
+
+    out.push_str("Scanned: ");
+    write_size_bound(&mut out, drive.tree.bytes, drive.tree.unreadable);
+    out.push_str(" in ");
+    write_plural_word(&mut out, drive.tree.files, "file", "files");
     if drive.tree.unreadable > 0 {
-        let _ = writeln!(
-            out,
-            "Scanned: {} in {} ({} unreadable)",
-            scanned_size,
-            plural_word(drive.tree.files, "file", "files"),
-            plural_word(u64::from(drive.tree.unreadable), "folder", "folders"),
+        out.push_str(" (");
+        write_plural_word(
+            &mut out,
+            u64::from(drive.tree.unreadable),
+            "folder",
+            "folders",
         );
-    } else {
-        let _ = writeln!(
-            out,
-            "Scanned: {} in {}",
-            scanned_size,
-            plural_word(drive.tree.files, "file", "files"),
-        );
+        out.push_str(" unreadable)");
     }
+    out.push('\n');
 
     if !drive.tree.children.is_empty() {
-        let _ = writeln!(out, "\nFolders (1 MB or larger):");
+        out.push_str("\nFolders (1 MB or larger):\n");
         for child in &drive.tree.children {
             write_dir_tree_summary(&mut out, child, 1);
         }
     }
 
-    let large_root: Vec<&(String, u64)> = drive
-        .root_files
-        .iter()
-        .filter(|(_, bytes)| *bytes >= MIN_DRIVE_ROOT_FILE_BYTES)
-        .collect();
-    if !large_root.is_empty() {
-        let _ = writeln!(out, "\nLarge root files:");
-        for (name, bytes) in large_root {
-            let _ = writeln!(out, "  {name}  {}", fmt_bytes(*bytes));
+    if large_root_count > 0 {
+        out.push_str("\nLarge root files:\n");
+        for (name, bytes) in drive
+            .root_files
+            .iter()
+            .filter(|(_, bytes)| *bytes >= MIN_DRIVE_ROOT_FILE_BYTES)
+        {
+            out.push_str("  ");
+            out.push_str(name);
+            out.push_str("  ");
+            write_bytes(&mut out, *bytes);
+            out.push('\n');
         }
     }
 
@@ -219,104 +276,136 @@ pub fn drive_summary(drive: &DriveExport<'_>) -> String {
 
 /// Format an in-memory scanned drive tree and large root files as RFC 4180 CSV.
 pub fn drive_csv(drive: &DriveExport<'_>) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "path,name,kind,size_bytes,size,lower_bound,files,unreadable_folders"
-    );
-    let root_display = drive.info.root.display().to_string();
+    let node_count = count_dir_nodes(&drive.tree.children);
+    let large_root_count = drive
+        .root_files
+        .iter()
+        .filter(|(_, bytes)| *bytes >= MIN_DRIVE_ROOT_FILE_BYTES)
+        .count();
+    let cap = 256usize
+        .saturating_add(node_count.saturating_mul(144))
+        .saturating_add(large_root_count.saturating_mul(96));
+    let mut out = String::with_capacity(cap);
+    out.push_str("path,name,kind,size_bytes,size,lower_bound,files,unreadable_folders\n");
+
+    let mut path_buf =
+        String::with_capacity(256usize.max(drive.info.root.as_os_str().len().saturating_add(64)));
+    let _ = write!(path_buf, "{}", drive.info.root.display());
     let root_name = if drive.letter.is_empty() {
-        root_display.as_str()
+        path_buf.as_str()
     } else {
         drive.letter
     };
-    let _ = writeln!(
-        out,
-        "{},{},drive,{},{},{},{},{}",
-        csv_escape_text(&root_display),
-        csv_escape_text(root_name),
-        drive.tree.bytes,
-        csv_escape(&fmt_size_bound(drive.tree.bytes, drive.tree.unreadable)),
-        drive.tree.unreadable > 0,
-        drive.tree.files,
-        drive.tree.unreadable,
-    );
+    write_csv_escape_text(&mut out, &path_buf);
+    out.push(',');
+    write_csv_escape_text(&mut out, root_name);
+    out.push_str(",drive,");
+    let _ = write!(out, "{},", drive.tree.bytes);
+    write_size_bound(&mut out, drive.tree.bytes, drive.tree.unreadable);
+    out.push(',');
+    out.push_str(if drive.tree.unreadable > 0 {
+        "true"
+    } else {
+        "false"
+    });
+    let _ = writeln!(out, ",{},{}", drive.tree.files, drive.tree.unreadable);
+
     for child in &drive.tree.children {
-        write_dir_tree_csv(&mut out, &root_display, child);
+        write_dir_tree_csv(&mut out, &mut path_buf, child);
     }
+
+    let base_len = path_buf.len();
     for (name, bytes) in drive
         .root_files
         .iter()
         .filter(|(_, bytes)| *bytes >= MIN_DRIVE_ROOT_FILE_BYTES)
     {
-        let full_path = join_display_path(&root_display, name);
-        let _ = writeln!(
-            out,
-            "{},{},file,{},{},false,1,0",
-            csv_escape_text(&full_path),
-            csv_escape_text(name),
-            bytes,
-            csv_escape(&fmt_bytes(*bytes)),
-        );
+        push_display_path(&mut path_buf, name);
+        write_csv_escape_text(&mut out, &path_buf);
+        out.push(',');
+        write_csv_escape_text(&mut out, name);
+        out.push_str(",file,");
+        let _ = write!(out, "{bytes},");
+        write_bytes(&mut out, *bytes);
+        out.push_str(",false,1,0\n");
+        path_buf.truncate(base_len);
     }
     out
 }
 
 /// Format an in-memory *Inspected folder* (or dropped file) as a plain-text summary.
 pub fn inspected_summary(insp: &InspectedExport<'_>) -> String {
-    let mut out = String::new();
-    let path_display = insp.path.display().to_string();
-    let _ = writeln!(out, "Inspected: {path_display}");
+    let cap = match insp.content {
+        InspectedContent::File { .. } => 256,
+        InspectedContent::Folder { node, big_files } => 256usize
+            .saturating_add(node.children.len().saturating_mul(48))
+            .saturating_add(big_files.len().saturating_mul(40)),
+    };
+    let mut out = String::with_capacity(cap);
+    let _ = writeln!(out, "Inspected: {}", insp.path.display());
     if !insp.verdict.is_empty() {
         let _ = writeln!(out, "Verdict: {}", insp.verdict);
     }
     match insp.content {
         InspectedContent::File { size } => {
-            let _ = writeln!(out, "Size: {}", fmt_bytes(size));
+            out.push_str("Size: ");
+            write_bytes(&mut out, size);
+            out.push('\n');
             if !insp.consequence.is_empty() {
                 let _ = writeln!(out, "Note: {}", insp.consequence);
             }
         }
         InspectedContent::Folder { node, big_files } => {
-            let _ = writeln!(out, "Size: {}", fmt_size_bound(node.bytes, node.unreadable));
-            let _ = writeln!(out, "Files: {}", plural_word(node.files, "file", "files"));
+            out.push_str("Size: ");
+            write_size_bound(&mut out, node.bytes, node.unreadable);
+            out.push('\n');
+            out.push_str("Files: ");
+            write_plural_word(&mut out, node.files, "file", "files");
+            out.push('\n');
             if node.unreadable > 0 {
-                let _ = writeln!(
-                    out,
-                    "Unreadable folders: {} (size is a lower bound)",
-                    fmt_count(u64::from(node.unreadable))
-                );
+                out.push_str("Unreadable folders: ");
+                write_count(&mut out, u64::from(node.unreadable));
+                out.push_str(" (size is a lower bound)\n");
             }
             if !insp.consequence.is_empty() {
                 let _ = writeln!(out, "Note: {}", insp.consequence);
             }
             if !node.children.is_empty() {
-                let _ = writeln!(out, "\nChild folders:");
+                out.push_str("\nChild folders:\n");
                 for child in &node.children {
-                    let size = fmt_size_bound(child.bytes, child.unreadable);
+                    out.push_str("  ");
+                    out.push_str(&child.name);
+                    out.push_str("  ");
+                    write_size_bound(&mut out, child.bytes, child.unreadable);
                     if child.unreadable > 0 {
-                        let _ = writeln!(
-                            out,
-                            "  {}  {}  ({} unreadable)",
-                            child.name,
-                            size,
-                            plural_word(u64::from(child.unreadable), "folder", "folders"),
+                        out.push_str("  (");
+                        write_plural_word(
+                            &mut out,
+                            u64::from(child.unreadable),
+                            "folder",
+                            "folders",
                         );
-                    } else {
-                        let _ = writeln!(out, "  {}  {}", child.name, size);
+                        out.push_str(" unreadable)");
                     }
+                    out.push('\n');
                 }
             }
             if !big_files.is_empty() {
-                let _ = writeln!(out, "\nTop direct files:");
+                out.push_str("\nTop direct files:\n");
                 for (name, bytes) in big_files {
-                    let _ = writeln!(out, "  {name}  {}", fmt_bytes(*bytes));
+                    out.push_str("  ");
+                    out.push_str(name);
+                    out.push_str("  ");
+                    write_bytes(&mut out, *bytes);
+                    out.push('\n');
                 }
             }
             let big_sum: u64 = big_files.iter().map(|(_, b)| *b).sum();
             let rest_other = node.other_bytes.saturating_sub(big_sum);
             if rest_other > 0 {
-                let _ = writeln!(out, "\nFiles and small folders: {}", fmt_bytes(rest_other));
+                out.push_str("\nFiles and small folders: ");
+                write_bytes(&mut out, rest_other);
+                out.push('\n');
             }
         }
     }
@@ -325,81 +414,94 @@ pub fn inspected_summary(insp: &InspectedExport<'_>) -> String {
 
 /// Format an in-memory *Inspected folder* (or dropped file) as RFC 4180 CSV.
 pub fn inspected_csv(insp: &InspectedExport<'_>) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "path,name,kind,size_bytes,size,lower_bound,files,unreadable_folders,verdict"
-    );
-    let path_display = insp.path.display().to_string();
-    let root_name = path_display
-        .trim_end_matches(['\\', '/'])
-        .rsplit(['\\', '/'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&path_display)
-        .to_string();
+    let cap = match insp.content {
+        InspectedContent::File { .. } => 256,
+        InspectedContent::Folder { node, big_files } => 256usize
+            .saturating_add(node.children.len().saturating_mul(144))
+            .saturating_add(big_files.len().saturating_mul(96)),
+    };
+    let mut out = String::with_capacity(cap);
+    out.push_str("path,name,kind,size_bytes,size,lower_bound,files,unreadable_folders,verdict\n");
+
+    let mut path_buf =
+        String::with_capacity(256usize.max(insp.path.as_os_str().len().saturating_add(64)));
+    let _ = write!(path_buf, "{}", insp.path.display());
 
     match insp.content {
         InspectedContent::File { size } => {
-            let _ = writeln!(
-                out,
-                "{},{},file,{},{},false,1,0,{}",
-                csv_escape_text(&path_display),
-                csv_escape_text(&root_name),
-                size,
-                csv_escape(&fmt_bytes(size)),
-                csv_escape_text(insp.verdict),
-            );
+            let root_name = path_buf
+                .trim_end_matches(['\\', '/'])
+                .rsplit(['\\', '/'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&path_buf);
+            write_csv_escape_text(&mut out, &path_buf);
+            out.push(',');
+            write_csv_escape_text(&mut out, root_name);
+            out.push_str(",file,");
+            let _ = write!(out, "{size},");
+            write_bytes(&mut out, size);
+            out.push_str(",false,1,0,");
+            write_csv_escape_text(&mut out, insp.verdict);
+            out.push('\n');
         }
         InspectedContent::Folder { node, big_files } => {
-            let _ = writeln!(
-                out,
-                "{},{},folder,{},{},{},{},{},{}",
-                csv_escape_text(&path_display),
-                csv_escape_text(&root_name),
-                node.bytes,
-                csv_escape(&fmt_size_bound(node.bytes, node.unreadable)),
-                node.unreadable > 0,
-                node.files,
-                node.unreadable,
-                csv_escape_text(insp.verdict),
-            );
+            {
+                let root_name = path_buf
+                    .trim_end_matches(['\\', '/'])
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&path_buf);
+                write_csv_escape_text(&mut out, &path_buf);
+                out.push(',');
+                write_csv_escape_text(&mut out, root_name);
+                out.push_str(",folder,");
+                let _ = write!(out, "{},", node.bytes);
+                write_size_bound(&mut out, node.bytes, node.unreadable);
+                out.push(',');
+                out.push_str(if node.unreadable > 0 { "true" } else { "false" });
+                let _ = write!(out, ",{},{},", node.files, node.unreadable);
+                write_csv_escape_text(&mut out, insp.verdict);
+                out.push('\n');
+            }
+            let base_len = path_buf.len();
             for child in &node.children {
-                let child_path = join_display_path(&path_display, &child.name);
-                let _ = writeln!(
-                    out,
-                    "{},{},folder,{},{},{},{},{},",
-                    csv_escape_text(&child_path),
-                    csv_escape_text(&child.name),
-                    child.bytes,
-                    csv_escape(&fmt_size_bound(child.bytes, child.unreadable)),
-                    child.unreadable > 0,
-                    child.files,
-                    child.unreadable,
-                );
+                push_display_path(&mut path_buf, &child.name);
+                write_csv_escape_text(&mut out, &path_buf);
+                out.push(',');
+                write_csv_escape_text(&mut out, &child.name);
+                out.push_str(",folder,");
+                let _ = write!(out, "{},", child.bytes);
+                write_size_bound(&mut out, child.bytes, child.unreadable);
+                out.push(',');
+                out.push_str(if child.unreadable > 0 {
+                    "true"
+                } else {
+                    "false"
+                });
+                let _ = writeln!(out, ",{},{},", child.files, child.unreadable);
+                path_buf.truncate(base_len);
             }
             for (name, bytes) in big_files {
-                let file_path = join_display_path(&path_display, name);
-                let _ = writeln!(
-                    out,
-                    "{},{},file,{},{},false,1,0,",
-                    csv_escape_text(&file_path),
-                    csv_escape_text(name),
-                    bytes,
-                    csv_escape(&fmt_bytes(*bytes)),
-                );
+                push_display_path(&mut path_buf, name);
+                write_csv_escape_text(&mut out, &path_buf);
+                out.push(',');
+                write_csv_escape_text(&mut out, name);
+                out.push_str(",file,");
+                let _ = write!(out, "{bytes},");
+                write_bytes(&mut out, *bytes);
+                out.push_str(",false,1,0,\n");
+                path_buf.truncate(base_len);
             }
             let big_sum: u64 = big_files.iter().map(|(_, b)| *b).sum();
             let rest_other = node.other_bytes.saturating_sub(big_sum);
             if rest_other > 0 {
-                let _ = writeln!(
-                    out,
-                    "{},{},other,{},{},false,0,0,",
-                    csv_escape_text(&path_display),
-                    csv_escape_text("Files and small folders"),
-                    rest_other,
-                    csv_escape(&fmt_bytes(rest_other)),
-                );
+                write_csv_escape_text(&mut out, &path_buf);
+                out.push_str(",Files and small folders,other,");
+                let _ = write!(out, "{rest_other},");
+                write_bytes(&mut out, rest_other);
+                out.push_str(",false,0,0,\n");
             }
         }
     }
@@ -485,58 +587,63 @@ pub fn receipt_summary(exp: &ReceiptExport<'_>) -> String {
         let _ = writeln!(out, "{} - {heading}", exp.title);
     }
     if !r.deleted.is_empty() || r.recycled.is_empty() {
-        let _ = writeln!(
-            out,
-            "Deleted ({}): {}",
-            plural_word(r.deleted.files, "file", "files"),
-            fmt_bytes(r.deleted.bytes)
-        );
+        out.push_str("Deleted (");
+        write_plural_word(&mut out, r.deleted.files, "file", "files");
+        out.push_str("): ");
+        write_bytes(&mut out, r.deleted.bytes);
+        out.push('\n');
     }
     if !r.recycled.is_empty() {
-        let _ = writeln!(
-            out,
-            "Recycled ({}): {}",
-            plural_word(r.recycled.files, "file", "files"),
-            fmt_bytes(r.recycled.bytes)
-        );
+        out.push_str("Recycled (");
+        write_plural_word(&mut out, r.recycled.files, "file", "files");
+        out.push_str("): ");
+        write_bytes(&mut out, r.recycled.bytes);
+        out.push('\n');
     }
     if !r.kept.is_empty() {
-        let _ = writeln!(out, "Kept: {}", fmt_bytes(r.kept.bytes));
+        out.push_str("Kept: ");
+        write_bytes(&mut out, r.kept.bytes);
+        out.push('\n');
     }
     if !r.stopped {
-        let _ = writeln!(
-            out,
-            "Left, in use ({}): {}",
-            fmt_count(r.in_use.count),
-            fmt_bytes(r.in_use.bytes)
-        );
+        out.push_str("Left, in use (");
+        write_count(&mut out, r.in_use.count);
+        out.push_str("): ");
+        write_bytes(&mut out, r.in_use.bytes);
+        out.push('\n');
         for (label, t) in [
             ("Left, Windows refused", &r.denied),
             ("Left, changed since the scan", &r.changed),
             ("Left, the Bin can't take it", &r.no_bin),
         ] {
             if !t.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "{label} ({}): {}",
-                    fmt_count(t.count),
-                    fmt_bytes(t.bytes)
-                );
+                out.push_str(label);
+                out.push_str(" (");
+                write_count(&mut out, t.count);
+                out.push_str("): ");
+                write_bytes(&mut out, t.bytes);
+                out.push('\n');
             }
         }
     }
-    let _ = writeln!(out, "The scan measured: {}", fmt_bytes(r.measured));
+    out.push_str("The scan measured: ");
+    write_bytes(&mut out, r.measured);
+    out.push('\n');
     if let Some(g) = r.free_gained() {
-        let delta = if g >= 0 {
-            format!("+{}", fmt_bytes(g as u64))
-        } else {
-            format!("-{}", fmt_bytes(g.unsigned_abs()))
-        };
         if exp.letter.is_empty() {
-            let _ = writeln!(out, "Free space: {delta}");
+            out.push_str("Free space: ");
         } else {
-            let _ = writeln!(out, "{} free space: {delta}", exp.letter);
+            out.push_str(exp.letter);
+            out.push_str(" free space: ");
         }
+        if g >= 0 {
+            out.push('+');
+            write_bytes(&mut out, g as u64);
+        } else {
+            out.push('-');
+            write_bytes(&mut out, g.unsigned_abs());
+        }
+        out.push('\n');
     }
     let notes = receipt_notes(r, None);
     if !notes.is_empty() {
@@ -875,5 +982,259 @@ mod tests {
         assert!(text.contains("Deleted (3 files): 50.0 MB"), "{text}");
         assert!(!text.contains("Left, in use"), "{text}");
         assert!(text.contains("C: free space: -10.0 MB"), "{text}");
+    }
+
+    #[test]
+    fn csv_escape_text_handles_formula_prefixes_with_special_csv_chars() {
+        assert_eq!(csv_escape_text(""), "");
+        assert_eq!(csv_escape_text("plain"), "plain");
+        assert_eq!(csv_escape_text("café"), "café");
+
+        // Leading '\r' must trigger both formula neutralization and RFC 4180 quoting.
+        assert_eq!(csv_escape_text("\rCMD"), "\"'\rCMD\"");
+        assert_eq!(csv_escape_text("\r\"a,b\"\n"), "\"'\r\"\"a,b\"\"\n\"");
+
+        for prefix in ['=', '+', '-', '@', '\t', '\r'] {
+            let with_comma = format!("{prefix}a,b");
+            assert_eq!(
+                csv_escape_text(&with_comma),
+                format!("\"'{prefix}a,b\""),
+                "prefix {prefix:?} + comma"
+            );
+            let with_quote = format!("{prefix}a\"b");
+            assert_eq!(
+                csv_escape_text(&with_quote),
+                format!("\"'{prefix}a\"\"b\""),
+                "prefix {prefix:?} + quote"
+            );
+            let with_lf = format!("{prefix}a\nb");
+            assert_eq!(
+                csv_escape_text(&with_lf),
+                format!("\"'{prefix}a\nb\""),
+                "prefix {prefix:?} + LF"
+            );
+            let with_cr = format!("{prefix}a\rb");
+            assert_eq!(
+                csv_escape_text(&with_cr),
+                format!("\"'{prefix}a\rb\""),
+                "prefix {prefix:?} + CR"
+            );
+        }
+    }
+
+    #[test]
+    fn push_display_path_preserves_windows_unix_and_empty_separators() {
+        let cases = [
+            ("", "Users", "Users"),
+            (r"C:\", "Users", r"C:\Users"),
+            ("C:", "Users", r"C:\Users"),
+            (r"C:\Users", "alex", r"C:\Users\alex"),
+            ("/", "var", "/var"),
+            ("/var/log", "syslog", "/var/log/syslog"),
+            ("/var/log/", "syslog", "/var/log/syslog"),
+        ];
+        for (parent, child, expected) in cases {
+            let mut buf = String::from(parent);
+            let saved = buf.len();
+            push_display_path(&mut buf, child);
+            assert_eq!(buf, expected, "parent={parent:?} child={child:?}");
+            buf.truncate(saved);
+            assert_eq!(buf, parent, "truncation must restore parent cleanly");
+            push_display_path(&mut buf, "sibling");
+            assert!(
+                buf.ends_with("sibling") && !buf.contains(child),
+                "sibling path must not retain prior child: {buf:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn size_bound_and_plural_word_cover_zero_singular_and_plural() {
+        assert_eq!(fmt_size_bound(0, 0), "0 B");
+        assert_eq!(fmt_size_bound(0, 1), ">= 0 B");
+        assert_eq!(fmt_size_bound(12 << 30, 0), "12.0 GB");
+        assert_eq!(fmt_size_bound(12 << 30, 1), ">= 12.0 GB");
+        assert_eq!(fmt_size_bound(12 << 30, 42), ">= 12.0 GB");
+
+        let mut out = String::new();
+        write_plural_word(&mut out, 0, "folder", "folders");
+        assert_eq!(out, "0 folders");
+        out.clear();
+        write_plural_word(&mut out, 1, "folder", "folders");
+        assert_eq!(out, "1 folder");
+        out.clear();
+        write_plural_word(&mut out, 2, "folder", "folders");
+        assert_eq!(out, "2 folders");
+        out.clear();
+        write_plural_word(&mut out, 1_234, "file", "files");
+        assert_eq!(out, "1,234 files");
+    }
+
+    #[test]
+    fn inspected_exports_cover_file_and_folder_variants_and_unix_paths() {
+        let file_path = PathBuf::from("/var/log/app.log");
+        let file_exp = InspectedExport {
+            path: &file_path,
+            verdict: "Log, \"rotated\"",
+            consequence: "Safe to archive.",
+            content: InspectedContent::File { size: 5 << 20 },
+        };
+        let file_summary = inspected_summary(&file_exp);
+        assert_eq!(
+            file_summary,
+            "Inspected: /var/log/app.log\nVerdict: Log, \"rotated\"\nSize: 5.00 MB\nNote: Safe to archive.\n"
+        );
+        let file_csv = inspected_csv(&file_exp);
+        assert_eq!(
+            file_csv,
+            "path,name,kind,size_bytes,size,lower_bound,files,unreadable_folders,verdict\n\
+             /var/log/app.log,app.log,file,5242880,5.00 MB,false,1,0,\"Log, \"\"rotated\"\"\"\n"
+        );
+
+        let folder_path = PathBuf::from("/var/log/");
+        let node = DirNode {
+            name: "log".into(),
+            bytes: 10 << 20,
+            files: 1,
+            newest: 0,
+            children: vec![DirNode {
+                name: "sub".into(),
+                bytes: 4 << 20,
+                files: 1,
+                newest: 0,
+                children: vec![],
+                other_bytes: 0,
+                denied: false,
+                unreadable: 1,
+            }],
+            other_bytes: 2 << 20,
+            denied: false,
+            unreadable: 1,
+        };
+        let big_files = vec![("big.log".into(), 2 << 20)];
+        let folder_exp = InspectedExport {
+            path: &folder_path,
+            verdict: "",
+            consequence: "",
+            content: InspectedContent::Folder {
+                node: &node,
+                big_files: &big_files,
+            },
+        };
+        let folder_summary = inspected_summary(&folder_exp);
+        assert!(
+            folder_summary.contains("Files: 1 file\n"),
+            "{folder_summary}"
+        );
+        assert!(
+            folder_summary.contains("  sub  >= 4.00 MB  (1 folder unreadable)\n"),
+            "{folder_summary}"
+        );
+        assert!(
+            !folder_summary.contains("Files and small folders:"),
+            "rest_other == 0 should be omitted: {folder_summary}"
+        );
+
+        let folder_csv = inspected_csv(&folder_exp);
+        assert!(
+            folder_csv.contains("/var/log/,log,folder,10485760,>= 10.0 MB,true,1,1,\n"),
+            "{folder_csv}"
+        );
+        assert!(
+            folder_csv.contains("/var/log/sub,sub,folder,4194304,>= 4.00 MB,true,1,1,\n"),
+            "{folder_csv}"
+        );
+        assert!(
+            folder_csv.contains("/var/log/big.log,big.log,file,2097152,2.00 MB,false,1,0,\n"),
+            "{folder_csv}"
+        );
+    }
+
+    #[test]
+    fn large_tree_export_preserves_parity_and_prereserves_output_capacity() {
+        let info = Drive {
+            root: PathBuf::from(r"C:\"),
+            label: "System".into(),
+            kind: DriveKind::Internal,
+            total: 1000 << 30,
+            free: 400 << 30,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        // 50 top-level dirs * 100 children = 5,050 folder nodes.
+        let children: Vec<DirNode> = (0..50)
+            .map(|i| {
+                let grandchildren: Vec<DirNode> = (0..100)
+                    .map(|j| DirNode {
+                        name: format!("d{j:03}"),
+                        bytes: (j as u64 + 1) << 20,
+                        files: (j as u64) + 1,
+                        newest: 0,
+                        children: vec![],
+                        other_bytes: 0,
+                        denied: false,
+                        unreadable: if j % 17 == 0 { 1 } else { 0 },
+                    })
+                    .collect();
+                DirNode {
+                    name: format!("top{i:02}"),
+                    bytes: 100 << 20,
+                    files: 100,
+                    newest: 0,
+                    children: grandchildren,
+                    other_bytes: 0,
+                    denied: false,
+                    unreadable: 0,
+                }
+            })
+            .collect();
+        let tree = DirNode {
+            name: r"C:\".into(),
+            bytes: 5000 << 20,
+            files: 50_000,
+            newest: 0,
+            children,
+            other_bytes: 0,
+            denied: false,
+            unreadable: 0,
+        };
+        let root_files = vec![("pagefile.sys".into(), 4 << 30), ("small.txt".into(), 128)];
+        let exp = DriveExport {
+            letter: "C:",
+            info: &info,
+            tree: &tree,
+            root_files: &root_files,
+            status_label: "Complete",
+        };
+
+        let expected_nodes = 50 * 101;
+        assert_eq!(count_dir_nodes(&tree.children), expected_nodes);
+
+        let summary = drive_summary(&exp);
+        let expected_summary_cap = 256 + expected_nodes * 48 + 40;
+        assert_eq!(
+            summary.capacity(),
+            expected_summary_cap,
+            "summary buffer should fit within initial pre-reserved capacity without reallocating"
+        );
+        assert!(summary.contains("  top00  100 MB\n"));
+        assert!(summary.contains("    d000  >= 1.00 MB  (1 folder unreadable)\n"));
+        assert!(summary.contains("  pagefile.sys  4.00 GB\n"));
+        assert!(!summary.contains("small.txt"));
+
+        let csv = drive_csv(&exp);
+        let expected_csv_cap = 256 + expected_nodes * 144 + 96;
+        assert_eq!(
+            csv.capacity(),
+            expected_csv_cap,
+            "csv buffer should fit within initial pre-reserved capacity without reallocating"
+        );
+        // Header + drive row + 5,050 folder rows + 1 large root file row.
+        assert_eq!(csv.lines().count(), 2 + expected_nodes + 1);
+        assert!(csv.contains(r"C:\top00\d000,d000,folder,"));
+        assert!(csv.contains(r"C:\top49\d099,d099,folder,"));
+        assert!(csv.contains(r"C:\pagefile.sys,pagefile.sys,file,"));
+        assert!(!csv.contains("small.txt"));
     }
 }
