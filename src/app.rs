@@ -335,6 +335,7 @@ struct Clicks {
     inspect_descendant: Option<Vec<String>>,
     inspect_breadcrumb: Option<PathBuf>,
     inspect_show_all: bool,
+    inspect_sort: Option<FolderSort>,
     inspect_query: Option<String>,
     inspect_search_all: bool,
     largest_files_toggle: bool,
@@ -564,6 +565,7 @@ struct InspectedFolder {
     root_path: PathBuf,
     rel_path: Vec<String>,
     show_all: bool,
+    sort: FolderSort,
     stage: InspectStage,
     cache: Option<InspectedCache>,
     big_files_gen: u64,
@@ -659,6 +661,125 @@ impl AppSort {
             AppSort::NameDesc => "Name Z-A",
         }
     }
+}
+
+/// Sort order for child folders in *Inspected folder* (defaults to Largest).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FolderSort {
+    #[default]
+    Largest,
+    MostFiles,
+    Newest,
+    NameAsc,
+}
+
+impl FolderSort {
+    const ALL: [FolderSort; 4] = [
+        FolderSort::Largest,
+        FolderSort::MostFiles,
+        FolderSort::Newest,
+        FolderSort::NameAsc,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            FolderSort::Largest => "Largest",
+            FolderSort::MostFiles => "Most files",
+            FolderSort::Newest => "Newest",
+            FolderSort::NameAsc => "Name A-Z",
+        }
+    }
+}
+
+/// Allocation-free ASCII case-insensitive string comparison.
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.bytes().map(|c| c.to_ascii_lowercase());
+    let mut bi = b.bytes().map(|c| c.to_ascii_lowercase());
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(&y);
+                }
+            }
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => return std::cmp::Ordering::Equal,
+        }
+    }
+}
+
+/// Returns a sorted index list into `children` without mutating `DirNode.children`.
+fn sorted_child_indices(children: &[DirNode], sort: FolderSort) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..children.len()).collect();
+    match sort {
+        FolderSort::Largest => {
+            indices.sort_by(|&a, &b| children[b].bytes.cmp(&children[a].bytes).then(a.cmp(&b)));
+        }
+        FolderSort::MostFiles => {
+            indices.sort_by(|&a, &b| {
+                children[b]
+                    .files
+                    .cmp(&children[a].files)
+                    .then_with(|| children[b].bytes.cmp(&children[a].bytes))
+                    .then_with(|| cmp_ascii_ci(&children[a].name, &children[b].name))
+            });
+        }
+        FolderSort::Newest => {
+            indices.sort_by(|&a, &b| {
+                children[b]
+                    .newest
+                    .cmp(&children[a].newest)
+                    .then_with(|| children[b].bytes.cmp(&children[a].bytes))
+                    .then_with(|| cmp_ascii_ci(&children[a].name, &children[b].name))
+            });
+        }
+        FolderSort::NameAsc => {
+            indices.sort_by(|&a, &b| {
+                cmp_ascii_ci(&children[a].name, &children[b].name)
+                    .then_with(|| children[a].name.cmp(&children[b].name))
+                    .then_with(|| children[b].bytes.cmp(&children[a].bytes))
+            });
+        }
+    }
+    indices
+}
+
+/// Share ratio of `bytes` within `parent_bytes`, clamped to `0.0..=1.0`.
+/// Returns `0.0` when `parent_bytes == 0`.
+fn share_ratio(bytes: u64, parent_bytes: u64) -> f32 {
+    if parent_bytes == 0 {
+        0.0
+    } else {
+        ((bytes as f64 / parent_bytes as f64) as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Formats a clamped `0.0..=1.0` share ratio as a compact percentage string.
+fn fmt_share_pct(ratio: f32) -> String {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let pct = (clamped * 100.0).round() as u32;
+    if pct == 0 && clamped > 0.0 {
+        "<1%".to_string()
+    } else {
+        format!("{pct}%")
+    }
+}
+
+/// Builds a muted `" · "`-separated metadata string from optional share ratio,
+/// file count, and newest modification timestamp (omitting age when `0`).
+fn folder_meta_text(share: Option<f32>, files: Option<u64>, newest: Option<u64>) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if let Some(ratio) = share {
+        parts.push(fmt_share_pct(ratio));
+    }
+    if let Some(n) = files {
+        parts.push(files_text(n));
+    }
+    if let Some(ts) = newest.filter(|&t| t > 0) {
+        parts.push(fmt_age(ts));
+    }
+    parts.join(" · ")
 }
 
 /// Filtered and sorted indices into `MopperApp::apps_view`.
@@ -1488,6 +1609,7 @@ impl MopperApp {
                     root_path: path,
                     rel_path: vec![],
                     show_all: false,
+                    sort: FolderSort::default(),
                     stage: InspectStage::NeedConsent {
                         drive_label,
                         drive_kind,
@@ -1595,6 +1717,7 @@ impl MopperApp {
             root_path: path,
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage,
             cache: None,
             big_files_gen: 0,
@@ -5503,6 +5626,11 @@ impl MopperApp {
                 insp.show_all = !insp.show_all;
             }
         }
+        if let Some(sort) = c.inspect_sort {
+            if let Some(insp) = self.inspected.as_mut() {
+                insp.sort = sort;
+            }
+        }
         if let Some(q) = c.inspect_query {
             if q != self.inspect_query {
                 self.inspect_query = q;
@@ -6760,6 +6888,9 @@ impl MopperApp {
                         FolderRow {
                             name: entry.name,
                             bytes: entry.bytes,
+                            parent_bytes: Some(d.tree.bytes),
+                            files: entry.files,
+                            newest: entry.newest,
                             partial: entry.unreadable > 0,
                             can_open: entry.is_dir,
                             open,
@@ -7571,6 +7702,16 @@ impl MopperApp {
         if !ex.evidence.is_empty() {
             ui.add_space(2.0);
         }
+        let parent_bytes =
+            node_at(&d.tree, &path[..path.len() - 1]).map_or(d.tree.bytes, |p| p.bytes);
+        let detail_meta = folder_meta_text(
+            Some(share_ratio(node.bytes, parent_bytes)),
+            Some(node.files),
+            Some(node.newest),
+        );
+        if !detail_meta.is_empty() {
+            small_note(ui, &detail_meta, indent);
+        }
         if ex.verdict == knowledge::Verdict::Personal {
             small_note(ui, "Your own files. Mopper never selects these.", indent);
         }
@@ -7609,6 +7750,9 @@ impl MopperApp {
                 FolderRow {
                     name: &child.name,
                     bytes: child.bytes,
+                    parent_bytes: Some(node.bytes),
+                    files: Some(child.files),
+                    newest: Some(child.newest),
                     partial: child.unreadable > 0,
                     can_open,
                     open,
@@ -7699,6 +7843,9 @@ impl MopperApp {
                 FolderRow {
                     name: "Files and small folders",
                     bytes: node.other_bytes,
+                    parent_bytes: Some(node.bytes),
+                    files: None,
+                    newest: None,
                     partial: false,
                     can_open: false,
                     open: false,
@@ -8260,7 +8407,12 @@ impl MopperApp {
                         // Why Mopper thinks this (evidence box)
                         let node_opt = insp.current_node(&self.drives);
                         let extra_unreadable = node_opt.map_or(0, |n| n.unreadable);
-                        if !ex.evidence.is_empty() || extra_unreadable > 0 {
+                        let show_node_stats = node_opt.is_some()
+                            && matches!(
+                                insp.stage,
+                                InspectStage::Ready { .. } | InspectStage::Measuring { .. }
+                            );
+                        if !ex.evidence.is_empty() || extra_unreadable > 0 || show_node_stats {
                             Frame::new()
                                 .fill(ABYSS)
                                 .stroke(Stroke::new(1.0, SHORE))
@@ -8273,6 +8425,21 @@ impl MopperApp {
                                     a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                                     for line in &ex.evidence {
                                         ui.add(egui::Label::new(RichText::new(line).size(12.0).color(MIST)).wrap());
+                                    }
+                                    if let Some(node) = node_opt.filter(|_| show_node_stats) {
+                                        let stats = if node.newest == 0 {
+                                            format!("{}.", files_text(node.files))
+                                        } else {
+                                            format!(
+                                                "{}. Newest file Mopper found was changed {}.",
+                                                files_text(node.files),
+                                                fmt_age(node.newest)
+                                            )
+                                        };
+                                        ui.add(
+                                            egui::Label::new(RichText::new(stats).size(12.0).color(MIST))
+                                                .wrap(),
+                                        );
                                     }
                                     if extra_unreadable > 0 {
                                         ui.add(
@@ -8383,6 +8550,14 @@ impl MopperApp {
                                                         &m.rel_display,
                                                         &sz,
                                                         true,
+                                                        InspectItemMeta {
+                                                            share: Some(share_ratio(
+                                                                m.bytes,
+                                                                node.bytes,
+                                                            )),
+                                                            files: None,
+                                                            newest: None,
+                                                        },
                                                     ) {
                                                         c.inspect_descendant =
                                                             Some(m.rel_path.clone());
@@ -8430,7 +8605,22 @@ impl MopperApp {
                                     || !big_files.is_empty()
                                     || rest_other > 0;
                                 if has_rows {
+                                    if node.children.len() > 1 {
+                                        ui.add_space(2.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 12.0;
+                                            ui.label(RichText::new("Sort:").size(12.0).color(MIST));
+                                            for sort in FolderSort::ALL {
+                                                let active = insp.sort == sort;
+                                                if sort_link(ui, sort.label(), active) && !active {
+                                                    c.inspect_sort = Some(sort);
+                                                }
+                                            }
+                                        });
+                                    }
                                     ui.add_space(2.0);
+                                    let child_order =
+                                        sorted_child_indices(&node.children, insp.sort);
                                     let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
                                     // Keep later auto ids (Show all, file rows, the
                                     // checklist below) independent of how many rows
@@ -8443,7 +8633,7 @@ impl MopperApp {
                                             fid == inspect_child_row_id(list_scope, child_idx)
                                         },
                                         |ui, child_idx| {
-                                            let child = &node.children[child_idx];
+                                            let child = &node.children[child_order[child_idx]];
                                             ui.push_id(child_idx, |ui| {
                                                 let id = ui.scope_id().with("inspect_item");
                                                 hline(ui);
@@ -8458,6 +8648,14 @@ impl MopperApp {
                                                     &child.name,
                                                     &sz,
                                                     true,
+                                                    InspectItemMeta {
+                                                        share: Some(share_ratio(
+                                                            child.bytes,
+                                                            node.bytes,
+                                                        )),
+                                                        files: Some(child.files),
+                                                        newest: Some(child.newest),
+                                                    },
                                                 ) {
                                                     c.inspect_child = Some(child.name.clone());
                                                 }
@@ -8487,15 +8685,30 @@ impl MopperApp {
                                     }
                                     for (fname, fbytes) in big_files {
                                         hline(ui);
-                                        inspect_item_row(ui, fname, &amount(*fbytes), false);
+                                        inspect_item_row_with_meta(
+                                            ui,
+                                            fname,
+                                            &amount(*fbytes),
+                                            false,
+                                            InspectItemMeta {
+                                                share: Some(share_ratio(*fbytes, node.bytes)),
+                                                files: None,
+                                                newest: None,
+                                            },
+                                        );
                                     }
                                     if rest_other > 0 {
                                         hline(ui);
-                                        inspect_item_row(
+                                        inspect_item_row_with_meta(
                                             ui,
                                             "Files and small folders",
                                             &amount(rest_other),
                                             false,
+                                            InspectItemMeta {
+                                                share: Some(share_ratio(rest_other, node.bytes)),
+                                                files: None,
+                                                newest: None,
+                                            },
                                         );
                                     }
                                 } else if matches!(insp.stage, InspectStage::Ready { .. }) {
@@ -13240,10 +13453,28 @@ fn mini_tank(p: &egui::Painter, r: Rect, d: &DriveState) {
     paint_tank_core(p, r, TankStyle::THUMBNAIL, frac, 0.0, 0.0, None);
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct InspectItemMeta {
+    share: Option<f32>,
+    files: Option<u64>,
+    newest: Option<u64>,
+}
+
 /// One row inside the *Inspected folder* card. Reserves `SIZE_COL` on the right
 /// first so sizes never truncate or clip.
+#[cfg(test)]
 fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
-    inspect_item_row_inner(ui, None, name, size, is_dir)
+    inspect_item_row_inner(ui, None, name, size, is_dir, InspectItemMeta::default())
+}
+
+fn inspect_item_row_with_meta(
+    ui: &mut Ui,
+    name: &str,
+    size: &str,
+    is_dir: bool,
+    meta: InspectItemMeta,
+) -> bool {
+    inspect_item_row_inner(ui, None, name, size, is_dir, meta)
 }
 
 fn inspect_item_row_with_id(
@@ -13252,8 +13483,9 @@ fn inspect_item_row_with_id(
     name: &str,
     size: &str,
     is_dir: bool,
+    meta: InspectItemMeta,
 ) -> bool {
-    inspect_item_row_inner(ui, Some(id), name, size, is_dir)
+    inspect_item_row_inner(ui, Some(id), name, size, is_dir, meta)
 }
 
 fn inspect_item_row_inner(
@@ -13262,12 +13494,26 @@ fn inspect_item_row_inner(
     name: &str,
     size: &str,
     is_dir: bool,
+    meta: InspectItemMeta,
 ) -> bool {
     let h = if is_dir { 34.0 } else { 30.0 };
     let width = ui.available_width();
-    let name_w = (width - 4.0 - SIZE_COL - 12.0 - 24.0).max(40.0);
+    let avail_mid = (width - 4.0 - SIZE_COL - 12.0 - 24.0).max(40.0);
     let color = if is_dir { FOAM } else { MIST };
-    let ng = trunc(ui.painter(), name, 13.0, color, name_w, false);
+    let meta_text = folder_meta_text(meta.share, meta.files, meta.newest);
+    let (ng, mg) = {
+        let p = ui.painter();
+        let mg = if !meta_text.is_empty() && avail_mid >= 160.0 {
+            let max_meta_w = (avail_mid - 100.0 - 12.0).max(48.0);
+            Some(trunc(p, &meta_text, 12.0, MIST, max_meta_w, false))
+        } else {
+            None
+        };
+        let meta_reserve = mg.as_ref().map_or(0.0, |g| g.size().x + 12.0);
+        let name_w = (avail_mid - meta_reserve).max(40.0);
+        let ng = trunc(p, name, 13.0, color, name_w, false);
+        (ng, mg)
+    };
     let cut = ng.elided;
     let sense = if is_dir {
         Sense::click()
@@ -13290,6 +13536,21 @@ fn inspect_item_row_inner(
     let state = ControlState::of(ui, &resp, is_dir);
     paint_row_bg(ui, rect, 4.0, false, is_dir, &resp, state);
     let p = ui.painter();
+    if let Some(share) = meta.share {
+        let clamped = share.clamp(0.0, 1.0);
+        if clamped > 0.0 {
+            let bar_w = (rect.width() * clamped).max(1.0).min(rect.width());
+            let bar_rect = Rect::from_min_size(
+                Pos2::new(rect.min.x, rect.min.y + 2.0),
+                Vec2::new(bar_w, (rect.height() - 4.0).max(2.0)),
+            );
+            p.rect_filled(
+                bar_rect,
+                3.0,
+                Color32::from_rgba_unmultiplied(WATER.r(), WATER.g(), WATER.b(), 44),
+            );
+        }
+    }
     if is_dir {
         let c = Pos2::new(rect.min.x + 10.0, rect.center().y);
         let pts = vec![
@@ -13306,6 +13567,15 @@ fn inspect_item_row_inner(
         ng,
         color,
     );
+    if let Some(mg) = mg {
+        let meta_right = size_right - SIZE_COL - 12.0;
+        let meta_x = (meta_right - mg.size().x).max(name_x);
+        p.galley(
+            Pos2::new(meta_x, rect.center().y - mg.size().y / 2.0),
+            mg,
+            MIST,
+        );
+    }
     paint_tabular(
         p,
         Pos2::new(size_right, rect.center().y),
@@ -13484,6 +13754,8 @@ struct RootEntry<'a> {
     bytes: u64,
     is_dir: bool,
     unreadable: u32,
+    files: Option<u64>,
+    newest: Option<u64>,
 }
 
 /// Zero-clone two-pointer merge over descending-sorted root directories and
@@ -13530,6 +13802,8 @@ impl<'a> Iterator for MergedRootEntries<'a> {
                         bytes: d.bytes,
                         is_dir: true,
                         unreadable: d.unreadable,
+                        files: Some(d.files),
+                        newest: Some(d.newest),
                     })
                 } else {
                     self.fi += 1;
@@ -13538,6 +13812,8 @@ impl<'a> Iterator for MergedRootEntries<'a> {
                         bytes: f.1,
                         is_dir: false,
                         unreadable: 0,
+                        files: None,
+                        newest: None,
                     })
                 }
             }
@@ -13548,6 +13824,8 @@ impl<'a> Iterator for MergedRootEntries<'a> {
                     bytes: d.bytes,
                     is_dir: true,
                     unreadable: d.unreadable,
+                    files: Some(d.files),
+                    newest: Some(d.newest),
                 })
             }
             (None, Some(f)) => {
@@ -13557,6 +13835,8 @@ impl<'a> Iterator for MergedRootEntries<'a> {
                     bytes: f.1,
                     is_dir: false,
                     unreadable: 0,
+                    files: None,
+                    newest: None,
                 })
             }
             (None, None) => None,
@@ -13564,9 +13844,13 @@ impl<'a> Iterator for MergedRootEntries<'a> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
 struct FolderRow<'a> {
     name: &'a str,
     bytes: u64,
+    parent_bytes: Option<u64>,
+    files: Option<u64>,
+    newest: Option<u64>,
     partial: bool,
     can_open: bool,
     open: bool,
@@ -13583,6 +13867,9 @@ fn folder_row_with_id(ui: &mut Ui, id: Option<egui::Id>, row: FolderRow<'_>) -> 
     let FolderRow {
         name,
         bytes,
+        parent_bytes,
+        files,
+        newest,
         partial,
         can_open,
         open,
@@ -13640,6 +13927,25 @@ fn folder_row_with_id(ui: &mut Ui, id: Option<egui::Id>, row: FolderRow<'_>) -> 
     let state = ControlState::of(ui, &resp, can_open);
     paint_row_bg(ui, rect, 6.0, open && depth == 0, can_open, &resp, state);
     let p = ui.painter();
+    let share = parent_bytes.map(|pb| share_ratio(bytes, pb));
+    if let Some(ratio) = share {
+        if ratio > 0.0 {
+            let bar_left = rect.min.x + name_x_off;
+            let bar_max_w = (rect.max.x - 6.0 - bar_left).max(0.0);
+            if bar_max_w > 0.0 {
+                let bar_w = (bar_max_w * ratio).max(1.0).min(bar_max_w);
+                let bar_rect = Rect::from_min_size(
+                    Pos2::new(bar_left, rect.max.y - 3.0),
+                    Vec2::new(bar_w, 2.0),
+                );
+                p.rect_filled(
+                    bar_rect,
+                    1.0,
+                    Color32::from_rgba_unmultiplied(WATER.r(), WATER.g(), WATER.b(), 190),
+                );
+            }
+        }
+    }
     let x = rect.min.x + x_off;
     if can_open {
         let c = Pos2::new(x + 4.0, rect.center().y);
@@ -13656,8 +13962,19 @@ fn folder_row_with_id(ui: &mut Ui, id: Option<egui::Id>, row: FolderRow<'_>) -> 
     if !can_open && cut {
         paint_focus_ring(ui, rect, 6.0, &resp);
     }
+    let meta_text = folder_meta_text(share, files, newest);
+    let tip = if meta_text.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}\n{meta_text}")
+    };
     if cut {
-        accessible_tooltip(&resp, name);
+        accessible_tooltip(&resp, &tip);
+    } else if !meta_text.is_empty() {
+        // Hover only: a tooltip opened by focus takes the next Escape, so
+        // moving to a row would make closing a panel need two presses.
+        a11y::describe(&resp, &tip);
+        resp.clone().on_hover_text(&tip);
     }
     if can_open {
         a11y::disclosure(&resp, &format!("{name}, {size}"), open);
@@ -22357,6 +22674,7 @@ mod tests {
             root_path: root.clone(),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: Some(CachedPreviewRef {
                     drive_idx: 0,
@@ -22603,6 +22921,7 @@ mod tests {
             root_path: big_dir.clone(),
             rel_path: vec!["Sub".into()],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: Some(preview_ref.clone()),
                 walk: InspectWalk {
@@ -22860,6 +23179,7 @@ mod tests {
             root_path: PathBuf::from("/c/Active"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: None,
                 walk: InspectWalk {
@@ -22947,6 +23267,7 @@ mod tests {
             root_path: PathBuf::from("/c/Warm"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "Warm".into(),
@@ -22964,6 +23285,7 @@ mod tests {
             root_path: PathBuf::from("/c"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: root,
                 big_files: vec![],
@@ -23304,6 +23626,7 @@ mod tests {
             root_path: PathBuf::from("/c/LargeFolder"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: None,
                 walk: InspectWalk {
@@ -23396,6 +23719,7 @@ mod tests {
             root_path: PathBuf::from("/c/LargeFolder2"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: None,
                 walk: InspectWalk {
@@ -24278,6 +24602,7 @@ mod tests {
                         open: false,
                         openness: 0.0,
                         depth: 0,
+                        ..Default::default()
                     },
                 );
                 rect = ui.min_rect();
@@ -24295,6 +24620,7 @@ mod tests {
                             open: false,
                             openness: 0.0,
                             depth: 0,
+                            ..Default::default()
                         },
                     );
                 });
@@ -24327,6 +24653,7 @@ mod tests {
                             open: false,
                             openness: 0.0,
                             depth: 0,
+                            ..Default::default()
                         },
                     );
                 },
@@ -24344,6 +24671,7 @@ mod tests {
                         open: false,
                         openness: 0.0,
                         depth: 0,
+                        ..Default::default()
                     },
                 );
             });
@@ -24364,6 +24692,7 @@ mod tests {
                         open: false,
                         openness: 0.0,
                         depth: 1,
+                        ..Default::default()
                     },
                 );
                 nrect = ui.min_rect();
@@ -24383,6 +24712,7 @@ mod tests {
                             open: false,
                             openness: 0.0,
                             depth: 1,
+                            ..Default::default()
                         },
                     );
                 },
@@ -24718,6 +25048,7 @@ mod tests {
                     open: false,
                     openness: 0.0,
                     depth: 0,
+                    ..Default::default()
                 },
             );
             link(ui, "Action link", 13.0);
@@ -25392,6 +25723,7 @@ mod tests {
             root_path: PathBuf::from("/c/Users"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "Users".into(),
@@ -26890,6 +27222,7 @@ mod tests {
             root_path: acme_dir.clone(),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -27098,6 +27431,7 @@ mod tests {
             root_path: PathBuf::from("/c/ManyFolders"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![("big.bin".into(), 50 * MB)],
@@ -27275,6 +27609,7 @@ mod tests {
             root_path: PathBuf::from("/c/EdgeFolder"),
             rel_path: vec![],
             show_all: true,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -27345,6 +27680,7 @@ mod tests {
             root_path: PathBuf::from("/c/TabFolder"),
             rel_path: vec![],
             show_all: true,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -27429,6 +27765,10 @@ mod tests {
 
     /// Collect all shapes emitted while drawing `draw`.
     fn painted_shapes(draw: impl FnMut(&mut Ui)) -> Vec<egui::Shape> {
+        painted_shapes_in(Vec2::new(1280.0, 800.0), draw)
+    }
+
+    fn painted_shapes_in(size: Vec2, draw: impl FnMut(&mut Ui)) -> Vec<egui::Shape> {
         fn flatten(s: &egui::Shape, out: &mut Vec<egui::Shape>) {
             match s {
                 egui::Shape::Vec(v) => v.iter().for_each(|c| flatten(c, out)),
@@ -27438,7 +27778,7 @@ mod tests {
         let ctx = egui::Context::default();
         setup_style(&ctx);
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, draw);
@@ -29189,7 +29529,10 @@ mod tests {
             "depth-4 child should never expand: {texts:?}"
         );
 
-        let shapes = painted_shapes(|ui| {
+        // Tall enough that every row stays in view with Windows' taller fonts
+        // and the note under each open folder; rows out of view aren't drawn.
+        let size = Vec2::new(1280.0, 1600.0);
+        let shapes = painted_shapes_in(size, |ui| {
             ui.set_width(198.0);
             app.largest(ui, &app.drives[0], &mut Clicks::default());
         });
@@ -29221,7 +29564,7 @@ mod tests {
         setup_style(&ctx);
         let mut clicks = Clicks::default();
         let press = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             events: vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -29239,7 +29582,7 @@ mod tests {
         });
         out.textures_delta.clear();
         let release = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             events: vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -29779,6 +30122,7 @@ mod tests {
                                 open: false,
                                 openness: 0.0,
                                 depth: 0,
+                                ..Default::default()
                             },
                         );
                         activated |= folder_row(
@@ -29791,6 +30135,7 @@ mod tests {
                                 open: false,
                                 openness: 0.0,
                                 depth: 0,
+                                ..Default::default()
                             },
                         );
                     });
@@ -30433,6 +30778,7 @@ mod tests {
                     open: true,
                     openness: 1.0,
                     depth: 0,
+                    ..Default::default()
                 },
             );
         });
@@ -30800,6 +31146,7 @@ mod tests {
                     open: false,
                     openness: 0.0,
                     depth: 2,
+                    ..Default::default()
                 },
             );
             folder_row(
@@ -30812,6 +31159,7 @@ mod tests {
                     open: false,
                     openness: 0.0,
                     depth: 0,
+                    ..Default::default()
                 },
             );
         });
@@ -30844,6 +31192,7 @@ mod tests {
                     open: false,
                     openness: 0.0,
                     depth: 0,
+                    ..Default::default()
                 },
             );
         });
@@ -31061,6 +31410,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\DemoFolder"),
             rel_path: Vec::new(),
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: Vec::new(),
@@ -33024,6 +33374,7 @@ mod tests {
             rel_path: vec![],
             cache: None,
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: None,
                 walk: InspectWalk {
@@ -37301,6 +37652,7 @@ mod tests {
             root_path: root_path.clone(),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -38164,6 +38516,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\System Volume Information"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "System Volume Information".into(),
@@ -38198,6 +38551,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\ProgramData\LockedParent"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "LockedParent".into(),
@@ -38232,6 +38586,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\Users\Demo\EmptyDir"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "EmptyDir".into(),
@@ -38487,6 +38842,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\Workspace"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -39286,6 +39642,7 @@ mod tests {
             root_path: PathBuf::from("/c/SearchRoot"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -39565,6 +39922,7 @@ mod tests {
             root_path: PathBuf::from("/c/BenchInspect"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "BenchInspect".into(),
@@ -39971,6 +40329,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\Windows"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "Windows".into(),
@@ -40701,6 +41060,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\DemoFolder"),
             rel_path: Vec::new(),
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: insp_root,
                 big_files: Vec::new(),
@@ -42470,6 +42830,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\Workspace"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "Workspace".into(),
@@ -43889,6 +44250,7 @@ mod tests {
             root_path: PathBuf::from("/c/InspectRoot"),
             rel_path: vec![],
             show_all: true,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -44545,6 +44907,7 @@ mod tests {
                 root_path: path.clone(),
                 rel_path: vec![],
                 show_all: false,
+                sort: FolderSort::default(),
                 stage,
                 cache: None,
                 big_files_gen: 0,
@@ -44583,6 +44946,7 @@ mod tests {
             root_path: path.clone(),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: node,
                 big_files: vec![("blob.bin".into(), 1 << 30)],
@@ -45688,6 +46052,7 @@ mod tests {
                 root_path: PathBuf::from(raw),
                 rel_path: vec![],
                 show_all: false,
+                sort: FolderSort::default(),
                 stage: InspectStage::Ready {
                     root_node: node("folder", GB),
                     big_files: vec![],
@@ -45746,6 +46111,7 @@ mod tests {
             root_path: PathBuf::from(path_str),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: node("Documents", GB),
                 big_files: vec![],
@@ -45808,6 +46174,7 @@ mod tests {
             root_path: PathBuf::from("/c/report.pdf"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::File { size: 4096 },
             cache: None,
             big_files_gen: 0,
@@ -45830,6 +46197,7 @@ mod tests {
             root_path: PathBuf::from("/c/shortcut"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Link,
             cache: None,
             big_files_gen: 0,
@@ -45855,6 +46223,185 @@ mod tests {
         assert!(
             overlay_text.contains("Mopper measures only what you drop and changes nothing."),
             "{overlay_text}"
+        );
+    }
+
+    #[test]
+    fn share_ratio_and_folder_meta_edge_cases() {
+        // Division by zero guard: parent == 0 -> 0.0 and "0%".
+        assert_eq!(share_ratio(0, 0), 0.0);
+        assert_eq!(share_ratio(500, 0), 0.0);
+        assert_eq!(fmt_share_pct(share_ratio(500, 0)), "0%");
+
+        // Clamping when partial / >= measurements exceed parent total.
+        assert_eq!(share_ratio(2_000, 1_000), 1.0);
+        assert_eq!(fmt_share_pct(share_ratio(2_000, 1_000)), "100%");
+
+        // Tiny positive share renders "<1%".
+        assert_eq!(fmt_share_pct(share_ratio(1, 10_000)), "<1%");
+        assert_eq!(fmt_share_pct(share_ratio(500, 1_000)), "50%");
+
+        // newest == 0 omits age; newest > 0 includes fmt_age.
+        let recent = crate::model::now_unix().saturating_sub(3 * 86_400);
+        let with_age = folder_meta_text(Some(0.5), Some(42), Some(recent));
+        assert_eq!(
+            with_age,
+            format!("50% · {} · {}", files_text(42), fmt_age(recent))
+        );
+
+        let no_age = folder_meta_text(Some(0.25), Some(1), Some(0));
+        assert_eq!(no_age, "25% · 1 file");
+        assert!(!no_age.contains("unknown"));
+
+        // big_files / Files and small folders omit file count and age.
+        let share_only = folder_meta_text(Some(0.1), None, None);
+        assert_eq!(share_only, "10%");
+    }
+
+    #[test]
+    fn inspected_block_renders_share_bars_metadata_and_zero_byte_parent() {
+        let now = crate::model::now_unix();
+        let three_days_ago = now.saturating_sub(3 * 86_400);
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let root_node = DirNode {
+            name: "Projects".into(),
+            bytes: 1_000,
+            files: 120,
+            newest: three_days_ago,
+            other_bytes: 200,
+            children: vec![
+                DirNode {
+                    name: "Alpha".into(),
+                    bytes: 600,
+                    files: 80,
+                    newest: three_days_ago,
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "Beta".into(),
+                    bytes: 200,
+                    files: 40,
+                    newest: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Projects"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![("archive.zip".into(), 100)],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let texts = painted(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let joined = texts.join("\n");
+        let expected_age = fmt_age(three_days_ago);
+
+        // Inspected folder's own file count and newest age in evidence box.
+        assert!(
+            joined.contains(&format!(
+                "120 files. Newest file Mopper found was changed {expected_age}."
+            )),
+            "expected inspected folder stats in:\n{joined}"
+        );
+        // Child with newest > 0 shows share %, file count, and age.
+        assert!(
+            joined.contains(&format!("60% · 80 files · {expected_age}")),
+            "expected Alpha metadata in:\n{joined}"
+        );
+        // Child with newest == 0 shows share % and file count, omitting age.
+        assert!(
+            joined.contains("20% · 40 files"),
+            "expected Beta metadata in:\n{joined}"
+        );
+        assert!(
+            !joined.contains("unknown"),
+            "newest == 0 must omit age instead of printing unknown:\n{joined}"
+        );
+        // big_files and Files and small folders show share % only (no file count/age).
+        assert!(texts.iter().any(|t| t == "archive.zip"), "{joined}");
+        assert!(
+            texts.iter().any(|t| t == "Files and small folders"),
+            "{joined}"
+        );
+        assert!(texts.iter().any(|t| t == "10%"), "{joined}");
+
+        // Count subtle Water storage bars painted on non-zero vs zero-byte parent.
+        let water_bar_fill = Color32::from_rgba_unmultiplied(WATER.r(), WATER.g(), WATER.b(), 44);
+        let count_water_bars = |app: &MopperApp| {
+            fn count(s: &egui::Shape, target: Color32) -> usize {
+                match s {
+                    egui::Shape::Rect(r) if r.fill == target => 1,
+                    egui::Shape::Vec(v) => v.iter().map(|c| count(c, target)).sum(),
+                    _ => 0,
+                }
+            }
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1200.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.inspected_block(ui, &mut Clicks::default()));
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .map(|c| count(&c.shape, water_bar_fill))
+                .sum::<usize>()
+        };
+        assert!(
+            count_water_bars(&app) >= 4,
+            "expected Water storage bars for child folders, big_files, and rest_other"
+        );
+
+        // Zero-byte parent: renders 0% share and zero Water bars, omits age when newest == 0.
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Empty"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Empty".into(),
+                    bytes: 0,
+                    files: 0,
+                    newest: 0,
+                    children: vec![DirNode {
+                        name: "Sub".into(),
+                        bytes: 0,
+                        files: 0,
+                        newest: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let zero_texts = painted(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let zero_joined = zero_texts.join("\n");
+        assert!(zero_joined.contains("0 files."), "{zero_joined}");
+        assert!(zero_joined.contains("0% · 0 files"), "{zero_joined}");
+        assert!(!zero_joined.contains("unknown"), "{zero_joined}");
+        assert_eq!(
+            count_water_bars(&app),
+            0,
+            "zero-byte parent must render zero-width (no) storage bars"
         );
     }
 
@@ -46030,6 +46577,139 @@ mod tests {
         assert!(
             has_flat_meniscus,
             "header brand mark should paint a flat horizontal FOAM meniscus at the midline"
+        );
+    }
+
+    #[test]
+    fn inspected_block_sort_selector_orders_without_mutating_children() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let children = vec![
+            DirNode {
+                name: "Zulu".into(),
+                bytes: 500,
+                files: 5,
+                newest: 1_000,
+                ..Default::default()
+            },
+            DirNode {
+                name: "Alpha".into(),
+                bytes: 300,
+                files: 50,
+                newest: 2_000,
+                ..Default::default()
+            },
+            DirNode {
+                name: "Middle".into(),
+                bytes: 100,
+                files: 20,
+                newest: 5_000,
+                ..Default::default()
+            },
+        ];
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\SortTest"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::Largest,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "SortTest".into(),
+                    bytes: 900,
+                    files: 75,
+                    newest: 5_000,
+                    children,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let rendered_names = |app: &MopperApp| -> Vec<String> {
+            painted(|ui| app.inspected_block(ui, &mut Clicks::default()))
+                .into_iter()
+                .filter(|t| matches!(t.as_str(), "Zulu" | "Alpha" | "Middle"))
+                .collect()
+        };
+
+        // Sort toolbar is visible when there are > 1 children.
+        let initial_text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        for sort in FolderSort::ALL {
+            assert!(
+                initial_text.contains(sort.label()),
+                "missing sort label {} in:\n{initial_text}",
+                sort.label()
+            );
+        }
+
+        // Largest (default): Zulu (500), Alpha (300), Middle (100).
+        assert_eq!(rendered_names(&app), vec!["Zulu", "Alpha", "Middle"]);
+
+        // MostFiles: Alpha (50), Middle (20), Zulu (5).
+        app.apply(Clicks {
+            inspect_sort: Some(FolderSort::MostFiles),
+            ..Default::default()
+        });
+        assert_eq!(rendered_names(&app), vec!["Alpha", "Middle", "Zulu"]);
+
+        // Newest: Middle (5000), Alpha (2000), Zulu (1000).
+        app.apply(Clicks {
+            inspect_sort: Some(FolderSort::Newest),
+            ..Default::default()
+        });
+        assert_eq!(rendered_names(&app), vec!["Middle", "Alpha", "Zulu"]);
+
+        // NameAsc: Alpha, Middle, Zulu.
+        app.apply(Clicks {
+            inspect_sort: Some(FolderSort::NameAsc),
+            ..Default::default()
+        });
+        assert_eq!(rendered_names(&app), vec!["Alpha", "Middle", "Zulu"]);
+
+        // Underlying DirNode.children must remain immutable in its original order.
+        let InspectStage::Ready { root_node, .. } = &app.inspected.as_ref().unwrap().stage else {
+            panic!("expected Ready stage");
+        };
+        let raw_names: Vec<&str> = root_node.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(raw_names, vec!["Zulu", "Alpha", "Middle"]);
+
+        // Sort toolbar is hidden when node.children.len() <= 1.
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Single"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::Largest,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Single".into(),
+                    bytes: 100,
+                    files: 1,
+                    newest: 0,
+                    children: vec![DirNode {
+                        name: "Only".into(),
+                        bytes: 100,
+                        files: 1,
+                        newest: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let single_text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !single_text.contains("Most files"),
+            "sort toolbar should hide for <= 1 child:\n{single_text}"
         );
     }
 
@@ -46210,6 +46890,127 @@ mod tests {
             count_meshes(&out_mini.shapes),
             1,
             "drive-row thumbnail must draw only the water fill mesh (no projection band)"
+        );
+    }
+
+    #[test]
+    fn folder_row_bars_and_folder_detail_metadata() {
+        let water_bar_fill = Color32::from_rgba_unmultiplied(WATER.r(), WATER.g(), WATER.b(), 190);
+        let count_bars = |row: FolderRow<'_>| {
+            fn count(s: &egui::Shape, target: Color32) -> usize {
+                match s {
+                    egui::Shape::Rect(r) if r.fill == target => 1,
+                    egui::Shape::Vec(v) => v.iter().map(|c| count(c, target)).sum(),
+                    _ => 0,
+                }
+            }
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(198.0, 120.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.allocate_ui(Vec2::new(198.0, 60.0), |ui| {
+                    let _ = folder_row(ui, row);
+                });
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .map(|c| count(&c.shape, water_bar_fill))
+                .sum::<usize>()
+        };
+
+        assert_eq!(
+            count_bars(FolderRow {
+                name: "Users",
+                bytes: 500,
+                parent_bytes: Some(1_000),
+                files: Some(10),
+                newest: Some(0),
+                can_open: true,
+                ..Default::default()
+            }),
+            1,
+            "folder_row with positive share must paint a slim Water bar"
+        );
+        assert_eq!(
+            count_bars(FolderRow {
+                name: "Empty",
+                bytes: 0,
+                parent_bytes: Some(0),
+                files: Some(0),
+                newest: Some(0),
+                can_open: true,
+                ..Default::default()
+            }),
+            0,
+            "folder_row with zero-byte parent must paint no bar"
+        );
+
+        // folder_detail prints share percentage, file count, and age (omitting age when 0).
+        let recent = crate::model::now_unix().saturating_sub(2 * 86_400);
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        tx.send(ScanEvent::DriveChild {
+            drive: 0,
+            node: DirNode {
+                name: "Games".into(),
+                bytes: 750,
+                files: 320,
+                newest: recent,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        tx.send(ScanEvent::DriveChild {
+            drive: 0,
+            node: DirNode {
+                name: "Logs".into(),
+                bytes: 250,
+                files: 15,
+                newest: 0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        app.drain_events();
+        app.drives[0].status = DriveStatus::Done(1.0);
+
+        let games_text = painted(|ui| {
+            app.folder_detail(
+                ui,
+                &app.drives[0],
+                &["Games".to_string()],
+                &mut Clicks::default(),
+                1,
+            );
+        })
+        .join("\n");
+        assert!(
+            games_text.contains(&format!("75% · 320 files · {}", fmt_age(recent))),
+            "expected folder_detail metadata for Games:\n{games_text}"
+        );
+
+        let logs_text = painted(|ui| {
+            app.folder_detail(
+                ui,
+                &app.drives[0],
+                &["Logs".to_string()],
+                &mut Clicks::default(),
+                1,
+            );
+        })
+        .join("\n");
+        assert!(
+            logs_text.contains("25% · 15 files"),
+            "expected folder_detail metadata for Logs:\n{logs_text}"
+        );
+        assert!(
+            !logs_text.contains("unknown"),
+            "folder_detail must omit age when newest == 0:\n{logs_text}"
         );
     }
 
