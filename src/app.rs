@@ -1951,13 +1951,25 @@ impl MopperApp {
             .spawn(move || {
                 crate::pace::init_thread();
                 let _pace_guard = crate::pace::enter_active();
-                let res = walk::scan_largest_files_and_types(
-                    &walk_root,
-                    walk::LARGEST_FILES_MIN_BYTES,
-                    walk::LARGEST_FILES_LIMIT,
-                    &c_flag,
-                    &c_cnt,
-                );
+                let threads = crate::scanner::Tuning::from_env().threads;
+                let run = || {
+                    walk::scan_largest_files_and_types(
+                        &walk_root,
+                        walk::LARGEST_FILES_MIN_BYTES,
+                        walk::LARGEST_FILES_LIMIT,
+                        &c_flag,
+                        &c_cnt,
+                    )
+                };
+                let res = match rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name(|i| format!("mopper-largest-{i}"))
+                    .start_handler(|_| crate::pace::init_thread())
+                    .build()
+                {
+                    Ok(pool) => pool.install(run),
+                    Err(_) => run(),
+                };
                 repaint();
                 res
             }) {
