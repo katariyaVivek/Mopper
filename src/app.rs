@@ -7719,7 +7719,7 @@ impl MopperApp {
                                             let row_h = ng.size().y.max(sg.size().y).max(16.0);
                                             let (r_rect, r_resp) = ui.allocate_exact_size(
                                                 Vec2::new(row_w, row_h),
-                                                Sense::hover(),
+                                                Sense::focusable_noninteractive(),
                                             );
                                             let p = ui.painter();
                                             p.galley(
@@ -7735,11 +7735,13 @@ impl MopperApp {
                                                 sg.size(),
                                             );
                                             p.galley(s_rect.min, sg, MIST);
+                                            paint_focus_ring(ui, r_rect, 4.0, &r_resp);
                                             a11y::static_text(
                                                 &r_resp,
                                                 &format!("{fname}, {size_txt}"),
                                             );
-                                            r_resp.on_hover_text(f.path.display().to_string());
+                                            let full_path = f.path.display().to_string();
+                                            accessible_tooltip(&r_resp, &full_path);
 
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing =
@@ -47981,6 +47983,191 @@ mod tests {
                 n.role() == a11y::Role::Label && n.label() == Some(expected_long_label.as_str())
             }),
             "elided file row must still expose full un-truncated filename in AccessKit tree"
+        );
+    }
+
+    #[test]
+    fn largest_files_card_file_row_keyboard_focus_opens_and_escape_dismisses_full_path_tooltip() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let full_path = "/c/Videos/Projects/clip_00.mp4";
+        app.largest_files.open = true;
+        app.largest_files.drive_root = Some(PathBuf::from("/c"));
+        app.largest_files.stage = LargestFilesStage::Ready(walk::LargestFilesScan {
+            files: vec![walk::LargeFile {
+                path: PathBuf::from(full_path),
+                size: 120 << 20,
+            }],
+            categories: vec![],
+            extensions: vec![],
+            total_bytes: 120 << 20,
+            total_files: 1,
+            unreadable_dirs: 0,
+            cloud_files_skipped: 0,
+            cancelled: false,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let run = |events: Vec<egui::Event>| -> (Vec<egui::Shape>, bool) {
+            let mut escape_leaked = false;
+            let shapes = run_ui_settled(&ctx, events, |ui| {
+                ui.set_width(300.0);
+                app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+                escape_leaked |= ui.input(|i| i.key_pressed(egui::Key::Escape));
+            });
+            (shapes, escape_leaked)
+        };
+
+        // Frame 1: unfocused, tooltip closed.
+        let (shapes, _) = run(vec![]);
+        assert!(
+            !shapes_contain_text(&shapes, full_path),
+            "full path tooltip should not show before focus"
+        );
+        assert!(!shapes_have_focus_ring(&shapes));
+
+        // Frame 2: First Tab focuses the card header disclosure.
+        let (shapes, _) = run(vec![tooltip_key_event(
+            egui::Key::Tab,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(
+            !shapes_contain_text(&shapes, full_path),
+            "card header focus should not open file row tooltip"
+        );
+
+        // Frame 3: Second Tab focuses the file row -> focus ring + full path tooltip open.
+        let (shapes, _) = run(vec![tooltip_key_event(
+            egui::Key::Tab,
+            egui::Modifiers::NONE,
+        )]);
+        let row_focus_id = ctx
+            .memory(|m| m.focused())
+            .expect("second Tab should focus the largest-files row");
+        assert!(
+            shapes_have_focus_ring(&shapes),
+            "focused largest-files row must paint a focus ring"
+        );
+        assert!(
+            shapes_contain_text(&shapes, full_path),
+            "keyboard focus on file row must open full path tooltip, got texts={:?}",
+            shape_texts(&shapes),
+        );
+
+        // Frame 4: Escape dismisses the tooltip without dropping focus and consumes Escape.
+        let (shapes, escape_leaked) = run(vec![tooltip_key_event(
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(
+            !shapes_contain_text(&shapes, full_path),
+            "Escape must dismiss the file row tooltip"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(row_focus_id),
+            "Escape must keep focus on the file row"
+        );
+        assert!(
+            !escape_leaked,
+            "Escape must be consumed by tooltip dismissal"
+        );
+
+        // Frame 5: Still focused -> tooltip stays dismissed.
+        let (shapes, _) = run(vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(row_focus_id));
+        assert!(!shapes_contain_text(&shapes, full_path));
+
+        // Frame 6: Tab away to next control clears dismissal; Shift+Tab re-opens tooltip.
+        let _ = run(vec![tooltip_key_event(
+            egui::Key::Tab,
+            egui::Modifiers::NONE,
+        )]);
+        assert_ne!(ctx.memory(|m| m.focused()), Some(row_focus_id));
+
+        let (shapes, _) = run(vec![tooltip_key_event(
+            egui::Key::Tab,
+            egui::Modifiers::SHIFT,
+        )]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(row_focus_id));
+        assert!(
+            shapes_contain_text(&shapes, full_path),
+            "returning focus to file row must re-open full path tooltip"
+        );
+    }
+
+    #[test]
+    fn largest_files_card_file_row_accesskit_exposes_label_and_full_path_description() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let short_name = "clip_00.mp4";
+        let short_path = format!("/c/Videos/Projects/{short_name}");
+        let long_name = "extremely_long_archive_backup_2026_final_v2.tar.gz";
+        let long_path = format!("/c/Videos/Archive/{long_name}");
+
+        app.largest_files.open = true;
+        app.largest_files.drive_root = Some(PathBuf::from("/c"));
+        app.largest_files.stage = LargestFilesStage::Ready(walk::LargestFilesScan {
+            files: vec![
+                walk::LargeFile {
+                    path: PathBuf::from(&short_path),
+                    size: 120 << 20,
+                },
+                walk::LargeFile {
+                    path: PathBuf::from(&long_path),
+                    size: 90 << 20,
+                },
+            ],
+            categories: vec![],
+            extensions: vec![],
+            total_bytes: 210 << 20,
+            total_files: 2,
+            unreadable_dirs: 0,
+            cloud_files_skipped: 0,
+            cancelled: false,
+        });
+
+        let tree = a11y_tree(|ui| {
+            ui.set_width(180.0);
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+
+        let expected_short_label = format!("{short_name}, {}", amount(120 << 20));
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Label
+                    && n.label() == Some(expected_short_label.as_str())
+                    && n.description() == Some(short_path.as_str())
+            }),
+            "non-elided file row must expose AccessKit label and full path description"
+        );
+
+        let expected_long_label = format!("{long_name}, {}", amount(90 << 20));
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Label
+                    && n.label() == Some(expected_long_label.as_str())
+                    && n.description() == Some(long_path.as_str())
+            }),
+            "elided file row must expose AccessKit label and full path description"
+        );
+
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == a11y::Role::CheckBox),
+            "Largest files & types card must remain strictly read-only"
         );
     }
 
