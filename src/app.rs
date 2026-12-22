@@ -45,6 +45,11 @@ const MIST: Color32 = Color32::from_rgb(0x93, 0xAE, 0xC4);
 const WATER: Color32 = Color32::from_rgb(0x0B, 0x70, 0xA4);
 const WATER_HOVER: Color32 = Color32::from_rgb(0x09, 0x63, 0x91);
 const WATER_PRESSED: Color32 = Color32::from_rgb(0x08, 0x57, 0x80);
+const DANGER: Color32 = Color32::from_rgb(0xBD, 0x3C, 0x2F);
+const DANGER_HOVER: Color32 = Color32::from_rgb(0xA6, 0x30, 0x24);
+const DANGER_PRESSED: Color32 = Color32::from_rgb(0x90, 0x27, 0x1D);
+const DANGER_BORDER: Color32 = Color32::from_rgb(0xD9, 0x6B, 0x5F);
+const DANGER_BORDER_HOVER: Color32 = Color32::from_rgb(0xE8, 0x8B, 0x7D);
 const SHALLOWS: Color32 = Color32::from_rgb(0x8F, 0xD8, 0xFF);
 const SAFE: Color32 = Color32::from_rgb(0x3C, 0xCB, 0x9A);
 const CAUTION: Color32 = Color32::from_rgb(0xF2, 0xB4, 0x53);
@@ -5066,7 +5071,7 @@ impl MopperApp {
                                                 stop_rect,
                                                 close_guard_stop_id(),
                                                 stop_label,
-                                                false,
+                                                ButtonTone::Outline,
                                                 true,
                                                 None,
                                             );
@@ -5078,7 +5083,7 @@ impl MopperApp {
                                                 keep_rect,
                                                 close_guard_keep_id(),
                                                 keep_label,
-                                                true,
+                                                ButtonTone::Standard,
                                                 true,
                                                 None,
                                             );
@@ -6062,6 +6067,9 @@ impl MopperApp {
             .last_clean
             .as_ref()
             .filter(|l| l.drive == self.drive_sel && !running);
+        let clean_success = !confirm
+            && done
+                .is_some_and(|l| (l.deleted > 0 || l.recycled > 0) && !l.stopped && l.refused == 0);
         // After cleaning, the numbers on screen are what's left of the last
         // scan; Scan again measures afresh.
         let scan_rect = (done.is_some() && !confirm).then(|| {
@@ -6081,6 +6089,13 @@ impl MopperApp {
         // Everything left of the buttons must fit beside them: lower-priority
         // parts are dropped whole, never cut, so no amount is ever hidden.
         let room = (right_edge - 16.0 - rect.min.x).max(0.0);
+        let badge_lead = if clean_success && room >= 260.0 {
+            28.0
+        } else {
+            0.0
+        };
+        let text_room = (room - badge_lead).max(0.0);
+        let text_x = rect.min.x + badge_lead;
         let (primary_opts, secondary, caution) = if confirm {
             // The question names what can't be undone, in Caution, where it
             // can't be crowded out (decision 24).
@@ -6183,9 +6198,9 @@ impl MopperApp {
             format!("{primary_full}. {}", secondary.join(". "))
         };
         let primary_font = role_font(TypeRole::Heading);
-        let mut primary = fit_candidate(&p, &primary_opts, primary_font.clone(), FOAM, room);
-        if primary.size().x > room && room > 0.0 {
-            primary = layout_tabular_wrapped(&p, primary.text(), primary_font, FOAM, room);
+        let mut primary = fit_candidate(&p, &primary_opts, primary_font.clone(), FOAM, text_room);
+        if primary.size().x > text_room && text_room > 0.0 {
+            primary = layout_tabular_wrapped(&p, primary.text(), primary_font, FOAM, text_room);
         }
         #[derive(Clone, Copy)]
         enum DockLink {
@@ -6262,16 +6277,16 @@ impl MopperApp {
                 let ag =
                     p.layout_no_wrap(action.label().into(), FontId::proportional(13.0), SHALLOWS);
                 let need = if kept_actions.is_empty() { 12.0 } else { sep_w } + ag.size().x;
-                if base_w + actions_w + need <= room {
+                if base_w + actions_w + need <= text_room {
                     actions_w += need;
                     kept_actions.push((action, ag));
                 }
             }
         }
-        let sec_room = (room - actions_w).max(0.0);
+        let sec_room = (text_room - actions_w).max(0.0);
         let secondary = dock_detail(&p, &secondary, sec_color, sec_room, confirm);
         let sec_w = secondary.as_ref().map_or(0.0, |g| g.size().x);
-        let left_w = primary.size().x.max(sec_w + actions_w);
+        let left_w = badge_lead + primary.size().x.max(sec_w + actions_w);
         let gap = if secondary.is_some() || !kept_actions.is_empty() {
             if primary.rows.len() > 1 {
                 2.0
@@ -6288,10 +6303,18 @@ impl MopperApp {
         let total_h = primary.size().y + gap + sec_h;
         let top = (y - total_h / 2.0).max(rect.min.y + 2.0);
         let primary_h = primary.size().y;
-        p.galley(Pos2::new(rect.min.x, top), primary, FOAM);
+        if clean_success && badge_lead > 0.0 {
+            let radius = 9.0;
+            paint_safe_check_indicator(
+                &p,
+                Pos2::new(rect.min.x + radius, top + total_h / 2.0),
+                radius,
+            );
+        }
+        p.galley(Pos2::new(text_x, top), primary, FOAM);
         let sec_y = top + primary_h + gap;
         if let Some(g) = secondary {
-            p.galley(Pos2::new(rect.min.x, sec_y), g, sec_color);
+            p.galley(Pos2::new(text_x, sec_y), g, sec_color);
         }
         let status_rect = Rect::from_min_size(rect.min, Vec2::new(room.max(1.0), rect.height()));
         let status_resp = ui.interact(
@@ -6317,7 +6340,7 @@ impl MopperApp {
         }
         if !kept_actions.is_empty() {
             let sec_mid_y = sec_y + sec_h / 2.0;
-            let mut ax = rect.min.x + sec_w;
+            let mut ax = text_x + sec_w;
             for (idx, (action, ag)) in kept_actions.into_iter().enumerate() {
                 if idx == 0 {
                     if sec_w > 0.0 {
@@ -6379,7 +6402,7 @@ impl MopperApp {
                 sb,
                 ui.scope_id().with("scan-again"),
                 "Scan again",
-                false,
+                ButtonTone::Outline,
                 can,
                 scan_desc,
             );
@@ -6391,13 +6414,21 @@ impl MopperApp {
                 accessible_tooltip(&r, scan_desc.unwrap());
             }
         }
+        let cancel_id = ui.scope_id().with("cancel");
+        let cancel_t = motion::animate_bool(
+            ui.ctx(),
+            ui.scope_id().with("dock-cancel-enter"),
+            confirm,
+            self.motion().disclosure(),
+        );
         if let Some(cb) = cancel_rect {
+            let animated_cb = cb.translate(Vec2::new((1.0 - cancel_t) * 12.0, 0.0));
             if button_in_rect(
                 ui,
-                cb,
-                ui.scope_id().with("cancel"),
+                animated_cb,
+                cancel_id,
                 "Cancel",
-                false,
+                ButtonTone::Outline,
                 true,
                 None,
             )
@@ -6408,7 +6439,22 @@ impl MopperApp {
         }
         let clean_desc =
             clean_block.or_else(|| (!enabled && sel.later() > 0).then_some(LATER_BUILD));
-        let r = button_in_rect(ui, b, dock_clean_id(), &label, enabled, enabled, clean_desc);
+        let clean_tone = if !enabled {
+            ButtonTone::Outline
+        } else if confirm && now > 0 {
+            ButtonTone::Destructive
+        } else {
+            ButtonTone::Standard
+        };
+        let r = button_in_rect(
+            ui,
+            b,
+            dock_clean_id(),
+            &label,
+            clean_tone,
+            enabled,
+            clean_desc,
+        );
         if let Some(desc) = clean_desc {
             accessible_tooltip(&r, desc);
         }
@@ -6420,8 +6466,7 @@ impl MopperApp {
             });
             if !confirm {
                 // Move focus to Cancel so a double-tap cannot confirm deletion by mistake.
-                ui.ctx()
-                    .memory_mut(|m| m.request_focus(ui.scope_id().with("cancel")));
+                ui.ctx().memory_mut(|m| m.request_focus(cancel_id));
             }
         }
 
@@ -6466,14 +6511,42 @@ impl MopperApp {
             running,
             dock_fade,
         );
+        let edge = Rect::from_min_max(
+            Pos2::new(rect.min.x - 16.0, rect.min.y),
+            Pos2::new(rect.max.x + 16.0, rect.min.y + 2.0),
+        );
+        if confirm {
+            p.rect_filled(edge, 0.0, CAUTION);
+        } else if clean_success {
+            p.rect_filled(edge, 0.0, SAFE);
+        }
         if dock_alpha > 0.001 {
-            let edge = Rect::from_min_max(
-                Pos2::new(rect.min.x - 16.0, rect.min.y),
-                Pos2::new(rect.max.x + 16.0, rect.min.y + 2.0),
-            );
             let phase = motion::sweep_phase(ui.ctx(), motion::SWEEP_CYCLE_S);
             paint_progress_edge(&p, edge, phase, dock_alpha, !animate_sweep);
         }
+    }
+
+    /// Animates the displayed free-space byte count in sync with `MopperApp::tank`
+    /// (`m.tank_level()` = 320 ms). Snaps in one frame under reduced motion, and on a drive
+    /// switch (where only the tank eases), so it never shows an amount true of neither drive.
+    fn animated_free_bytes(&self, ctx: &egui::Context, free: u64) -> u64 {
+        let last_drive_id = Id::unique("mopper_free_headline_last_drive");
+        let switched = ctx.data_mut(|d| {
+            let prev = d.get_temp::<usize>(last_drive_id);
+            d.insert_temp(last_drive_id, self.drive_sel);
+            prev.is_some_and(|p| p != self.drive_sel)
+        });
+        let duration = if switched {
+            0.0
+        } else {
+            self.motion().tank_level()
+        };
+        motion::animate_u64(
+            ctx,
+            Id::unique(("mopper_free_headline", self.drive_sel)),
+            free,
+            duration,
+        )
     }
 
     // ------------------------------------------------------- left column --
@@ -6493,7 +6566,8 @@ impl MopperApp {
         let col_w = (ui.available_width() - 6.0).max(0.0);
         ui.set_width(col_w);
         let headline = if d.info.total > 0 {
-            format!("{} free", amount(d.info.free))
+            let shown_free = self.animated_free_bytes(ui.ctx(), d.info.free);
+            format!("{} free", amount(shown_free))
         } else {
             match &d.status {
                 DriveStatus::Failed(_) => "Unavailable".into(),
@@ -7213,7 +7287,12 @@ impl MopperApp {
                                     );
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 10.0;
-                                        if button(ui, "Measure this drive", true, blocker.is_none())
+                                        if button(
+                                            ui,
+                                            "Measure this drive",
+                                            ButtonTone::Standard,
+                                            blocker.is_none(),
+                                        )
                                         {
                                             c.largest_files_confirm = true;
                                         }
@@ -7932,7 +8011,9 @@ impl MopperApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
                                 let headline = if d.info.total > 0 {
-                                    format!("{} free", amount(d.info.free))
+                                    let shown_free =
+                                        self.animated_free_bytes(ui.ctx(), d.info.free);
+                                    format!("{} free", amount(shown_free))
                                 } else {
                                     match &d.status {
                                         DriveStatus::Failed(_) => "Unavailable".into(),
@@ -8382,7 +8463,7 @@ impl MopperApp {
                         );
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            if button(ui, "Measure this folder", true, true) {
+                            if button(ui, "Measure this folder", ButtonTone::Standard, true) {
                                 c.inspect_confirm = true;
                             }
                         });
@@ -8912,7 +8993,7 @@ impl MopperApp {
                             );
                         });
                         text_rect = text_col.response.rect;
-                        if button_with_blocker(ui, &cta, true, scan_blocker) {
+                        if button_with_blocker(ui, &cta, ButtonTone::Standard, scan_blocker) {
                             c.scan_drive = Some(self.drive_sel);
                         }
                     });
@@ -8931,7 +9012,7 @@ impl MopperApp {
                         );
                         text_rect = h_resp.rect.union(b_resp.rect);
                         ui.add_space(6.0);
-                        if button_with_blocker(ui, &cta, true, scan_blocker) {
+                        if button_with_blocker(ui, &cta, ButtonTone::Standard, scan_blocker) {
                             c.scan_drive = Some(self.drive_sel);
                         }
                     });
@@ -9003,11 +9084,11 @@ impl MopperApp {
                 a11y::live_status(&prompt_r, &prompt);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if button(ui, "Delete history", true, true) {
+                    if button(ui, "Delete history", ButtonTone::Destructive, true) {
                         c.history_forget = true;
                     }
                     ui.add_space(12.0);
-                    if button(ui, "Cancel", false, true) {
+                    if button(ui, "Cancel", ButtonTone::Outline, true) {
                         c.history_forget_dismiss = true;
                     }
                 });
@@ -9921,7 +10002,8 @@ impl MopperApp {
     fn uninstall_panel(&self, ui: &mut Ui, c: &mut Clicks) {
         let Some(job) = &self.uninstall else { return };
         let name = job.app.name.as_str();
-        Frame::new()
+        let is_ask = matches!(job.stage, Stage::Ask);
+        let frame_resp = Frame::new()
             .outer_margin(Margin {
                 left: 16,
                 right: 16,
@@ -9968,21 +10050,39 @@ impl MopperApp {
                                 ui,
                                 &full_label,
                                 primary_max_w,
-                                true,
+                                ButtonTone::Destructive,
                                 blocker,
                             ) {
                                 c.uninstall_go = true;
                             }
-                            if button_with_id(ui, uninstall_cancel_id(), "Cancel", false, true) {
+                            if button_with_id(
+                                ui,
+                                uninstall_cancel_id(),
+                                "Cancel",
+                                ButtonTone::Outline,
+                                true,
+                            ) {
                                 c.uninstall_close = true;
                             }
                         });
                     } else {
-                        if button_with_blocker_max_w(ui, &full_label, avail, true, blocker) {
+                        if button_with_blocker_max_w(
+                            ui,
+                            &full_label,
+                            avail,
+                            ButtonTone::Destructive,
+                            blocker,
+                        ) {
                             c.uninstall_go = true;
                         }
                         ui.add_space(6.0);
-                        if button_with_id(ui, uninstall_cancel_id(), "Cancel", false, true) {
+                        if button_with_id(
+                            ui,
+                            uninstall_cancel_id(),
+                            "Cancel",
+                            ButtonTone::Outline,
+                            true,
+                        ) {
                             c.uninstall_close = true;
                         }
                     }
@@ -10068,6 +10168,19 @@ impl MopperApp {
                 }
             }
         });
+        if is_ask {
+            let fr = frame_resp.response.rect;
+            ui.painter().rect_filled(
+                Rect::from_min_size(fr.min, Vec2::new(4.0, fr.height())),
+                CornerRadius {
+                    nw: 6,
+                    ne: 0,
+                    sw: 6,
+                    se: 0,
+                },
+                CAUTION,
+            );
+        }
     }
 
     fn found_panel(&self, ui: &mut Ui, view: FoundView<'_>, c: &mut Clicks) {
@@ -10138,7 +10251,7 @@ impl MopperApp {
                             a11y::live_status_throttled(&resp, 1, &msg, 2.0);
                         },
                     );
-                    if button(ui, stop_label, false, !stopping) {
+                    if button(ui, stop_label, ButtonTone::Outline, !stopping) {
                         c.clean = Some(CleanClick::Stop);
                     }
                 });
@@ -10147,7 +10260,7 @@ impl MopperApp {
                     ui.add(egui::Label::new(RichText::new(&msg).size(15.0).color(FOAM)).wrap());
                 a11y::live_status_throttled(&resp, 1, &msg, 2.0);
                 ui.add_space(4.0);
-                if button(ui, stop_label, false, !stopping) {
+                if button(ui, stop_label, ButtonTone::Outline, !stopping) {
                     c.clean = Some(CleanClick::Stop);
                 }
             }
@@ -10266,7 +10379,7 @@ impl MopperApp {
                     if button(
                         ui,
                         &format!("Recycle remaining {}", amount(total)),
-                        true,
+                        ButtonTone::Standard,
                         can,
                     ) {
                         c.uninstall_clean = true;
@@ -10289,11 +10402,16 @@ impl MopperApp {
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if button(ui, &format!("Recycle {}", amount(total)), true, can) {
+                    if button(
+                        ui,
+                        &format!("Recycle {}", amount(total)),
+                        ButtonTone::Standard,
+                        can,
+                    ) {
                         c.uninstall_clean = true;
                     }
                     ui.add_space(12.0);
-                    if button(ui, "Keep them", false, !running) {
+                    if button(ui, "Keep them", ButtonTone::Outline, !running) {
                         c.uninstall_close = true;
                     }
                 });
@@ -11706,7 +11824,7 @@ fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Click
             a11y::live_alert(&alert_resp, &alert_text);
             if why.can_retry_inline() {
                 ui.add_space(8.0);
-                if button(ui, "Try again", true, can_retry) {
+                if button(ui, "Try again", ButtonTone::Standard, can_retry) {
                     c.retry_clean = Some(i);
                 }
             }
@@ -14505,11 +14623,48 @@ fn search_field(ui: &mut Ui, query: &mut String, cfg: &SearchFieldConfig<'_>) ->
     }
 }
 
+/// Semantic button emphasis tone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ButtonTone {
+    /// Standard primary action (`WATER` fill) for benign or reversible actions.
+    Standard,
+    /// Secondary / dismissal action (transparent fill with `OUTLINE` border).
+    Outline,
+    /// Irreversible action (`DANGER` fill with `DANGER_BORDER`) for permanent delete and uninstall.
+    Destructive,
+}
+
+impl ButtonTone {
+    const fn is_filled(self) -> bool {
+        !matches!(self, ButtonTone::Outline)
+    }
+}
+
+/// Paints a compact `SAFE` check-circle indicator for clean completion feedback.
+fn paint_safe_check_indicator(p: &egui::Painter, center: Pos2, radius: f32) {
+    p.circle_filled(center, radius, SAFE.gamma_multiply(0.12));
+    p.circle_stroke(center, radius, Stroke::new(1.5, SAFE));
+    p.line_segment(
+        [
+            center + Vec2::new(-radius * 0.42, radius * 0.02),
+            center + Vec2::new(-radius * 0.10, radius * 0.36),
+        ],
+        Stroke::new(1.8, SAFE),
+    );
+    p.line_segment(
+        [
+            center + Vec2::new(-radius * 0.10, radius * 0.36),
+            center + Vec2::new(radius * 0.44, -radius * 0.32),
+        ],
+        Stroke::new(1.8, SAFE),
+    );
+}
+
 fn paint_button(
     ui: &Ui,
     rect: Rect,
     galley: Arc<egui::Galley>,
-    filled: bool,
+    tone: ButtonTone,
     enabled: bool,
     resp: &egui::Response,
     state: ControlState,
@@ -14520,33 +14675,52 @@ fn paint_button(
         p.galley(rect.center() - galley.size() / 2.0, galley, MIST);
         return;
     }
-    if filled {
-        let (fill, border) = if state.pressed {
-            (WATER_PRESSED, OUTLINE)
-        } else if state.hovered {
-            (WATER_HOVER, MIST)
-        } else {
-            (WATER, OUTLINE)
-        };
-        p.rect_filled(rect, 8.0, fill);
-        p.rect_stroke(
-            rect,
-            8.0,
-            Stroke::new(1.0, border),
-            egui::StrokeKind::Inside,
-        );
-    } else {
-        if state.pressed {
-            p.rect_filled(rect, 8.0, ABYSS);
-        } else if state.hovered {
-            p.rect_filled(rect, 8.0, CURRENT);
+    match tone {
+        ButtonTone::Standard => {
+            let (fill, border) = if state.pressed {
+                (WATER_PRESSED, OUTLINE)
+            } else if state.hovered {
+                (WATER_HOVER, MIST)
+            } else {
+                (WATER, OUTLINE)
+            };
+            p.rect_filled(rect, 8.0, fill);
+            p.rect_stroke(
+                rect,
+                8.0,
+                Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
         }
-        p.rect_stroke(
-            rect,
-            8.0,
-            Stroke::new(1.0, OUTLINE),
-            egui::StrokeKind::Inside,
-        );
+        ButtonTone::Destructive => {
+            let (fill, border) = if state.pressed {
+                (DANGER_PRESSED, DANGER_BORDER)
+            } else if state.hovered {
+                (DANGER_HOVER, DANGER_BORDER_HOVER)
+            } else {
+                (DANGER, DANGER_BORDER)
+            };
+            p.rect_filled(rect, 8.0, fill);
+            p.rect_stroke(
+                rect,
+                8.0,
+                Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ButtonTone::Outline => {
+            if state.pressed {
+                p.rect_filled(rect, 8.0, ABYSS);
+            } else if state.hovered {
+                p.rect_filled(rect, 8.0, CURRENT);
+            }
+            p.rect_stroke(
+                rect,
+                8.0,
+                Stroke::new(1.0, OUTLINE),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
     p.galley(rect.center() - galley.size() / 2.0, galley, FOAM);
     paint_focus_ring(ui, rect, 8.0, resp);
@@ -14698,7 +14872,7 @@ fn wrap_mist(ui: &Ui, text: String, max_width: f32) -> Arc<egui::Galley> {
 
 struct ButtonStyle<'a> {
     accessible_label: &'a str,
-    filled: bool,
+    tone: ButtonTone,
     enabled: bool,
     description: Option<&'a str>,
 }
@@ -14725,7 +14899,7 @@ fn button_in_rect_galley(
         ui,
         b,
         g,
-        style.filled,
+        style.tone,
         style.enabled,
         &r,
         ControlState::of(ui, &r, style.enabled),
@@ -14743,11 +14917,11 @@ fn button_in_rect(
     b: Rect,
     id: egui::Id,
     text: &str,
-    filled: bool,
+    tone: ButtonTone,
     enabled: bool,
     description: Option<&str>,
 ) -> egui::Response {
-    let font = if filled {
+    let font = if tone.is_filled() {
         FontId::new(15.0, semi())
     } else {
         FontId::proportional(15.0)
@@ -14762,7 +14936,7 @@ fn button_in_rect(
         g,
         ButtonStyle {
             accessible_label: text,
-            filled,
+            tone,
             enabled,
             description,
         },
@@ -14771,13 +14945,13 @@ fn button_in_rect(
 
 /// A button as the dock draws them: filled for what goes ahead, outlined
 /// for the way back.
-fn button(ui: &mut Ui, text: &str, filled: bool, enabled: bool) -> bool {
+fn button(ui: &mut Ui, text: &str, tone: ButtonTone, enabled: bool) -> bool {
     let id = ui.scope_id().with(("btn", text));
-    button_with_id(ui, id, text, filled, enabled)
+    button_with_id(ui, id, text, tone, enabled)
 }
 
-fn button_with_id(ui: &mut Ui, id: egui::Id, text: &str, filled: bool, enabled: bool) -> bool {
-    let font = if filled {
+fn button_with_id(ui: &mut Ui, id: egui::Id, text: &str, tone: ButtonTone, enabled: bool) -> bool {
+    let font = if tone.is_filled() {
         FontId::new(15.0, semi())
     } else {
         FontId::proportional(15.0)
@@ -14786,13 +14960,13 @@ fn button_with_id(ui: &mut Ui, id: egui::Id, text: &str, filled: bool, enabled: 
         .painter()
         .layout_no_wrap(text.into(), font, if enabled { FOAM } else { MIST });
     let (b, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), Sense::hover());
-    let r = button_in_rect(ui, b, id, text, filled, enabled, None);
+    let r = button_in_rect(ui, b, id, text, tone, enabled, None);
     enabled && r.clicked()
 }
 
-fn button_with_blocker(ui: &mut Ui, text: &str, filled: bool, blocker: Option<&str>) -> bool {
+fn button_with_blocker(ui: &mut Ui, text: &str, tone: ButtonTone, blocker: Option<&str>) -> bool {
     let enabled = blocker.is_none();
-    let font = if filled {
+    let font = if tone.is_filled() {
         FontId::new(15.0, semi())
     } else {
         FontId::proportional(15.0)
@@ -14802,7 +14976,7 @@ fn button_with_blocker(ui: &mut Ui, text: &str, filled: bool, blocker: Option<&s
         .layout_no_wrap(text.into(), font, if enabled { FOAM } else { MIST });
     let (b, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 40.0), Sense::hover());
     let id = ui.scope_id().with(("btn", text));
-    let r = button_in_rect(ui, b, id, text, filled, enabled, blocker);
+    let r = button_in_rect(ui, b, id, text, tone, enabled, blocker);
     if let Some(reason) = blocker {
         accessible_tooltip(&r, reason);
     }
@@ -14816,11 +14990,12 @@ fn button_with_blocker_max_w(
     ui: &mut Ui,
     text: &str,
     max_w: f32,
-    filled: bool,
+    tone: ButtonTone,
     blocker: Option<&str>,
 ) -> bool {
     let enabled = blocker.is_none();
-    let font = if filled {
+    let is_filled = tone.is_filled();
+    let font = if is_filled {
         FontId::new(15.0, semi())
     } else {
         FontId::proportional(15.0)
@@ -14839,7 +15014,7 @@ fn button_with_blocker_max_w(
             15.0,
             Color32::PLACEHOLDER,
             max_text_w,
-            filled,
+            is_filled,
         );
         let elided = truncated.elided;
         let w = (truncated.size().x + 40.0).min(max_w).max(0.0);
@@ -14854,7 +15029,7 @@ fn button_with_blocker_max_w(
         g,
         ButtonStyle {
             accessible_label: text,
-            filled,
+            tone,
             enabled,
             description: blocker,
         },
@@ -24372,7 +24547,7 @@ mod tests {
             setup_style(&ctx);
             let mut rect = Rect::NOTHING;
             let rest = run_frame_events(&ctx, size, vec![], |ui| {
-                button(ui, "Clean now", true, true);
+                button(ui, "Clean now", ButtonTone::Standard, true);
                 rect = ui.min_rect();
             });
             assert!(has_rect_fill(&rest.shapes, WATER));
@@ -24384,7 +24559,7 @@ mod tests {
             let pos = rect.center();
             let hovered =
                 run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
-                    button(ui, "Clean now", true, true);
+                    button(ui, "Clean now", ButtonTone::Standard, true);
                 });
             assert!(has_rect_fill(&hovered.shapes, WATER_HOVER));
             assert!(has_inside_rect_stroke(&hovered.shapes, MIST, 1.0));
@@ -24407,7 +24582,7 @@ mod tests {
                     },
                 ],
                 |ui| {
-                    button(ui, "Clean now", true, true);
+                    button(ui, "Clean now", ButtonTone::Standard, true);
                 },
             );
             assert!(has_rect_fill(&pressed.shapes, WATER_PRESSED));
@@ -24416,15 +24591,15 @@ mod tests {
 
             // Focus via Tab, then activate via Enter.
             let _ = run_frame_events(&ctx, size, vec![egui::Event::PointerGone], |ui| {
-                button(ui, "Clean now", true, true);
+                button(ui, "Clean now", ButtonTone::Standard, true);
             });
             let focused = run_frame_events(&ctx, size, tab_events(), |ui| {
-                button(ui, "Clean now", true, true);
+                button(ui, "Clean now", ButtonTone::Standard, true);
             });
             assert!(has_focus_ring(&focused.shapes));
             let mut activated = false;
             let _ = run_frame_events(&ctx, size, enter_events(), |ui| {
-                activated = button(ui, "Clean now", true, true);
+                activated = button(ui, "Clean now", ButtonTone::Standard, true);
             });
             assert!(activated, "Enter activates focused button");
         }
@@ -24435,13 +24610,13 @@ mod tests {
             setup_style(&ctx);
             let mut rect = Rect::NOTHING;
             let _ = run_frame_events(&ctx, size, vec![], |ui| {
-                button(ui, "Cancel", false, true);
+                button(ui, "Cancel", ButtonTone::Outline, true);
                 rect = ui.min_rect();
             });
             let pos = rect.center();
             let hovered =
                 run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
-                    button(ui, "Cancel", false, true);
+                    button(ui, "Cancel", ButtonTone::Outline, true);
                 });
             assert!(has_rect_fill(&hovered.shapes, CURRENT));
             assert_eq!(
@@ -24462,7 +24637,7 @@ mod tests {
                     },
                 ],
                 |ui| {
-                    button(ui, "Cancel", false, true);
+                    button(ui, "Cancel", ButtonTone::Outline, true);
                 },
             );
             assert!(has_rect_fill(&pressed.shapes, ABYSS));
@@ -24472,13 +24647,13 @@ mod tests {
             setup_style(&dctx);
             let mut drect = Rect::NOTHING;
             let _ = run_frame_events(&dctx, size, vec![], |ui| {
-                button(ui, "Nothing selected", true, false);
+                button(ui, "Nothing selected", ButtonTone::Standard, false);
                 drect = ui.min_rect();
             });
             let dpos = drect.center();
             let dhovered =
                 run_frame_events(&dctx, size, vec![egui::Event::PointerMoved(dpos)], |ui| {
-                    button(ui, "Nothing selected", true, false);
+                    button(ui, "Nothing selected", ButtonTone::Standard, false);
                 });
             assert_eq!(
                 dhovered.platform_output.cursor_icon,
@@ -24488,7 +24663,7 @@ mod tests {
             assert!(!has_rect_fill(&dhovered.shapes, CURRENT));
             assert!(has_rect_stroke(&dhovered.shapes, SHORE));
             let dfocused = run_frame_events(&dctx, size, tab_events(), |ui| {
-                button(ui, "Nothing selected", true, false);
+                button(ui, "Nothing selected", ButtonTone::Standard, false);
             });
             assert!(!has_focus_ring(&dfocused.shapes));
         }
@@ -25035,9 +25210,9 @@ mod tests {
         let ctx = egui::Context::default();
         setup_style(&ctx);
         let draw_controls = |ui: &mut Ui| {
-            button(ui, "Primary", true, true);
-            button(ui, "Disabled", true, false);
-            button(ui, "Secondary", false, true);
+            button(ui, "Primary", ButtonTone::Standard, true);
+            button(ui, "Disabled", ButtonTone::Standard, false);
+            button(ui, "Secondary", ButtonTone::Outline, true);
             folder_row(
                 ui,
                 FolderRow {
@@ -27823,6 +27998,38 @@ mod tests {
             ("filled button hover border MIST on DEEP", MIST, DEEP),
             ("filled button hover border MIST on ABYSS", MIST, ABYSS),
             (
+                "destructive button border DANGER_BORDER on DEEP",
+                DANGER_BORDER,
+                DEEP,
+            ),
+            (
+                "destructive button border DANGER_BORDER on ABYSS",
+                DANGER_BORDER,
+                ABYSS,
+            ),
+            (
+                "destructive button border DANGER_BORDER on CURRENT",
+                DANGER_BORDER,
+                CURRENT,
+            ),
+            (
+                "destructive button hover border DANGER_BORDER_HOVER on DEEP",
+                DANGER_BORDER_HOVER,
+                DEEP,
+            ),
+            (
+                "destructive button hover border DANGER_BORDER_HOVER on ABYSS",
+                DANGER_BORDER_HOVER,
+                ABYSS,
+            ),
+            (
+                "destructive button hover border DANGER_BORDER_HOVER on CURRENT",
+                DANGER_BORDER_HOVER,
+                CURRENT,
+            ),
+            ("destructive button fill DANGER on DEEP", DANGER, DEEP),
+            ("destructive button fill DANGER on ABYSS", DANGER, ABYSS),
+            (
                 "retry progress track RETRY_TRACK_STROKE on ABYSS",
                 RETRY_TRACK_STROKE,
                 ABYSS,
@@ -27848,6 +28055,9 @@ mod tests {
             ("WATER", WATER),
             ("WATER_HOVER", WATER_HOVER),
             ("WATER_PRESSED", WATER_PRESSED),
+            ("DANGER", DANGER),
+            ("DANGER_HOVER", DANGER_HOVER),
+            ("DANGER_PRESSED", DANGER_PRESSED),
         ] {
             let ratio = contrast_ratio(FOAM, bg);
             assert!(
@@ -27858,6 +28068,10 @@ mod tests {
         assert_ne!(WATER, WATER_HOVER);
         assert_ne!(WATER, WATER_PRESSED);
         assert_ne!(WATER_HOVER, WATER_PRESSED);
+        assert_ne!(DANGER, DANGER_HOVER);
+        assert_ne!(DANGER, DANGER_PRESSED);
+        assert_ne!(DANGER_HOVER, DANGER_PRESSED);
+        assert_ne!(DANGER_BORDER, DANGER_BORDER_HOVER);
 
         // Verify setup_style() scrollbar fills meet >= 3.0:1 on both ABYSS and DEEP
         // and keep hover/active states visually distinct from inactive.
@@ -29090,6 +29304,9 @@ mod tests {
             ("WATER", WATER),
             ("WATER_HOVER", WATER_HOVER),
             ("WATER_PRESSED", WATER_PRESSED),
+            ("DANGER", DANGER),
+            ("DANGER_HOVER", DANGER_HOVER),
+            ("DANGER_PRESSED", DANGER_PRESSED),
             ("ABYSS", ABYSS),
             ("DEEP", DEEP),
             ("CURRENT", CURRENT),
@@ -29114,8 +29331,8 @@ mod tests {
         let draw_controls = |ui: &mut Ui| {
             update_keyboard_focus_mode(ui.ctx());
             ui.horizontal(|ui| {
-                button(ui, "Clean now", true, true);
-                button(ui, "Disabled", true, false);
+                button(ui, "Clean now", ButtonTone::Standard, true);
+                button(ui, "Disabled", ButtonTone::Standard, false);
                 link(ui, "Show in Explorer", 13.0);
                 chip(ui, "C: 100 GB free", true);
             });
@@ -46223,6 +46440,514 @@ mod tests {
         assert!(
             overlay_text.contains("Mopper measures only what you drop and changes nothing."),
             "{overlay_text}"
+        );
+    }
+
+    #[test]
+    fn destructive_button_tone_states_and_focus_ring() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let size = Vec2::new(360.0, 120.0);
+        let mut rect = Rect::NOTHING;
+
+        let rest = run_frame_events(&ctx, size, vec![], |ui| {
+            button(ui, "Delete 452 MB for good", ButtonTone::Destructive, true);
+            rect = ui.min_rect();
+        });
+        assert!(has_rect_fill(&rest.shapes, DANGER));
+        assert!(has_inside_rect_stroke(&rest.shapes, DANGER_BORDER, 1.0));
+        assert!(!has_rect_fill(&rest.shapes, WATER));
+
+        let pos = rect.center();
+        let hovered = run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(pos)], |ui| {
+            button(ui, "Delete 452 MB for good", ButtonTone::Destructive, true);
+        });
+        assert!(has_rect_fill(&hovered.shapes, DANGER_HOVER));
+        assert!(has_inside_rect_stroke(
+            &hovered.shapes,
+            DANGER_BORDER_HOVER,
+            1.0
+        ));
+
+        let pressed = run_frame_events(
+            &ctx,
+            size,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            |ui| {
+                button(ui, "Delete 452 MB for good", ButtonTone::Destructive, true);
+            },
+        );
+        assert!(has_rect_fill(&pressed.shapes, DANGER_PRESSED));
+        assert!(has_inside_rect_stroke(&pressed.shapes, DANGER_BORDER, 1.0));
+
+        let _ = run_frame_events(&ctx, size, vec![egui::Event::PointerGone], |ui| {
+            button(ui, "Delete 452 MB for good", ButtonTone::Destructive, true);
+        });
+        let focused = run_frame_events(&ctx, size, tab_events(), |ui| {
+            button(ui, "Delete 452 MB for good", ButtonTone::Destructive, true);
+        });
+        assert!(
+            has_focus_ring(&focused.shapes),
+            "destructive button must paint a SHALLOWS keyboard focus ring"
+        );
+    }
+
+    #[test]
+    fn dock_confirm_destructive_vs_recycle_tones_caution_edge_and_cancel_transition() {
+        let size = Vec2::new(900.0, 80.0);
+        let setup_app = || {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+                .unwrap();
+            tx.send(ScanEvent::Done).unwrap();
+            app.drain_events();
+            app
+        };
+
+        // 1. Permanent delete confirmation uses DANGER fill + CAUTION dock top edge + Cancel transition.
+        let mut app = setup_app();
+        app.reduced_motion = false;
+        let sel_delete = Sel {
+            now: 452 * 1024 * 1024,
+            can_now: 452 * 1024 * 1024,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        // Prime idle state at t=1.0 so Confirm transition animates Cancel over 180 ms.
+        let mut input0 = idle_input(size);
+        input0.time = Some(1.0);
+        let idle_out = run_frame(&ctx, input0, |ui| {
+            app.dock_with(ui, &mut Clicks::default(), sel_delete);
+        });
+        assert!(has_rect_fill(&idle_out.shapes, WATER));
+        assert!(!has_rect_fill(&idle_out.shapes, DANGER));
+        assert!(!has_rect_fill(&idle_out.shapes, CAUTION));
+
+        // Enter Confirm at t=1.0 -> DANGER fill, CAUTION top edge, Cancel animating (repaint requested).
+        app.clean_state = CleanState::Confirm;
+        let mut input1 = idle_input(size);
+        input1.time = Some(1.0);
+        let confirm_start = run_frame(&ctx, input1, |ui| {
+            app.dock_with(ui, &mut Clicks::default(), sel_delete);
+        });
+        assert!(
+            has_rect_fill(&confirm_start.shapes, DANGER),
+            "Delete for good confirmation must use DANGER fill"
+        );
+        assert!(
+            has_inside_rect_stroke(&confirm_start.shapes, DANGER_BORDER, 1.0),
+            "Delete for good confirmation must use DANGER_BORDER"
+        );
+        assert!(
+            has_rect_fill(&confirm_start.shapes, CAUTION),
+            "CleanState::Confirm must paint a CAUTION dock top-edge accent"
+        );
+        assert!(
+            confirm_start.viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+                .is_zero(),
+            "Cancel entry disclosure transition should animate over 180 ms"
+        );
+
+        // After 180 ms + settle frame -> zero idle repaints.
+        let mut input2 = idle_input(size);
+        input2.time = Some(1.0 + motion::DISCLOSURE_S as f64 + 0.05);
+        let _ = run_frame(&ctx, input2, |ui| {
+            app.dock_with(ui, &mut Clicks::default(), sel_delete);
+        });
+        let mut input3 = idle_input(size);
+        input3.time = Some(1.0 + motion::DISCLOSURE_S as f64 + 0.10);
+        let settled = run_frame(&ctx, input3, |ui| {
+            app.dock_with(ui, &mut Clicks::default(), sel_delete);
+        });
+        assert_eq!(
+            settled.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "Cancel entry animation must settle with zero idle repaints"
+        );
+
+        // 2. Mixed Delete + Recycle confirmation also uses ButtonTone::Destructive.
+        let sel_mixed = Sel {
+            now: 200 * 1024 * 1024,
+            can_now: 200 * 1024 * 1024,
+            rec: 100 * 1024 * 1024,
+            can_rec: 100 * 1024 * 1024,
+        };
+        let mut input_m = idle_input(size);
+        input_m.time = Some(2.0);
+        let mixed_out = run_frame(&ctx, input_m, |ui| {
+            app.dock_with(ui, &mut Clicks::default(), sel_mixed);
+        });
+        assert!(
+            has_rect_fill(&mixed_out.shapes, DANGER),
+            "Mixed Delete · Recycle confirmation must use DANGER fill"
+        );
+
+        // 3. Pure Recycle Bin confirmation keeps ButtonTone::Standard (WATER).
+        let sel_recycle = Sel {
+            rec: 300 * 1024 * 1024,
+            can_rec: 300 * 1024 * 1024,
+            ..Default::default()
+        };
+        let mut input_r = idle_input(size);
+        input_r.time = Some(2.1);
+        let recycle_out = run_frame(&ctx, input_r, |ui| {
+            app.dock_with(ui, &mut Clicks::default(), sel_recycle);
+        });
+        assert!(
+            has_rect_fill(&recycle_out.shapes, WATER),
+            "Pure Recycle confirmation must keep WATER fill"
+        );
+        assert!(
+            !has_rect_fill(&recycle_out.shapes, DANGER),
+            "Pure Recycle confirmation must not use DANGER fill"
+        );
+
+        // 4. Reduced motion snaps Cancel entry in one frame with zero repaints.
+        let mut app_rm = setup_app();
+        app_rm.reduced_motion = true;
+        let ctx_rm = egui::Context::default();
+        setup_style(&ctx_rm);
+        for t in [0.0, 0.016] {
+            let mut inp = idle_input(size);
+            inp.time = Some(t);
+            let _ = run_frame(&ctx_rm, inp, |ui| {
+                app_rm.dock_with(ui, &mut Clicks::default(), sel_delete);
+            });
+        }
+        app_rm.clean_state = CleanState::Confirm;
+        let mut inp_rm = idle_input(size);
+        inp_rm.time = Some(1.0);
+        let rm_out = run_frame(&ctx_rm, inp_rm, |ui| {
+            app_rm.dock_with(ui, &mut Clicks::default(), sel_delete);
+        });
+        assert_eq!(
+            rm_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "Reduced motion must snap Cancel entry with zero repaints"
+        );
+    }
+
+    #[test]
+    fn uninstall_ask_panel_uses_destructive_tone_shore_border_and_caution_stripe() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "Discord".into(),
+                removable: true,
+                ..Default::default()
+            },
+            stage: Stage::Ask,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let out = run_frame(&ctx, idle_input(Vec2::new(820.0, 220.0)), |ui| {
+            app.uninstall_panel(ui, &mut Clicks::default());
+        });
+        assert!(
+            has_rect_fill(&out.shapes, DANGER),
+            "Uninstall {{name}} must use ButtonTone::Destructive"
+        );
+        assert!(
+            has_inside_rect_stroke(&out.shapes, DANGER_BORDER, 1.0),
+            "Uninstall {{name}} must paint DANGER_BORDER"
+        );
+        assert!(
+            !has_rect_fill(&out.shapes, WATER),
+            "Uninstall Stage::Ask should not use WATER fill"
+        );
+        assert!(
+            has_rect_stroke(&out.shapes, SHORE),
+            "Uninstall Stage::Ask frame must keep 1 px SHORE border"
+        );
+        assert!(
+            has_rect_fill(&out.shapes, CAUTION),
+            "Uninstall Stage::Ask frame must paint left CAUTION accent stripe"
+        );
+
+        // Benign read-only Measure this folder remains WATER blue.
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/d/Photos"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::NeedConsent {
+                drive_label: Some("D:".into()),
+                drive_kind: Some(DriveKind::Removable),
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let inspect_out = run_frame(&ctx, idle_input(Vec2::new(820.0, 260.0)), |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        assert!(
+            has_rect_fill(&inspect_out.shapes, WATER),
+            "Measure this folder must stay WATER blue"
+        );
+        assert!(
+            !has_rect_fill(&inspect_out.shapes, DANGER),
+            "Measure this folder must not use DANGER fill"
+        );
+    }
+
+    #[test]
+    fn dock_clean_completion_shows_safe_check_indicator_and_top_accent() {
+        let size = Vec2::new(900.0, 80.0);
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let has_safe_circle = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes.iter().any(|s| match &s.shape {
+                Shape::Circle(c) => c.stroke.color == SAFE,
+                Shape::Vec(v) => v
+                    .iter()
+                    .any(|inner| matches!(inner, Shape::Circle(c) if c.stroke.color == SAFE)),
+                _ => false,
+            })
+        };
+
+        // 1. Clean deletion with zero stops/refusals shows SAFE top edge and SAFE check circle.
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.last_clean = Some(Cleaned {
+            drive: 0,
+            deleted: 452 * 1024 * 1024,
+            ..Default::default()
+        });
+        let ok_out = run_frame(&ctx, idle_input(size), |ui| {
+            app.dock_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert!(
+            has_rect_fill(&ok_out.shapes, SAFE),
+            "Clean completion must paint SAFE dock top-edge accent"
+        );
+        assert!(
+            has_safe_circle(&ok_out.shapes),
+            "Clean completion must paint SAFE check indicator beside Freed text"
+        );
+
+        // 2. Clean recycle with zero stops/refusals also shows SAFE accent and indicator.
+        app.last_clean = Some(Cleaned {
+            drive: 0,
+            recycled: 120 * 1024 * 1024,
+            ..Default::default()
+        });
+        let rec_out = run_frame(&ctx, idle_input(size), |ui| {
+            app.dock_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert!(has_rect_fill(&rec_out.shapes, SAFE));
+        assert!(has_safe_circle(&rec_out.shapes));
+
+        // 3. Stopped, refused, or 0-byte completions do NOT show SAFE accent or check indicator.
+        for bad in [
+            Cleaned {
+                drive: 0,
+                deleted: 100 * 1024 * 1024,
+                stopped: true,
+                ..Default::default()
+            },
+            Cleaned {
+                drive: 0,
+                deleted: 100 * 1024 * 1024,
+                refused: 1,
+                ..Default::default()
+            },
+            Cleaned {
+                drive: 0,
+                ..Default::default()
+            },
+        ] {
+            app.last_clean = Some(bad);
+            let bad_out = run_frame(&ctx, idle_input(size), |ui| {
+                app.dock_with(ui, &mut Clicks::default(), Sel::default());
+            });
+            assert!(
+                !has_rect_fill(&bad_out.shapes, SAFE),
+                "Stopped/refused/empty cleanup must not paint SAFE top-edge accent"
+            );
+            assert!(
+                !has_safe_circle(&bad_out.shapes),
+                "Stopped/refused/empty cleanup must not paint SAFE check indicator"
+            );
+        }
+    }
+
+    #[test]
+    fn free_space_headline_eases_with_tank_and_snaps_on_drive_switch_or_reduced_motion() {
+        fn shape_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+            fn walk(s: &Shape, out: &mut Vec<String>) {
+                match s {
+                    Shape::Text(t) => out.push(sp(t.galley.text())),
+                    Shape::Vec(v) => v.iter().for_each(|inner| walk(inner, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+            out
+        }
+
+        let size = Vec2::new(320.0, 600.0);
+        let gb = 1024u64 * 1024 * 1024;
+        let mut d0 = test_drive(Path::new(r"C:\"));
+        d0.total = 500 * gb;
+        d0.free = 100 * gb;
+        let mut d1 = test_drive(Path::new(r"D:\"));
+        d1.total = 1000 * gb;
+        d1.free = 400 * gb;
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![d0, d1])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.reduced_motion = false;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        for t in [0.0, 0.016] {
+            let mut warm = idle_input(size);
+            warm.time = Some(t);
+            let _ = run_frame(&ctx, warm, |_| {});
+        }
+
+        // Initial frame initializes at 100 GB free with zero repaints.
+        let mut inp0 = idle_input(size);
+        inp0.time = Some(1.0);
+        let out0 = run_frame(&ctx, inp0, |ui| {
+            app.left_column_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert!(
+            shape_texts(&out0.shapes).iter().any(|s| s == "100 GB free"),
+            "initial headline should show 100 GB free"
+        );
+        assert_eq!(
+            out0.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+
+        // Simulate cleaning freeing 10 GB -> headline eases over 320 ms, not snapping on frame 0.
+        app.drives[0].info.free = 110 * gb;
+        let mut inp1 = idle_input(size);
+        inp1.time = Some(1.0);
+        let out1 = run_frame(&ctx, inp1, |ui| {
+            app.left_column_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert!(
+            shape_texts(&out1.shapes).iter().any(|s| s == "100 GB free"),
+            "frame 0 of clean completion should start from 100 GB free"
+        );
+        assert!(
+            out1.viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+                .is_zero(),
+            "headline animation must request repaints during 320 ms transition"
+        );
+
+        // Halfway through 320 ms -> cubic ease-out is 87.5% of the way (~109 GB free).
+        let mut inp_mid = idle_input(size);
+        inp_mid.time = Some(1.0 + motion::TANK_LEVEL_S as f64 * 0.5);
+        let out_mid = run_frame(&ctx, inp_mid, |ui| {
+            app.left_column_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert!(
+            shape_texts(&out_mid.shapes)
+                .iter()
+                .any(|s| s == "109 GB free"),
+            "midpoint headline should ease cubically (~109 GB free), got {:?}",
+            shape_texts(&out_mid.shapes)
+        );
+
+        // After 320 ms + settle -> exact 110 GB free and zero idle repaints.
+        let mut inp_end = idle_input(size);
+        inp_end.time = Some(1.0 + motion::TANK_LEVEL_S as f64 + 0.05);
+        let _ = run_frame(&ctx, inp_end, |ui| {
+            app.left_column_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        let mut inp_idle = idle_input(size);
+        inp_idle.time = Some(1.0 + motion::TANK_LEVEL_S as f64 + 0.10);
+        let out_idle = run_frame(&ctx, inp_idle, |ui| {
+            app.left_column_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert!(shape_texts(&out_idle.shapes)
+            .iter()
+            .any(|s| s == "110 GB free"));
+        assert_eq!(
+            out_idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "settled headline must produce zero idle repaints"
+        );
+
+        // Drive switch snaps in one frame with zero repaints.
+        app.drive_sel = 1;
+        let mut inp_sw = idle_input(size);
+        inp_sw.time = Some(2.0);
+        let out_sw = run_frame(&ctx, inp_sw, |ui| {
+            app.left_column_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert!(
+            shape_texts(&out_sw.shapes)
+                .iter()
+                .any(|s| s == "400 GB free"),
+            "drive switch must snap immediately to D: free space"
+        );
+        // The tank's water still eases to the new drive's level; the number
+        // must not pass through amounts that are true of neither drive.
+        for dt in [0.5, 1.05, 1.2] {
+            let mut inp = idle_input(size);
+            inp.time = Some(2.0 + motion::TANK_LEVEL_S as f64 * dt);
+            let out = run_frame(&ctx, inp, |ui| {
+                app.left_column_with(ui, &mut Clicks::default(), Sel::default());
+            });
+            assert!(
+                shape_texts(&out.shapes).iter().any(|s| s == "400 GB free"),
+                "headline must stay exact while the tank eases"
+            );
+            if dt > 1.1 {
+                assert_eq!(
+                    out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                    Duration::MAX,
+                    "drive switch must settle with zero idle repaints"
+                );
+            }
+        }
+
+        // Reduced motion snaps in one frame with zero repaints.
+        app.reduced_motion = true;
+        app.drives[1].info.free = 420 * gb;
+        let mut inp_rm = idle_input(size);
+        inp_rm.time = Some(3.0);
+        let out_rm = run_frame(&ctx, inp_rm, |ui| {
+            app.left_column_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert!(
+            shape_texts(&out_rm.shapes)
+                .iter()
+                .any(|s| s == "420 GB free"),
+            "reduced motion must snap free-space headline in one frame"
+        );
+        assert_eq!(
+            out_rm.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX,
+            "reduced motion must produce zero repaints"
         );
     }
 

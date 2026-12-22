@@ -223,8 +223,9 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 | Shallows | `#8FD8FF` | projection, links, 2 px focus ring (3.47:1 on Water, 4.19:1 on Water hover) |
 | Safe | `#3CCB9A` | caches group stripe |
 | Caution | `#F2B453` | leftovers group stripe, *Possible leftover* |
+| Danger | `#BD3C2F` | buttons for what can't be undone: *Delete … for good*, *Uninstall {app}*, *Delete history* (hover `#A63024`, pressed `#90271D`, 1 px border `#D96B5F`, hover border `#E88B7D`) |
 
-No red in build 1. Type: Segoe UI Variable / Segoe UI loaded from
+Danger is the only red (there was none in build 1). Type: Segoe UI Variable / Segoe UI loaded from
 `%SystemRoot%\Fonts` (no bundled font); 28 / 15 / 13 / 12 px.
 
 ## Findings from the first real run to fix
