@@ -26,10 +26,12 @@ concurrency:
 
 jobs:
   publish:
-    # Automatic runs follow only a successful Release run (prereleases are
-    # skipped in pre-flight); manual workflow_dispatch always runs for the
-    # explicitly requested release_tag.
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    # Automatic runs follow only a successful tag-push Release run
+    # (prereleases and missing releases are skipped in pre-flight); manual
+    # workflow_dispatch always runs for the explicitly requested release_tag.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -69,9 +71,36 @@ jobs:
           fi
 
           if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
-            prerelease=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .prerelease)
+            release_body=$(mktemp)
+            if ! release_status=$(curl -sS -o "$release_body" -w '%{http_code}' \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              "${GITHUB_API_URL:-https://api.github.com}/repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG"); then
+              rm -f "$release_body"
+              echo "::error::Failed to look up GitHub Release for '$RELEASE_TAG'." >&2
+              exit 1
+            fi
+
+            if [ "$release_status" = "404" ]; then
+              rm -f "$release_body"
+              echo "::notice::Skipping WinGet submission: '$RELEASE_TAG' has no GitHub Release (HTTP 404)."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif [ "$release_status" != "200" ]; then
+              rm -f "$release_body"
+              echo "::error::Failed to look up GitHub Release for '$RELEASE_TAG' (HTTP $release_status)." >&2
+              exit 1
+            fi
+
+            if ! prerelease=$(jq -r '.prerelease' "$release_body"); then
+              rm -f "$release_body"
+              echo "::error::Failed to parse GitHub Release metadata for '$RELEASE_TAG'." >&2
+              exit 1
+            fi
+            rm -f "$release_body"
+
             if [ "$prerelease" != "false" ]; then
-              echo "::notice::Skipping WinGet submission: '$RELEASE_TAG' is a prerelease or has no GitHub Release."
+              echo "::notice::Skipping WinGet submission: '$RELEASE_TAG' is a prerelease."
               echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
