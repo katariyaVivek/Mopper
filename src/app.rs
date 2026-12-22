@@ -519,6 +519,47 @@ fn prune_inspect_tree(root: &mut DirNode, max_nodes: usize, min_bytes: u64) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DROP_THREADS_SPAWNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_drop_thread_spawned() {
+    DROP_THREADS_SPAWNED.with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_drop_thread_spawned() {}
+
+fn spawn_drop_thread(f: impl FnOnce() + Send + 'static) {
+    if std::thread::Builder::new()
+        .name("mopper-drop".into())
+        .spawn(f)
+        .is_ok()
+    {
+        note_drop_thread_spawned();
+    }
+}
+
+/// Drops a `DirNode` tree on a detached worker thread when it has children,
+/// keeping UI-thread teardown O(1). Falls back to synchronous drop if
+/// thread creation fails.
+fn drop_tree_off_ui(tree: DirNode) {
+    if !tree.children.is_empty() {
+        spawn_drop_thread(move || drop(tree));
+    }
+}
+
+/// Drops a `Vec<DriveState>` on a detached worker thread when any drive holds
+/// a non-empty folder tree, keeping UI-thread teardown O(1). Falls back to
+/// synchronous drop if thread creation fails.
+fn drop_drives_off_ui(drives: Vec<DriveState>) {
+    if drives.iter().any(|d| !d.tree.children.is_empty()) {
+        spawn_drop_thread(move || drop(drives));
+    }
+}
+
 /// Drops an `InspectedFolder` while keeping cancellation synchronous and
 /// offloading non-trivial `DirNode` teardown onto a detached worker thread.
 fn drop_inspected_off_ui(inspected: Option<InspectedFolder>) {
@@ -530,14 +571,7 @@ fn drop_inspected_off_ui(inspected: Option<InspectedFolder>) {
     drop(insp);
     // `InspectStage::Measuring` drops synchronously here so `InspectWalk` cancels immediately.
     if let InspectStage::Ready { root_node, .. } = stage {
-        if !root_node.children.is_empty() {
-            if let Err(e) = std::thread::Builder::new()
-                .name("mopper-drop".into())
-                .spawn(move || drop(root_node))
-            {
-                let _ = e;
-            }
-        }
+        drop_tree_off_ui(root_node);
     }
 }
 
@@ -2569,7 +2603,7 @@ impl MopperApp {
             return;
         }
         self.reselect = self.drives.get(self.drive_sel).map(|d| d.info.root.clone());
-        self.drives.clear();
+        drop_drives_off_ui(std::mem::take(&mut self.drives));
         self.findings.clear();
         self.finding_drive.clear();
         self.finding_search_text.clear();
@@ -2654,7 +2688,7 @@ impl MopperApp {
             match e {
                 ScanEvent::Drives(ds) => {
                     self.bin_after_clean.clear();
-                    self.drives = ds
+                    let new_drives = ds
                         .into_iter()
                         .map(|info| DriveState {
                             status: if info.kind == DriveKind::Internal {
@@ -2671,6 +2705,7 @@ impl MopperApp {
                             denied: vec![],
                         })
                         .collect();
+                    drop_drives_off_ui(std::mem::replace(&mut self.drives, new_drives));
                     if let Some(root) = self.reselect.take() {
                         self.drive_sel = self
                             .drives
@@ -5607,10 +5642,14 @@ impl MopperApp {
                     {
                         let root = s.info.root.clone();
                         s.status = DriveStatus::Queued;
-                        s.tree = DirNode {
-                            name: s.info.root.display().to_string(),
-                            ..Default::default()
-                        };
+                        let old_tree = std::mem::replace(
+                            &mut s.tree,
+                            DirNode {
+                                name: s.info.root.display().to_string(),
+                                ..Default::default()
+                            },
+                        );
+                        drop_tree_off_ui(old_tree);
                         s.root_files.clear();
                         s.denied.clear();
                         self.bin_after_clean.retain(|p| p != &root);
@@ -24176,6 +24215,263 @@ mod tests {
             close_us < max_close_us,
             "close_inspect should offload DirNode drop off the UI thread, took {close_us} us"
         );
+    }
+
+    fn build_large_drive_tree(root_name: &str, total_nodes: usize) -> DirNode {
+        const MB: u64 = 1024 * 1024;
+        const TOP_BUCKETS: usize = 50;
+        let per_bucket = (total_nodes - 1 - TOP_BUCKETS) / TOP_BUCKETS;
+        let remainder = (total_nodes - 1 - TOP_BUCKETS) % TOP_BUCKETS;
+        let mut root = DirNode {
+            name: root_name.into(),
+            ..Default::default()
+        };
+        let mut built = 1usize;
+        for b in 0..TOP_BUCKETS {
+            let extra = usize::from(b < remainder);
+            let n_sub = per_bucket + extra;
+            let mut bucket = DirNode {
+                name: format!("Top_{b:02}"),
+                ..Default::default()
+            };
+            built += 1;
+            for j in 0..n_sub {
+                let bytes = 2 * MB;
+                bucket.bytes += bytes;
+                bucket.files += 1;
+                bucket.children.push(DirNode {
+                    name: format!("sub_{j:05}"),
+                    bytes,
+                    files: 1,
+                    other_bytes: bytes,
+                    ..Default::default()
+                });
+                built += 1;
+            }
+            root.bytes += bucket.bytes;
+            root.files += bucket.files;
+            root.children.push(bucket);
+        }
+        assert_eq!(built, total_nodes);
+        root
+    }
+
+    fn take_drop_threads_spawned() -> usize {
+        DROP_THREADS_SPAWNED.with(|n| n.replace(0))
+    }
+
+    #[test]
+    fn drive_tree_teardown_offloads_large_trees_in_scan_again_rescan_and_drives_event() {
+        const NODES: usize = 50_000;
+        let max_offload_us = if cfg!(debug_assertions) {
+            10_000
+        } else {
+            1_000
+        };
+
+        // Warm up thread spawning once.
+        drop_tree_off_ui(DirNode {
+            name: "Warm".into(),
+            children: vec![node("c", 1)],
+            ..Default::default()
+        });
+        let _ = take_drop_threads_spawned();
+
+        // Measure synchronous drop baseline for comparison in test logs.
+        let sync_tree = build_large_drive_tree(r"C:\", NODES);
+        let t_sync = Instant::now();
+        drop(sync_tree);
+        let sync_drop_us = t_sync.elapsed().as_micros();
+
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, KnownDirs::default());
+        let c_root = PathBuf::from(r"C:\");
+        let d_root = PathBuf::from(r"D:\");
+        let mut d_usb = test_drive(&d_root);
+        d_usb.kind = DriveKind::Removable;
+
+        events_tx
+            .send(ScanEvent::Drives(vec![test_drive(&c_root), d_usb]))
+            .unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert!(app.can_scan_again());
+
+        // 1. scan_again offloads populated drive trees while preserving state transitions.
+        app.drive_sel = 1;
+        app.drives[0].tree = build_large_drive_tree(r"C:\", NODES);
+        app.largest_files.drive_root = Some(c_root.clone());
+        let rev_before = app.drive_tree_rev;
+        let _ = take_drop_threads_spawned();
+
+        let t_scan_again = Instant::now();
+        app.scan_again();
+        let scan_again_us = t_scan_again.elapsed().as_micros();
+
+        assert_eq!(take_drop_threads_spawned(), 1);
+        assert!(app.drives.is_empty());
+        assert_eq!(app.reselect, Some(d_root.clone()));
+        assert_eq!(app.drive_tree_rev, rev_before.wrapping_add(1));
+        assert!(app.drive_search_cache.is_none());
+        assert!(app.largest_files.drive_root.is_none());
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::Rescan)));
+        assert!(
+            scan_again_us < max_offload_us,
+            "scan_again should offload drive tree drop off the UI thread, took {scan_again_us} us"
+        );
+
+        // Complete restart so we can test c.scan_drive and ScanEvent::Drives.
+        events_tx.send(ScanEvent::Restarted).unwrap();
+        events_tx
+            .send(ScanEvent::Drives(vec![test_drive(&c_root)]))
+            .unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // 2. Per-drive rescan (c.scan_drive) of a Stopped drive offloads s.tree teardown.
+        app.drives[0].status = DriveStatus::Stopped;
+        app.drives[0].tree = build_large_drive_tree(r"C:\", NODES);
+        app.drives[0].root_files = vec![("pagefile.sys".into(), 4 * 1024 * 1024)];
+        app.drives[0].denied = vec![c_root.join("System Volume Information")];
+        app.largest_files.drive_root = Some(c_root.clone());
+        let finding = crate::clean::tests::finding_for(vec![c_root.join("Cache")], "thumbnails");
+        events_tx
+            .send(ScanEvent::Finding(Box::new(finding)))
+            .unwrap();
+        app.drain_events();
+        assert_eq!(app.findings.len(), 1);
+        let rev_before = app.drive_tree_rev;
+        let _ = take_drop_threads_spawned();
+
+        let t_scan_drive = Instant::now();
+        app.apply(Clicks {
+            scan_drive: Some(0),
+            ..Default::default()
+        });
+        let scan_drive_us = t_scan_drive.elapsed().as_micros();
+
+        assert_eq!(take_drop_threads_spawned(), 1);
+        assert!(matches!(app.drives[0].status, DriveStatus::Queued));
+        assert_eq!(app.drives[0].tree.name, c_root.display().to_string());
+        assert!(app.drives[0].tree.children.is_empty());
+        assert!(app.drives[0].root_files.is_empty());
+        assert!(app.drives[0].denied.is_empty());
+        assert_eq!(app.drive_tree_rev, rev_before.wrapping_add(1));
+        assert!(app.drive_search_cache.is_none());
+        assert!(app.largest_files.drive_root.is_none());
+        assert!(app.findings.is_empty());
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(0))));
+        assert!(
+            scan_drive_us < max_offload_us,
+            "c.scan_drive should offload DirNode drop off the UI thread, took {scan_drive_us} us"
+        );
+
+        // 3. ScanEvent::Drives replacement offloads populated drive trees.
+        app.drives[0].tree = build_large_drive_tree(r"C:\", NODES);
+        let rev_before = app.drive_tree_rev;
+        events_tx
+            .send(ScanEvent::Drives(vec![
+                test_drive(&c_root),
+                test_drive(&d_root),
+            ]))
+            .unwrap();
+        let _ = take_drop_threads_spawned();
+
+        let t_drives_event = Instant::now();
+        app.drain_events();
+        let drives_event_us = t_drives_event.elapsed().as_micros();
+
+        assert_eq!(take_drop_threads_spawned(), 1);
+        assert_eq!(app.drives.len(), 2);
+        assert!(app.drives[0].tree.children.is_empty());
+        assert_eq!(app.drive_tree_rev, rev_before.wrapping_add(1));
+        assert!(app.drive_search_cache.is_none());
+        assert!(
+            drives_event_us < max_offload_us,
+            "ScanEvent::Drives should offload drive tree drop off the UI thread, took {drives_event_us} us"
+        );
+
+        eprintln!(
+            "DRIVE DROP PERF: 50,000-node sync_drop={sync_drop_us} us, scan_again={scan_again_us} us, scan_drive={scan_drive_us} us, drives_event={drives_event_us} us"
+        );
+    }
+
+    #[test]
+    fn drive_tree_teardown_skips_thread_spawn_for_empty_trees() {
+        let _ = take_drop_threads_spawned();
+
+        drop_tree_off_ui(DirNode::default());
+        assert_eq!(take_drop_threads_spawned(), 0);
+
+        drop_drives_off_ui(Vec::new());
+        assert_eq!(take_drop_threads_spawned(), 0);
+
+        let c_root = PathBuf::from(r"C:\");
+        let d_root = PathBuf::from(r"D:\");
+        drop_drives_off_ui(vec![DriveState {
+            info: test_drive(&c_root),
+            tree: DirNode {
+                name: c_root.display().to_string(),
+                ..Default::default()
+            },
+            root_files: vec![],
+            status: DriveStatus::NotScanned,
+            denied: vec![],
+        }]);
+        assert_eq!(take_drop_threads_spawned(), 0);
+
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, _commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, KnownDirs::default());
+
+        // Initial ScanEvent::Drives on empty self.drives skips thread spawn.
+        let mut d_usb = test_drive(&d_root);
+        d_usb.kind = DriveKind::Removable;
+        events_tx
+            .send(ScanEvent::Drives(vec![test_drive(&c_root), d_usb]))
+            .unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        assert_eq!(take_drop_threads_spawned(), 0);
+
+        // Repeated ScanEvent::Drives with only empty trees skips thread spawn.
+        let mut d_usb2 = test_drive(&d_root);
+        d_usb2.kind = DriveKind::Removable;
+        events_tx
+            .send(ScanEvent::Drives(vec![test_drive(&c_root), d_usb2]))
+            .unwrap();
+        app.drain_events();
+        assert_eq!(take_drop_threads_spawned(), 0);
+
+        // Per-drive rescan of an unscanned drive with empty tree skips thread spawn.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(take_drop_threads_spawned(), 0);
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
+        app.drain_events();
+
+        // scan_again with only empty trees skips thread spawn.
+        app.scan_again();
+        assert_eq!(take_drop_threads_spawned(), 0);
     }
 
     fn click_at(
