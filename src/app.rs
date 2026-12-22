@@ -14123,19 +14123,24 @@ fn paint_tank_core(
     if style.show_ticks {
         let tick_stroke = Stroke::new(1.0, FOAM.gamma_multiply(0.75));
         let label_color = FOAM.gamma_multiply(0.85);
+        let pill_fill = DEEP.gamma_multiply(0.75);
+        let pill_pad = Vec2::new(2.0, 1.0);
+        let pill_radius = 3.0;
         for (frac, label) in [(0.25_f32, "25%"), (0.50_f32, "50%"), (0.75_f32, "75%")] {
             let y = inner.max.y - inner.height() * frac;
             p.line_segment(
                 [Pos2::new(inner.min.x, y), Pos2::new(inner.min.x + 8.0, y)],
                 tick_stroke,
             );
-            p.text(
-                Pos2::new(inner.min.x + 11.0, y),
-                Align2::LEFT_CENTER,
-                label,
-                role_font(TypeRole::Caption),
-                label_color,
-            );
+            let galley =
+                p.layout_no_wrap(label.to_owned(), role_font(TypeRole::Caption), label_color);
+            let text_rect =
+                Align2::LEFT_CENTER.anchor_size(Pos2::new(inner.min.x + 11.0, y), galley.size());
+            let pill_rect = text_rect.expand2(pill_pad).intersect(inner);
+            if pill_rect.is_positive() {
+                p.rect_filled(pill_rect, pill_radius, pill_fill);
+            }
+            p.galley(text_rect.min, galley, label_color);
         }
     }
 
@@ -29138,6 +29143,43 @@ mod tests {
                     "scrollbar {label} on {bg_name} contrast {ratio:.2}:1 is below 3.0:1"
                 );
             }
+        }
+    }
+
+    /// Hero tank tick labels (12 px Caption in `FOAM * 0.85`) backed by
+    /// `DEEP * 0.75` pills must meet WCAG 2.2 AA SC 1.4.3 (>= 4.5:1) over
+    /// `DEEP`, `WATER`, projection top, and projection bottom.
+    #[test]
+    fn hero_tank_tick_label_pill_contrast_meets_wcag_aa() {
+        let composite_over = |fg: Color32, bg: Color32| -> Color32 {
+            let a = fg.a() as f64 / 255.0;
+            let r = (fg.r() as f64 + bg.r() as f64 * (1.0 - a))
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let g = (fg.g() as f64 + bg.g() as f64 * (1.0 - a))
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            let b = (fg.b() as f64 + bg.b() as f64 * (1.0 - a))
+                .clamp(0.0, 255.0)
+                .round() as u8;
+            Color32::from_rgb(r, g, b)
+        };
+        let proj_top = composite_over(SHALLOWS.gamma_multiply(0.28), WATER);
+        let proj_bottom = composite_over(SHALLOWS.gamma_multiply(0.14), WATER);
+        let pill_fill = DEEP.gamma_multiply(0.75);
+        let label_color = FOAM.gamma_multiply(0.85);
+        for (surface, base_bg) in [
+            ("DEEP", DEEP),
+            ("WATER", WATER),
+            ("projection top", proj_top),
+            ("projection bottom", proj_bottom),
+        ] {
+            let backed_bg = composite_over(pill_fill, base_bg);
+            let ratio = contrast_ratio(label_color, backed_bg);
+            assert!(
+                ratio >= 4.5,
+                "hero tank tick label over DEEP*0.75 pill on {surface} contrast {ratio:.2}:1 is below 4.5:1"
+            );
         }
     }
 
@@ -50370,6 +50412,62 @@ mod tests {
             );
         }
 
+        // Each hero tank tick label must have a DEEP-tinted backing pill painted
+        // before it and clamped inside the tank's inner rect.
+        let flatten = |clipped: &[egui::epaint::ClippedShape]| -> Vec<egui::Shape> {
+            fn walk(s: &egui::Shape, out: &mut Vec<egui::Shape>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                    other => out.push(other.clone()),
+                }
+            }
+            let mut out = Vec::new();
+            clipped.iter().for_each(|c| walk(&c.shape, &mut out));
+            out
+        };
+        let pill_fill = DEEP.gamma_multiply(0.75);
+        let inner = tank_rect.shrink(2.0);
+        let hero_shapes = flatten(&out_idle.shapes);
+        let pills: Vec<(usize, Rect)> = hero_shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| match s {
+                egui::Shape::Rect(r) if r.fill == pill_fill => Some((idx, r.rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pills.len(),
+            3,
+            "hero tank should paint 3 DEEP*0.75 backing pills behind quarter tick labels"
+        );
+        for tick in ["25%", "50%", "75%"] {
+            let (text_idx, text_rect) = hero_shapes
+                .iter()
+                .enumerate()
+                .find_map(|(idx, s)| match s {
+                    egui::Shape::Text(t) if t.galley.text() == tick => {
+                        Some((idx, Rect::from_min_size(t.pos, t.galley.size())))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing tick label shape {tick}"));
+            let backing = pills
+                .iter()
+                .find(|(pill_idx, pill_rect)| {
+                    *pill_idx < text_idx && pill_rect.contains_rect(text_rect.intersect(inner))
+                })
+                .unwrap_or_else(|| {
+                    panic!("expected DEEP*0.75 backing pill before and behind tick {tick}")
+                });
+            assert!(
+                inner.contains_rect(backing.1),
+                "tick {tick} backing pill {:?} must stay clamped inside inner {:?}",
+                backing.1,
+                inner
+            );
+        }
+
         // Hover over the hero tank -> tooltip shows occupancy %, used/free bytes, and projected free space.
         let _ = run_ui_settled(
             &ctx,
@@ -50408,6 +50506,14 @@ mod tests {
         assert!(
             mini_texts.is_empty(),
             "drive-row thumbnail must not draw tick labels, got {mini_texts:?}"
+        );
+        let mini_pills = flatten(&out_mini.shapes)
+            .into_iter()
+            .filter(|s| matches!(s, egui::Shape::Rect(r) if r.fill == pill_fill))
+            .count();
+        assert_eq!(
+            mini_pills, 0,
+            "drive-row thumbnail must not draw tick backing pills"
         );
         assert_eq!(
             count_meshes(&out_mini.shapes),
