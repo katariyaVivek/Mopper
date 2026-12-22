@@ -7094,4 +7094,412 @@ pub(crate) mod tests {
             fs::remove_dir_all(&base).unwrap();
         }
     }
+
+    mod recycle_toctou_validation_tests {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        #[test]
+        fn validate_recycle_item_rejects_moved_whole_folder_root() {
+            use platform::RecycleCheck;
+
+            let (base, _, _) = setup("vri-root-moved");
+            let parent = base.join("parent");
+            let folder = parent.join("target");
+            let elsewhere = base.join("elsewhere_parent");
+            write(&folder.join("a.bin"), 40);
+            redirect(&parent, &elsewhere);
+            settle();
+
+            let expected_long = long_path_or_self(&folder);
+            let expected_norm = norm(&expected_long);
+            let limits = Limits {
+                max: 40,
+                cutoff: 0,
+                before: now_unix(),
+            };
+
+            let res = validate_recycle_item(
+                &expected_long,
+                &expected_long,
+                &expected_norm,
+                "target",
+                true,
+                1,
+                limits,
+            );
+            assert!(
+                matches!(
+                    res,
+                    RecycleCheck::Failed(ref e)
+                        if e.to_string().contains("it moved while Mopper was checking it")
+                ),
+                "expected moved-item error for redirected whole-folder root, got {res:?}"
+            );
+
+            unlink(&parent);
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn validate_recycle_item_rejects_whole_folder_with_cloud_file() {
+            use platform::RecycleCheck;
+
+            let (base, _, _) = setup("vri-root-cloud");
+            let root = base.join("target");
+            write(&root.join("cloud.bin"), 80);
+            settle();
+
+            let (expected_long, expected_norm) = canonical_for_recycle_check(&root);
+            let limits = Limits {
+                max: 80,
+                cutoff: 0,
+                before: now_unix(),
+            };
+
+            CLOUD_OF.with(|c| *c.borrow_mut() = Some("cloud.bin".into()));
+            let res = validate_recycle_item(
+                &expected_long,
+                &expected_long,
+                &expected_norm,
+                "target",
+                true,
+                1,
+                limits,
+            );
+            clear_faults();
+
+            assert!(
+                matches!(res, RecycleCheck::Cloud),
+                "expected Cloud for whole-folder root containing a cloud file, got {res:?}"
+            );
+
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn validate_recycle_item_checks_whole_folder_size_count_and_freshness() {
+            use platform::RecycleCheck;
+
+            let (base, _, _) = setup("vri-root-limits");
+            let root = base.join("target");
+            write(&root.join("a.bin"), 40);
+            write(&root.join("b.bin"), 60);
+            settle();
+
+            let (expected_long, expected_norm) = canonical_for_recycle_check(&root);
+            let measured = measure(&expected_long, None).unwrap();
+            assert_eq!((measured.bytes, measured.files), (100, 2));
+            let before = now_unix();
+
+            let allow = validate_recycle_item(
+                &expected_long,
+                &expected_long,
+                &expected_norm,
+                "target",
+                true,
+                2,
+                Limits {
+                    max: 100,
+                    cutoff: 0,
+                    before,
+                },
+            );
+            assert!(
+                matches!(allow, RecycleCheck::Allow),
+                "expected Allow for matching whole folder, got {allow:?}"
+            );
+
+            let wrong_size = validate_recycle_item(
+                &expected_long,
+                &expected_long,
+                &expected_norm,
+                "target",
+                true,
+                2,
+                Limits {
+                    max: 99,
+                    cutoff: 0,
+                    before,
+                },
+            );
+            assert!(
+                matches!(wrong_size, RecycleCheck::Changed(100)),
+                "expected Changed(100) for wrong byte size, got {wrong_size:?}"
+            );
+
+            let wrong_count = validate_recycle_item(
+                &expected_long,
+                &expected_long,
+                &expected_norm,
+                "target",
+                true,
+                1,
+                Limits {
+                    max: 100,
+                    cutoff: 0,
+                    before,
+                },
+            );
+            assert!(
+                matches!(wrong_count, RecycleCheck::Changed(100)),
+                "expected Changed(100) for wrong expected_files, got {wrong_count:?}"
+            );
+
+            let newer_than_before = validate_recycle_item(
+                &expected_long,
+                &expected_long,
+                &expected_norm,
+                "target",
+                true,
+                2,
+                Limits {
+                    max: 100,
+                    cutoff: 0,
+                    before: measured.newest_m.saturating_sub(1),
+                },
+            );
+            assert!(
+                matches!(newer_than_before, RecycleCheck::Changed(100)),
+                "expected Changed(100) for file newer than limits.before, got {newer_than_before:?}"
+            );
+
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn recycle_unit_reports_read_file_details_when_listed_sibling_vanishes() {
+            let (base, dirs, roaming) = leftover_setup("ru-sib-vanish");
+            let lo = roaming.join("QzxvSibVanish");
+            write(&lo.join("first.bin"), 40);
+            write(&lo.join("second.bin"), 60);
+            write(&lo.join("Saves").join("slot.sav"), 10);
+            settle();
+            let saves = crate::model::PersonalData {
+                label: "Saved progress".into(),
+                path: lo.join("Saves"),
+                bytes: 10,
+            };
+            let f = leftover(&lo, vec![saves]);
+            settle();
+
+            let mutated: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let mutated_in_hook = Arc::clone(&mutated);
+            let mut once = false;
+            set_hook(move |stage, parent, shown| {
+                if stage == "before recycle"
+                    && (shown == "first.bin" || shown == "second.bin")
+                    && !once
+                {
+                    once = true;
+                    let other = if shown == "first.bin" {
+                        "second.bin"
+                    } else {
+                        "first.bin"
+                    };
+                    fs::remove_file(parent.join(other)).unwrap();
+                    *mutated_in_hook.lock().unwrap() = Some(other.to_string());
+                }
+            });
+            let res = clean(&f, &dirs, &base);
+            clear_faults();
+            let r = res.unwrap();
+
+            let other = mutated
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("before recycle hook must have run on the first sibling");
+            assert_eq!(r.recycled.files, 1);
+            assert!(r.deleted.is_empty());
+            assert_eq!(
+                r.problems,
+                vec![format!(
+                    "{other} was left: Mopper couldn't read its details."
+                )]
+            );
+            assert!(lo.join("Saves").join("slot.sav").exists());
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn recycle_unit_records_changed_when_listed_sibling_becomes_directory() {
+            let (base, dirs, roaming) = leftover_setup("ru-sib-dir");
+            let lo = roaming.join("QzxvSibDir");
+            write(&lo.join("first.bin"), 40);
+            write(&lo.join("second.bin"), 60);
+            write(&lo.join("Saves").join("slot.sav"), 10);
+            settle();
+            let saves = crate::model::PersonalData {
+                label: "Saved progress".into(),
+                path: lo.join("Saves"),
+                bytes: 10,
+            };
+            let f = leftover(&lo, vec![saves]);
+            settle();
+
+            let mutated: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let mutated_in_hook = Arc::clone(&mutated);
+            let mut once = false;
+            set_hook(move |stage, parent, shown| {
+                if stage == "before recycle"
+                    && (shown == "first.bin" || shown == "second.bin")
+                    && !once
+                {
+                    once = true;
+                    let other = if shown == "first.bin" {
+                        "second.bin"
+                    } else {
+                        "first.bin"
+                    };
+                    let target = parent.join(other);
+                    fs::remove_file(&target).unwrap();
+                    fs::create_dir(&target).unwrap();
+                    *mutated_in_hook.lock().unwrap() = Some(other.to_string());
+                }
+            });
+            let res = clean(&f, &dirs, &base);
+            clear_faults();
+            let r = res.unwrap();
+
+            let other = mutated
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("before recycle hook must have run on the first sibling");
+            assert_eq!(r.recycled.files, 1);
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            assert_eq!(r.changed.names.len(), 1);
+            assert_eq!(r.changed.names[0].0, other);
+            assert!(lo.join(&other).is_dir());
+            assert!(lo.join("Saves").join("slot.sav").exists());
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn recycle_unit_records_changed_when_listed_sibling_becomes_reparse_point() {
+            let (base, dirs, roaming) = leftover_setup("ru-sib-link");
+            let lo = roaming.join("QzxvSibLink");
+            write(&lo.join("first.bin"), 40);
+            write(&lo.join("second.bin"), 60);
+            write(&lo.join("Saves").join("slot.sav"), 10);
+            let outside = base.join("outside.bin");
+            write(&outside, 25);
+            let elsewhere = base.join("elsewhere_dir");
+            settle();
+            let saves = crate::model::PersonalData {
+                label: "Saved progress".into(),
+                path: lo.join("Saves"),
+                bytes: 10,
+            };
+            let f = leftover(&lo, vec![saves]);
+            settle();
+
+            let mutated: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let mutated_in_hook = Arc::clone(&mutated);
+            let outside_clone = outside.clone();
+            let elsewhere_clone = elsewhere.clone();
+            let mut once = false;
+            set_hook(move |stage, parent, shown| {
+                if stage == "before recycle"
+                    && (shown == "first.bin" || shown == "second.bin")
+                    && !once
+                {
+                    once = true;
+                    let other = if shown == "first.bin" {
+                        "second.bin"
+                    } else {
+                        "first.bin"
+                    };
+                    let target = parent.join(other);
+                    fs::remove_file(&target).unwrap();
+                    #[cfg(unix)]
+                    {
+                        let _ = &elsewhere_clone;
+                        std::os::unix::fs::symlink(&outside_clone, &target).unwrap();
+                    }
+                    #[cfg(windows)]
+                    {
+                        let _ = &outside_clone;
+                        fs::create_dir(&target).unwrap();
+                        redirect(&target, &elsewhere_clone);
+                    }
+                    *mutated_in_hook.lock().unwrap() = Some(other.to_string());
+                }
+            });
+            let res = clean(&f, &dirs, &base);
+            clear_faults();
+            let r = res.unwrap();
+
+            let other = mutated
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("before recycle hook must have run on the first sibling");
+            assert_eq!(r.recycled.files, 1);
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            assert_eq!(r.changed.names.len(), 1);
+            assert_eq!(r.changed.names[0].0, other);
+            assert!(fs::symlink_metadata(lo.join(&other)).is_ok());
+            assert!(outside.exists());
+            assert!(lo.join("Saves").join("slot.sav").exists());
+
+            unlink(&lo.join(&other));
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn recycle_unit_counts_vanished_target_as_deleted_with_problem() {
+            let (r, base, lo, _) = swap_before_recycle("rvanish", |p, _| {
+                fs::remove_file(p).unwrap();
+                "removed before recycle".into()
+            });
+
+            assert_eq!(r.recycled.files, 0);
+            assert_eq!(r.deleted.files, 1);
+            assert_eq!(r.deleted.bytes, 50);
+            assert_eq!(
+                r.problems,
+                vec![
+                    "Windows reported a problem with target.bin, but it's gone; Mopper can't tell whether it's in the Recycle Bin, so it's counted as deleted."
+                ]
+            );
+            assert!(!lo.join("target.bin").exists());
+            assert!(lo.join("Saves").join("slot.sav").exists());
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn recycle_unit_refuses_whole_folder_that_becomes_cloud_before_recycle() {
+            let (base, dirs, roaming) = leftover_setup("rdir-cloud");
+            let lo = roaming.join("QzxvCloudDir");
+            write(&lo.join("cloud.bin"), 60);
+            settle();
+            let f = leftover(&lo, vec![]);
+            settle();
+
+            let mut once = false;
+            set_hook(move |stage, _, shown| {
+                if stage == "before recycle" && shown == "QzxvCloudDir" && !once {
+                    once = true;
+                    CLOUD_OF.with(|c| *c.borrow_mut() = Some("cloud.bin".into()));
+                }
+            });
+            let res = clean(&f, &dirs, &base);
+            clear_faults();
+            let r = res.unwrap();
+
+            assert_eq!(r.recycled.files, 0);
+            assert_eq!(r.deleted.files, 0);
+            assert_eq!(
+                r.problems,
+                vec![
+                    "QzxvCloudDir was left: it holds files that are only in the cloud (OneDrive). Recycling them would delete them from OneDrive too."
+                ]
+            );
+            assert!(lo.exists());
+            assert!(lo.join("cloud.bin").exists());
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
 }

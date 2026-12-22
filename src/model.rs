@@ -204,6 +204,9 @@ impl DirNode {
 /// Messages from the scanner thread to the UI.
 #[derive(Debug)]
 pub enum ScanEvent {
+    /// Resolved known folders for this scan pass (including shell-resolved
+    /// personal folders on Windows).
+    KnownDirs(Box<crate::platform::KnownDirs>),
     Drives(Vec<Drive>),
     Phase(String),
     Finding(Box<Finding>),

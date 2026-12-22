@@ -718,7 +718,9 @@ fn known_folder_path(id: &windows_core::GUID) -> Option<PathBuf> {
 }
 
 impl KnownDirs {
-    pub fn from_env() -> Self {
+    /// Known folders derived strictly from process environment variables and
+    /// `USERPROFILE` subpath fallbacks, without any Windows Shell calls.
+    pub fn from_env_vars() -> Self {
         let get = |k: &str| {
             std::env::var_os(k)
                 .filter(|v| !v.is_empty())
@@ -735,30 +737,6 @@ impl KnownDirs {
                     .and_then(|p| p.parent().map(|a| a.join("LocalLow")))
             });
         let profile_sub = |sub: &str| userprofile.as_ref().map(|p| p.join(sub));
-        #[cfg(windows)]
-        let (downloads, desktop, documents, pictures, videos, music) = {
-            use windows::Win32::UI::Shell::{
-                FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
-                FOLDERID_Pictures, FOLDERID_Videos,
-            };
-            (
-                known_folder_path(&FOLDERID_Downloads).or_else(|| profile_sub("Downloads")),
-                known_folder_path(&FOLDERID_Desktop).or_else(|| profile_sub("Desktop")),
-                known_folder_path(&FOLDERID_Documents).or_else(|| profile_sub("Documents")),
-                known_folder_path(&FOLDERID_Pictures).or_else(|| profile_sub("Pictures")),
-                known_folder_path(&FOLDERID_Videos).or_else(|| profile_sub("Videos")),
-                known_folder_path(&FOLDERID_Music).or_else(|| profile_sub("Music")),
-            )
-        };
-        #[cfg(not(windows))]
-        let (downloads, desktop, documents, pictures, videos, music) = (
-            profile_sub("Downloads"),
-            profile_sub("Desktop"),
-            profile_sub("Documents"),
-            profile_sub("Pictures"),
-            profile_sub("Videos"),
-            profile_sub("Music"),
-        );
         KnownDirs {
             local_appdata,
             locallow_appdata,
@@ -768,14 +746,35 @@ impl KnownDirs {
             program_files_x86: get("ProgramFiles(x86)").or_else(|| get("PROGRAMFILES(X86)")),
             windir: get("SystemRoot").or_else(|| get("windir")),
             temp: get("TEMP").or_else(|| get("TMP")),
+            downloads: profile_sub("Downloads"),
+            desktop: profile_sub("Desktop"),
+            documents: profile_sub("Documents"),
+            pictures: profile_sub("Pictures"),
+            videos: profile_sub("Videos"),
+            music: profile_sub("Music"),
             userprofile,
-            downloads,
-            desktop,
-            documents,
-            pictures,
-            videos,
-            music,
         }
+    }
+
+    pub fn from_env() -> Self {
+        #[cfg(windows)]
+        let mut dirs = Self::from_env_vars();
+        #[cfg(not(windows))]
+        let dirs = Self::from_env_vars();
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Shell::{
+                FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+                FOLDERID_Pictures, FOLDERID_Videos,
+            };
+            dirs.downloads = known_folder_path(&FOLDERID_Downloads).or(dirs.downloads);
+            dirs.desktop = known_folder_path(&FOLDERID_Desktop).or(dirs.desktop);
+            dirs.documents = known_folder_path(&FOLDERID_Documents).or(dirs.documents);
+            dirs.pictures = known_folder_path(&FOLDERID_Pictures).or(dirs.pictures);
+            dirs.videos = known_folder_path(&FOLDERID_Videos).or(dirs.videos);
+            dirs.music = known_folder_path(&FOLDERID_Music).or(dirs.music);
+        }
+        dirs
     }
 
     /// The same folders, keeping only those on one of `roots`. Folders

@@ -276,6 +276,7 @@ fn first_pass_with(
     measure_bin: &(impl Fn(&Path) -> u64 + Sync),
 ) -> (Vec<Drive>, KnownDirs) {
     cx.dirs = known;
+    cx.send(ScanEvent::KnownDirs(Box::new(cx.dirs.clone())));
     cx.send(ScanEvent::Drives(drives.clone()));
     // Known folders on a USB or network drive, or on a \\server\share
     // path, are not read until the user opts in to that drive (decision 7).
@@ -1375,7 +1376,14 @@ pub(crate) mod tests {
         h.join().unwrap();
         fs::remove_dir_all(&base).unwrap();
         assert_eq!(thumbs(&first), vec![2 * MB]);
-        assert_eq!(b[..2], ["Restarted".to_string(), "Drives(1)".into()]);
+        assert_eq!(
+            b[..3],
+            [
+                "Restarted".to_string(),
+                "KnownDirs".into(),
+                "Drives(1)".into()
+            ]
+        );
         assert_eq!(thumbs(&second), vec![3 * MB]);
         assert!(b.iter().any(|e| e == "DriveDone { drive: 0 }"), "{b:?}");
         assert!(missing.is_empty(), "{:?}", summary(&missing));
@@ -1420,6 +1428,7 @@ pub(crate) mod tests {
                 }
                 ScanEvent::Phase(p) => format!("Phase(\"{p}\")"),
                 ScanEvent::InstalledApps(a) => format!("InstalledApps({})", a.len()),
+                ScanEvent::KnownDirs(_) => "KnownDirs".into(),
                 ScanEvent::Drives(d) => format!("Drives({})", d.len()),
                 ScanEvent::Unlisted(u) => {
                     format!("Unlisted({:?})", u.iter().map(|x| x.0).collect::<Vec<_>>())
@@ -3602,6 +3611,73 @@ pub(crate) mod tests {
         );
         let _ = (serial_fast, serial_apps);
 
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn known_dirs_event_precedes_drives_on_initial_scan_and_rescan() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-known-dirs-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let dirs = KnownDirs {
+            downloads: Some(base.join("RedirectedDownloads")),
+            local_appdata: Some(base.join("Local")),
+            ..Default::default()
+        };
+        let drive = Drive {
+            root: base.clone(),
+            label: "Test".into(),
+            kind: DriveKind::Internal,
+            total: 1 << 30,
+            free: 1 << 20,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        let (scan, h) = serving(vec![drive], dirs.clone());
+
+        let first = until_done(&scan.events);
+        let kd_pos = first
+            .iter()
+            .position(|e| matches!(e, ScanEvent::KnownDirs(_)))
+            .expect("initial scan must emit ScanEvent::KnownDirs");
+        let drives_pos = first
+            .iter()
+            .position(|e| matches!(e, ScanEvent::Drives(_)))
+            .expect("initial scan must emit ScanEvent::Drives");
+        assert!(
+            kd_pos < drives_pos,
+            "ScanEvent::KnownDirs must precede ScanEvent::Drives: {:?}",
+            summary(&first)
+        );
+        match &first[kd_pos] {
+            ScanEvent::KnownDirs(got) => assert_eq!(got.downloads, dirs.downloads),
+            other => panic!("expected KnownDirs, got {other:?}"),
+        }
+
+        scan.commands.send(Command::Rescan).unwrap();
+        let second = until_done(&scan.events);
+        let restarted_pos = second
+            .iter()
+            .position(|e| matches!(e, ScanEvent::Restarted))
+            .expect("rescan must emit ScanEvent::Restarted");
+        let kd_pos2 = second
+            .iter()
+            .position(|e| matches!(e, ScanEvent::KnownDirs(_)))
+            .expect("rescan must emit ScanEvent::KnownDirs");
+        let drives_pos2 = second
+            .iter()
+            .position(|e| matches!(e, ScanEvent::Drives(_)))
+            .expect("rescan must emit ScanEvent::Drives");
+        assert!(
+            restarted_pos < kd_pos2 && kd_pos2 < drives_pos2,
+            "rescan order must be Restarted -> KnownDirs -> Drives: {:?}",
+            summary(&second)
+        );
+
+        drop(scan);
+        h.join().unwrap();
         fs::remove_dir_all(&base).unwrap();
     }
 
