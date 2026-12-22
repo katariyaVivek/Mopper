@@ -63,7 +63,7 @@ pub fn run(out_path: &str, include_paths: bool) -> std::io::Result<()> {
     // Validate and atomically create the target file before starting the scan
     // so existing-file (decision 22) or unwritable-path errors fail immediately.
     let mut out_file = open_new(out_path)?;
-    let dirs = KnownDirs::from_env();
+    let mut dirs = KnownDirs::from_env_vars();
     let start = *crate::STARTED.get_or_init(Instant::now);
     let scan = scanner::start(Arc::new(|| {}));
     let mut first = None;
@@ -111,6 +111,7 @@ pub fn run(out_path: &str, include_paths: bool) -> std::io::Result<()> {
                 phase = p;
                 last_files = 0;
             }
+            ScanEvent::KnownDirs(d) => dirs = *d,
             ScanEvent::Drives(d) => drives = d,
             ScanEvent::Finding(f) => {
                 first.get_or_insert(start.elapsed());

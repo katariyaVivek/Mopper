@@ -1245,7 +1245,7 @@ struct PendingSave {
 enum PendingOp {
     Save(PendingSave),
     Forget,
-    Load { was_unreadable: bool },
+    Load { was_unreadable: bool, initial: bool },
     RetryOn(PendingSave),
 }
 
@@ -1303,6 +1303,10 @@ struct HistoryState {
 impl HistoryState {
     fn forget_in_flight(&self) -> bool {
         matches!(self.pending, Some(PendingOp::Forget))
+    }
+
+    fn initial_load_in_flight(&self) -> bool {
+        matches!(self.pending, Some(PendingOp::Load { initial: true, .. }))
     }
 
     fn has_delete_error(&self) -> bool {
@@ -1501,15 +1505,12 @@ impl MopperApp {
     pub fn new(cc: &eframe::CreationContext<'_>, scan: Scan) -> Self {
         setup_style(&cc.egui_ctx);
         let _ = crate::UI_CTX.set(cc.egui_ctx.clone());
-        Self::with(scan, KnownDirs::from_env())
+        Self::with(scan, KnownDirs::from_env_vars())
     }
 
     fn with(scan: Scan, dirs: KnownDirs) -> Self {
         let history_dir = history::folder(&dirs);
-        let history_state = history_dir
-            .as_deref()
-            .map_or(history::Loaded::Off, history::load);
-        MopperApp {
+        let mut app = MopperApp {
             scan,
             dirs,
             drives: vec![],
@@ -1568,7 +1569,7 @@ impl MopperApp {
             show_in_explorer_fn: platform::show_in_explorer,
             history: HistoryState {
                 dir: history_dir,
-                state: history_state,
+                state: history::Loaded::Off,
                 changes: vec![],
                 kept_keys: Default::default(),
                 recorded_once: false,
@@ -1607,7 +1608,21 @@ impl MopperApp {
             pick_fn: platform::pick_folder,
             pending_focus: None,
             inspect_return_focus: None,
+        };
+        if let Some(dir) = app.history.dir.clone() {
+            app.dispatch_history_op(
+                PendingOp::Load {
+                    was_unreadable: false,
+                    initial: true,
+                },
+                |op_gen| history::HistoryJob::LoadOrRetrySave {
+                    op_gen,
+                    dir,
+                    pending_save: None,
+                },
+            );
         }
+        app
     }
 
     /// Whether inspecting `path` requires explicit consent before touching the
@@ -2689,6 +2704,13 @@ impl MopperApp {
                 continue;
             }
             match e {
+                ScanEvent::KnownDirs(dirs) => {
+                    self.dirs = *dirs;
+                    self.folder_explanations.clear();
+                    if let Some(insp) = self.inspected.as_mut() {
+                        insp.cache = None;
+                    }
+                }
                 ScanEvent::Drives(ds) => {
                     self.bin_after_clean.clear();
                     let new_drives = ds
@@ -3880,7 +3902,7 @@ impl MopperApp {
     /// *Turn on history*: creates the file now (that click is the consent),
     /// and keeps this scan if it has finished.
     fn turn_history_on(&mut self) {
-        if self.history.forget_in_flight() {
+        if self.history.forget_in_flight() || self.history.initial_load_in_flight() {
             return;
         }
         let Some(dir) = self.history.dir.clone() else {
@@ -3929,13 +3951,17 @@ impl MopperApp {
         match &self.history.state {
             history::Loaded::Unreadable(_) | history::Loaded::Off => {
                 let was_unreadable = matches!(self.history.state, history::Loaded::Unreadable(_));
-                self.dispatch_history_op(PendingOp::Load { was_unreadable }, |op_gen| {
-                    history::HistoryJob::LoadOrRetrySave {
+                self.dispatch_history_op(
+                    PendingOp::Load {
+                        was_unreadable,
+                        initial: false,
+                    },
+                    |op_gen| history::HistoryJob::LoadOrRetrySave {
                         op_gen,
                         dir,
                         pending_save: None,
-                    }
-                });
+                    },
+                );
             }
             history::Loaded::On(committed) => {
                 let (mut base, extra_kept) = match self.pending_save() {
@@ -4088,7 +4114,7 @@ impl MopperApp {
                     self.history.unsaved_cleaned.clear();
                 }
                 (
-                    PendingOp::Load { was_unreadable },
+                    PendingOp::Load { was_unreadable, .. },
                     history::HistoryResult::Loaded { loaded, .. },
                 ) => {
                     if was_unreadable {
@@ -10952,15 +10978,24 @@ impl MopperApp {
                 );
             }
             (Some(_), history::Loaded::Off) => {
-                title(ui, "History · off");
-                small_wrapped(
-                    ui,
-                    "Turn it on to see, when you scan again on another day, what grew since this scan. Mopper would keep only sizes, per app cache, standard folder and drive, never file or folder names, in one small file on this PC.",
-                    indent,
-                );
-                ui.add_space(4.0);
-                if action(ui, "Turn on history") {
-                    c.history_on = true;
+                if self.history.initial_load_in_flight() {
+                    title(ui, "History · checking…");
+                    small_wrapped(
+                        ui,
+                        "Checking for an existing history file on this PC.",
+                        indent,
+                    );
+                } else {
+                    title(ui, "History · off");
+                    small_wrapped(
+                        ui,
+                        "Turn it on to see, when you scan again on another day, what grew since this scan. Mopper would keep only sizes, per app cache, standard folder and drive, never file or folder names, in one small file on this PC.",
+                        indent,
+                    );
+                    ui.add_space(4.0);
+                    if action(ui, "Turn on history") {
+                        c.history_on = true;
+                    }
                 }
             }
             (Some(dir), history::Loaded::On(h)) => {
@@ -16375,8 +16410,8 @@ mod tests {
     }
 
     /// The window's state with no drives yet, and the sender the scanner
-    /// thread would use.
-    fn bare_app(dirs: KnownDirs) -> (MopperApp, std::sync::mpsc::Sender<ScanEvent>) {
+    /// thread would use, with the startup history load still pending.
+    fn bare_app_unflushed(dirs: KnownDirs) -> (MopperApp, std::sync::mpsc::Sender<ScanEvent>) {
         let (events_tx, events) = std::sync::mpsc::channel();
         let (commands, _commands_rx) = std::sync::mpsc::channel();
         let scan = Scan {
@@ -16387,6 +16422,14 @@ mod tests {
             progress: Arc::new(Progress::default()),
         };
         (MopperApp::with(scan, dirs), events_tx)
+    }
+
+    /// The window's state with no drives yet, and the sender the scanner
+    /// thread would use, after flushing any startup history load.
+    fn bare_app(dirs: KnownDirs) -> (MopperApp, std::sync::mpsc::Sender<ScanEvent>) {
+        let (mut app, events_tx) = bare_app_unflushed(dirs);
+        app.flush_history();
+        (app, events_tx)
     }
 
     fn test_drive(root: &std::path::Path) -> Drive {
@@ -22900,6 +22943,197 @@ mod tests {
         assert!(retry_us < max_us, "retry_history took {retry_us} us");
         assert!(forget_us < max_us, "forget_history took {forget_us} us");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn known_dirs_event_updates_dirs_and_invalidates_folder_caches() {
+        let (base, dirs, _ex) = setup("known-dirs-event");
+        let (mut app, events_tx) = bare_app(dirs.clone());
+        let sample_path = base.join("Downloads");
+        let cx = knowledge::Context {
+            dirs: &app.dirs,
+            apps: &app.apps,
+            apps_loaded: app.apps_loaded,
+        };
+        app.folder_explanations.insert(
+            sample_path.clone(),
+            knowledge::explain(&sample_path, false, &cx),
+        );
+        app.inspected = Some(InspectedFolder {
+            root_path: base.clone(),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::Largest,
+            stage: InspectStage::Ready {
+                root_node: DirNode::default(),
+                big_files: vec![],
+            },
+            cache: Some(InspectedCache {
+                path: base.clone(),
+                is_file: false,
+                apps_loaded: app.apps_loaded,
+                explanation: knowledge::explain(&base, false, &cx),
+                crumbs: vec![],
+            }),
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let mut updated = dirs;
+        updated.downloads = Some(base.join("RedirectedDownloads"));
+        events_tx
+            .send(ScanEvent::KnownDirs(Box::new(updated.clone())))
+            .unwrap();
+        app.drain_events();
+
+        assert_eq!(app.dirs.downloads, updated.downloads);
+        assert!(app.folder_explanations.is_empty());
+        assert!(app.inspected.as_ref().unwrap().cache.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_done_before_startup_history_load_records_once_loaded() {
+        let (base, dirs, ex) = setup("history-done-before-load");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        const DAY0: u64 = 1_765_000_000;
+        const DAY3: u64 = DAY0 + 3 * 86_400;
+
+        let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        let (key, basis) = history::key_of(&f).unwrap();
+        let mut h = history::History::new(DAY0);
+        h.record(
+            DAY0,
+            history::utc_date,
+            [history::Size {
+                at: 0,
+                key: key.clone(),
+                basis,
+                bytes: 50 * MB_,
+            }],
+        );
+        history::save(&mopper, &h).unwrap();
+
+        let (mut app, events_tx) = bare_app_unflushed(dirs);
+        (app.clock, app.cal) = (|| DAY3, history::utc_date);
+        assert!(app.history.initial_load_in_flight());
+        assert!(matches!(app.history.state, history::Loaded::Off));
+
+        f.bytes = 350 * MB_;
+        events_tx
+            .send(ScanEvent::Drives(vec![test_drive(&base)]))
+            .unwrap();
+        events_tx.send(ScanEvent::Finding(Box::new(f))).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Scan finished before startup load delivered Loaded::On, so nothing recorded yet.
+        assert!(app.auto_done);
+        assert!(!app.history.recorded_once);
+        assert!(app.history.changes.is_empty());
+
+        // Delivering startup load records the completed scan and computes growth.
+        app.flush_history();
+        assert!(!app.history.initial_load_in_flight());
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert!(app.history.recorded_once);
+        assert_eq!(app.history.changes.len(), 1);
+        assert_eq!(app.history.changes[0].key, key);
+        assert_eq!(app.history.changes[0].grew(), 300 * MB_);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn turn_history_on_is_blocked_while_startup_history_load_is_in_flight() {
+        // Case 1: existing valid history.txt must not be overwritten.
+        let (base, dirs, ex) = setup("history-block-turn-on");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        const DAY0: u64 = 1_765_000_000;
+        let f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+        let (key, basis) = history::key_of(&f).unwrap();
+        let mut existing = history::History::new(DAY0);
+        existing.record(
+            DAY0,
+            history::utc_date,
+            [history::Size {
+                at: 0,
+                key,
+                basis,
+                bytes: 120 * MB_,
+            }],
+        );
+        history::save(&mopper, &existing).unwrap();
+        let before_disk = std::fs::read_to_string(mopper.join(history::FILE)).unwrap();
+
+        let (mut app, _tx) = bare_app_unflushed(dirs);
+        assert!(app.history.initial_load_in_flight());
+        let loading_ui = painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(loading_ui.contains("History · checking…"), "{loading_ui}");
+        assert!(!loading_ui.contains("Turn on history"), "{loading_ui}");
+
+        app.turn_history_on();
+        assert!(app.history.initial_load_in_flight());
+        assert_eq!(app.history.worker.save_count(), 0);
+        app.flush_history();
+        assert!(matches!(app.history.state, history::Loaded::On(_)));
+        assert_eq!(
+            std::fs::read_to_string(mopper.join(history::FILE)).unwrap(),
+            before_disk
+        );
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Case 2: unreadable history.txt must not be overwritten either.
+        let (base2, dirs2, _ex2) = setup("history-block-turn-on-unreadable");
+        let mopper2 = dirs2.local_appdata.clone().unwrap().join("Mopper");
+        std::fs::create_dir_all(&mopper2).unwrap();
+        std::fs::write(mopper2.join(history::FILE), "mopper-history 99\n").unwrap();
+
+        let (mut app2, _tx2) = bare_app_unflushed(dirs2);
+        assert!(app2.history.initial_load_in_flight());
+        app2.turn_history_on();
+        assert_eq!(app2.history.worker.save_count(), 0);
+        app2.flush_history();
+        assert!(matches!(app2.history.state, history::Loaded::Unreadable(_)));
+        assert_eq!(
+            std::fs::read_to_string(mopper2.join(history::FILE)).unwrap(),
+            "mopper-history 99\n"
+        );
+        let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn forget_and_retry_supersede_in_flight_startup_history_load() {
+        // forget_history supersedes in-flight startup load via op_gen.
+        let (base, dirs, _ex) = setup("history-supersede-forget");
+        let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+        history::save(&mopper, &history::History::new(1_765_000_000)).unwrap();
+
+        let (mut app, _tx) = bare_app_unflushed(dirs);
+        let startup_gen = app.history.op_gen;
+        assert!(app.history.initial_load_in_flight());
+        app.forget_history();
+        assert!(app.history.op_gen > startup_gen);
+        assert!(app.history.forget_in_flight());
+        assert!(!app.history.initial_load_in_flight());
+        app.flush_history();
+        assert!(matches!(app.history.state, history::Loaded::Off));
+        assert!(!mopper.exists());
+        let _ = std::fs::remove_dir_all(&base);
+
+        // retry_history supersedes in-flight startup load via op_gen.
+        let (base2, dirs2, _ex2) = setup("history-supersede-retry");
+        let mopper2 = dirs2.local_appdata.clone().unwrap().join("Mopper");
+        history::save(&mopper2, &history::History::new(1_765_000_000)).unwrap();
+
+        let (mut app2, _tx2) = bare_app_unflushed(dirs2);
+        let startup_gen2 = app2.history.op_gen;
+        assert!(app2.history.initial_load_in_flight());
+        app2.retry_history();
+        assert!(app2.history.op_gen > startup_gen2);
+        assert!(!app2.history.initial_load_in_flight());
+        app2.flush_history();
+        assert!(matches!(app2.history.state, history::Loaded::On(_)));
+        let _ = std::fs::remove_dir_all(&base2);
     }
 
     #[test]
