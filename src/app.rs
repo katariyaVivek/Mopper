@@ -10623,7 +10623,7 @@ impl MopperApp {
                             line.push_str(&format!(", {} stayed", amount(r.left().1)));
                         }
                     }
-                    r.left().1 > 0 || !r.problems.is_empty()
+                    true
                 }
                 Some(Ok(r)) if r.recycled.bytes + r.deleted.bytes == 0 => {
                     line.push_str("nothing was removed: open it under App leftovers for why");
@@ -10690,6 +10690,10 @@ impl MopperApp {
         let recycled_any = rows
             .iter()
             .any(|&i| matches!(&self.outcome[i], Some(Ok(r)) if !r.recycled.is_empty()));
+        let any_stopped = stopped
+            || rows
+                .iter()
+                .any(|&i| matches!(&self.outcome[i], Some(Ok(r)) if r.stopped));
         if !to_clean.is_empty() && !mine_running {
             let total: u64 = to_clean.iter().map(|&i| self.reclaimable(i)).sum();
             let block = self.clean_blocker();
@@ -10756,8 +10760,18 @@ impl MopperApp {
                 c.uninstall_close = true;
             }
         } else if !mine_running {
+            if any_stopped {
+                small(
+                    ui,
+                    "Mopper stopped before finishing. Scan again to check what's left on disk.",
+                );
+                ui.add_space(4.0);
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
+                if any_stopped && self.can_scan_again() {
+                    recovery_link(ui, RecoveryAction::ScanAgain, 13.0, c);
+                }
                 if recycled_any {
                     recovery_link(ui, RecoveryAction::Tool(WinTool::RecycleBin), 13.0, c);
                 }
@@ -36455,6 +36469,175 @@ mod tests {
             "clean_left must reset Stage::Found::stopped to false"
         );
         app.finish_cleaning();
+    }
+
+    #[test]
+    fn found_panel_stopped_rows_offer_open_details_and_rescan_recovery() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let root = PathBuf::from(r"C:\");
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        let mut f0 = crate::clean::tests::finding_for(vec![root.join("LeftA")], "leftover");
+        f0.group = Group::Leftovers;
+        f0.bytes = 5 * 1024 * 1024;
+        let mut f1 = crate::clean::tests::finding_for(vec![root.join("LeftB")], "leftover");
+        f1.group = Group::Leftovers;
+        f1.bytes = 3 * 1024 * 1024;
+        app.findings = vec![f0, f1];
+        app.checked = vec![false, false];
+        app.outcome = vec![None, None];
+        app.order[Group::Leftovers as usize] = vec![0, 1];
+
+        let view = |rows: &'static [usize], stopped: bool| FoundView {
+            name: "OldApp",
+            rows,
+            shared: &[],
+            elsewhere: None,
+            stopped,
+        };
+
+        // 1. Single stopped folder with zero bytes recycled (clean stop, no problems).
+        app.outcome[0] = Some(Ok(Receipt::stopped_partway(
+            5 * 1024 * 1024,
+            clean::Log::default(),
+        )));
+        let zero_stop = painted_at(1280.0, |ui| {
+            app.found_panel(ui, view(&[0], true), &mut Clicks::default())
+        });
+        assert!(
+            zero_stop.iter().any(|t| t == "Open details"),
+            "stopped row with zero bytes removed must still offer Open details: {zero_stop:?}"
+        );
+        assert!(
+            zero_stop
+                .iter()
+                .any(|t| t.contains("Mopper stopped before finishing.")),
+            "stopped footer must explain rescan recovery: {zero_stop:?}"
+        );
+        assert!(
+            zero_stop.iter().any(|t| t == "Scan again"),
+            "stopped footer must offer Scan again when idle: {zero_stop:?}"
+        );
+        assert!(
+            !zero_stop.iter().any(|t| t == "Open Recycle Bin"),
+            "Open Recycle Bin must stay hidden when nothing was recycled: {zero_stop:?}"
+        );
+        assert!(zero_stop.iter().any(|t| t == "Close"), "{zero_stop:?}");
+
+        let c_details = click_text(1280.0, "Open details", |ui, c| {
+            app.found_panel(ui, view(&[0], true), c)
+        });
+        assert_eq!(c_details.toggle_open, Some(0));
+        assert!(c_details.scroll_to_open);
+
+        let c_scan = click_text(1280.0, "Scan again", |ui, c| {
+            app.found_panel(ui, view(&[0], true), c)
+        });
+        assert!(c_scan.scan_again);
+
+        // 2. Stopped final folder with no unstarted rows (folder 0 done, folder 1 stopped partway).
+        let mut r0_done = Receipt {
+            measured: 5 * 1024 * 1024,
+            ..Default::default()
+        };
+        r0_done.recycled.bytes = 5 * 1024 * 1024;
+        r0_done.recycled.files = 4;
+        r0_done.recycled.count = 4;
+        let mut partial_log = clean::Log::default();
+        partial_log.recycled.bytes = 1024 * 1024;
+        partial_log.recycled.files = 1;
+        partial_log.recycled.count = 1;
+        app.outcome[0] = Some(Ok(r0_done));
+        app.outcome[1] = Some(Ok(Receipt::stopped_partway(3 * 1024 * 1024, partial_log)));
+
+        // Even when view.stopped is false, r.stopped on row 1 triggers stopped recovery.
+        let final_stop = painted_at(1280.0, |ui| {
+            app.found_panel(ui, view(&[0, 1], false), &mut Clicks::default())
+        });
+        assert!(
+            final_stop.iter().any(|t| t == "Open details"),
+            "{final_stop:?}"
+        );
+        assert!(
+            final_stop
+                .iter()
+                .any(|t| t.contains("Mopper stopped before finishing.")),
+            "{final_stop:?}"
+        );
+        assert!(
+            final_stop.iter().any(|t| t == "Scan again"),
+            "{final_stop:?}"
+        );
+        assert!(
+            final_stop.iter().any(|t| t == "Open Recycle Bin"),
+            "{final_stop:?}"
+        );
+        assert!(final_stop.iter().any(|t| t == "Close"), "{final_stop:?}");
+
+        let c_final_details = click_text(1280.0, "Open details", |ui, c| {
+            app.found_panel(ui, view(&[0, 1], true), c)
+        });
+        assert_eq!(c_final_details.toggle_open, Some(1));
+        assert!(c_final_details.scroll_to_open);
+
+        let c_final_scan = click_text(1280.0, "Scan again", |ui, c| {
+            app.found_panel(ui, view(&[0, 1], true), c)
+        });
+        assert!(c_final_scan.scan_again);
+
+        // 3. When can_scan_again() is false, Scan again is hidden while Open details and Close stay.
+        app.scans_running = 1;
+        assert!(!app.can_scan_again());
+        let blocked = painted_at(1280.0, |ui| {
+            app.found_panel(ui, view(&[0, 1], true), &mut Clicks::default())
+        });
+        assert!(
+            !blocked.iter().any(|t| t == "Scan again"),
+            "Scan again must be hidden when can_scan_again() is false: {blocked:?}"
+        );
+        assert!(blocked.iter().any(|t| t == "Open details"), "{blocked:?}");
+        assert!(
+            blocked.iter().any(|t| t == "Open Recycle Bin"),
+            "{blocked:?}"
+        );
+        assert!(blocked.iter().any(|t| t == "Close"), "{blocked:?}");
+        app.scans_running = 0;
+
+        // 4. Completed run without stopped rows omits stopped note and Scan again.
+        let mut r1_done = Receipt {
+            measured: 3 * 1024 * 1024,
+            ..Default::default()
+        };
+        r1_done.recycled.bytes = 3 * 1024 * 1024;
+        r1_done.recycled.files = 2;
+        r1_done.recycled.count = 2;
+        app.outcome[1] = Some(Ok(r1_done));
+        let clean_done = painted_at(1280.0, |ui| {
+            app.found_panel(ui, view(&[0, 1], false), &mut Clicks::default())
+        });
+        assert!(
+            !clean_done
+                .iter()
+                .any(|t| t.contains("Mopper stopped before finishing.")),
+            "{clean_done:?}"
+        );
+        assert!(
+            !clean_done.iter().any(|t| t == "Scan again"),
+            "{clean_done:?}"
+        );
+        assert!(
+            clean_done.iter().any(|t| t == "Open Recycle Bin"),
+            "{clean_done:?}"
+        );
+        assert!(clean_done.iter().any(|t| t == "Close"), "{clean_done:?}");
     }
 
     #[test]
