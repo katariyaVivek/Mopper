@@ -422,8 +422,22 @@ fn opted_in_with(
     }
     let here = all.only_on(std::slice::from_ref(&d.root));
     if !here.is_empty() {
-        cx.dirs = here;
-        targeted(cx);
+        // Between scans `cx.dirs` holds the known folders on internal drives.
+        // The Start menu may be there rather than on this drive: without it,
+        // an app known only by its shortcut would drop out of the app list
+        // and its data would look like a leftover.
+        let internal = std::mem::replace(&mut cx.dirs, here);
+        let menus = KnownDirs {
+            appdata: cx.dirs.appdata.clone().or(internal.appdata.clone()),
+            programdata: cx.dirs.programdata.clone().or(internal.programdata.clone()),
+            ..Default::default()
+        };
+        targeted_with(
+            cx,
+            |cx| leftovers::known_apps_cancellable(&menus, &cx.cancel),
+            |cx| leftovers::candidates_cancellable(&cx.dirs, &cx.cancel),
+        );
+        cx.dirs = internal;
     }
 }
 
@@ -2864,6 +2878,61 @@ pub(crate) mod tests {
             summary(&cancel_events)
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rescanning_one_drive_still_knows_start_menu_apps_on_another_internal_drive() {
+        let base = std::env::temp_dir().join(format!("mopper-optin-menus-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (c_root, d_root) = (base.join("c"), base.join("d"));
+        let programdata = c_root.join("ProgramData");
+        let menu = programdata.join("Microsoft/Windows/Start Menu/Programs");
+        fs::create_dir_all(&menu).unwrap();
+        fs::write(menu.join("Zqportable Tool.lnk"), b"x").unwrap();
+        let local = d_root.join("Local");
+        fs::create_dir_all(local.join("Zqportable Tool")).unwrap();
+        fs::write(
+            local.join("Zqportable Tool").join("data.bin"),
+            vec![0u8; 3 * MB as usize],
+        )
+        .unwrap();
+        let all = KnownDirs {
+            local_appdata: Some(local),
+            programdata: Some(programdata),
+            ..Default::default()
+        };
+        let d_drive = Drive {
+            root: d_root,
+            label: "Data".into(),
+            kind: DriveKind::Internal,
+            total: 1 << 30,
+            free: 1 << 29,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        // As after the first pass: known folders on every internal drive.
+        let (mut cx, rx) = ctx(all.clone());
+        // Twice, so one rescan can't lose the folders the next one needs.
+        for _ in 0..2 {
+            opted_in_with(&mut cx, &all, 1, &d_drive, &|_| None);
+            let events: Vec<ScanEvent> = rx.try_iter().collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, ScanEvent::InstalledApps(a)
+                    if a.iter().any(|a| a.name == "Zqportable Tool"))),
+                "the shortcut on C: must stay in the app list: {:?}",
+                summary(&events)
+            );
+            assert!(
+                !events.iter().any(|e| matches!(e, ScanEvent::Finding(f)
+                    if f.group == Group::Leftovers)),
+                "an app with a shortcut on C: is not a leftover: {:?}",
+                summary(&events)
+            );
+        }
         let _ = fs::remove_dir_all(&base);
     }
 
