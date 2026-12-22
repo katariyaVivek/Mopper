@@ -55,7 +55,11 @@ const SAFE: Color32 = Color32::from_rgb(0x3C, 0xCB, 0x9A);
 const CAUTION: Color32 = Color32::from_rgb(0xF2, 0xB4, 0x53);
 
 const SIZE_COL: f32 = 112.0;
-const ROW_RIGHT_RESERVE: f32 = 40.0 + SIZE_COL + 12.0;
+const SIZE_RIGHT_INSET: f32 = 40.0;
+const RAIL_SECTION: f32 = 16.0;
+const RAIL_ITEM: f32 = 50.0;
+const INSPECT_SIZE_RIGHT_INSET: f32 = SIZE_RIGHT_INSET - RAIL_SECTION;
+const ROW_RIGHT_RESERVE: f32 = SIZE_RIGHT_INSET + SIZE_COL + 12.0;
 const ROW_MID_MIN_W: f32 = 60.0;
 /// *Installed apps* shows its largest this many until *Show all*.
 const APPS_SHOWN: usize = 12;
@@ -7759,13 +7763,7 @@ impl MopperApp {
             let color = verdict_color(ex.verdict);
             ui.horizontal(|ui| {
                 ui.add_space(indent);
-                Frame::new()
-                    .stroke(Stroke::new(1.0, color))
-                    .corner_radius(10.0)
-                    .inner_margin(Margin::symmetric(8, 1))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(&ex.badge).size(12.0).color(color));
-                    });
+                verdict_pill(ui, &ex.badge, color);
             });
             ui.add_space(2.0);
         }
@@ -8370,10 +8368,10 @@ impl MopperApp {
         };
 
         let card = Frame::new()
-            .fill(DEEP)
+            .fill(ABYSS)
             .stroke(Stroke::new(1.0, SHORE))
             .corner_radius(8.0)
-            .inner_margin(Margin::same(16))
+            .inner_margin(Margin::same(RAIL_SECTION as i8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
@@ -8422,13 +8420,14 @@ impl MopperApp {
 
                 // Row 3: Folder name + verdict badge + fixed 112 px size column
                 let row_w = ui.available_width();
-                let left_w = (row_w - SIZE_COL - 12.0).max(80.0);
+                let left_w = (row_w - SIZE_COL - INSPECT_SIZE_RIGHT_INSET - 12.0).max(80.0);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     ui.allocate_ui_with_layout(
                         Vec2::new(left_w, 0.0),
                         egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
+                            ui.set_min_width(left_w);
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                             let title_resp = ui.add(egui::Label::new(role_text(&title, TypeRole::Heading, FOAM)).wrap());
                             a11y::heading(&title_resp, &title, 2);
@@ -8440,14 +8439,7 @@ impl MopperApp {
                                         | InspectStage::File { .. }
                                 )
                             {
-                                let color = verdict_color(ex.verdict);
-                                Frame::new()
-                                    .stroke(Stroke::new(1.0, color))
-                                    .corner_radius(10.0)
-                                    .inner_margin(Margin::symmetric(8, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(role_text(&ex.badge, TypeRole::Caption, color));
-                                    });
+                                verdict_pill(ui, &ex.badge, verdict_color(ex.verdict));
                             }
                         },
                     );
@@ -8455,6 +8447,7 @@ impl MopperApp {
                         Vec2::new(SIZE_COL, 24.0),
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
+                            ui.set_min_width(SIZE_COL);
                             if !size_str.is_empty() {
                                 tabular_label(ui, &size_str, TypeRole::Heading, size_color);
                             }
@@ -8979,10 +8972,10 @@ impl MopperApp {
         let scan_blocker = self.scan_drive_blocker();
         let mut text_rect = Rect::NOTHING;
         Frame::new()
-            .fill(DEEP)
+            .fill(ABYSS)
             .stroke(Stroke::new(1.0, SHORE))
             .corner_radius(8.0)
-            .inner_margin(Margin::symmetric(18, 14))
+            .inner_margin(Margin::symmetric(RAIL_SECTION as i8, 14))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let btn_w = ui
@@ -9172,12 +9165,12 @@ impl MopperApp {
         };
         let mut text_rect = Rect::NOTHING;
         let resp = Frame::new()
-            .fill(DEEP)
+            .fill(ABYSS)
             .stroke(Stroke::new(1.0, SHORE))
             .corner_radius(8.0)
             .inner_margin(Margin {
-                left: 16,
-                right: 16,
+                left: RAIL_SECTION as i8,
+                right: RAIL_SECTION as i8,
                 top: 12,
                 bottom: 12,
             })
@@ -9331,7 +9324,7 @@ impl MopperApp {
                 hline(ui);
                 let width = ui.available_width();
                 let title_w = 230.0;
-                let cons_dx = 28.0 + title_w + 12.0;
+                let cons_dx = RAIL_SECTION + title_w + 12.0;
                 let cons_w = row_mid_width(width, cons_dx, 0.0);
                 let date = history::date_text(r.since, now, self.cal);
                 let text = match r.cleaned_from {
@@ -9350,7 +9343,10 @@ impl MopperApp {
                 let p = ui.painter();
                 let tg = trunc(p, &r.label, 15.0, FOAM, title_w, false);
                 p.galley(
-                    Pos2::new(rect.min.x + 28.0, rect.center().y - tg.size().y / 2.0),
+                    Pos2::new(
+                        rect.min.x + RAIL_SECTION,
+                        rect.center().y - tg.size().y / 2.0,
+                    ),
                     tg,
                     FOAM,
                 );
@@ -9368,11 +9364,11 @@ impl MopperApp {
             if let Some(note) = self.coverage_note() {
                 hline(ui);
                 ui.add_space(8.0);
-                small_wrapped(ui, &note, 28.0);
+                small_wrapped(ui, &note, RAIL_SECTION);
                 if self.can_retry() {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        ui.add_space(28.0);
+                        ui.add_space(RAIL_SECTION);
                         if link(ui, "Retry as administrator", 12.0) {
                             c.retry = true;
                         }
@@ -9615,8 +9611,8 @@ impl MopperApp {
         Frame::new()
             .fill(DEEP)
             .inner_margin(Margin {
-                left: 28,
-                right: 40,
+                left: RAIL_SECTION as i8,
+                right: SIZE_RIGHT_INSET as i8,
                 top: 8,
                 bottom: 8,
             })
@@ -9742,7 +9738,7 @@ impl MopperApp {
         let mut clicked = false;
         let m = self.motion();
         Frame::new()
-            .fill(if open { CURRENT } else { DEEP })
+            .fill(if open { DEEP } else { ABYSS })
             .stroke(Stroke::new(1.0, SHORE))
             .corner_radius(8.0)
             .show(ui, |ui| {
@@ -9780,7 +9776,7 @@ impl MopperApp {
                         )
                         .x;
                         let avail = ui.available_width();
-                        let indent = 28.0;
+                        let indent = RAIL_SECTION;
                         let gap = 12.0;
                         let right_pad = 16.0;
                         let max_text_w = (avail - indent - gap - clear_w - right_pad).max(0.0);
@@ -9864,7 +9860,7 @@ impl MopperApp {
                         hline(ui);
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            ui.add_space(28.0);
+                            ui.add_space(RAIL_SECTION);
                             let t = if self.apps_all {
                                 "Show fewer".to_string()
                             } else {
@@ -9882,7 +9878,7 @@ impl MopperApp {
                         small_wrapped(
                             ui,
                             "Not measured: Windows doesn't say where the app is installed, it's on a drive Mopper hasn't scanned, or its folder is shared with other apps.",
-                            28.0,
+                            RAIL_SECTION,
                         );
                         ui.add_space(6.0);
                     }
@@ -9912,7 +9908,7 @@ impl MopperApp {
         let lg = action
             .map(|a| p.layout_no_wrap(a.into(), FontId::proportional(13.0), Color32::PLACEHOLDER));
         let link_w = lg.as_ref().map_or(0.0, |g| g.size().x + 16.0);
-        let title_w = 230.0f32.min(row_mid_width(width, 28.0, link_w).max(80.0));
+        let title_w = 230.0f32.min(row_mid_width(width, RAIL_SECTION, link_w).max(80.0));
         let tg = trunc(
             p,
             &r.app.name,
@@ -9929,7 +9925,7 @@ impl MopperApp {
         } else {
             &r.app.publisher
         };
-        let about_x = 28.0 + title_w + 12.0;
+        let about_x = RAIL_SECTION + title_w + 12.0;
         let about_w = row_mid_width(width, about_x, link_w);
         let mut about_elided = false;
         let ag = if about_w > ROW_MID_MIN_W && !about.is_empty() {
@@ -9955,7 +9951,10 @@ impl MopperApp {
         }
         let p = ui.painter();
         p.galley(
-            Pos2::new(rect.min.x + 28.0, rect.center().y - tg.size().y / 2.0),
+            Pos2::new(
+                rect.min.x + RAIL_SECTION,
+                rect.center().y - tg.size().y / 2.0,
+            ),
             tg,
             FOAM,
         );
@@ -10508,7 +10507,7 @@ impl MopperApp {
     /// History, at the foot of the list: off with the offer to turn it on,
     /// or on with where it's kept and *Forget history* (decision 19).
     fn history_block(&self, ui: &mut Ui, c: &mut Clicks) {
-        let indent = 16.0;
+        let indent = RAIL_SECTION;
         let now = (self.clock)();
         let title = |ui: &mut Ui, t: &str| {
             ui.horizontal(|ui| {
@@ -10713,7 +10712,7 @@ impl MopperApp {
                 );
                 let p = ui.painter();
                 p.text(
-                    Pos2::new(rect.min.x + 28.0, rect.center().y),
+                    Pos2::new(rect.min.x + RAIL_SECTION, rect.center().y),
                     Align2::LEFT_CENTER,
                     m.name,
                     FontId::proportional(15.0),
@@ -10775,7 +10774,7 @@ impl MopperApp {
                         let copy_label = if copied { "Copied" } else { "Copy command" };
                         let copy_color = if copied { SAFE } else { SHALLOWS };
                         ui.horizontal(|ui| {
-                            ui.add_space(28.0);
+                            ui.add_space(RAIL_SECTION);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.add(
@@ -10880,15 +10879,16 @@ impl MopperApp {
                 CAUTION,
             ),
         };
+        let header_x = if g == Group::CachesTemp {
+            RAIL_ITEM
+        } else {
+            RAIL_SECTION
+        };
+        let card_min = ui.cursor().min;
+        let card_w = ui.available_width();
+        let bg_idx = ui.painter().add(Shape::Noop);
         // Header
-        let (rect, hdr_resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(
-            Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height())),
-            0.0,
-            stripe,
-        );
+        let (rect, hdr_resp) = ui.allocate_exact_size(Vec2::new(card_w, 56.0), Sense::hover());
         if g == Group::CachesTemp {
             let state = if rec_on == 0 {
                 0
@@ -10915,10 +10915,10 @@ impl MopperApp {
         }
         let p = ui.painter().clone();
         let title_g = p.layout_no_wrap(name.into(), FontId::new(15.0, semi()), FOAM);
-        let title_max_x = rect.min.x + 50.0 + title_g.size().x;
+        let title_max_x = rect.min.x + header_x + title_g.size().x;
         p.galley(
             Pos2::new(
-                rect.min.x + 50.0,
+                rect.min.x + header_x,
                 rect.min.y + 18.0 - title_g.size().y / 2.0,
             ),
             title_g,
@@ -10927,28 +10927,30 @@ impl MopperApp {
         let total_text = has_items.then(|| amount(total));
         let total_min_x = if let Some(t) = &total_text {
             let tg = layout_tabular(&p, t, FontId::new(15.0, semi()), FOAM);
-            let tr = Align2::RIGHT_CENTER
-                .anchor_size(Pos2::new(rect.max.x - 40.0, rect.center().y), tg.size());
+            let tr = Align2::RIGHT_CENTER.anchor_size(
+                Pos2::new(rect.max.x - SIZE_RIGHT_INSET, rect.center().y),
+                tg.size(),
+            );
             p.galley(tr.min, tg, FOAM);
             tr.min.x
         } else {
-            rect.max.x - 40.0
+            rect.max.x - SIZE_RIGHT_INSET
         };
         let show_clear = checked_count > 0 && matches!(self.clean_state, CleanState::Idle);
         let clear_link = show_clear.then(|| {
             let cg = p.layout_no_wrap("Clear".into(), FontId::proportional(13.0), SHALLOWS);
-            let clear_max_x = (total_min_x - 12.0).min(rect.max.x - SIZE_COL - 40.0);
+            let clear_max_x = (total_min_x - 12.0).min(rect.max.x - SIZE_COL - SIZE_RIGHT_INSET);
             let clear_min_x = clear_max_x - cg.size().x;
             (cg, clear_min_x)
         });
         let clear_link = clear_link.filter(|&(_, clear_min_x)| clear_min_x >= title_max_x + 12.0);
         let sub_max_x = match &clear_link {
-            Some((_, clear_min_x)) => (*clear_min_x - 12.0).min(rect.max.x - SIZE_COL - 52.0),
-            None => rect.max.x - SIZE_COL - 52.0,
+            Some((_, clear_min_x)) => (*clear_min_x - 12.0).min(rect.max.x - ROW_RIGHT_RESERVE),
+            None => rect.max.x - ROW_RIGHT_RESERVE,
         };
-        let w = (sub_max_x - (rect.min.x + 50.0)).max(0.0);
+        let w = (sub_max_x - (rect.min.x + header_x)).max(0.0);
         p.galley(
-            Pos2::new(rect.min.x + 50.0, rect.min.y + 30.0),
+            Pos2::new(rect.min.x + header_x, rect.min.y + 30.0),
             trunc(&p, sub, 13.0, MIST, w, false),
             MIST,
         );
@@ -10980,169 +10982,197 @@ impl MopperApp {
             hline(ui);
             if filtering {
                 note_row(ui, "No matching items.");
-                return;
-            }
-            let msg: String = match self
-                .drives
-                .get(self.drive_sel)
-                .map(|d| (d.letter(), &d.status))
-            {
-                Some((letter, DriveStatus::NotScanned)) => {
-                    format!("Scan {letter} to check this drive.")
-                }
-                Some((letter, DriveStatus::Queued | DriveStatus::Scanning(_))) => {
-                    format!("Scanning {letter}…")
-                }
-                Some((letter, DriveStatus::Failed(_))) => format!("Couldn't read {letter}."),
-                Some((letter, DriveStatus::Stopped)) => {
-                    format!("Scan stopped before finishing {letter}.")
-                }
-                _ => match g {
-                    Group::CachesTemp if !self.auto_done && !self.scan_stopped => "Looking…".into(),
-                    Group::Leftovers if !self.apps_loaded && !self.scan_stopped => {
-                        "Checked after caches, once the installed-app list is read.".into()
-                    }
-                    _ if self.scan_stopped => {
-                        "Scan stopped before finishing. Run Scan again for a complete check.".into()
-                    }
-                    _ => "Nothing found here.".into(),
-                },
-            };
-            note_row(ui, &msg);
-            return;
-        }
-        if !visible_rows.is_empty() {
-            let cache_id = ui.scope_id().with(("group_row_heights", g as usize));
-            let width_bucket = ui.available_width().round() as i32;
-            let mut cache = ui.ctx().data_mut(|d| {
-                std::mem::take(d.get_temp_mut_or_default::<GroupRowHeightCache>(cache_id))
-            });
-            cache.sync_layout(width_bucket, narrow, self.findings.len());
-
-            let gap = ui.spacing().item_spacing.y;
-            let list_top = ui.cursor().min.y;
-            let clip = ui.clip_rect();
-            let clip_positive = clip.is_positive();
-            let (win_start, win_end) = if !clip_positive {
-                (0, 0)
             } else {
-                let mut y = list_top;
-                let mut first_vis: Option<usize> = None;
-                let mut last_vis = 0usize;
-                for (pos, &(i, _, fp)) in visible_rows.iter().enumerate() {
-                    let est_h = cache.height_for(i, fp);
-                    let mut stride = 1.0 + est_h + 2.0 * gap;
-                    if self.open_row == Some(i) || cache.animating_rows.contains(&i) {
-                        let disc_id = Id::unique(("row_disc", i));
-                        let reveal_h = ui
-                            .ctx()
-                            .data(|d| d.get_temp::<f32>(disc_id.with("height")))
-                            .unwrap_or(0.0);
-                        stride += reveal_h;
+                let msg: String = match self
+                    .drives
+                    .get(self.drive_sel)
+                    .map(|d| (d.letter(), &d.status))
+                {
+                    Some((letter, DriveStatus::NotScanned)) => {
+                        format!("Scan {letter} to check this drive.")
                     }
-                    let next_y = y + stride;
-                    if next_y > clip.min.y && y < clip.max.y {
-                        if first_vis.is_none() {
-                            first_vis = Some(pos);
+                    Some((letter, DriveStatus::Queued | DriveStatus::Scanning(_))) => {
+                        format!("Scanning {letter}…")
+                    }
+                    Some((letter, DriveStatus::Failed(_))) => {
+                        format!("Couldn't read {letter}.")
+                    }
+                    Some((letter, DriveStatus::Stopped)) => {
+                        format!("Scan stopped before finishing {letter}.")
+                    }
+                    _ => match g {
+                        Group::CachesTemp if !self.auto_done && !self.scan_stopped => {
+                            "Looking…".into()
                         }
-                        last_vis = pos;
-                    }
-                    y = next_y;
-                }
-                match first_vis {
-                    Some(first) => (
-                        first.saturating_sub(1),
-                        (last_vis + 2).min(visible_rows.len()),
-                    ),
-                    None => {
-                        if list_top >= clip.max.y {
-                            (0, 1)
-                        } else if y <= clip.min.y {
-                            (visible_rows.len() - 1, visible_rows.len())
-                        } else {
-                            (0, 0)
+                        Group::Leftovers if !self.apps_loaded && !self.scan_stopped => {
+                            "Checked after caches, once the installed-app list is read.".into()
                         }
-                    }
-                }
-            };
-
-            let focused_id = ui.ctx().memory(|m| m.focused());
-            let list_scope = ui.scope_id();
-            let mut skipped_space = 0.0f32;
-            let mut skipped_ids = 0usize;
-            let flush_skipped = |ui: &mut Ui, space: &mut f32, ids: &mut usize| {
-                if *space > 0.0 {
-                    ui.add_space(*space);
-                    *space = 0.0;
-                }
-                if *ids > 0 {
-                    ui.skip_ahead_auto_ids(*ids);
-                    *ids = 0;
-                }
-            };
-
-            for (pos, &(i, reclaimable, fp)) in visible_rows.iter().enumerate() {
-                let in_window = pos >= win_start && pos < win_end;
-                let is_focused = focused_id.is_some_and(|fid| {
-                    // Match `ui.push_id(i, ...)`, which wraps `i` in `IdSalt::new(i)` before `scope_id.with(...)`.
-                    let row_scope = list_scope.with(egui::IdSalt::new(i));
-                    fid == row_scope.with(("cb", i)) || fid == finding_row_id(i)
-                });
-                let must_render = if clip_positive {
-                    in_window
-                        || is_focused
-                        || self.open_row == Some(i)
-                        || self.scroll_to_row == Some(i)
-                        || cache.animating_rows.contains(&i)
-                } else {
-                    self.scroll_to_row == Some(i)
+                        _ if self.scan_stopped => {
+                            "Scan stopped before finishing. Run Scan again for a complete check."
+                                .into()
+                        }
+                        _ => "Nothing found here.".into(),
+                    },
                 };
-                if !must_render {
-                    let est_h = cache.height_for(i, fp);
-                    skipped_space += 1.0 + est_h + 2.0 * gap;
-                    skipped_ids += 1;
-                    continue;
+                note_row(ui, &msg);
+            }
+        } else {
+            if !visible_rows.is_empty() {
+                let cache_id = ui.scope_id().with(("group_row_heights", g as usize));
+                let width_bucket = ui.available_width().round() as i32;
+                let mut cache = ui.ctx().data_mut(|d| {
+                    std::mem::take(d.get_temp_mut_or_default::<GroupRowHeightCache>(cache_id))
+                });
+                cache.sync_layout(width_bucket, narrow, self.findings.len());
+
+                let gap = ui.spacing().item_spacing.y;
+                let list_top = ui.cursor().min.y;
+                let clip = ui.clip_rect();
+                let clip_positive = clip.is_positive();
+                let (win_start, win_end) = if !clip_positive {
+                    (0, 0)
+                } else {
+                    let mut y = list_top;
+                    let mut first_vis: Option<usize> = None;
+                    let mut last_vis = 0usize;
+                    for (pos, &(i, _, fp)) in visible_rows.iter().enumerate() {
+                        let est_h = cache.height_for(i, fp);
+                        let mut stride = 1.0 + est_h + 2.0 * gap;
+                        if self.open_row == Some(i) || cache.animating_rows.contains(&i) {
+                            let disc_id = Id::unique(("row_disc", i));
+                            let reveal_h = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<f32>(disc_id.with("height")))
+                                .unwrap_or(0.0);
+                            stride += reveal_h;
+                        }
+                        let next_y = y + stride;
+                        if next_y > clip.min.y && y < clip.max.y {
+                            if first_vis.is_none() {
+                                first_vis = Some(pos);
+                            }
+                            last_vis = pos;
+                        }
+                        y = next_y;
+                    }
+                    match first_vis {
+                        Some(first) => (
+                            first.saturating_sub(1),
+                            (last_vis + 2).min(visible_rows.len()),
+                        ),
+                        None => {
+                            if list_top >= clip.max.y {
+                                (0, 1)
+                            } else if y <= clip.min.y {
+                                (visible_rows.len() - 1, visible_rows.len())
+                            } else {
+                                (0, 0)
+                            }
+                        }
+                    }
+                };
+
+                let focused_id = ui.ctx().memory(|m| m.focused());
+                let list_scope = ui.scope_id();
+                let mut skipped_space = 0.0f32;
+                let mut skipped_ids = 0usize;
+                let flush_skipped = |ui: &mut Ui, space: &mut f32, ids: &mut usize| {
+                    if *space > 0.0 {
+                        ui.add_space(*space);
+                        *space = 0.0;
+                    }
+                    if *ids > 0 {
+                        ui.skip_ahead_auto_ids(*ids);
+                        *ids = 0;
+                    }
+                };
+
+                for (pos, &(i, reclaimable, fp)) in visible_rows.iter().enumerate() {
+                    let in_window = pos >= win_start && pos < win_end;
+                    let is_focused = focused_id.is_some_and(|fid| {
+                        // Match `ui.push_id(i, ...)`, which wraps `i` in `IdSalt::new(i)` before `scope_id.with(...)`.
+                        let row_scope = list_scope.with(egui::IdSalt::new(i));
+                        fid == row_scope.with(("cb", i)) || fid == finding_row_id(i)
+                    });
+                    let must_render = if clip_positive {
+                        in_window
+                            || is_focused
+                            || self.open_row == Some(i)
+                            || self.scroll_to_row == Some(i)
+                            || cache.animating_rows.contains(&i)
+                    } else {
+                        self.scroll_to_row == Some(i)
+                    };
+                    if !must_render {
+                        let est_h = cache.height_for(i, fp);
+                        skipped_space += 1.0 + est_h + 2.0 * gap;
+                        skipped_ids += 1;
+                        continue;
+                    }
+                    flush_skipped(ui, &mut skipped_space, &mut skipped_ids);
+                    let (measured_h, reveal_active) = ui
+                        .push_id(i, |ui| {
+                            hline(ui);
+                            self.row_with_reclaimable(ui, i, reclaimable, c, narrow)
+                        })
+                        .inner;
+                    cache.record_height(i, fp, measured_h);
+                    cache.set_animating(i, self.open_row == Some(i) || reveal_active);
                 }
                 flush_skipped(ui, &mut skipped_space, &mut skipped_ids);
-                let (measured_h, reveal_active) = ui
-                    .push_id(i, |ui| {
-                        hline(ui);
-                        self.row_with_reclaimable(ui, i, reclaimable, c, narrow)
-                    })
-                    .inner;
-                cache.record_height(i, fp, measured_h);
-                cache.set_animating(i, self.open_row == Some(i) || reveal_active);
-            }
-            flush_skipped(ui, &mut skipped_space, &mut skipped_ids);
 
-            ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
+                ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
+            }
+            if !filtering && (hidden.0 > 0 || more) {
+                hline(ui);
+                let text = if more {
+                    "Show fewer".to_string()
+                } else if g == Group::CachesTemp || hidden.2 > 0 {
+                    format!(
+                        "Show {} more · {} of {} selected",
+                        hidden.0,
+                        amount(hidden.2),
+                        amount(hidden.1)
+                    )
+                } else {
+                    format!("Show {} more · {}", hidden.0, amount(hidden.1))
+                };
+                ui.horizontal(|ui| {
+                    ui.set_height(36.0);
+                    ui.add_space(RAIL_ITEM);
+                    if link_labeled(ui, &text, &format!("{text}: {name}"), 13.0) {
+                        c.show_more = Some(g);
+                    }
+                });
+            }
+            if g == Group::CachesTemp && !self.auto_done && !self.scan_stopped {
+                hline(ui);
+                note_row(ui, "Still looking…");
+            }
         }
-        if !filtering && (hidden.0 > 0 || more) {
-            hline(ui);
-            let text = if more {
-                "Show fewer".to_string()
-            } else if g == Group::CachesTemp || hidden.2 > 0 {
-                format!(
-                    "Show {} more · {} of {} selected",
-                    hidden.0,
-                    amount(hidden.2),
-                    amount(hidden.1)
-                )
-            } else {
-                format!("Show {} more · {}", hidden.0, amount(hidden.1))
-            };
-            ui.horizontal(|ui| {
-                ui.set_height(36.0);
-                ui.add_space(50.0);
-                if link_labeled(ui, &text, &format!("{text}: {name}"), 13.0) {
-                    c.show_more = Some(g);
-                }
-            });
-        }
-        if g == Group::CachesTemp && !self.auto_done && !self.scan_stopped {
-            hline(ui);
-            note_row(ui, "Still looking…");
-        }
+        let card_rect = Rect::from_min_max(
+            card_min,
+            Pos2::new(
+                card_min.x + card_w,
+                (ui.cursor().min.y - ui.spacing().item_spacing.y).max(card_min.y),
+            ),
+        );
+        ui.painter().set(
+            bg_idx,
+            Shape::Rect(egui::epaint::RectShape::new(
+                card_rect,
+                CornerRadius::same(8),
+                DEEP,
+                Stroke::new(1.0, SHORE),
+                egui::StrokeKind::Inside,
+            )),
+        );
+        let stripe_inset_y = 10.0f32.min(card_rect.height() * 0.25);
+        let stripe_rect = Rect::from_min_max(
+            Pos2::new(card_rect.min.x + 6.0, card_rect.min.y + stripe_inset_y),
+            Pos2::new(card_rect.min.x + 10.0, card_rect.max.y - stripe_inset_y),
+        );
+        ui.painter().rect_filled(stripe_rect, 2.0, stripe);
     }
 
     #[cfg(test)]
@@ -11231,7 +11261,15 @@ impl MopperApp {
             }
         });
         let reclaimable = f.bytes.saturating_sub(kept);
-        Frame::new().fill(CURRENT).inner_margin(Margin { left: 50, right: 40, top: 4, bottom: 16 }).show(ui, |ui| {
+        Frame::new()
+            .fill(CURRENT)
+            .inner_margin(Margin {
+                left: RAIL_ITEM as i8,
+                right: SIZE_RIGHT_INSET as i8,
+                top: 4,
+                bottom: 16,
+            })
+            .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -11245,9 +11283,7 @@ impl MopperApp {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     if f.confidence == Confidence::Possible {
                         let badge = if f.group == Group::Leftovers { "Possible leftover" } else { "Not verified" };
-                        Frame::new().stroke(Stroke::new(1.0, CAUTION)).corner_radius(10.0).inner_margin(Margin::symmetric(8, 1)).show(ui, |ui| {
-                            ui.label(RichText::new(badge).size(12.0).color(CAUTION));
-                        });
+                        verdict_pill(ui, badge, CAUTION);
                         ui.add_space(4.0);
                     }
                     ui.add(egui::Label::new(RichText::new(opened_sentence(f, kept, kept_label)).size(15.0).color(FOAM)).wrap());
@@ -12352,7 +12388,7 @@ fn paint_tabular(
 fn size_text(p: &egui::Painter, row: Rect, text: &str, color: Color32) {
     paint_tabular(
         p,
-        Pos2::new(row.max.x - 40.0, row.center().y),
+        Pos2::new(row.max.x - SIZE_RIGHT_INSET, row.center().y),
         Align2::RIGHT_CENTER,
         text,
         FontId::new(15.0, semi()),
@@ -12983,17 +13019,21 @@ fn disclosure_header(ui: &mut Ui, m: Motion, open: bool, h: &CardHeader<'_>) -> 
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
     let p = ui.painter();
     paint_card_header(ui, rect, open, &resp, ControlState::of(ui, &resp, true));
-    let w = (rect.width() - 16.0 - SIZE_COL - 40.0).max(1.0);
+    let w = (rect.width() - RAIL_SECTION - SIZE_COL - SIZE_RIGHT_INSET).max(1.0);
     let title_g = two_tone_trunc(p, h.title, h.muted, 15.0, 13.0, w);
     let title_cut = title_g.elided;
     p.galley(
-        Pos2::new(rect.min.x + 16.0, rect.min.y + 7.0),
+        Pos2::new(rect.min.x + RAIL_SECTION, rect.min.y + 7.0),
         title_g,
         FOAM,
     );
     let sub_g = trunc(p, h.sub, 13.0, MIST, w, false);
     let sub_cut = sub_g.elided;
-    p.galley(Pos2::new(rect.min.x + 16.0, rect.min.y + 27.0), sub_g, MIST);
+    p.galley(
+        Pos2::new(rect.min.x + RAIL_SECTION, rect.min.y + 27.0),
+        sub_g,
+        MIST,
+    );
     if let Some(s) = h.size {
         size_text(p, rect, s, FOAM);
     }
@@ -13143,7 +13183,7 @@ fn finding_row(
     // it is never cut off.
     let width = ui.available_width();
     let title_w = if narrow { 200.0 } else { 230.0 };
-    let cons_dx = 50.0 + title_w + 12.0;
+    let cons_dx = RAIL_ITEM + title_w + 12.0;
     let cons_w = row_mid_width(width, cons_dx, 0.0);
     let cons = (cons_w > ROW_MID_MIN_W).then(|| wrap_mist(ui, consequence.to_string(), cons_w));
     let h = cons
@@ -13202,7 +13242,7 @@ fn finding_row(
     let tg = trunc(p, title, 15.0, FOAM, title_w, false);
     let cut = tg.elided;
     p.galley(
-        Pos2::new(rect.min.x + 50.0, rect.center().y - tg.size().y / 2.0),
+        Pos2::new(rect.min.x + RAIL_ITEM, rect.center().y - tg.size().y / 2.0),
         tg,
         FOAM,
     );
@@ -13633,7 +13673,7 @@ fn inspect_item_row_inner(
 ) -> bool {
     let h = if is_dir { 34.0 } else { 30.0 };
     let width = ui.available_width();
-    let avail_mid = (width - 4.0 - SIZE_COL - 12.0 - 24.0).max(40.0);
+    let avail_mid = (width - INSPECT_SIZE_RIGHT_INSET - SIZE_COL - 12.0).max(40.0);
     let color = if is_dir { FOAM } else { MIST };
     let meta_text = folder_meta_text(meta.share, meta.files, meta.newest);
     let (ng, mg) = {
@@ -13686,17 +13726,8 @@ fn inspect_item_row_inner(
             );
         }
     }
-    if is_dir {
-        let c = Pos2::new(rect.min.x + 10.0, rect.center().y);
-        let pts = vec![
-            c + Vec2::new(-2.0, -4.0),
-            c + Vec2::new(3.0, 0.0),
-            c + Vec2::new(-2.0, 4.0),
-        ];
-        p.add(Shape::convex_polygon(pts, MIST, Stroke::NONE));
-    }
-    let name_x = rect.min.x + 24.0;
-    let size_right = rect.max.x - 4.0;
+    let name_x = rect.min.x;
+    let size_right = rect.max.x - INSPECT_SIZE_RIGHT_INSET;
     p.galley(
         Pos2::new(name_x, rect.center().y - ng.size().y / 2.0),
         ng,
@@ -13719,6 +13750,15 @@ fn inspect_item_row_inner(
         role_font(TypeRole::Body),
         color,
     );
+    if is_dir {
+        let c = Pos2::new(rect.max.x - 6.0, rect.center().y);
+        let pts = vec![
+            c + Vec2::new(-2.0, -4.0),
+            c + Vec2::new(3.0, 0.0),
+            c + Vec2::new(-2.0, 4.0),
+        ];
+        p.add(Shape::convex_polygon(pts, MIST, Stroke::NONE));
+    }
     if !is_dir && cut {
         paint_focus_ring(ui, rect, 4.0, &resp);
     }
@@ -13842,6 +13882,16 @@ fn verdict_color(verdict: knowledge::Verdict) -> Color32 {
         knowledge::Verdict::AppData => FOAM,
         knowledge::Verdict::Review => CAUTION,
     }
+}
+
+fn verdict_pill(ui: &mut Ui, label: &str, color: Color32) {
+    Frame::new()
+        .stroke(Stroke::new(1.0, color))
+        .corner_radius(10.0)
+        .inner_margin(Margin::symmetric(8, 1))
+        .show(ui, |ui| {
+            ui.label(role_text(label, TypeRole::Caption, color));
+        });
 }
 
 /// Water-styled drop overlay shown while dragging files/folders over Mopper.
@@ -14169,7 +14219,7 @@ fn hline(ui: &mut Ui) {
 fn note_row(ui: &mut Ui, text: &str) {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
     ui.painter().text(
-        Pos2::new(r.min.x + 50.0, r.center().y),
+        Pos2::new(r.min.x + RAIL_ITEM, r.center().y),
         Align2::LEFT_CENTER,
         text,
         FontId::proportional(13.0),
@@ -14858,7 +14908,7 @@ fn collapsible_card(
 ) -> bool {
     let mut clicked = false;
     Frame::new()
-        .fill(if open { CURRENT } else { DEEP })
+        .fill(if open { DEEP } else { ABYSS })
         .stroke(Stroke::new(1.0, SHORE))
         .corner_radius(8.0)
         .show(ui, |ui| {
@@ -46457,6 +46507,544 @@ mod tests {
         assert!(
             overlay_text.contains("Mopper measures only what you drop and changes nothing."),
             "{overlay_text}"
+        );
+    }
+
+    #[test]
+    fn checklist_rail_constants_are_synchronized() {
+        assert_eq!(SIZE_RIGHT_INSET, 40.0);
+        assert_eq!(RAIL_SECTION, 16.0);
+        assert_eq!(RAIL_ITEM, 50.0);
+        assert_eq!(INSPECT_SIZE_RIGHT_INSET, SIZE_RIGHT_INSET - RAIL_SECTION);
+        assert_eq!(ROW_RIGHT_RESERVE, SIZE_RIGHT_INSET + SIZE_COL + 12.0);
+    }
+
+    #[test]
+    fn cleanup_groups_elevate_above_secondary_utility_cards() {
+        fn has_rounded_card(shapes: &[egui::epaint::ClippedShape], fill: Color32) -> bool {
+            fn walk(shape: &Shape, fill: Color32) -> bool {
+                match shape {
+                    Shape::Rect(r) => {
+                        r.fill == fill
+                            && r.stroke.color == SHORE
+                            && (r.stroke.width - 1.0).abs() < 0.01
+                            && r.corner_radius.nw == 8
+                    }
+                    Shape::Vec(v) => v.iter().any(|s| walk(s, fill)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|cs| walk(&cs.shape, fill))
+        }
+
+        fn has_inset_stripe(shapes: &[egui::epaint::ClippedShape], color: Color32) -> bool {
+            fn walk(shape: &Shape, color: Color32) -> bool {
+                match shape {
+                    Shape::Rect(r) => {
+                        r.fill == color
+                            && (r.rect.width() - 4.0).abs() < 0.5
+                            && r.corner_radius.nw == 2
+                    }
+                    Shape::Vec(v) => v.iter().any(|s| walk(s, color)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|cs| walk(&cs.shape, color))
+        }
+
+        let mut app = showcase();
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let run = |f: &mut dyn FnMut(&mut Ui)| -> Vec<egui::epaint::ClippedShape> {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 900.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(720.0);
+                    f(ui);
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        // Primary cleanup groups render in elevated DEEP cards with inset rounded semantic stripes.
+        let caches_shapes = run(&mut |ui| {
+            app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+        });
+        assert!(
+            has_rounded_card(&caches_shapes, DEEP),
+            "Caches & temporary files should render in a rounded DEEP card with 1px SHORE border"
+        );
+        assert!(
+            has_inset_stripe(&caches_shapes, SAFE),
+            "Caches & temporary files should paint an inset rounded 4px SAFE stripe"
+        );
+
+        let leftovers_shapes = run(&mut |ui| {
+            app.group(ui, Group::Leftovers, &mut Clicks::default(), false);
+        });
+        assert!(
+            has_rounded_card(&leftovers_shapes, DEEP),
+            "App leftovers should render in a rounded DEEP card with 1px SHORE border"
+        );
+        assert!(
+            has_inset_stripe(&leftovers_shapes, CAUTION),
+            "App leftovers should paint an inset rounded 4px CAUTION stripe"
+        );
+
+        // Collapsible utility cards sit on recessed ABYSS when closed and transition to DEEP when open.
+        let header = CardHeader {
+            title: "Windows-managed storage on C:",
+            muted: " · measured",
+            sub: "Hibernation file · not part of this cleanup",
+            size: Some("18.4 GB"),
+            a11y_label: "Windows-managed storage on C:, 18.4 GB",
+        };
+        let closed_shapes = run(&mut |ui| {
+            collapsible_card(ui, Motion::new(true), false, &header, |_| {});
+        });
+        assert!(
+            has_rounded_card(&closed_shapes, ABYSS),
+            "closed collapsible_card should render on recessed ABYSS"
+        );
+        let open_shapes = run(&mut |ui| {
+            collapsible_card(ui, Motion::new(true), true, &header, |ui| {
+                ui.label("Body");
+            });
+        });
+        assert!(
+            has_rounded_card(&open_shapes, DEEP),
+            "open collapsible_card should transition to DEEP"
+        );
+
+        // apps_block closed -> ABYSS, open -> DEEP.
+        app.apps_open = false;
+        let apps_closed = run(&mut |ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(
+            has_rounded_card(&apps_closed, ABYSS),
+            "closed apps_block should render on recessed ABYSS"
+        );
+        app.apps_open = true;
+        let apps_open = run(&mut |ui| app.apps_block(ui, &mut Clicks::default()));
+        assert!(
+            has_rounded_card(&apps_open, DEEP),
+            "open apps_block should transition to DEEP"
+        );
+
+        // inspected_block, drive_prompt_card, and history_warning_card render on recessed ABYSS.
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/Users/Alex/AppData/Local/ShaderCache"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::File {
+                size: 4_800_000_000,
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let inspected_shapes = run(&mut |ui| app.inspected_block(ui, &mut Clicks::default()));
+        assert!(
+            has_rounded_card(&inspected_shapes, ABYSS),
+            "inspected_block should render on recessed ABYSS"
+        );
+
+        let unscanned = DriveState {
+            info: test_drive(Path::new("/d")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::NotScanned,
+            denied: vec![],
+        };
+        let prompt_shapes = run(&mut |ui| {
+            app.drive_prompt_card(ui, &unscanned, &mut Clicks::default());
+        });
+        assert!(
+            has_rounded_card(&prompt_shapes, ABYSS),
+            "drive_prompt_card should render on recessed ABYSS"
+        );
+
+        app.history.state = history::Loaded::Unreadable("corrupt header".into());
+        let warning_shapes = run(&mut |ui| app.history_warning_card(ui, &mut Clicks::default()));
+        assert!(
+            has_rounded_card(&warning_shapes, ABYSS),
+            "history_warning_card should render on recessed ABYSS"
+        );
+    }
+
+    #[test]
+    fn verdict_pill_renders_semantic_outlined_pill_across_surfaces() {
+        fn has_verdict_pill(out: &egui::FullOutput, stroke_color: Color32, label: &str) -> bool {
+            fn walk_rect(shape: &Shape, stroke_color: Color32) -> bool {
+                match shape {
+                    Shape::Rect(r) => {
+                        r.stroke.color == stroke_color
+                            && (r.stroke.width - 1.0).abs() < 0.01
+                            && r.corner_radius.nw == 10
+                    }
+                    Shape::Vec(v) => v.iter().any(|s| walk_rect(s, stroke_color)),
+                    _ => false,
+                }
+            }
+            let has_pill_rect = out
+                .shapes
+                .iter()
+                .any(|cs| walk_rect(&cs.shape, stroke_color));
+            let has_label = placed(out).into_iter().any(|p| p.text == label);
+            has_pill_rect && has_label
+        }
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let run = |f: &mut dyn FnMut(&mut Ui)| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 900.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(720.0);
+                    f(ui);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        // Direct verdict_pill covers all four semantic tokens.
+        for (verdict, label) in [
+            (knowledge::Verdict::Keep, "Keep"),
+            (knowledge::Verdict::Personal, "Personal"),
+            (knowledge::Verdict::AppData, "App data"),
+            (knowledge::Verdict::Review, "Review before removing"),
+        ] {
+            let color = verdict_color(verdict);
+            let out = run(&mut |ui| verdict_pill(ui, label, color));
+            assert!(
+                has_verdict_pill(&out, color, label),
+                "verdict_pill should render 1px {color:?} 10px-radius pill for {label}"
+            );
+        }
+
+        // opened() uses shared verdict_pill with CAUTION for Confidence::Possible findings.
+        let mut app = showcase();
+        let possible_idx = app
+            .findings
+            .iter()
+            .position(|f| f.confidence == Confidence::Possible)
+            .expect("showcase includes a Possible finding");
+        let expected_badge = if app.findings[possible_idx].group == Group::Leftovers {
+            "Possible leftover"
+        } else {
+            "Not verified"
+        };
+        let opened_out = run(&mut |ui| app.opened(ui, possible_idx, &mut Clicks::default()));
+        assert!(
+            has_verdict_pill(&opened_out, CAUTION, expected_badge),
+            "opened() should render shared CAUTION verdict_pill"
+        );
+
+        // inspected_block() uses shared verdict_pill with semantic verdict color.
+        let inspect_path = PathBuf::from("/c/UnknownReviewFolder");
+        let cx = knowledge::Context {
+            dirs: &app.dirs,
+            apps: &app.apps,
+            apps_loaded: app.apps_loaded,
+        };
+        let expected_ex = knowledge::explain(&inspect_path, false, &cx);
+        assert!(
+            !expected_ex.badge.is_empty(),
+            "expected non-empty verdict badge for {inspect_path:?}"
+        );
+        app.inspected = Some(InspectedFolder {
+            root_path: inspect_path,
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "UnknownReviewFolder".into(),
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let inspected_out = run(&mut |ui| app.inspected_block(ui, &mut Clicks::default()));
+        assert!(
+            has_verdict_pill(
+                &inspected_out,
+                verdict_color(expected_ex.verdict),
+                &expected_ex.badge
+            ),
+            "inspected_block() should render shared semantic verdict_pill for {:?}",
+            expected_ex.badge
+        );
+    }
+
+    #[test]
+    fn checklist_sizes_and_left_rails_lock_to_shared_coordinates() {
+        let mut app = showcase();
+        let child_node = DirNode {
+            name: "DXCache".into(),
+            bytes: 3_100_000_000,
+            ..Default::default()
+        };
+        let inspect_tree = DirNode {
+            name: "ShaderCache".into(),
+            bytes: 4_800_000_000,
+            children: vec![child_node],
+            ..Default::default()
+        };
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/Users/Alex/AppData/Local/ShaderCache"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node: inspect_tree,
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let list_x = 40.0;
+        let list_w = 720.0;
+        let expected_size_right = list_x + list_w - SIZE_RIGHT_INSET;
+        let expected_section_x = list_x + RAIL_SECTION;
+        let expected_item_x = list_x + RAIL_ITEM;
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let measure = |f: &mut dyn FnMut(&mut Ui)| -> Vec<(String, Rect)> {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 1400.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.scope_builder(
+                        UiBuilder::new().max_rect(Rect::from_min_size(
+                            Pos2::new(list_x, 20.0),
+                            Vec2::new(list_w, 1300.0),
+                        )),
+                        |ui| {
+                            ui.set_width(list_w);
+                            f(ui);
+                        },
+                    );
+                },
+            );
+            fn collect_text_boxes(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    Shape::Text(t) if !t.galley.text().trim().is_empty() => {
+                        out.push((
+                            t.galley.text().replace('\u{a0}', " "),
+                            Rect::from_min_size(t.pos, t.galley.size()),
+                        ));
+                    }
+                    Shape::Vec(list) => list.iter().for_each(|s| collect_text_boxes(s, out)),
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            for cs in &out.shapes {
+                collect_text_boxes(&cs.shape, &mut rects);
+            }
+            out.textures_delta.clear();
+            rects
+        };
+
+        let find_rect = |rects: &[(String, Rect)], needle: &str| -> Rect {
+            let needle = needle.replace('\u{a0}', " ");
+            rects
+                .iter()
+                .find(|(t, _)| *t == needle || t.starts_with(&needle))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing text {needle:?} in {:?}",
+                        rects.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()
+                    )
+                })
+                .1
+        };
+
+        // 1. inspected_block header + inspect_item_row
+        let insp_rects = measure(&mut |ui| app.inspected_block(ui, &mut Clicks::default()));
+        let insp_eyebrow_r = find_rect(&insp_rects, "Inspected folder");
+        // The Row 3 heading "ShaderCache" appears after the breadcrumb "ShaderCache".
+        let insp_title_r = insp_rects
+            .iter()
+            .rev()
+            .find(|(t, _)| t == "ShaderCache")
+            .expect("inspected_block heading")
+            .1;
+        let insp_child_r = find_rect(&insp_rects, "DXCache");
+        let insp_hdr_sz = find_rect(&insp_rects, &amount(4_800_000_000));
+        let insp_child_sz = find_rect(&insp_rects, &amount(3_100_000_000));
+        assert!(
+            (insp_eyebrow_r.min.x - expected_section_x).abs() <= 1.0,
+            "inspected_block eyebrow left {} != {expected_section_x}",
+            insp_eyebrow_r.min.x
+        );
+        assert!(
+            (insp_title_r.min.x - expected_section_x).abs() <= 1.0,
+            "inspected_block title left {} != {expected_section_x}",
+            insp_title_r.min.x
+        );
+        assert!(
+            (insp_child_r.min.x - expected_section_x).abs() <= 1.0,
+            "inspect_item_row left {} != {expected_section_x}",
+            insp_child_r.min.x
+        );
+        assert!(
+            (insp_hdr_sz.max.x - expected_size_right).abs() <= 1.5,
+            "inspected_block header size right {} != {expected_size_right}",
+            insp_hdr_sz.max.x
+        );
+        assert!(
+            (insp_child_sz.max.x - expected_size_right).abs() <= 1.0,
+            "inspect_item_row size right {} != {expected_size_right}",
+            insp_child_sz.max.x
+        );
+
+        // 2. Caches & temporary files (checkbox header + finding_row) and App leftovers (non-checkbox header)
+        let caches_rects = measure(&mut |ui| {
+            app.group(ui, Group::CachesTemp, &mut Clicks::default(), false);
+        });
+        let caches_title_r = find_rect(&caches_rects, "Caches & temporary files");
+        let first_cache_idx = app.order[Group::CachesTemp as usize][0];
+        let first_cache = &app.findings[first_cache_idx];
+        let first_cache_r = find_rect(&caches_rects, &first_cache.title);
+        let first_cache_sz = find_rect(&caches_rects, &amount(app.reclaimable(first_cache_idx)));
+        assert!(
+            (caches_title_r.min.x - expected_item_x).abs() <= 1.0,
+            "Caches & temporary files header left {} != {expected_item_x}",
+            caches_title_r.min.x
+        );
+        assert!(
+            (first_cache_r.min.x - expected_item_x).abs() <= 1.0,
+            "finding_row left {} != {expected_item_x}",
+            first_cache_r.min.x
+        );
+        assert!(
+            (first_cache_sz.max.x - expected_size_right).abs() <= 1.0,
+            "finding_row size right {} != {expected_size_right}",
+            first_cache_sz.max.x
+        );
+
+        let leftovers_rects = measure(&mut |ui| {
+            app.group(ui, Group::Leftovers, &mut Clicks::default(), false);
+        });
+        let leftovers_title_r = find_rect(&leftovers_rects, "App leftovers");
+        assert!(
+            (leftovers_title_r.min.x - expected_section_x).abs() <= 1.0,
+            "App leftovers non-checkbox header left {} != {expected_section_x}",
+            leftovers_title_r.min.x
+        );
+
+        // 3. disclosure_header + managed_block row
+        app.managed_open = true;
+        let managed_items = app.managed();
+        let managed_rects = measure(&mut |ui| {
+            app.managed_block(ui, &managed_items, &mut Clicks::default());
+        });
+        let managed_hdr_r = find_rect(&managed_rects, "Windows-managed storage");
+        let managed_row_r = find_rect(&managed_rects, managed_items[0].name);
+        let managed_row_sz = find_rect(
+            &managed_rects,
+            &amount(managed_items[0].bytes.expect("measured managed item")),
+        );
+        assert!(
+            (managed_hdr_r.min.x - expected_section_x).abs() <= 1.0,
+            "disclosure_header left {} != {expected_section_x}",
+            managed_hdr_r.min.x
+        );
+        assert!(
+            (managed_row_r.min.x - expected_section_x).abs() <= 1.0,
+            "managed_block row left {} != {expected_section_x}",
+            managed_row_r.min.x
+        );
+        assert!(
+            (managed_row_sz.max.x - expected_size_right).abs() <= 1.0,
+            "managed_block size right {} != {expected_size_right}",
+            managed_row_sz.max.x
+        );
+
+        // 4. grew_block row
+        app.history.open = true;
+        let change = history::Change {
+            key: "rule:cache".into(),
+            label: "Browser cache".into(),
+            drive: 0,
+            then: 1_000_000_000,
+            now: 2_500_000_000,
+            since: 1_700_000_000,
+            cleaned_from: None,
+        };
+        let grew_rects = measure(&mut |ui| {
+            app.grew_block(ui, &[&change], &mut Clicks::default());
+        });
+        let grew_row_r = find_rect(&grew_rects, "Browser cache");
+        let grew_row_sz = find_rect(&grew_rects, &format!("+{}", amount(change.grew())));
+        assert!(
+            (grew_row_r.min.x - expected_section_x).abs() <= 1.0,
+            "grew_block row left {} != {expected_section_x}",
+            grew_row_r.min.x
+        );
+        assert!(
+            (grew_row_sz.max.x - expected_size_right).abs() <= 1.0,
+            "grew_block size right {} != {expected_size_right}",
+            grew_row_sz.max.x
+        );
+
+        // 5. app_row
+        let sample_app = AppRow::new(
+            InstalledApp {
+                name: "Sample Studio".into(),
+                publisher: "Example Co".into(),
+                location: None,
+                source: AppSource::Programs,
+                removable: true,
+                entry: None,
+            },
+            Some((1_200_000_000, false)),
+            &app.dirs,
+            &app.drives,
+        );
+        let app_rects = measure(&mut |ui| {
+            app.app_row(ui, 0, &sample_app, true, &mut Clicks::default());
+        });
+        let app_name_r = find_rect(&app_rects, "Sample Studio");
+        let app_sz_r = find_rect(&app_rects, &amount(1_200_000_000));
+        assert!(
+            (app_name_r.min.x - expected_section_x).abs() <= 1.0,
+            "app_row left {} != {expected_section_x}",
+            app_name_r.min.x
+        );
+        assert!(
+            (app_sz_r.max.x - expected_size_right).abs() <= 1.0,
+            "app_row size right {} != {expected_size_right}",
+            app_sz_r.max.x
+        );
+
+        // 6. history_block
+        let hist_rects = measure(&mut |ui| app.history_block(ui, &mut Clicks::default()));
+        let hist_title_r = find_rect(&hist_rects, "History ·");
+        assert!(
+            (hist_title_r.min.x - expected_section_x).abs() <= 1.0,
+            "history_block left {} != {expected_section_x}",
+            hist_title_r.min.x
         );
     }
 
