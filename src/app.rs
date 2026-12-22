@@ -3209,6 +3209,29 @@ impl MopperApp {
         });
     }
 
+    /// Filters included personal folder `(index, path)` entries down to those
+    /// confirmed absent by `probe` returning `ErrorKind::NotFound`.
+    ///
+    /// Any other error (e.g. `PermissionDenied`, sharing violation, disconnected
+    /// drive, or invalid parent component) leaves the entry out of the returned
+    /// list so surviving personal data stays visible in `f.personal` (decisions 8
+    /// and 13). Runs on the cleaner worker thread, never on the UI thread.
+    fn confirmed_removed_personal<M, F>(
+        included_personal: Vec<(usize, PathBuf)>,
+        mut probe: F,
+    ) -> Vec<usize>
+    where
+        F: FnMut(&Path) -> std::io::Result<M>,
+    {
+        included_personal
+            .into_iter()
+            .filter_map(|(k, path)| match probe(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(k),
+                Ok(_) | Err(_) => None,
+            })
+            .collect()
+    }
+
     fn start_cleaning_these_with(
         &mut self,
         which: Vec<usize>,
@@ -3216,6 +3239,21 @@ impl MopperApp {
             Box<dyn FnOnce() -> CleanResult + Send>,
         ) -> std::io::Result<std::thread::JoinHandle<CleanResult>>,
     ) {
+        self.start_cleaning_these_with_probe(which, spawn, |path: &Path| {
+            std::fs::symlink_metadata(path)
+        });
+    }
+
+    fn start_cleaning_these_with_probe<M, P>(
+        &mut self,
+        which: Vec<usize>,
+        spawn: impl FnOnce(
+            Box<dyn FnOnce() -> CleanResult + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<CleanResult>>,
+        mut probe: P,
+    ) where
+        P: FnMut(&Path) -> std::io::Result<M> + Send + 'static,
+    {
         struct CleanJob {
             index: usize,
             finding: Finding,
@@ -3271,13 +3309,8 @@ impl MopperApp {
                     .clean_logged(&job.finding, &dirs, &root, &log, &cancel_worker)
                     .map_err(CleanError::Refused);
                 if res.is_ok() && !job.included_personal.is_empty() {
-                    let removed: Vec<usize> = job
-                        .included_personal
-                        .into_iter()
-                        .filter_map(|(k, path)| {
-                            std::fs::symlink_metadata(&path).is_err().then_some(k)
-                        })
-                        .collect();
+                    let removed =
+                        Self::confirmed_removed_personal(job.included_personal, &mut probe);
                     if !removed.is_empty() {
                         removed_personal.insert(job.index, removed);
                     }
@@ -36827,6 +36860,289 @@ mod tests {
             "after_stop must keep f.personal unchanged without UI-thread metadata probes"
         );
         assert!(app.include_personal.is_empty());
+    }
+
+    #[test]
+    fn confirmed_removed_personal_requires_not_found_error() {
+        let entries = vec![
+            (0, PathBuf::from("not_found")),
+            (1, PathBuf::from("permission_denied")),
+            (2, PathBuf::from("other_io_error")),
+            (3, PathBuf::from("interrupted")),
+            (4, PathBuf::from("still_exists")),
+            (5, PathBuf::from("also_not_found")),
+        ];
+
+        let removed = MopperApp::confirmed_removed_personal(entries, |path| {
+            match path.file_name().and_then(|n| n.to_str()) {
+                Some("not_found" | "also_not_found") => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "not found",
+                )),
+                Some("permission_denied") => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied",
+                )),
+                Some("other_io_error") => Err(std::io::Error::other("sharing violation")),
+                Some("interrupted") => Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "interrupted",
+                )),
+                Some("still_exists") => Ok(()),
+                other => panic!("unexpected path probed: {other:?}"),
+            }
+        });
+
+        assert_eq!(
+            removed,
+            vec![0, 5],
+            "only ErrorKind::NotFound should confirm removal of an included personal folder"
+        );
+    }
+
+    #[test]
+    fn start_cleaning_keeps_personal_folders_on_non_not_found_probe_errors() {
+        let (base, dirs, roaming) = leftover_setup("personal-not-found-only");
+        let lo = roaming.join("ProbeApp");
+        write(&lo.join("cache").join("c.bin"), 100);
+        write(&lo.join("Deleted").join("slot1.sav"), 40);
+        write(&lo.join("KeepExcluded").join("prefs.json"), 20);
+        settle();
+
+        let deleted_path = lo.join("Deleted");
+        let denied_path = base.join("DeniedSaves");
+        let sharing_path = base.join("SharingSaves");
+        let present_path = base.join("PresentSaves");
+        let excluded_path = lo.join("KeepExcluded");
+
+        let personal = vec![
+            crate::model::PersonalData {
+                label: "Deleted saves".into(),
+                path: deleted_path.clone(),
+                bytes: 40,
+            },
+            crate::model::PersonalData {
+                label: "Permission denied saves".into(),
+                path: denied_path.clone(),
+                bytes: 30,
+            },
+            crate::model::PersonalData {
+                label: "Sharing violation saves".into(),
+                path: sharing_path.clone(),
+                bytes: 25,
+            },
+            crate::model::PersonalData {
+                label: "Still present saves".into(),
+                path: present_path.clone(),
+                bytes: 15,
+            },
+            crate::model::PersonalData {
+                label: "Excluded saves".into(),
+                path: excluded_path.clone(),
+                bytes: 20,
+            },
+        ];
+        let f = leftover(&lo, personal);
+        let mut app = app_with(dirs, base.clone(), f);
+        for k in 0..4 {
+            app.include_personal.insert((0, k));
+        }
+
+        let probed = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let probed_worker = probed.clone();
+        let deleted_p = deleted_path.clone();
+        let denied_p = denied_path.clone();
+        let sharing_p = sharing_path.clone();
+        let present_p = present_path.clone();
+        let excluded_p = excluded_path.clone();
+
+        app.start_cleaning_these_with_probe(
+            vec![0],
+            |work| Ok(std::thread::spawn(work)),
+            move |path| {
+                assert_ne!(
+                    path,
+                    excluded_p.as_path(),
+                    "excluded personal folders must never be probed"
+                );
+                probed_worker.lock().unwrap().push(path.to_path_buf());
+                if path == deleted_p.as_path() {
+                    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "deleted"))
+                } else if path == denied_p.as_path() {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "access denied",
+                    ))
+                } else if path == sharing_p.as_path() {
+                    Err(std::io::Error::other("sharing violation"))
+                } else if path == present_p.as_path() {
+                    Ok(())
+                } else {
+                    panic!("unexpected path probed: {}", path.display());
+                }
+            },
+        );
+        app.finish_cleaning();
+
+        let remaining_labels: Vec<&str> = app.findings[0]
+            .personal
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(
+            remaining_labels,
+            vec![
+                "Permission denied saves",
+                "Sharing violation saves",
+                "Still present saves",
+                "Excluded saves",
+            ],
+            "only NotFound may remove an included personal folder; non-NotFound errors and Ok must stay visible"
+        );
+        assert!(
+            app.include_personal.is_empty(),
+            "include_personal should be cleared so surviving folders return to the default kept state"
+        );
+        assert_eq!(app.kept(0), 30 + 25 + 15 + 20);
+        assert_eq!(app.kept_label(0).as_deref(), Some("Personal data"));
+        assert_eq!(
+            probed.lock().unwrap().len(),
+            4,
+            "all four included personal folders should be probed on the cleaner thread"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cooperative_stop_keeps_personal_folders_on_non_not_found_probe_errors() {
+        // 1. Pre-start cooperative Stop via start_cleaning_these_with_probe:
+        //    worker exits before cleaning or probing, leaving f.personal intact.
+        let (base, dirs, roaming) = leftover_setup("personal-stop-probe");
+        let lo = roaming.join("StopProbeApp");
+        write(&lo.join("cache").join("c.bin"), 100);
+        write(&lo.join("Saves").join("slot1.sav"), 40);
+        settle();
+
+        let personal = vec![
+            crate::model::PersonalData {
+                label: "Included not found".into(),
+                path: lo.join("Saves"),
+                bytes: 40,
+            },
+            crate::model::PersonalData {
+                label: "Included denied".into(),
+                path: base.join("DeniedSaves"),
+                bytes: 30,
+            },
+            crate::model::PersonalData {
+                label: "Included other error".into(),
+                path: base.join("OtherErrSaves"),
+                bytes: 25,
+            },
+            crate::model::PersonalData {
+                label: "Included ok".into(),
+                path: base.join("OkSaves"),
+                bytes: 15,
+            },
+        ];
+        let f = leftover(&lo, personal.clone());
+        let mut app = app_with(dirs, base.clone(), f);
+        for k in 0..4 {
+            app.include_personal.insert((0, k));
+        }
+
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let probed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probed_count_worker = probed_count.clone();
+        app.start_cleaning_these_with_probe(
+            vec![0],
+            move |work| {
+                Ok(std::thread::spawn(move || {
+                    let _ = go_rx.recv();
+                    work()
+                }))
+            },
+            move |_| {
+                probed_count_worker.fetch_add(1, Ordering::Relaxed);
+                Err::<(), _>(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "should not run after pre-start stop",
+                ))
+            },
+        );
+        if let CleanState::Running {
+            cancel, stopping, ..
+        } = &mut app.clean_state
+        {
+            cancel.store(true, Ordering::Relaxed);
+            *stopping = true;
+        }
+        go_tx.send(()).unwrap();
+        app.finish_cleaning();
+
+        assert_eq!(
+            probed_count.load(Ordering::Relaxed),
+            0,
+            "pre-start cooperative Stop must not probe personal folders"
+        );
+        assert_eq!(
+            app.findings[0].personal.len(),
+            4,
+            "pre-start cooperative Stop must keep all personal folders"
+        );
+
+        // 2. Mid-folder cooperative Stop: when clean_logged returns Ok(Receipt::stopped_partway),
+        //    confirmed_removed_personal only drops ErrorKind::NotFound and keeps PermissionDenied,
+        //    other I/O errors, and Ok entries visible.
+        let entries: Vec<(usize, PathBuf)> = personal
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (k, p.path.clone()))
+            .collect();
+        let removed_indices = MopperApp::confirmed_removed_personal(entries, |path| {
+            if path == personal[0].path.as_path() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "already removed before stop",
+                ))
+            } else if path == personal[1].path.as_path() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied",
+                ))
+            } else if path == personal[2].path.as_path() {
+                Err(std::io::Error::other("disconnected drive"))
+            } else {
+                Ok(())
+            }
+        });
+        let mut removed = std::collections::HashMap::new();
+        removed.insert(0, removed_indices);
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(0, Ok(Receipt::stopped_partway(110, clean::Log::default())))],
+                removed_personal: removed,
+                bin: None,
+                stopped: true,
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(true)),
+            stopping: true,
+        };
+        app.finish_cleaning();
+
+        let remaining_labels: Vec<&str> = app.findings[0]
+            .personal
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(
+            remaining_labels,
+            vec!["Included denied", "Included other error", "Included ok"],
+            "mid-folder cooperative Stop must keep non-NotFound and Ok personal folders"
+        );
+        assert!(app.include_personal.is_empty());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
