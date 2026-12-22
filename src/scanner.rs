@@ -411,21 +411,33 @@ fn opted_in_with(
     if cx.cancelled() || !walk_drive(cx, i, d) {
         return;
     }
-    if d.kind != DriveKind::Internal {
-        if d.kind != DriveKind::Network {
-            cx.send(ScanEvent::RecycleBin {
-                drive: i,
-                bytes: platform::recycle_bin(&d.root),
-            });
+    if d.kind != DriveKind::Network {
+        let bytes = platform::recycle_bin(&d.root);
+        if !cx.cancelled() {
+            cx.send(ScanEvent::RecycleBin { drive: i, bytes });
         }
-        if cx.cancelled() {
-            return;
-        }
-        let here = all.only_on(std::slice::from_ref(&d.root));
-        if !here.is_empty() {
-            cx.dirs = here;
-            targeted(cx);
-        }
+    }
+    if cx.cancelled() {
+        return;
+    }
+    let here = all.only_on(std::slice::from_ref(&d.root));
+    if !here.is_empty() {
+        // Between scans `cx.dirs` holds the known folders on internal drives.
+        // The Start menu may be there rather than on this drive: without it,
+        // an app known only by its shortcut would drop out of the app list
+        // and its data would look like a leftover.
+        let internal = std::mem::replace(&mut cx.dirs, here);
+        let menus = KnownDirs {
+            appdata: cx.dirs.appdata.clone().or(internal.appdata.clone()),
+            programdata: cx.dirs.programdata.clone().or(internal.programdata.clone()),
+            ..Default::default()
+        };
+        targeted_with(
+            cx,
+            |cx| leftovers::known_apps_cancellable(&menus, &cx.cancel),
+            |cx| leftovers::candidates_cancellable(&cx.dirs, &cx.cancel),
+        );
+        cx.dirs = internal;
     }
 }
 
@@ -2741,6 +2753,187 @@ pub(crate) mod tests {
             "offline drive must emit DriveFailed: {:?}",
             summary(&events)
         );
+    }
+
+    #[test]
+    fn opted_in_internal_drive_emits_recycle_bin_and_drive_scoped_findings() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-optin-internal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let c_root = base.join("c");
+        let d_root = base.join("d");
+
+        let c_local = c_root.join("Local");
+        let c_explorer = c_local.join("Microsoft").join("Windows").join("Explorer");
+        fs::create_dir_all(&c_explorer).unwrap();
+        fs::write(
+            c_explorer.join("thumbcache_32.db"),
+            vec![0u8; 2 * MB as usize],
+        )
+        .unwrap();
+
+        let d_temp = d_root.join("Temp");
+        fs::create_dir_all(&d_temp).unwrap();
+        fs::write(d_temp.join("stale.tmp"), vec![0u8; 2 * MB as usize]).unwrap();
+
+        let all_dirs = KnownDirs {
+            local_appdata: Some(c_local),
+            temp: Some(d_temp),
+            ..Default::default()
+        };
+        let c_drive = Drive {
+            root: c_root.clone(),
+            label: "OS".into(),
+            kind: DriveKind::Internal,
+            total: 1 << 30,
+            free: 1 << 29,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+
+        let (mut cx, rx) = ctx(KnownDirs::default());
+        opted_in_with(&mut cx, &all_dirs, 0, &c_drive, &|_| None);
+        let events: Vec<ScanEvent> = rx.try_iter().collect();
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ScanEvent::DriveDone { drive: 0, .. })),
+            "expected DriveDone for internal drive rescan: {:?}",
+            summary(&events)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ScanEvent::RecycleBin { drive: 0, .. })),
+            "expected RecycleBin for internal drive rescan: {:?}",
+            summary(&events)
+        );
+        let findings: Vec<&Finding> = events
+            .iter()
+            .filter_map(|e| match e {
+                ScanEvent::Finding(f) => Some(f.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !findings.is_empty(),
+            "expected targeted findings for rescanned internal drive: {:?}",
+            summary(&events)
+        );
+        for f in &findings {
+            assert!(
+                f.paths.iter().all(|p| p.starts_with(&c_root)),
+                "finding on rescanned internal drive must stay scoped to c_root: {:?}",
+                f.paths
+            );
+            assert!(
+                !f.paths.iter().any(|p| p.starts_with(&d_root)),
+                "finding must not touch other internal drive d_root: {:?}",
+                f.paths
+            );
+        }
+
+        // Failed walk on internal drive must skip RecycleBin and targeted findings.
+        let missing = Drive {
+            root: base.join("missing-internal"),
+            label: "Missing".into(),
+            kind: DriveKind::Internal,
+            total: 1 << 30,
+            free: 1 << 29,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        let (mut cx, rx) = ctx(KnownDirs::default());
+        opted_in_with(&mut cx, &all_dirs, 1, &missing, &|_| None);
+        let fail_events: Vec<ScanEvent> = rx.try_iter().collect();
+        assert!(
+            fail_events
+                .iter()
+                .any(|e| matches!(e, ScanEvent::DriveFailed { drive: 1, .. })),
+            "expected DriveFailed for unreachable internal drive: {:?}",
+            summary(&fail_events)
+        );
+        assert!(
+            !fail_events
+                .iter()
+                .any(|e| matches!(e, ScanEvent::RecycleBin { .. } | ScanEvent::Finding(_))),
+            "failed internal drive walk must skip RecycleBin and findings: {:?}",
+            summary(&fail_events)
+        );
+
+        // Cancelled rescan on internal drive must skip RecycleBin and targeted findings.
+        let (mut cx, rx) = ctx(KnownDirs::default());
+        cx.cancel.store(true, Relaxed);
+        opted_in_with(&mut cx, &all_dirs, 0, &c_drive, &|_| None);
+        let cancel_events: Vec<ScanEvent> = rx.try_iter().collect();
+        assert!(
+            !cancel_events.iter().any(|e| matches!(
+                e,
+                ScanEvent::DriveDone { .. } | ScanEvent::RecycleBin { .. } | ScanEvent::Finding(_)
+            )),
+            "cancelled internal drive rescan must emit no DriveDone, RecycleBin, or Finding: {:?}",
+            summary(&cancel_events)
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rescanning_one_drive_still_knows_start_menu_apps_on_another_internal_drive() {
+        let base = std::env::temp_dir().join(format!("mopper-optin-menus-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (c_root, d_root) = (base.join("c"), base.join("d"));
+        let programdata = c_root.join("ProgramData");
+        let menu = programdata.join("Microsoft/Windows/Start Menu/Programs");
+        fs::create_dir_all(&menu).unwrap();
+        fs::write(menu.join("Zqportable Tool.lnk"), b"x").unwrap();
+        let local = d_root.join("Local");
+        fs::create_dir_all(local.join("Zqportable Tool")).unwrap();
+        fs::write(
+            local.join("Zqportable Tool").join("data.bin"),
+            vec![0u8; 3 * MB as usize],
+        )
+        .unwrap();
+        let all = KnownDirs {
+            local_appdata: Some(local),
+            programdata: Some(programdata),
+            ..Default::default()
+        };
+        let d_drive = Drive {
+            root: d_root,
+            label: "Data".into(),
+            kind: DriveKind::Internal,
+            total: 1 << 30,
+            free: 1 << 29,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        // As after the first pass: known folders on every internal drive.
+        let (mut cx, rx) = ctx(all.clone());
+        // Twice, so one rescan can't lose the folders the next one needs.
+        for _ in 0..2 {
+            opted_in_with(&mut cx, &all, 1, &d_drive, &|_| None);
+            let events: Vec<ScanEvent> = rx.try_iter().collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, ScanEvent::InstalledApps(a)
+                    if a.iter().any(|a| a.name == "Zqportable Tool"))),
+                "the shortcut on C: must stay in the app list: {:?}",
+                summary(&events)
+            );
+            assert!(
+                !events.iter().any(|e| matches!(e, ScanEvent::Finding(f)
+                    if f.group == Group::Leftovers)),
+                "an app with a shortcut on C: is not a leftover: {:?}",
+                summary(&events)
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
