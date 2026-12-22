@@ -7473,7 +7473,7 @@ impl MopperApp {
         };
 
         Frame::new()
-            .fill(if open { CURRENT } else { DEEP })
+            .fill(if open { DEEP } else { ABYSS })
             .stroke(Stroke::new(1.0, SHORE))
             .corner_radius(8.0)
             .show(ui, |ui| {
@@ -8549,10 +8549,10 @@ impl MopperApp {
             }
         });
         Frame::new()
-            .fill(DEEP)
+            .fill(ABYSS)
             .stroke(Stroke::new(1.0, SHORE))
-            .corner_radius(6.0)
-            .inner_margin(Margin::symmetric(14, 8))
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(RAIL_SECTION as i8, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let mut query = self.checklist_query.clone();
@@ -8583,10 +8583,10 @@ impl MopperApp {
 
     fn checklist_empty_search(&self, ui: &mut Ui, search_id: Option<egui::Id>, c: &mut Clicks) {
         Frame::new()
-            .fill(DEEP)
+            .fill(ABYSS)
             .stroke(Stroke::new(1.0, SHORE))
-            .corner_radius(6.0)
-            .inner_margin(Margin::symmetric(16, 12))
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(RAIL_SECTION as i8, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -9255,12 +9255,12 @@ impl MopperApp {
         let copy_color = if copied { SAFE } else { SHALLOWS };
         let mut text_rect = Rect::NOTHING;
         let resp = Frame::new()
-            .fill(DEEP)
+            .fill(ABYSS)
             .stroke(Stroke::new(1.0, SHORE))
             .corner_radius(8.0)
             .inner_margin(Margin {
-                left: 16,
-                right: 16,
+                left: RAIL_SECTION as i8,
+                right: RAIL_SECTION as i8,
                 top: 12,
                 bottom: 12,
             })
@@ -49202,6 +49202,82 @@ mod tests {
             has_rounded_card(&warning_shapes, ABYSS),
             "history_warning_card should render on recessed ABYSS"
         );
+
+        // largest_files_card closed -> ABYSS, open -> DEEP (matching collapsible_card and apps_block).
+        app.largest_files.open = false;
+        let lf_closed = run(&mut |ui| {
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(
+            has_rounded_card(&lf_closed, ABYSS),
+            "closed largest_files_card should render on recessed ABYSS with 8px corners"
+        );
+        assert!(
+            !has_rounded_card(&lf_closed, DEEP),
+            "closed largest_files_card should not paint elevated DEEP"
+        );
+        app.largest_files.open = true;
+        let lf_open = run(&mut |ui| {
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(
+            has_rounded_card(&lf_open, DEEP),
+            "open largest_files_card should transition to DEEP with 8px corners"
+        );
+        assert!(
+            !has_rounded_card(&lf_open, CURRENT),
+            "open largest_files_card should not paint CURRENT"
+        );
+
+        // launch_notice_card renders on recessed ABYSS with 8px corners.
+        app.launch_notice = Some(platform::LaunchError::explorer(
+            crate::errors::classify_io_error(
+                &std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "os error 2: explorer.exe not found",
+                ),
+                crate::errors::IoContext::LaunchTool {
+                    tool: "File Explorer".into(),
+                },
+            ),
+            r"C:\Users\Demo\AppData\Local\Temp".into(),
+        ));
+        let launch_notice_shapes =
+            run(&mut |ui| app.launch_notice_card(ui, &mut Clicks::default()));
+        assert!(
+            has_rounded_card(&launch_notice_shapes, ABYSS),
+            "launch_notice_card should render on recessed ABYSS with 8px corners"
+        );
+        assert!(
+            !has_rounded_card(&launch_notice_shapes, DEEP),
+            "launch_notice_card should not paint elevated DEEP"
+        );
+
+        // checklist_search_bar and checklist_empty_search render on recessed ABYSS with 8px corners.
+        let search_bar_shapes = run(&mut |ui| {
+            app.checklist_search_bar(ui, 3, 5, &mut Clicks::default());
+        });
+        assert!(
+            has_rounded_card(&search_bar_shapes, ABYSS),
+            "checklist_search_bar should render on recessed ABYSS with 8px corners"
+        );
+        assert!(
+            !has_rounded_card(&search_bar_shapes, DEEP),
+            "checklist_search_bar should not paint elevated DEEP"
+        );
+
+        app.checklist_query = "nonexistent-filter".into();
+        let empty_search_shapes = run(&mut |ui| {
+            app.checklist_empty_search(ui, None, &mut Clicks::default());
+        });
+        assert!(
+            has_rounded_card(&empty_search_shapes, ABYSS),
+            "checklist_empty_search should render on recessed ABYSS with 8px corners"
+        );
+        assert!(
+            !has_rounded_card(&empty_search_shapes, DEEP),
+            "checklist_empty_search should not paint elevated DEEP"
+        );
     }
 
     #[test]
@@ -49572,6 +49648,49 @@ mod tests {
             (hist_title_r.min.x - expected_section_x).abs() <= 1.0,
             "history_block left {} != {expected_section_x}",
             hist_title_r.min.x
+        );
+
+        // 7. checklist_search_bar and checklist_empty_search
+        let search_rects = measure(&mut |ui| {
+            app.checklist_search_bar(ui, 3, 5, &mut Clicks::default());
+        });
+        let search_label_r = find_rect(&search_rects, "Filter checklist");
+        assert!(
+            (search_label_r.min.x - expected_section_x).abs() <= 1.0,
+            "checklist_search_bar label left {} != {expected_section_x}",
+            search_label_r.min.x
+        );
+
+        app.checklist_query = "nonexistent-filter".into();
+        let empty_search_rects = measure(&mut |ui| {
+            app.checklist_empty_search(ui, None, &mut Clicks::default());
+        });
+        let empty_search_r = find_rect(&empty_search_rects, "No items match");
+        assert!(
+            (empty_search_r.min.x - expected_section_x).abs() <= 1.0,
+            "checklist_empty_search left {} != {expected_section_x}",
+            empty_search_r.min.x
+        );
+
+        // 8. launch_notice_card
+        app.launch_notice = Some(platform::LaunchError::explorer(
+            crate::errors::classify_io_error(
+                &std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "os error 2: explorer.exe not found",
+                ),
+                crate::errors::IoContext::LaunchTool {
+                    tool: "File Explorer".into(),
+                },
+            ),
+            r"C:\Users\Demo\AppData\Local\Temp".into(),
+        ));
+        let launch_rects = measure(&mut |ui| app.launch_notice_card(ui, &mut Clicks::default()));
+        let launch_title_r = find_rect(&launch_rects, "Couldn't open File Explorer");
+        assert!(
+            (launch_title_r.min.x - expected_section_x).abs() <= 1.0,
+            "launch_notice_card left {} != {expected_section_x}",
+            launch_title_r.min.x
         );
     }
 
