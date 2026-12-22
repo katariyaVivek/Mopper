@@ -68,6 +68,14 @@ strip = true
 [profile.dev.package."*"]
 opt-level = 2
 
+# Optimized test profile for CI: keeps opt-level = 3 and release-mode
+# assertions from [profile.release], without fat LTO or single-unit codegen.
+[profile.ci-test]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
+
 [features]
 default = []
 # The second renderer, for the memory experiment only (docs/performance.md,
