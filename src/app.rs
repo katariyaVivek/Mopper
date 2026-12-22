@@ -7613,12 +7613,13 @@ impl MopperApp {
                                     }
                                 }
                                 LargestFilesStage::Error(msg) => {
-                                    ui.add(
+                                    let resp = ui.add(
                                         egui::Label::new(
                                             RichText::new(msg).size(12.0).color(CAUTION),
                                         )
                                         .wrap(),
                                     );
+                                    a11y::live_alert(&resp, msg);
                                     if link_with_blocker(
                                         ui,
                                         ui.scope_id().with("largest-files-retry"),
@@ -47747,6 +47748,68 @@ mod tests {
             }),
             "elided file row must still expose full un-truncated filename in AccessKit tree"
         );
+    }
+
+    #[test]
+    fn largest_files_card_error_emits_assertive_live_alert() {
+        use egui::accesskit::{Live, Role};
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let msg = "Couldn't start scanning this drive: access denied";
+        app.largest_files.open = true;
+        app.largest_files.drive_root = Some(PathBuf::from("/c"));
+        app.largest_files.stage = LargestFilesStage::Error(msg.into());
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let u1 = run_a11y_panel(&ctx, Vec2::new(360.0, 240.0), 0.0, |ui| {
+            ui.set_width(300.0);
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        let alerts1: Vec<_> = u1
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(
+            alerts1.len(),
+            1,
+            "largest files error should emit one Role::Alert"
+        );
+        let (id1, n1) = alerts1[0];
+        assert_eq!(n1.live(), Some(Live::Assertive));
+        assert!(n1.is_live_atomic());
+        assert_eq!(n1.label(), Some(msg));
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "showing largest files error alert must not steal focus"
+        );
+
+        // Repaint with unchanged error: stable NodeId and identical label.
+        let u2 = run_a11y_panel(&ctx, Vec2::new(360.0, 240.0), 0.5, |ui| {
+            ui.set_width(300.0);
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        let alerts2: Vec<_> = u2
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Alert)
+            .collect();
+        assert_eq!(alerts2.len(), 1);
+        assert_eq!(
+            alerts2[0].0, *id1,
+            "alert NodeId must stay stable on repaint"
+        );
+        assert_eq!(alerts2[0].1.live(), Some(Live::Assertive));
+        assert!(alerts2[0].1.is_live_atomic());
+        assert_eq!(alerts2[0].1.label(), Some(msg));
+        assert!(ctx.memory(|m| m.focused()).is_none());
     }
 
     #[test]
