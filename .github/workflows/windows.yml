@@ -83,7 +83,7 @@ jobs:
         shell: bash
         run: |
           rustc -vV
-          cargo test --locked --release -- --nocapture --test-threads=1 2>&1 | tee test.log | sed -E 's/runner~1|runneradmin/<user>/Ig'
+          cargo test --locked --profile ci-test -- --nocapture --test-threads=1 2>&1 | tee test.log | sed -E 's/runner~1|runneradmin/<user>/Ig'
           n=$(grep -c -i -E 'runner~1|runneradmin' test.log || true)
           echo "test output lines naming the runner's user folder: $n"
           if [ "$n" != 0 ]; then exit 1; fi

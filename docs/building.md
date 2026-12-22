@@ -96,6 +96,7 @@ to `docs/performance.md`.
 
 ```bash
 cargo test --locked
+cargo test --locked --profile ci-test  # release-optimized test profile used by CI (no LTO)
 ```
 
 Tests run on Linux too: Windows-specific calls have non-Windows fallbacks, and
@@ -266,8 +267,8 @@ What `.github/workflows/release.yml` does:
     hyphen), also verifies `CHANGELOG.md` contains a dated
     `## [<version>] - YYYY-MM-DD` heading; prerelease tags and
     `workflow_dispatch` dry runs skip the dated changelog check.
-  - Runs the Windows release test suite
-    (`cargo test --locked --release -- --nocapture --test-threads=1`) with the
+  - Runs the Windows CI test suite
+    (`cargo test --locked --profile ci-test -- --nocapture --test-threads=1`) with the
     same runner user-folder redaction check as `.github/workflows/windows.yml`.
   - Builds the default OpenGL-only `mopper.exe` (`panic = "unwind"`), enforces
     the 10 MB maximum file size check (decision 26), and verifies the embedded
