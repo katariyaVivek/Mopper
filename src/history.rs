@@ -1047,6 +1047,21 @@ impl History {
         self.prune(now, &mut days);
     }
 
+    /// Number of distinct calendar days currently stored in this history.
+    pub fn saved_days(&self, cal: Cal) -> usize {
+        let mut days = Days::new(cal);
+        let mut ds: Vec<i64> = self
+            .sizes
+            .iter()
+            .map(|s| s.at)
+            .chain(self.cleaned.iter().map(|c| c.at))
+            .map(|at| days.of(at))
+            .collect();
+        ds.sort_unstable();
+        ds.dedup();
+        ds.len()
+    }
+
     fn prune(&mut self, now: u64, days: &mut Days) {
         // Entries "from the future" mean the clock was wrong when they were
         // written; they could never be compared, so they go.
@@ -1143,20 +1158,13 @@ pub fn key_of(f: &Finding) -> Option<(String, u64)> {
 /// Standard folders history keeps a size for: (name, what the window calls
 /// it, where it is).
 fn standard_folders(dirs: &KnownDirs) -> Vec<(&'static str, &'static str, PathBuf)> {
-    let mut v = Vec::new();
-    if let Some(home) = &dirs.userprofile {
-        for (k, label, sub) in [
-            ("downloads", "Your Downloads folder", "Downloads"),
-            ("desktop", "Your Desktop", "Desktop"),
-            ("documents", "Your Documents folder", "Documents"),
-            ("pictures", "Your Pictures folder", "Pictures"),
-            ("videos", "Your Videos folder", "Videos"),
-            ("music", "Your Music folder", "Music"),
-        ] {
-            v.push((k, label, home.join(sub)));
-        }
-    }
-    let more = [
+    let entries = [
+        ("downloads", "Your Downloads folder", &dirs.downloads),
+        ("desktop", "Your Desktop", &dirs.desktop),
+        ("documents", "Your Documents folder", &dirs.documents),
+        ("pictures", "Your Pictures folder", &dirs.pictures),
+        ("videos", "Your Videos folder", &dirs.videos),
+        ("music", "Your Music folder", &dirs.music),
         (
             "appdata-local",
             "Apps' data (AppData\\Local)",
@@ -1176,12 +1184,33 @@ fn standard_folders(dirs: &KnownDirs) -> Vec<(&'static str, &'static str, PathBu
         ),
         ("windows", "Windows folder", &dirs.windir),
     ];
-    for (k, label, p) in more {
-        if let Some(p) = p {
-            v.push((k, label, p.clone()));
-        }
-    }
-    v
+    entries
+        .into_iter()
+        .filter_map(|(k, label, p)| p.as_ref().map(|p| (k, label, p.clone())))
+        .collect()
+}
+
+/// Set in a standard folder's basis when Windows keeps that personal folder
+/// somewhere other than `%USERPROFILE%\<name>` (e.g. OneDrive). Sizes kept
+/// before Mopper read Known Folders measured the profile folder, so a moved
+/// folder starts afresh instead of comparing with a different folder.
+const MOVED_FOLDER: u64 = 1 << 8;
+
+/// Whether personal folder `k` at `path` is somewhere other than its
+/// default place in the user profile. Other standard folders never move.
+fn moved_from_profile(k: &str, path: &Path, dirs: &KnownDirs) -> bool {
+    let sub = match k {
+        "downloads" => "Downloads",
+        "desktop" => "Desktop",
+        "documents" => "Documents",
+        "pictures" => "Pictures",
+        "videos" => "Videos",
+        "music" => "Music",
+        _ => return false,
+    };
+    dirs.userprofile
+        .as_ref()
+        .is_none_or(|home| platform::norm(&home.join(sub)) != platform::norm(path))
 }
 
 /// A drive letter like "C:", never a folder name (the Linux dev build
@@ -1283,7 +1312,11 @@ pub fn measured(
                         size: Size {
                             at: now,
                             key: format!("dir:{k}"),
-                            basis,
+                            basis: if moved_from_profile(k, path, dirs) {
+                                basis | MOVED_FOLDER
+                            } else {
+                                basis
+                            },
                             bytes: n.bytes,
                         },
                         label: (*label).into(),
@@ -1626,6 +1659,12 @@ mod tests {
         tree.children.push(users);
         let dirs = KnownDirs {
             userprofile: Some(PathBuf::from("/d/Users/me")),
+            downloads: Some(PathBuf::from("/d/Users/me/Downloads")),
+            desktop: Some(PathBuf::from("/d/Users/me/Desktop")),
+            documents: Some(PathBuf::from("/d/Users/me/Documents")),
+            pictures: Some(PathBuf::from("/d/Users/me/Pictures")),
+            videos: Some(PathBuf::from("/d/Users/me/Videos")),
+            music: Some(PathBuf::from("/d/Users/me/Music")),
             ..Default::default()
         };
         let view = |letter: &str| DriveView {
@@ -1652,6 +1691,121 @@ mod tests {
         assert!(measured(None, &[view("mydisk")], &[0], &dirs, NOW)
             .current
             .is_empty());
+    }
+
+    #[test]
+    fn measured_tracks_onedrive_redirected_personal_folders_and_ignores_unscanned_drives() {
+        const MB: u64 = 1024 * 1024;
+        let mut tree = DirNode {
+            name: "/c".into(),
+            ..Default::default()
+        };
+        let mut users = DirNode {
+            name: "Users".into(),
+            ..Default::default()
+        };
+        let mut alex = DirNode {
+            name: "Alex".into(),
+            ..Default::default()
+        };
+        let mut onedrive = DirNode {
+            name: "OneDrive".into(),
+            ..Default::default()
+        };
+        onedrive.children.push(DirNode {
+            name: "Desktop".into(),
+            bytes: 2 * MB,
+            ..Default::default()
+        });
+        onedrive.children.push(DirNode {
+            name: "Documents".into(),
+            bytes: 5 * MB,
+            ..Default::default()
+        });
+        onedrive.children.push(DirNode {
+            name: "Pictures".into(),
+            bytes: 8 * MB,
+            ..Default::default()
+        });
+        alex.children.push(onedrive);
+        // A stale empty local Documents folder under %USERPROFILE% must not be
+        // chosen when KnownDirs points Documents at OneDrive.
+        alex.children.push(DirNode {
+            name: "Documents".into(),
+            bytes: 1_500_000,
+            ..Default::default()
+        });
+        users.children.push(alex);
+        tree.children.push(users);
+
+        let all_dirs = KnownDirs {
+            userprofile: Some(PathBuf::from("/c/Users/Alex")),
+            desktop: Some(PathBuf::from("/c/Users/Alex/OneDrive/Desktop")),
+            documents: Some(PathBuf::from("/c/Users/Alex/OneDrive/Documents")),
+            pictures: Some(PathBuf::from("/c/Users/Alex/OneDrive/Pictures")),
+            // Redirected to an unscanned drive and a network share: must be ignored.
+            videos: Some(PathBuf::from("/d/Media/Videos")),
+            music: Some(PathBuf::from("//nas/share/Music")),
+            ..Default::default()
+        };
+        let c_root = PathBuf::from("/c");
+        let scoped = all_dirs.only_on(std::slice::from_ref(&c_root));
+        let std_folders = standard_folders(&scoped);
+        assert!(std_folders.iter().any(
+            |(k, _, p)| *k == "documents" && p == Path::new("/c/Users/Alex/OneDrive/Documents")
+        ));
+        assert!(!std_folders
+            .iter()
+            .any(|(k, _, _)| *k == "videos" || *k == "music"));
+
+        let view = DriveView {
+            letter: "C:".into(),
+            root: &c_root,
+            total: 100 * MB,
+            free: 40 * MB,
+            tree: &tree,
+            scanned: true,
+        };
+        let got = measured(None, &[view], &[0], &scoped, NOW);
+        let by_key: Vec<(&str, u64)> = got
+            .current
+            .iter()
+            .map(|c| (c.size.key.as_str(), c.size.bytes))
+            .collect();
+        assert_eq!(
+            by_key,
+            vec![
+                ("used:C:", 60 * MB),
+                ("dir:desktop", 2 * MB),
+                ("dir:documents", 5 * MB),
+                ("dir:pictures", 8 * MB),
+            ]
+        );
+        // Folders moved out of the profile get a different basis, so a size
+        // kept for the old %USERPROFILE%\Documents is never compared with them.
+        let letter = b'C' as u64;
+        assert!(got
+            .current
+            .iter()
+            .filter(|c| c.size.key.starts_with("dir:"))
+            .all(|c| c.size.basis == letter | MOVED_FOLDER));
+        let mut local = scoped.clone();
+        local.documents = Some(PathBuf::from("/c/Users/Alex/Documents"));
+        let view = DriveView {
+            letter: "C:".into(),
+            root: &c_root,
+            total: 100 * MB,
+            free: 40 * MB,
+            tree: &tree,
+            scanned: true,
+        };
+        let got = measured(None, &[view], &[0], &local, NOW);
+        let docs = got
+            .current
+            .iter()
+            .find(|c| c.size.key == "dir:documents")
+            .unwrap();
+        assert_eq!((docs.size.bytes, docs.size.basis), (1_500_000, letter));
     }
 
     #[test]

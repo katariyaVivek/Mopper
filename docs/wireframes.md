@@ -25,7 +25,7 @@ cannot recur.
 |---|---|---|
 | Header | 48 | Mopper, *Scan again* (a link, once nothing is being scanned or cleaned), per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans only when you confirm* (*Cleans the thumbnail cache only* with decision 25 off) |
 | Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks, then *Not counted* (Caution) naming any known folder that is on no listed drive, e.g. AppData on a `\\server\share` path |
-| Checklist | 830 wide | *What grew* (with history), *Windows-managed storage* line, the two fixed groups, then *Installed apps* and *History* |
+| Checklist | 830 wide | *What grew* (with history), *Windows-managed storage* line, live *Filter checklist* search bar (when the drive has findings or an active query), the two fixed groups, then *Installed apps* and *History* |
 | Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". It is enabled for what this build cleans (decisions 24 and 25): *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:" with *Scan again* beside the button. With recycling (decision 25): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest", with *Open Recycle Bin* (decision 18) beside *Scan again* when anything was recycled (omitted on narrow windows so amounts are never cut). Parts that don't fit are dropped whole; amounts are never cut. |
 
 Below about 1100 px wide the left column collapses into a strip above the
@@ -39,11 +39,14 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 ## Parts
 
 - **Tank.** One continuous fill = Windows' measured occupancy, shaded with a
-  vertical Water-to-Deep depth gradient (mini tanks use the same vertical
-  shading). Solid Foam line = now; dashed Shallows line = after the current
-  selection, with a translucent Shallows reclaimable zone between them. Four
-  ticks on the left edge. A change under 1 px is not drawn; the amount is
-  printed. Level changes and projection fades ease with cubic ease-out
+  rounded vertical Water-to-Deep depth gradient across the hero tank, narrow
+  strip tank, and drive-row thumbnails. Solid Foam line = now; dashed Shallows
+  line = after the current selection, with a translucent Shallows reclaimable
+  zone between them (in both wide and narrow layouts). Three labeled quarter
+  ticks (25%, 50%, 75%) on the hero tank's left edge, plus a hover capacity
+  tooltip. A change under 1 px is not drawn; the amount is
+  printed. Level changes (including drive switches) and projection fades ease
+  with cubic ease-out
   (clearing all selections fades the reclaimable zone and dashed line out
   smoothly); disclosures animate chevron rotation and clipped reveal height
   over ~180 ms; active scans, cleans, administrator retries, and uninstall
@@ -54,7 +57,12 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 - **Largest on C:** independent folder figures by file size (not
   occupancy), expanding in place one level at a time up to 3 levels deep
   (Users → profiles → subfolders; depth-3 rows are plain non-clickable
-  rows without disclosure triangles). Root lists past 5 entries and
+  rows without disclosure triangles). Each folder row paints a slim
+  proportional Water storage bar along its bottom edge without widening the
+  198 px column, and hovering a row shows a tooltip with parent share
+  percentage, file count, and last-modified age (omitted when unknown or on
+  non-folder rows). Expanding a folder also prints its share percentage,
+  file count, and last-modified age in `folder_detail`. Root lists past 5 entries and
   subfolder lists past 6 entries end with inline *Show N more · <size>*
   / *Show fewer* links. Lower bounds show "≥" with the number of
   unreadable folders. When Windows
@@ -73,7 +81,28 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   larger", and the largest 10 matches (name, size reserved on the right,
   relative path below when nested) with *Show N more* / *Show fewer*;
   clicking a match opens it in *Inspected folder*. The query clears when
-  the drive changes or a scan restarts.
+  the drive changes or a scan restarts. Beneath the list (hidden when the
+  drive is `NotScanned`, `Failed`, or `Queued`), inline *Copy summary* and
+  *Copy CSV* links copy the in-memory drive tree and large root files to the
+  clipboard and briefly show *Copied* for two seconds.
+- **Checklist search.** When the selected drive has findings (or an active
+  query), a single-line *Filter checklist* input ("Filter by name, app, or
+  path…", with an inline *Clear* link and a polite live `N of M items` match
+  summary) sits above *Caches & temporary files*. It filters both groups in
+  memory case-insensitively across title, app, consequence, and paths without
+  reordering rows (decision 12). While filtering, rows under 100 MB are shown
+  directly (hiding *Show N more* / *Show fewer*), group header totals, the
+  group checkbox, and group *Clear* apply only to visible matches so hidden
+  rows never toggle silently, while the dock stays authoritative for the whole
+  drive. If nothing matches in either group, a plain `No items match "…"` card
+  with *Clear search* replaces the two groups. The query clears when switching
+  drives, restarting a scan, or jumping to a hidden row via *Open details*.
+- **Cards and rails:** the two cleanup groups are the raised cards (Deep,
+  1 px Shoreline border, rounded, a 4 px inset stripe in the group color).
+  Everything else in the checklist (*Installed apps*, *What grew*,
+  *Inspected folder*, prompts, history) is recessed on Abyss, turning Deep
+  when a collapsible one is open. Rows with a checkbox start their text at
+  50 px, all others at 16 px, and every size ends 40 px from the right edge.
 - **Rows.** 40 px minimum: checkbox, title (15 px), consequence (13 px,
   never truncated: the row grows to two lines instead), size in a fixed 112 px right-aligned column,
   disclosure arrow. Checkmarks are neutral; confidence is shown by the group
@@ -93,7 +122,7 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   changed / the Bin can't take it · The scan measured · C: free space, with
   a plain note for each kind of left file and, after recycling, that the
   space comes back when the Bin is emptied plus an *Open Recycle Bin* link
-  (decision 18). A cleaned row keeps its
+  (decision 18) and an inline *Copy receipt* (briefly *Copied*) link. A cleaned row keeps its
   place (decision 12) and its line reads "Cleaned: 440 MB deleted…".
   When cleaning was refused because a program is running (`AppRunning` or
   `RunningInside`), the collapsed row names the running app ("Not cleaned:
@@ -104,12 +133,20 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 - **Inspected folder** (opened in place at the top of the checklist when you
   drop a folder/file onto the window, pick one with *Choose folder…* under
   *Largest on C:* or *Drive details*, or click *Inspect* on a folder row).
-  Built as an information-only card on Deep with a Shoreline border and *Close*
+  Built as an information-only card on Abyss with a Shoreline border and *Close*
   link: clickable ancestor breadcrumbs, folder name + verdict badge with a
   fixed 112 px size column, consequence first, a *Why Mopper thinks this*
-  evidence box on Abyss, sorted child folders (clickable to any depth, paged
-  with *Show all*), top `big_files`, *Files and small folders*, and *Show in
-  Explorer*. A *Filter subfolders…* input (with *Clear* and a match count)
+  evidence box on Abyss (including the inspected folder's file count and
+  newest modification age when available), an inline sort toolbar (*Largest*,
+  *Most files*, *Newest*, *Name A-Z*) when there are multiple child folders,
+  child folders (clickable to any depth, paged with *Show all*, each painted
+  with a subtle Water storage bar and muted parent share percentage, file
+  count, and last-modified age alongside the fixed 112 px size column), top
+  `big_files` and *Files and small folders* (with proportional share bars and
+  parent percentage, omitting file count and age), and an action
+  row with *Show in Explorer* alongside inline *Copy summary* and *Copy CSV*
+  links (briefly *Copied*, hidden during `NeedConsent`, `Link`, `Error`, or
+  preview-less `Measuring`). A *Filter subfolders…* input (with *Clear* and a match count)
   sits above the child folders once a measurement or preview with
   subfolders is shown; while it has text, the rows become every matching
   descendant folder (relative path, largest first, 12 until *Show all*),
@@ -192,8 +229,9 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 | Shallows | `#8FD8FF` | projection, links, 2 px focus ring (3.47:1 on Water, 4.19:1 on Water hover) |
 | Safe | `#3CCB9A` | caches group stripe |
 | Caution | `#F2B453` | leftovers group stripe, *Possible leftover* |
+| Danger | `#BD3C2F` | buttons for what can't be undone: *Delete … for good*, *Uninstall {app}*, *Delete history* (hover `#A63024`, pressed `#90271D`, 1 px border `#D96B5F`, hover border `#E88B7D`) |
 
-No red in build 1. Type: Segoe UI Variable / Segoe UI loaded from
+Danger is the only red (there was none in build 1). Type: Segoe UI Variable / Segoe UI loaded from
 `%SystemRoot%\Fonts` (no bundled font); 28 / 15 / 13 / 12 px.
 
 ## Findings from the first real run to fix

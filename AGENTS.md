@@ -11,7 +11,8 @@ Run the same checks enforced by the `lint` and `build` jobs in
 ```bash
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test
+cargo test --locked
+cargo test --locked --profile ci-test  # release-optimized test profile used by CI (no LTO)
 ```
 
 To run the formatting and Clippy checks automatically on `git commit`, enable

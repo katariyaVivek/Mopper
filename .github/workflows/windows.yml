@@ -2,18 +2,22 @@ name: Windows build
 
 on:
   push:
+    branches:
+      - claude/ecstatic-fermi-bfqxys
+      - main
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# The event name is part of the group so a branch's push run and its pull
-# request run never cancel each other (a cancelled check leaves the PR
-# UNSTABLE); only a newer run of the same event supersedes an older one.
+# Push triggers are restricted to default branches, so pull requests only run
+# via pull_request (with superseded runs cancelled). Keeping the event name in
+# the group ensures manual workflow_dispatch runs never cancel push or
+# pull_request runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_name != github.event.repository.default_branch) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
@@ -79,7 +83,7 @@ jobs:
         shell: bash
         run: |
           rustc -vV
-          cargo test --locked --release -- --nocapture --test-threads=1 2>&1 | tee test.log | sed -E 's/runner~1|runneradmin/<user>/Ig'
+          cargo test --locked --profile ci-test -- --nocapture --test-threads=1 2>&1 | tee test.log | sed -E 's/runner~1|runneradmin/<user>/Ig'
           n=$(grep -c -i -E 'runner~1|runneradmin' test.log || true)
           echo "test output lines naming the runner's user folder: $n"
           if [ "$n" != 0 ]; then exit 1; fi

@@ -287,8 +287,9 @@ nothing for history.
   same measurement on an earlier day: the earliest kept, or, if Mopper
   cleaned it since, what was left after that cleaning. Only like is
   compared with like: a rule whose definition changed in a newer Mopper, a
-  drive whose capacity changed, or a folder now on another drive starts
-  afresh. *What grew* at the top of the list (collapsed, information only,
+  drive whose capacity changed, a folder now on another drive, or a
+  personal folder Windows keeps outside your user folder (Known Folders,
+  e.g. Documents moved to OneDrive) starts afresh. *What grew* at the top of the list (collapsed, information only,
   no checkboxes, decision 12) lists what grew by 100 MB or more on the
   selected drive, biggest first, worked out once when the scan finished:
   "Your Downloads folder · 2.1 GB on Nov 27, 14.0 GB now · +11.9 GB". An
