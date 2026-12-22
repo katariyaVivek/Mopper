@@ -9227,22 +9227,38 @@ impl MopperApp {
                                                 "Checking space on disk… {} checked.",
                                                 files_text(checked)
                                             );
-                                            tabular_label_wrapped(
-                                                ui,
-                                                &status,
-                                                TypeRole::Caption,
-                                                MIST,
-                                            );
+                                            ui.push_id("inspect_disk_space_status", |ui| {
+                                                let resp = tabular_label_wrapped(
+                                                    ui,
+                                                    &status,
+                                                    TypeRole::Caption,
+                                                    MIST,
+                                                );
+                                                a11y::live_status_throttled(&resp, 1, &status, 2.0);
+                                            });
                                         }
                                         DiskSpaceState::Ready(sample) => {
-                                            for line in disk_space_lines(sample) {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(line).size(12.0).color(MIST),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            }
+                                            ui.push_id("inspect_disk_space_status", |ui| {
+                                                for (i, line) in
+                                                    disk_space_lines(sample).iter().enumerate()
+                                                {
+                                                    let resp = ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(line)
+                                                                .size(12.0)
+                                                                .color(MIST),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    // The result itself is announced; the notes
+                                                    // under it are read in order.
+                                                    if i == 0 {
+                                                        a11y::live_status_throttled(
+                                                            &resp, 2, line, 2.0,
+                                                        );
+                                                    }
+                                                }
+                                            });
                                         }
                                     }
                                     if extra_unreadable > 0 {
@@ -14861,7 +14877,7 @@ fn inspect_item_row_inner(
             (!cut).then_some("Open folder in inspector"),
         );
     } else {
-        a11y::row_summary(&resp, &[name, size]);
+        a11y::row_summary(&resp, &[name, size, meta.note.unwrap_or_default()]);
     }
     if !is_dir && cut {
         paint_focus_ring(ui, rect, 4.0, &resp);
@@ -53366,6 +53382,13 @@ mod tests {
             !cloud_only_text.contains("Empty folder."),
             "cloud-only folder must never show Empty folder.: {cloud_only_text}"
         );
+        // A cloud-only row's accessible name keeps its online size.
+        let tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let online = format!("{} online", amount(4_200_000_000));
+        find_a11y(&tree, |n| {
+            n.label()
+                .is_some_and(|l| l.contains("Archive_2025.zip") && l.contains(&online))
+        });
         assert!(
             cloud_only_text.contains("3 files are stored in the cloud only"),
             "inspected_block must show cloud-only summary: {cloud_only_text}"
@@ -53460,6 +53483,14 @@ mod tests {
             after.contains("Check space on disk again"),
             "expected re-check link after completion: {after}"
         );
+
+        // The result is announced, not only painted.
+        let tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let status = find_a11y(&tree, |n| {
+            n.role() == a11y::Role::Status
+                && n.label().is_some_and(|l| l.starts_with("Space on disk:"))
+        });
+        assert_eq!(status.live(), Some(a11y::Live::Polite));
 
         // Closing the inspected folder cancels an in-flight disk-space check immediately.
         static CANCEL_OBSERVED: AtomicBool = AtomicBool::new(false);
