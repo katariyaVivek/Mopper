@@ -39,11 +39,14 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 ## Parts
 
 - **Tank.** One continuous fill = Windows' measured occupancy, shaded with a
-  vertical Water-to-Deep depth gradient (mini tanks use the same vertical
-  shading). Solid Foam line = now; dashed Shallows line = after the current
-  selection, with a translucent Shallows reclaimable zone between them. Four
-  ticks on the left edge. A change under 1 px is not drawn; the amount is
-  printed. Level changes and projection fades ease with cubic ease-out
+  rounded vertical Water-to-Deep depth gradient across the hero tank, narrow
+  strip tank, and drive-row thumbnails. Solid Foam line = now; dashed Shallows
+  line = after the current selection, with a translucent Shallows reclaimable
+  zone between them (in both wide and narrow layouts). Three labeled quarter
+  ticks (25%, 50%, 75%) on the hero tank's left edge, plus a hover capacity
+  tooltip. A change under 1 px is not drawn; the amount is
+  printed. Level changes (including drive switches) and projection fades ease
+  with cubic ease-out
   (clearing all selections fades the reclaimable zone and dashed line out
   smoothly); disclosures animate chevron rotation and clipped reveal height
   over ~180 ms; active scans, cleans, administrator retries, and uninstall
@@ -54,7 +57,12 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 - **Largest on C:** independent folder figures by file size (not
   occupancy), expanding in place one level at a time up to 3 levels deep
   (Users → profiles → subfolders; depth-3 rows are plain non-clickable
-  rows without disclosure triangles). Root lists past 5 entries and
+  rows without disclosure triangles). Each folder row paints a slim
+  proportional Water storage bar along its bottom edge without widening the
+  198 px column, and hovering a row shows a tooltip with parent share
+  percentage, file count, and last-modified age (omitted when unknown or on
+  non-folder rows). Expanding a folder also prints its share percentage,
+  file count, and last-modified age in `folder_detail`. Root lists past 5 entries and
   subfolder lists past 6 entries end with inline *Show N more · <size>*
   / *Show fewer* links. Lower bounds show "≥" with the number of
   unreadable folders. When Windows
@@ -89,6 +97,12 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   drive. If nothing matches in either group, a plain `No items match "…"` card
   with *Clear search* replaces the two groups. The query clears when switching
   drives, restarting a scan, or jumping to a hidden row via *Open details*.
+- **Cards and rails:** the two cleanup groups are the raised cards (Deep,
+  1 px Shoreline border, rounded, a 4 px inset stripe in the group color).
+  Everything else in the checklist (*Installed apps*, *What grew*,
+  *Inspected folder*, prompts, history) is recessed on Abyss, turning Deep
+  when a collapsible one is open. Rows with a checkbox start their text at
+  50 px, all others at 16 px, and every size ends 40 px from the right edge.
 - **Rows.** 40 px minimum: checkbox, title (15 px), consequence (13 px,
   never truncated: the row grows to two lines instead), size in a fixed 112 px right-aligned column,
   disclosure arrow. Checkmarks are neutral; confidence is shown by the group
@@ -119,11 +133,17 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 - **Inspected folder** (opened in place at the top of the checklist when you
   drop a folder/file onto the window, pick one with *Choose folder…* under
   *Largest on C:* or *Drive details*, or click *Inspect* on a folder row).
-  Built as an information-only card on Deep with a Shoreline border and *Close*
+  Built as an information-only card on Abyss with a Shoreline border and *Close*
   link: clickable ancestor breadcrumbs, folder name + verdict badge with a
   fixed 112 px size column, consequence first, a *Why Mopper thinks this*
-  evidence box on Abyss, sorted child folders (clickable to any depth, paged
-  with *Show all*), top `big_files`, *Files and small folders*, and an action
+  evidence box on Abyss (including the inspected folder's file count and
+  newest modification age when available), an inline sort toolbar (*Largest*,
+  *Most files*, *Newest*, *Name A-Z*) when there are multiple child folders,
+  child folders (clickable to any depth, paged with *Show all*, each painted
+  with a subtle Water storage bar and muted parent share percentage, file
+  count, and last-modified age alongside the fixed 112 px size column), top
+  `big_files` and *Files and small folders* (with proportional share bars and
+  parent percentage, omitting file count and age), and an action
   row with *Show in Explorer* alongside inline *Copy summary* and *Copy CSV*
   links (briefly *Copied*, hidden during `NeedConsent`, `Link`, `Error`, or
   preview-less `Measuring`). A *Filter subfolders…* input (with *Clear* and a match count)
@@ -209,8 +229,9 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 | Shallows | `#8FD8FF` | projection, links, 2 px focus ring (3.47:1 on Water, 4.19:1 on Water hover) |
 | Safe | `#3CCB9A` | caches group stripe |
 | Caution | `#F2B453` | leftovers group stripe, *Possible leftover* |
+| Danger | `#BD3C2F` | buttons for what can't be undone: *Delete … for good*, *Uninstall {app}*, *Delete history* (hover `#A63024`, pressed `#90271D`, 1 px border `#D96B5F`, hover border `#E88B7D`) |
 
-No red in build 1. Type: Segoe UI Variable / Segoe UI loaded from
+Danger is the only red (there was none in build 1). Type: Segoe UI Variable / Segoe UI loaded from
 `%SystemRoot%\Fonts` (no bundled font); 28 / 15 / 13 / 12 px.
 
 ## Findings from the first real run to fix

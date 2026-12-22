@@ -370,6 +370,7 @@ mod tests {
             windir: Some(PathBuf::from(r"C:\Windows")),
             temp: Some(PathBuf::from(r"C:\Users\alice\AppData\Local\Temp")),
             userprofile: Some(PathBuf::from(r"C:\Users\alice")),
+            ..Default::default()
         }
     }
 

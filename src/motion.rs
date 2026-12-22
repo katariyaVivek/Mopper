@@ -165,6 +165,95 @@ pub fn animate_f32(ctx: &Context, id: Id, target: f32, duration: f32) -> f32 {
     value
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ValueAnimU64 {
+    from: u64,
+    to: u64,
+    start_time: f64,
+}
+
+/// Smoothly animates a `u64` value (such as drive free bytes) with cubic
+/// ease-out using `f64` interpolation, settling to exact `target` with zero
+/// repaints once complete.
+///
+/// - On the first call for `id`, initializes immediately at `target` (no repaint).
+/// - When `duration <= 0.0` (reduced motion or drive switch snap), snaps
+///   immediately to `target` (no repaint).
+pub fn animate_u64(ctx: &Context, id: Id, target: u64, duration: f32) -> u64 {
+    let now = ctx.input(|i| i.time);
+    let mut needs_repaint = false;
+    let value = ctx.data_mut(|d| {
+        if duration <= 0.0 {
+            d.insert_temp(
+                id,
+                ValueAnimU64 {
+                    from: target,
+                    to: target,
+                    start_time: -f64::INFINITY,
+                },
+            );
+            return target;
+        }
+
+        let Some(mut anim) = d.get_temp::<ValueAnimU64>(id) else {
+            d.insert_temp(
+                id,
+                ValueAnimU64 {
+                    from: target,
+                    to: target,
+                    start_time: -f64::INFINITY,
+                },
+            );
+            return target;
+        };
+
+        let current = eval_u64(&anim, now, duration);
+        if anim.to != target {
+            anim.from = current;
+            anim.to = target;
+            anim.start_time = now;
+            d.insert_temp(id, anim);
+            needs_repaint = true;
+            return current;
+        }
+
+        let elapsed = (now - anim.start_time) as f32;
+        if elapsed < duration && anim.to != anim.from {
+            needs_repaint = true;
+            current
+        } else {
+            // Exact terminal settle: stop repainting at idle.
+            if anim.from != anim.to {
+                anim.from = anim.to;
+                anim.start_time = -f64::INFINITY;
+                d.insert_temp(id, anim);
+            }
+            anim.to
+        }
+    });
+
+    if needs_repaint {
+        ctx.request_repaint();
+    }
+    value
+}
+
+#[inline]
+fn eval_u64(anim: &ValueAnimU64, now: f64, duration: f32) -> u64 {
+    if !anim.start_time.is_finite() || duration <= 0.0 || anim.from == anim.to {
+        return anim.to;
+    }
+    let t = ((now - anim.start_time) as f32 / duration).clamp(0.0, 1.0);
+    if t >= 1.0 {
+        anim.to
+    } else {
+        let delta = anim.to as f64 - anim.from as f64;
+        (anim.from as f64 + delta * cubic_out(t) as f64)
+            .round()
+            .max(0.0) as u64
+    }
+}
+
 /// Clears any stored `animate_f32` state for `id` so the next call initializes
 /// directly at its target instead of easing from a previous run's value.
 pub fn reset_f32(ctx: &Context, id: Id) {
@@ -380,6 +469,74 @@ mod tests {
         assert_eq!(val, 0.0);
         assert_eq!(
             out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX
+        );
+    }
+
+    #[test]
+    fn animate_u64_eases_large_byte_counts_and_settles_exact_with_zero_repaints() {
+        let ctx = warm_ctx();
+        let id = Id::unique("free_headline_test");
+        let dur = TANK_LEVEL_S;
+        let start_bytes: u64 = 500_000_000_000;
+        let gained_bytes: u64 = 452 * 1024 * 1024;
+        let end_bytes: u64 = start_bytes + gained_bytes;
+
+        // First frame initializes directly at start_bytes with no repaint.
+        let mut val = 0;
+        let out0 = run_at(&ctx, 1.0, |ui| {
+            val = animate_u64(ui.ctx(), id, start_bytes, dur);
+        });
+        assert_eq!(val, start_bytes);
+        assert_eq!(
+            out0.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX
+        );
+
+        // Trigger change to end_bytes at t=1.0 -> requests repaint.
+        let out1 = run_at(&ctx, 1.0, |ui| {
+            val = animate_u64(ui.ctx(), id, end_bytes, dur);
+        });
+        assert_eq!(val, start_bytes);
+        assert!(out1.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero());
+
+        // Halfway through 320 ms -> cubic ease-out is 87.5% of the way.
+        let out2 = run_at(&ctx, 1.0 + (dur as f64) * 0.5, |ui| {
+            val = animate_u64(ui.ctx(), id, end_bytes, dur);
+        });
+        let expected_mid = start_bytes + (gained_bytes as f64 * 0.875).round() as u64;
+        assert!(
+            val.abs_diff(expected_mid) <= 1024,
+            "expected ~{expected_mid}, got {val}"
+        );
+        assert!(out2.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero());
+
+        // After 320 ms -> exact terminal u64 value and zero idle repaints.
+        let _out3 = run_at(&ctx, 1.0 + (dur as f64) + 0.05, |ui| {
+            val = animate_u64(ui.ctx(), id, end_bytes, dur);
+        });
+        assert_eq!(val, end_bytes);
+        let out4 = run_at(&ctx, 1.0 + (dur as f64) + 0.10, |ui| {
+            val = animate_u64(ui.ctx(), id, end_bytes, dur);
+        });
+        assert_eq!(val, end_bytes);
+        assert_eq!(
+            out4.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX
+        );
+
+        // Reduced motion / snap (duration == 0.0) snaps in one frame without repaint.
+        let snap_target: u64 = 123_456_789_012;
+        let out5 = run_at(&ctx, 2.0, |ui| {
+            val = animate_u64(ui.ctx(), id, snap_target, 0.0);
+        });
+        assert_eq!(val, snap_target);
+        assert_eq!(
+            out5.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
             std::time::Duration::MAX
         );
     }

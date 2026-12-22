@@ -126,15 +126,19 @@ The scan is ordered for **time to first useful result** (decision 6A):
    the exact per-folder sizes recorded in phase 2.
 4. **Full drive walk** — C: first, then other internal drives (decision 7A).
    Each top-level folder appears in *Largest on C:* as soon as it finishes.
-5. **On request** — when you click Scan for a USB or network drive
-   (`Command::ScanDrive`), Mopper first queries a network drive's volume label,
-   total capacity and free space (`platform::drive_volume_info`, emitting
-   `ScanEvent::DriveInfo`), walks the drive, then reads its Recycle Bin (not
-   for network drives) and runs phases 2–3 for known folders on that drive.
+5. **On request** — when you click Scan for a USB or network drive, or rescan a
+   stopped or failed internal drive (`Command::ScanDrive`), Mopper first queries
+   a network drive's volume label, total capacity and free space
+   (`platform::drive_volume_info`, emitting `ScanEvent::DriveInfo`), walks the
+   drive, then reads its Recycle Bin (for internal and removable drives, not
+   network drives) and runs phases 2–3 for known folders on that drive.
    Per-drive scans wait while cleaning, cleanup confirmation, *Retry as
    administrator*, an uninstall, a restart, or a scan stop is active, and emit
    drive-scoped `ScanEvent::DriveScanDone` / `ScanEvent::DriveScanStopped`
-   events so they never overwrite initial-pass completion or stop state.
+   events so non-internal or partial rescans never overwrite initial-pass
+   completion or stop state. Once every internal drive reaches `Done` after a
+   stopped initial pass, `DriveScanDone` clears the stopped scan state, marks
+   the initial pass complete, and resumes history recording.
    Before that click, the only things read about a USB drive are its volume
    details (size, free space, name) and its bus type; for a mapped network
    drive, only its drive letter and type (`DRIVE_REMOTE`) are read. Known folders

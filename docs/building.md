@@ -96,6 +96,7 @@ to `docs/performance.md`.
 
 ```bash
 cargo test --locked
+cargo test --locked --profile ci-test  # release-optimized test profile used by CI (no LTO)
 ```
 
 Tests run on Linux too: Windows-specific calls have non-Windows fallbacks, and
@@ -266,8 +267,8 @@ What `.github/workflows/release.yml` does:
     hyphen), also verifies `CHANGELOG.md` contains a dated
     `## [<version>] - YYYY-MM-DD` heading; prerelease tags and
     `workflow_dispatch` dry runs skip the dated changelog check.
-  - Runs the Windows release test suite
-    (`cargo test --locked --release -- --nocapture --test-threads=1`) with the
+  - Runs the Windows CI test suite
+    (`cargo test --locked --profile ci-test -- --nocapture --test-threads=1`) with the
     same runner user-folder redaction check as `.github/workflows/windows.yml`.
   - Builds the default OpenGL-only `mopper.exe` (`panic = "unwind"`), enforces
     the 10 MB maximum file size check (decision 26), and verifies the embedded
@@ -294,6 +295,58 @@ To test the release pipeline without publishing a GitHub Release, trigger
 redaction checks, the 10 MB size check, the PE `VersionInfo` check, the
 `--version` and `--report` smoke tests, and checksum generation, while skipping
 the tag/changelog validation and the `publish` job.
+
+### WinGet publishing
+
+Automated WinGet submission lives in `.github/workflows/winget.yml` and relies
+on `.github/workflows/release.yml` (merged in PR #67) to build, verify, and
+upload `mopper.exe`, `SHA256SUMS.txt`, and `README.txt` to GitHub Releases.
+
+Before enabling WinGet publishing, complete these prerequisites:
+
+1. **Governance approval**: Submitting packages to `microsoft/winget-pkgs` and
+   publishing public WinGet packages requires an explicit owner decision
+   superseding decision 21 (separate from decision 29, which covers GitHub
+   Releases only).
+2. **One-time initial baseline submission**: `vedantmgoyal9/winget-releaser`
+   updates existing packages in `microsoft/winget-pkgs` and cannot create a
+   package for the first time. After publishing the first tagged GitHub Release
+   via `.github/workflows/release.yml`:
+   - Copy the multi-file portable manifest templates in `packaging/winget/`
+     (`katariyaVivek.Mopper.yaml`, `katariyaVivek.Mopper.installer.yaml`, and
+     `katariyaVivek.Mopper.locale.en-US.yaml`).
+   - Update `PackageVersion`, `InstallerUrl`, `LicenseUrl`, and
+     `ReleaseNotesUrl` to match the release tag, and replace `InstallerSha256`
+     with the SHA-256 digest from that release's `SHA256SUMS.txt`.
+   - Validate the manifests on Windows with `winget validate --manifest <dir>`
+     and open the initial pull request to `microsoft/winget-pkgs` under
+     `manifests/k/katariyaVivek/Mopper/<version>/`.
+3. **Configure `WINGET_TOKEN`**:
+   - Fork `microsoft/winget-pkgs` under the repository owner's GitHub account
+     (`katariyaVivek`).
+   - Create a classic GitHub Personal Access Token (PAT) with the `public_repo`
+     and `workflow` scopes (fine-grained PATs are not supported by
+     `winget-releaser`).
+   - Store the token as the `WINGET_TOKEN` repository secret in GitHub Actions.
+
+Once the baseline manifest is merged and `WINGET_TOKEN` is configured:
+
+- A successful **Release** workflow run for a non-prerelease tag automatically
+  triggers `.github/workflows/winget.yml` (through `workflow_run`, because a
+  release published with `GITHUB_TOKEN` cannot start other workflows), which downloads the release metadata, computes
+  the `mopper.exe` SHA-256 hash, and opens a pull request to
+  `microsoft/winget-pkgs`.
+- To retry or submit a specific release manually, run **Publish to WinGet** via
+  `workflow_dispatch` and provide the `release_tag` input (for example,
+  `v0.1.0`).
+- If `WINGET_TOKEN` is not configured or the baseline manifest has not yet been
+  merged into `microsoft/winget-pkgs`, a release-triggered run skips the
+  submission with a notice (so publishing a GitHub Release never turns red),
+  and a manual `workflow_dispatch` run fails fast with an actionable error.
+
+Until Authenticode code signing is adopted separately, `mopper.exe` remains
+unsigned and WinGet users may still see Windows SmartScreen prompts when running
+it for the first time.
 
 ## Dependency security audit
 

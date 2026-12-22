@@ -678,7 +678,8 @@ fn collect_store_apps_cancellable(
     out
 }
 
-/// Well-known folders, read from the environment Windows sets for every process.
+/// Well-known folders, read from the environment Windows sets for every process
+/// and (on Windows) `SHGetKnownFolderPath` for redirected personal folders.
 #[derive(Clone, Debug, Default)]
 pub struct KnownDirs {
     pub local_appdata: Option<PathBuf>,
@@ -690,6 +691,30 @@ pub struct KnownDirs {
     pub windir: Option<PathBuf>,
     pub temp: Option<PathBuf>,
     pub userprofile: Option<PathBuf>,
+    pub downloads: Option<PathBuf>,
+    pub desktop: Option<PathBuf>,
+    pub documents: Option<PathBuf>,
+    pub pictures: Option<PathBuf>,
+    pub videos: Option<PathBuf>,
+    pub music: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+fn known_folder_path(id: &windows_core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY};
+
+    let pwstr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()? };
+    if pwstr.is_null() {
+        return None;
+    }
+    let path = unsafe {
+        let os = std::ffi::OsString::from_wide(pwstr.as_wide());
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        PathBuf::from(os)
+    };
+    (!path.as_os_str().is_empty()).then_some(path)
 }
 
 impl KnownDirs {
@@ -709,6 +734,31 @@ impl KnownDirs {
                     .as_ref()
                     .and_then(|p| p.parent().map(|a| a.join("LocalLow")))
             });
+        let profile_sub = |sub: &str| userprofile.as_ref().map(|p| p.join(sub));
+        #[cfg(windows)]
+        let (downloads, desktop, documents, pictures, videos, music) = {
+            use windows::Win32::UI::Shell::{
+                FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+                FOLDERID_Pictures, FOLDERID_Videos,
+            };
+            (
+                known_folder_path(&FOLDERID_Downloads).or_else(|| profile_sub("Downloads")),
+                known_folder_path(&FOLDERID_Desktop).or_else(|| profile_sub("Desktop")),
+                known_folder_path(&FOLDERID_Documents).or_else(|| profile_sub("Documents")),
+                known_folder_path(&FOLDERID_Pictures).or_else(|| profile_sub("Pictures")),
+                known_folder_path(&FOLDERID_Videos).or_else(|| profile_sub("Videos")),
+                known_folder_path(&FOLDERID_Music).or_else(|| profile_sub("Music")),
+            )
+        };
+        #[cfg(not(windows))]
+        let (downloads, desktop, documents, pictures, videos, music) = (
+            profile_sub("Downloads"),
+            profile_sub("Desktop"),
+            profile_sub("Documents"),
+            profile_sub("Pictures"),
+            profile_sub("Videos"),
+            profile_sub("Music"),
+        );
         KnownDirs {
             local_appdata,
             locallow_appdata,
@@ -719,13 +769,19 @@ impl KnownDirs {
             windir: get("SystemRoot").or_else(|| get("windir")),
             temp: get("TEMP").or_else(|| get("TMP")),
             userprofile,
+            downloads,
+            desktop,
+            documents,
+            pictures,
+            videos,
+            music,
         }
     }
 
     /// The same folders, keeping only those on one of `roots`. Folders
     /// anywhere else (a USB or network drive, or a `\\server\share` path,
-    /// e.g. a redirected AppData) are left out, so nothing there is listed
-    /// before the user opts in to that drive (decision 7).
+    /// e.g. a redirected AppData or personal folder) are left out, so nothing
+    /// there is listed before the user opts in to that drive (decision 7).
     pub fn only_on(&self, roots: &[PathBuf]) -> KnownDirs {
         let keep =
             |p: &Option<PathBuf>| p.clone().filter(|p| roots.iter().any(|r| is_within(p, r)));
@@ -739,6 +795,12 @@ impl KnownDirs {
             windir: keep(&self.windir),
             temp: keep(&self.temp),
             userprofile: keep(&self.userprofile),
+            downloads: keep(&self.downloads),
+            desktop: keep(&self.desktop),
+            documents: keep(&self.documents),
+            pictures: keep(&self.pictures),
+            videos: keep(&self.videos),
+            music: keep(&self.music),
         }
     }
 
@@ -777,6 +839,12 @@ impl KnownDirs {
             &self.windir,
             &self.temp,
             &self.userprofile,
+            &self.downloads,
+            &self.desktop,
+            &self.documents,
+            &self.pictures,
+            &self.videos,
+            &self.music,
         ]
         .iter()
         .all(|p| p.is_none())
@@ -3919,6 +3987,46 @@ mod tests {
             dirs.expand("LOCALAPPDATALOW"),
             Some(Path::new(r"E:\Users\A\AppData\LocalLow"))
         );
+    }
+
+    #[test]
+    fn personal_folders_respect_drive_consent_in_only_on() {
+        let dirs = KnownDirs {
+            userprofile: Some(r"C:\Users\Alex".into()),
+            downloads: Some(r"C:\Users\Alex\Downloads".into()),
+            desktop: Some(r"C:\Users\Alex\OneDrive\Desktop".into()),
+            documents: Some(r"C:\Users\Alex\OneDrive\Documents".into()),
+            pictures: Some(r"D:\Photos\Pictures".into()),
+            videos: Some(r"\\nas\media\Videos".into()),
+            music: Some(r"E:\Music".into()),
+            ..Default::default()
+        };
+        let c = dirs.only_on(&[r"C:\".into()]);
+        assert_eq!(
+            c.downloads.as_deref(),
+            Some(Path::new(r"C:\Users\Alex\Downloads"))
+        );
+        assert_eq!(
+            c.desktop.as_deref(),
+            Some(Path::new(r"C:\Users\Alex\OneDrive\Desktop"))
+        );
+        assert_eq!(
+            c.documents.as_deref(),
+            Some(Path::new(r"C:\Users\Alex\OneDrive\Documents"))
+        );
+        assert!(c.pictures.is_none());
+        assert!(c.videos.is_none());
+        assert!(c.music.is_none());
+
+        let d = dirs.only_on(&[r"D:\".into()]);
+        assert_eq!(
+            d.pictures.as_deref(),
+            Some(Path::new(r"D:\Photos\Pictures"))
+        );
+        assert!(d.downloads.is_none() && d.documents.is_none() && d.videos.is_none());
+        assert!(!d.is_empty());
+
+        assert!(dirs.only_on(&[]).is_empty());
     }
 
     /// The bus, hot-plug answer and resulting kind for this PC's drives.
