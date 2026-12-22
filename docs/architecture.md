@@ -186,8 +186,14 @@ The scan is ordered for **time to first useful result** (decision 6A):
     thread (`mopper-inspect`) using `Walker` with `keep_min = 0` so folders
     under 1 MiB appear with no depth cap. Cached `DriveState.tree` data is
     reused only as an immediate preview when the folder is already above
-    1 MiB. Closing the card cancels any active walk, frees its temporary
-    `DirNode`, and returns to zero idle repaints.
+    1 MiB. Cloud-only files are counted apart (`DirNode::cloud_files`,
+    `cloud_bytes`), never in `bytes`. *Check space on disk* runs
+    `platform::sample_disk_space` on its own cancellable thread
+    (`mopper-disk-space`), only for the inspected folder and only when
+    clicked: it asks Windows for each file's allocated size and link count
+    without opening its contents, follows no links and downloads nothing.
+    Closing the card cancels any active walk or space check, frees its
+    temporary `DirNode`, and returns to zero idle repaints.
 11. **On-demand largest files & types** (collapsed *Largest files & types*
     card under *Largest on C:*) — read-only, leaves the default Phase 4
     `Walker::walk_at` path untouched. Enforces drive consent on unscanned

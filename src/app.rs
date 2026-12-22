@@ -27,7 +27,7 @@ use eframe::egui::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -352,6 +352,8 @@ struct Clicks {
     inspect_sort: Option<FolderSort>,
     inspect_query: Option<String>,
     inspect_search_all: bool,
+    inspect_disk_space: bool,
+    inspect_disk_space_cancel: bool,
     largest_files_toggle: bool,
     largest_files_scan: bool,
     largest_files_confirm: bool,
@@ -365,6 +367,7 @@ enum InspectOutcome {
     Ready {
         root_node: DirNode,
         big_files: Vec<(String, u64)>,
+        cloud_files: Vec<(String, u64)>,
         free_space: Option<u64>,
     },
     Link,
@@ -438,7 +441,7 @@ impl LargestFilesState {
     }
 }
 
-type BigFilesResult = (u64, Vec<(String, u64)>);
+type BigFilesResult = (u64, walk::DirectTopFiles);
 
 /// A running `mopper-inspect-files` thread for `top_direct_files`.
 /// Dropping it cancels the refresh so stale results are ignored.
@@ -451,6 +454,26 @@ impl Drop for BigFilesRefresh {
     fn drop(&mut self) {
         self.cancel.store(true, Relaxed);
     }
+}
+
+/// A running `mopper-disk-space` thread for on-demand *Check space on disk*.
+/// Dropping it sets the cancellation flag immediately.
+struct DiskSpaceRun {
+    handle: Option<std::thread::JoinHandle<(u64, platform::DiskSpaceSample)>>,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
+}
+
+impl Drop for DiskSpaceRun {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+enum DiskSpaceState {
+    Idle,
+    Measuring(DiskSpaceRun),
+    Ready(platform::DiskSpaceSample),
 }
 
 /// Lightweight reference to a cached `DriveState.tree` node used as an
@@ -659,7 +682,7 @@ impl InspectedFolder {
             .name("mopper-inspect-files".into())
             .spawn(move || {
                 let files = if c_flag.load(Relaxed) {
-                    Vec::new()
+                    walk::DirectTopFiles::default()
                 } else {
                     top_direct_files(&path)
                 };
@@ -683,13 +706,105 @@ impl InspectedFolder {
     }
 }
 
-/// Largest direct files in a single directory (at most 5), ignoring links and
-/// cloud-only placeholders. Used only for the on-demand *Inspected folder*
-/// card so `DirNode` stays lean for full-drive scans.
-fn top_direct_files(path: &Path) -> Vec<(String, u64)> {
-    let mut top = walk::TopFiles::new(5);
-    let _ = walk::list_dir(path, &mut |e| top.consider(&e));
-    top.into_vec()
+/// Largest direct local files and cloud-only placeholder files in a single
+/// directory (at most 5 each), ignoring links. Used only for the on-demand
+/// *Inspected folder* card so `DirNode` stays lean for full-drive scans.
+fn top_direct_files(path: &Path) -> walk::DirectTopFiles {
+    let mut local = walk::TopFiles::new(5);
+    let mut cloud = walk::TopFiles::new(5);
+    let _ = walk::list_dir(path, &mut |e| {
+        local.consider(&e);
+        cloud.consider_cloud(&e);
+    });
+    walk::DirectTopFiles {
+        local: local.into_vec(),
+        cloud: cloud.into_vec(),
+    }
+}
+
+/// Plain-English summary of cloud-only placeholder files in a folder.
+fn cloud_only_summary(cloud_files: u64, cloud_bytes: u64) -> String {
+    let verb = if cloud_files == 1 { "is" } else { "are" };
+    format!(
+        "{} {verb} stored in the cloud only ({} online, 0 B on this PC).",
+        files_text(cloud_files),
+        amount(cloud_bytes),
+    )
+}
+
+/// Plain-English lines summarizing an on-demand *Check space on disk* result.
+fn disk_space_lines(sample: &platform::DiskSpaceSample) -> Vec<String> {
+    let mut lines = Vec::new();
+    let alloc = amount(sample.allocated_bytes);
+    let logical = amount(sample.logical_bytes);
+    let headline = if sample.files_measured == 0 && sample.cloud_files_skipped > 0 {
+        "Space on disk: 0 B allocated (all files here are cloud-only placeholders).".to_string()
+    } else if sample.allocated_bytes < sample.logical_bytes {
+        let saved = amount(sample.logical_bytes - sample.allocated_bytes);
+        let reason = if sample.internal_hard_links > 0 {
+            format!(
+                "compression or shared hard links; {} counted once",
+                plural(
+                    sample.internal_hard_links,
+                    "duplicate link",
+                    "duplicate links"
+                )
+            )
+        } else {
+            "NTFS compression or sparse storage".to_string()
+        };
+        format!(
+            "Space on disk: {alloc} allocated vs {logical} logical ({saved} saved by {reason})."
+        )
+    } else if sample.allocated_bytes > sample.logical_bytes {
+        let overhead = amount(sample.allocated_bytes - sample.logical_bytes);
+        if sample.internal_hard_links > 0 {
+            format!(
+                "Space on disk: {alloc} allocated vs {logical} logical ({overhead} from cluster alignment; {} counted once).",
+                plural(sample.internal_hard_links, "duplicate link", "duplicate links")
+            )
+        } else {
+            format!(
+                "Space on disk: {alloc} allocated vs {logical} logical ({overhead} from cluster alignment)."
+            )
+        }
+    } else if sample.internal_hard_links > 0 {
+        format!(
+            "Space on disk: {alloc} allocated (matches logical size; {} counted once).",
+            plural(
+                sample.internal_hard_links,
+                "duplicate link",
+                "duplicate links"
+            )
+        )
+    } else {
+        format!("Space on disk: {alloc} allocated (matches logical size).")
+    };
+    lines.push(headline);
+    if sample.external_hard_link_files > 0 {
+        lines.push(format!(
+            "{} ({}) also have hard links outside this folder, so removing only this folder would not free that shared space.",
+            files_text(sample.external_hard_link_files),
+            amount(sample.external_hard_link_bytes),
+        ));
+    }
+    if sample.cloud_files_skipped > 0 && sample.files_measured > 0 {
+        lines.push(format!(
+            "Skipped {} without downloading (0 B on this PC).",
+            plural(
+                sample.cloud_files_skipped,
+                "cloud-only placeholder",
+                "cloud-only placeholders"
+            )
+        ));
+    }
+    if sample.unreadable > 0 {
+        lines.push(format!(
+            "{} couldn't be checked, so allocated space is a lower bound.",
+            plural(sample.unreadable, "item", "items")
+        ));
+    }
+    lines
 }
 
 /// Sort order for *Installed apps* (explicit user choice; defaults to Largest).
@@ -1487,6 +1602,14 @@ pub struct MopperApp {
     inspect_search_all: bool,
     /// Cached matches for `inspect_query` against the inspected `DirNode` subtree.
     inspect_search_cache: Option<InspectSearchCache>,
+    /// Top direct cloud-only placeholder files in the active inspected folder
+    /// (shown with a `Cloud only` label when local direct files are absent).
+    inspect_cloud_files: Vec<(String, u64)>,
+    /// On-demand *Check space on disk* measurement for the active inspected folder.
+    inspect_disk_space: DiskSpaceState,
+    inspect_disk_space_gen: u64,
+    /// Sampler for *Check space on disk*: `platform::sample_disk_space`; tests swap it.
+    disk_space_fn: fn(&Path, &AtomicBool, &AtomicU64) -> platform::DiskSpaceSample,
     /// Non-blocking native folder picker thread (`mopper-pick`).
     picker: Option<std::thread::JoinHandle<Option<PathBuf>>>,
     /// How to pick a folder: `platform::pick_folder`; tests swap it.
@@ -1607,6 +1730,10 @@ impl MopperApp {
             inspect_query: String::new(),
             inspect_search_all: false,
             inspect_search_cache: None,
+            inspect_cloud_files: Vec::new(),
+            inspect_disk_space: DiskSpaceState::Idle,
+            inspect_disk_space_gen: 0,
+            disk_space_fn: platform::sample_disk_space,
             picker: None,
             pick_fn: platform::pick_folder,
             pending_focus: None,
@@ -1715,11 +1842,49 @@ impl MopperApp {
         }
     }
 
+    fn reset_inspect_disk_space(&mut self) {
+        self.inspect_disk_space_gen = self.inspect_disk_space_gen.wrapping_add(1);
+        // Dropping `DiskSpaceRun` cancels any in-flight measurement immediately.
+        self.inspect_disk_space = DiskSpaceState::Idle;
+    }
+
+    fn start_inspect_disk_space(&mut self) {
+        let Some(path) = self.inspected.as_ref().and_then(|insp| {
+            matches!(insp.stage, InspectStage::Ready { .. }).then(|| insp.current_path())
+        }) else {
+            return;
+        };
+        self.reset_inspect_disk_space();
+        let generation = self.inspect_disk_space_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU64::new(0));
+        let c_flag = cancel.clone();
+        let c_prog = progress.clone();
+        let sample_fn = self.disk_space_fn;
+        let repaint = repaint_window();
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("mopper-disk-space".into())
+            .spawn(move || {
+                let sample = sample_fn(&path, &c_flag, &c_prog);
+                repaint();
+                (generation, sample)
+            })
+        {
+            self.inspect_disk_space = DiskSpaceState::Measuring(DiskSpaceRun {
+                handle: Some(handle),
+                cancel,
+                progress,
+            });
+        }
+    }
+
     fn start_inspect(&mut self, raw_path: PathBuf, confirmed: bool, use_preview: bool) {
         drop_inspected_off_ui(self.inspected.take());
         self.inspect_query.clear();
         self.inspect_search_all = false;
         self.inspect_search_cache = None;
+        self.inspect_cloud_files.clear();
+        self.reset_inspect_disk_space();
         let path = platform::normalize_inspect_path(&raw_path);
         if !confirmed {
             if let Some((drive_label, drive_kind)) = self.drive_needs_consent(&path) {
@@ -1806,10 +1971,10 @@ impl MopperApp {
                                     older_than: 0,
                                     denied: None,
                                 };
-                                let (mut node, big_files) =
-                                    w.walk_with_top_files(&walk_path, name, 5);
-                                let (big_files, free_space) = if c_flag.load(Relaxed) {
-                                    (Vec::new(), None)
+                                let (mut node, top) =
+                                    w.walk_with_top_direct_files(&walk_path, name, 5);
+                                let (big_files, cloud_files, free_space) = if c_flag.load(Relaxed) {
+                                    (Vec::new(), Vec::new(), None)
                                 } else {
                                     prune_inspect_tree(
                                         &mut node,
@@ -1818,11 +1983,12 @@ impl MopperApp {
                                     );
                                     let free =
                                         owning_drive_root.as_deref().and_then(platform::free_space);
-                                    (big_files, free)
+                                    (top.local, top.cloud, free)
                                 };
                                 InspectOutcome::Ready {
                                     root_node: node,
                                     big_files,
+                                    cloud_files,
                                     free_space,
                                 }
                             }
@@ -1861,6 +2027,8 @@ impl MopperApp {
         self.inspect_query.clear();
         self.inspect_search_all = false;
         self.inspect_search_cache = None;
+        self.inspect_cloud_files.clear();
+        self.reset_inspect_disk_space();
     }
 
     fn navigate_breadcrumb(&mut self, target: PathBuf) {
@@ -1889,6 +2057,8 @@ impl MopperApp {
                 self.inspect_query.clear();
                 self.inspect_search_all = false;
                 self.inspect_search_cache = None;
+                self.inspect_cloud_files.clear();
+                self.reset_inspect_disk_space();
                 return;
             }
         }
@@ -1932,6 +2102,7 @@ impl MopperApp {
         );
         if walk_finished {
             let mut updated_free: Option<(PathBuf, u64)> = None;
+            let mut updated_cloud_files: Option<Vec<(String, u64)>> = None;
             if let Some(insp) = self.inspected.as_mut() {
                 let old = std::mem::replace(&mut insp.stage, InspectStage::Error(String::new()));
                 if let InspectStage::Measuring { mut walk, .. } = old {
@@ -1939,6 +2110,7 @@ impl MopperApp {
                         Some(Ok(InspectOutcome::Ready {
                             root_node,
                             big_files,
+                            cloud_files,
                             free_space,
                         })) => {
                             while !insp.rel_path.is_empty()
@@ -1949,6 +2121,7 @@ impl MopperApp {
                             if let Some(free) = free_space {
                                 updated_free = Some((insp.root_path.clone(), free));
                             }
+                            updated_cloud_files = Some(cloud_files);
                             InspectStage::Ready {
                                 root_node,
                                 big_files,
@@ -1983,6 +2156,9 @@ impl MopperApp {
                     }
                 }
             }
+            if let Some(cloud_files) = updated_cloud_files {
+                self.inspect_cloud_files = cloud_files;
+            }
             if let Some((path, free)) = updated_free {
                 if let Some(idx) = self.owning_drive_index(&path) {
                     if let Some(d) = self.drives.get_mut(idx) {
@@ -1998,14 +2174,34 @@ impl MopperApp {
             .and_then(|r| r.handle.as_ref())
             .is_some_and(|h| h.is_finished());
         if refresh_finished {
+            let mut new_cloud: Option<Vec<(String, u64)>> = None;
             if let Some(insp) = self.inspected.as_mut() {
                 if let Some(mut refresh) = insp.big_files_refresh.take() {
                     if let Some(Ok((res_gen, files))) = refresh.handle.take().map(|h| h.join()) {
                         if res_gen == insp.big_files_gen {
                             if let InspectStage::Ready { big_files, .. } = &mut insp.stage {
-                                *big_files = files;
+                                *big_files = files.local;
+                                new_cloud = Some(files.cloud);
                             }
                         }
+                    }
+                }
+            }
+            if let Some(cloud) = new_cloud {
+                self.inspect_cloud_files = cloud;
+            }
+        }
+        let disk_space_finished = matches!(
+            &self.inspect_disk_space,
+            DiskSpaceState::Measuring(run)
+                if run.handle.as_ref().is_some_and(|h| h.is_finished())
+        );
+        if disk_space_finished {
+            let old = std::mem::replace(&mut self.inspect_disk_space, DiskSpaceState::Idle);
+            if let DiskSpaceState::Measuring(mut run) = old {
+                if let Some(Ok((res_gen, sample))) = run.handle.take().map(|h| h.join()) {
+                    if res_gen == self.inspect_disk_space_gen && !sample.cancelled {
+                        self.inspect_disk_space = DiskSpaceState::Ready(sample);
                     }
                 }
             }
@@ -2014,6 +2210,7 @@ impl MopperApp {
             .inspected
             .as_ref()
             .is_some_and(|i| i.is_measuring() || i.is_refreshing_big_files())
+            || matches!(self.inspect_disk_space, DiskSpaceState::Measuring(_))
         {
             Some(Duration::from_millis(250))
         } else {
@@ -2890,6 +3087,8 @@ impl MopperApp {
                     if let Some(d) = self.drives.get_mut(drive) {
                         d.tree.bytes += node.bytes;
                         d.tree.files += node.files;
+                        d.tree.cloud_files += node.cloud_files;
+                        d.tree.cloud_bytes += node.cloud_bytes;
                         d.tree.unreadable += node.unreadable;
                         d.tree.children.push(node);
                         d.tree.children.sort_by_key(|a| std::cmp::Reverse(a.bytes));
@@ -5994,6 +6193,8 @@ impl MopperApp {
                 self.inspect_query.clear();
                 self.inspect_search_all = false;
                 self.inspect_search_cache = None;
+                self.inspect_cloud_files.clear();
+                self.reset_inspect_disk_space();
             }
         }
         if let Some(descendant) = c.inspect_descendant {
@@ -6005,10 +6206,18 @@ impl MopperApp {
                 self.inspect_query.clear();
                 self.inspect_search_all = false;
                 self.inspect_search_cache = None;
+                self.inspect_cloud_files.clear();
+                self.reset_inspect_disk_space();
             }
         }
         if let Some(target) = c.inspect_breadcrumb {
             self.navigate_breadcrumb(target);
+        }
+        if c.inspect_disk_space {
+            self.start_inspect_disk_space();
+        }
+        if c.inspect_disk_space_cancel {
+            self.reset_inspect_disk_space();
         }
         if c.inspect_show_all {
             if let Some(insp) = self.inspected.as_mut() {
@@ -8228,6 +8437,10 @@ impl MopperApp {
         if !detail_meta.is_empty() {
             small_note(ui, &detail_meta, indent);
         }
+        if node.cloud_files > 0 {
+            let cloud_note = cloud_only_summary(node.cloud_files, node.cloud_bytes);
+            small_note(ui, &cloud_note, indent);
+        }
         if ex.verdict == knowledge::Verdict::Personal {
             small_note(ui, "Your own files. Mopper never selects these.", indent);
         }
@@ -8994,6 +9207,61 @@ impl MopperApp {
                                             egui::Label::new(RichText::new(stats).size(12.0).color(MIST))
                                                 .wrap(),
                                         );
+                                        if node.cloud_files > 0 {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(cloud_only_summary(
+                                                        node.cloud_files,
+                                                        node.cloud_bytes,
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(MIST),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    }
+                                    match &self.inspect_disk_space {
+                                        DiskSpaceState::Idle => {}
+                                        DiskSpaceState::Measuring(run) => {
+                                            let checked = run.progress.load(Relaxed);
+                                            let status = format!(
+                                                "Checking space on disk… {} checked.",
+                                                files_text(checked)
+                                            );
+                                            ui.push_id("inspect_disk_space_status", |ui| {
+                                                let resp = tabular_label_wrapped(
+                                                    ui,
+                                                    &status,
+                                                    TypeRole::Caption,
+                                                    MIST,
+                                                );
+                                                a11y::live_status_throttled(&resp, 1, &status, 2.0);
+                                            });
+                                        }
+                                        DiskSpaceState::Ready(sample) => {
+                                            ui.push_id("inspect_disk_space_status", |ui| {
+                                                for (i, line) in
+                                                    disk_space_lines(sample).iter().enumerate()
+                                                {
+                                                    let resp = ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(line)
+                                                                .size(12.0)
+                                                                .color(MIST),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    // The result itself is announced; the notes
+                                                    // under it are read in order.
+                                                    if i == 0 {
+                                                        a11y::live_status_throttled(
+                                                            &resp, 2, line, 2.0,
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        }
                                     }
                                     if extra_unreadable > 0 {
                                         ui.add(
@@ -9121,6 +9389,7 @@ impl MopperApp {
                                                             )),
                                                             files: None,
                                                             newest: None,
+                                                            note: None,
                                                         },
                                                     ) {
                                                         c.inspect_descendant =
@@ -9163,10 +9432,20 @@ impl MopperApp {
                                     InspectStage::Ready { big_files, .. } => big_files,
                                     _ => &[],
                                 };
+                                let cloud_files: &[(String, u64)] = if matches!(
+                                    insp.stage,
+                                    InspectStage::Ready { .. }
+                                ) && big_files.is_empty()
+                                {
+                                    &self.inspect_cloud_files
+                                } else {
+                                    &[]
+                                };
                                 let big_sum: u64 = big_files.iter().map(|(_, b)| *b).sum();
                                 let rest_other = node.other_bytes.saturating_sub(big_sum);
                                 let has_rows = !node.children.is_empty()
                                     || !big_files.is_empty()
+                                    || !cloud_files.is_empty()
                                     || rest_other > 0;
                                 if has_rows {
                                     if node.children.len() > 1 {
@@ -9219,6 +9498,7 @@ impl MopperApp {
                                                         )),
                                                         files: Some(child.files),
                                                         newest: Some(child.newest),
+                                                        note: None,
                                                     },
                                                 ) {
                                                     c.inspect_child = Some(child.name.clone());
@@ -9258,6 +9538,24 @@ impl MopperApp {
                                                 share: Some(share_ratio(*fbytes, node.bytes)),
                                                 files: None,
                                                 newest: None,
+                                                note: None,
+                                            },
+                                        );
+                                    }
+                                    for (fname, fbytes) in cloud_files {
+                                        hline(ui);
+                                        let label = format!("{fname} (Cloud only)");
+                                        let online_meta = format!("{} online", amount(*fbytes));
+                                        inspect_item_row_with_meta(
+                                            ui,
+                                            &label,
+                                            &amount(0),
+                                            false,
+                                            InspectItemMeta {
+                                                share: None,
+                                                files: None,
+                                                newest: None,
+                                                note: Some(&online_meta),
                                             },
                                         );
                                     }
@@ -9272,6 +9570,7 @@ impl MopperApp {
                                                 share: Some(share_ratio(rest_other, node.bytes)),
                                                 files: None,
                                                 newest: None,
+                                                note: None,
                                             },
                                         );
                                     }
@@ -9280,6 +9579,8 @@ impl MopperApp {
                                         "Windows didn't let Mopper read inside this folder, so it can't tell what's inside."
                                     } else if node.unreadable > 0 {
                                         "Part of this folder couldn't be read, so Mopper can't tell if it's empty."
+                                    } else if node.cloud_files > 0 {
+                                        "All files in this folder are cloud-only placeholders (0 B on this PC)."
                                     } else {
                                         "Empty folder."
                                     };
@@ -9360,6 +9661,41 @@ impl MopperApp {
                             13.0,
                         ) {
                             c.explorer = Some(current_path.clone());
+                        }
+                        if matches!(insp.stage, InspectStage::Ready { .. }) {
+                            ui.label(RichText::new("·").size(13.0).color(MIST));
+                            match &self.inspect_disk_space {
+                                DiskSpaceState::Measuring(_) => {
+                                    if link_labeled(
+                                        ui,
+                                        "Cancel space check",
+                                        &format!("Cancel space check: {title}"),
+                                        13.0,
+                                    ) {
+                                        c.inspect_disk_space_cancel = true;
+                                    }
+                                }
+                                DiskSpaceState::Ready(_) => {
+                                    if link_labeled(
+                                        ui,
+                                        "Check space on disk again",
+                                        &format!("Check space on disk again: {title}"),
+                                        13.0,
+                                    ) {
+                                        c.inspect_disk_space = true;
+                                    }
+                                }
+                                DiskSpaceState::Idle => {
+                                    if link_labeled(
+                                        ui,
+                                        "Check space on disk",
+                                        &format!("Check space on disk: {title}"),
+                                        13.0,
+                                    ) {
+                                        c.inspect_disk_space = true;
+                                    }
+                                }
+                            }
                         }
                         let path_key = current_path.display().to_string();
                         let copy_path_key = format!("inspect-path:{path_key}");
@@ -14401,10 +14737,11 @@ fn mini_tank(p: &egui::Painter, r: Rect, d: &DriveState) {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct InspectItemMeta {
+struct InspectItemMeta<'a> {
     share: Option<f32>,
     files: Option<u64>,
     newest: Option<u64>,
+    note: Option<&'a str>,
 }
 
 /// One row inside the *Inspected folder* card. Reserves `SIZE_COL` on the right
@@ -14419,7 +14756,7 @@ fn inspect_item_row_with_meta(
     name: &str,
     size: &str,
     is_dir: bool,
-    meta: InspectItemMeta,
+    meta: InspectItemMeta<'_>,
 ) -> bool {
     inspect_item_row_inner(ui, None, name, size, is_dir, meta)
 }
@@ -14430,7 +14767,7 @@ fn inspect_item_row_with_id(
     name: &str,
     size: &str,
     is_dir: bool,
-    meta: InspectItemMeta,
+    meta: InspectItemMeta<'_>,
 ) -> bool {
     inspect_item_row_inner(ui, Some(id), name, size, is_dir, meta)
 }
@@ -14441,13 +14778,16 @@ fn inspect_item_row_inner(
     name: &str,
     size: &str,
     is_dir: bool,
-    meta: InspectItemMeta,
+    meta: InspectItemMeta<'_>,
 ) -> bool {
     let h = if is_dir { 34.0 } else { 30.0 };
     let width = ui.available_width();
     let avail_mid = (width - INSPECT_SIZE_RIGHT_INSET - SIZE_COL - 12.0).max(40.0);
     let color = if is_dir { FOAM } else { MIST };
-    let meta_text = folder_meta_text(meta.share, meta.files, meta.newest);
+    let meta_text = match meta.note {
+        Some(note) => note.to_string(),
+        None => folder_meta_text(meta.share, meta.files, meta.newest),
+    };
     let (ng, mg) = {
         let p = ui.painter();
         let mg = if !meta_text.is_empty() && avail_mid >= 160.0 {
@@ -14539,7 +14879,7 @@ fn inspect_item_row_inner(
             (!cut).then_some("Open folder in inspector"),
         );
     } else {
-        a11y::row_summary(&resp, &[name, size]);
+        a11y::row_summary(&resp, &[name, size, meta.note.unwrap_or_default()]);
     }
     if !is_dir && cut {
         paint_focus_ring(ui, rect, 4.0, &resp);
@@ -24058,7 +24398,13 @@ mod tests {
             let stale_gen = insp.big_files_gen.wrapping_sub(1);
             insp.big_files_refresh = Some(BigFilesRefresh {
                 handle: Some(std::thread::spawn(move || {
-                    (stale_gen, vec![("stale.bin".into(), 999_999)])
+                    (
+                        stale_gen,
+                        walk::DirectTopFiles {
+                            local: vec![("stale.bin".into(), 999_999)],
+                            cloud: vec![],
+                        },
+                    )
                 })),
                 cancel: Arc::new(AtomicBool::new(false)),
             });
@@ -24100,6 +24446,7 @@ mod tests {
                         InspectOutcome::Ready {
                             root_node: finished_root,
                             big_files: vec![("root_big.bin".into(), 2048)],
+                            cloud_files: vec![],
                             free_space: None,
                         }
                     })),
@@ -35712,6 +36059,7 @@ mod tests {
                         InspectOutcome::Ready {
                             root_node: DirNode::default(),
                             big_files: vec![],
+                            cloud_files: vec![],
                             free_space: None,
                         }
                     })),
@@ -47921,10 +48269,12 @@ mod tests {
                 other_bytes: 0,
                 denied: false,
                 unreadable: 1,
+                ..Default::default()
             }],
             other_bytes: 0,
             denied: false,
             unreadable: 1,
+            ..Default::default()
         };
         app.drives[0].root_files = vec![("hiberfil.sys".into(), 12 << 30)];
 
@@ -48080,10 +48430,12 @@ mod tests {
                 other_bytes: 0,
                 denied: false,
                 unreadable: 0,
+                ..Default::default()
             }],
             other_bytes: 3 << 30,
             denied: false,
             unreadable: 1,
+            ..Default::default()
         };
         app.inspected = Some(InspectedFolder {
             root_path: path.clone(),
@@ -53121,5 +53473,249 @@ mod tests {
         assert_eq!(app.scans_running, 0);
         assert_eq!(app.findings.len(), 2);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn folder_detail_and_inspected_block_surface_cloud_only_totals_without_empty_folder() {
+        let (mut app, events_tx) = bare_app(KnownDirs {
+            userprofile: Some(PathBuf::from(r"C:\Users\Alex")),
+            ..Default::default()
+        });
+        events_tx
+            .send(ScanEvent::Drives(vec![Drive {
+                root: PathBuf::from(r"C:\"),
+                label: "Windows".into(),
+                kind: DriveKind::Internal,
+                total: 500 << 30,
+                free: 120 << 30,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            }]))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveChild {
+                drive: 0,
+                node: DirNode {
+                    name: "Users".into(),
+                    bytes: 2_400_000_000,
+                    files: 50,
+                    cloud_files: 42,
+                    cloud_bytes: 14_600_000_000,
+                    children: vec![DirNode {
+                        name: "OneDrive".into(),
+                        bytes: 2_400_000_000,
+                        files: 50,
+                        cloud_files: 42,
+                        cloud_bytes: 14_600_000_000,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        app.drain_events();
+        assert_eq!(app.drives[0].tree.cloud_files, 42);
+        assert_eq!(app.drives[0].tree.cloud_bytes, 14_600_000_000);
+        assert_eq!(app.drives[0].tree.bytes, 2_400_000_000);
+
+        // folder_detail surfaces cloud-only summary for mixed local + cloud folder.
+        let detail_text = painted(|ui| {
+            app.folder_detail(
+                ui,
+                &app.drives[0],
+                &["Users".into(), "OneDrive".into()],
+                &mut Clicks::default(),
+                2,
+            );
+        })
+        .join("\n");
+        assert!(
+            detail_text.contains("42 files are stored in the cloud only"),
+            "folder_detail must show cloud-only summary: {detail_text}"
+        );
+        assert!(
+            detail_text.contains("0 B on this PC"),
+            "folder_detail must state 0 B on this PC: {detail_text}"
+        );
+
+        // Pure cloud-only folder in inspected_block: shows 0 B, cloud summary, top cloud-only
+        // direct files with (Cloud only), and NEVER renders "Empty folder.".
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Users\Alex\OneDrive\Archive"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Archive".into(),
+                    bytes: 0,
+                    files: 3,
+                    cloud_files: 3,
+                    cloud_bytes: 4_500_000_000,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        app.inspect_cloud_files = vec![("Archive_2025.zip".into(), 4_200_000_000)];
+
+        let cloud_only_text =
+            painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !cloud_only_text.contains("Empty folder."),
+            "cloud-only folder must never show Empty folder.: {cloud_only_text}"
+        );
+        // A cloud-only row's accessible name keeps its online size.
+        let tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let online = format!("{} online", amount(4_200_000_000));
+        find_a11y(&tree, |n| {
+            n.label()
+                .is_some_and(|l| l.contains("Archive_2025.zip") && l.contains(&online))
+        });
+        assert!(
+            cloud_only_text.contains("3 files are stored in the cloud only"),
+            "inspected_block must show cloud-only summary: {cloud_only_text}"
+        );
+        assert!(
+            cloud_only_text.contains("Archive_2025.zip (Cloud only)"),
+            "inspected_block must list top cloud-only file with Cloud only label: {cloud_only_text}"
+        );
+
+        // Pure cloud-only folder with no direct files (all inside folded subfolders)
+        // must still replace "Empty folder." with a cloud-only message.
+        app.inspect_cloud_files.clear();
+        let folded_cloud_text =
+            painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !folded_cloud_text.contains("Empty folder."),
+            "folded cloud-only folder must never show Empty folder.: {folded_cloud_text}"
+        );
+        assert!(
+            folded_cloud_text
+                .contains("All files in this folder are cloud-only placeholders (0 B on this PC)."),
+            "folded cloud-only folder must show cloud-only fallback message: {folded_cloud_text}"
+        );
+    }
+
+    #[test]
+    fn inspected_block_check_space_on_disk_runs_async_renders_result_and_cancels_on_close() {
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Windows\WinSxS"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "WinSxS".into(),
+                    bytes: 8_000_000_000,
+                    files: 12_000,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        // Initially offers "Check space on disk".
+        let before = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            before.contains("Check space on disk"),
+            "expected Check space on disk link: {before}"
+        );
+
+        // Inject a fast deterministic sampler returning compression + shared hard links.
+        app.disk_space_fn = |_path, _cancel, progress| {
+            progress.store(12_000, Relaxed);
+            platform::DiskSpaceSample {
+                logical_bytes: 8_000_000_000,
+                allocated_bytes: 5_200_000_000,
+                files_measured: 12_000,
+                internal_hard_links: 400,
+                internal_hard_link_bytes: 1_100_000_000,
+                external_hard_link_files: 3_000,
+                external_hard_link_bytes: 2_500_000_000,
+                cloud_files_skipped: 0,
+                unreadable: 0,
+                cancelled: false,
+            }
+        };
+
+        app.apply(Clicks {
+            inspect_disk_space: true,
+            ..Default::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.poll_inspect().is_some() {
+            assert!(Instant::now() < deadline, "disk space check timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let after = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            after.contains("Space on disk:"),
+            "expected Space on disk readout: {after}"
+        );
+        assert!(
+            after.contains("hard links outside this folder"),
+            "expected external hard-link note: {after}"
+        );
+        assert!(
+            after.contains("Check space on disk again"),
+            "expected re-check link after completion: {after}"
+        );
+
+        // The result is announced, not only painted.
+        let tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let status = find_a11y(&tree, |n| {
+            n.role() == a11y::Role::Status
+                && n.label().is_some_and(|l| l.starts_with("Space on disk:"))
+        });
+        assert_eq!(status.live(), Some(a11y::Live::Polite));
+
+        // Closing the inspected folder cancels an in-flight disk-space check immediately.
+        static CANCEL_OBSERVED: AtomicBool = AtomicBool::new(false);
+        CANCEL_OBSERVED.store(false, Relaxed);
+        app.disk_space_fn = |_path, cancel, progress| {
+            let start = Instant::now();
+            while !cancel.load(Relaxed) && start.elapsed() < Duration::from_secs(5) {
+                progress.fetch_add(1, Relaxed);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if cancel.load(Relaxed) {
+                CANCEL_OBSERVED.store(true, Relaxed);
+            }
+            platform::DiskSpaceSample {
+                cancelled: cancel.load(Relaxed),
+                ..Default::default()
+            }
+        };
+        app.apply(Clicks {
+            inspect_disk_space: true,
+            ..Default::default()
+        });
+        assert!(matches!(
+            app.inspect_disk_space,
+            DiskSpaceState::Measuring(_)
+        ));
+        app.apply(Clicks {
+            inspect_close: true,
+            ..Default::default()
+        });
+        assert!(matches!(app.inspect_disk_space, DiskSpaceState::Idle));
+        let wait_cancel = Instant::now() + Duration::from_secs(2);
+        while !CANCEL_OBSERVED.load(Relaxed) && Instant::now() < wait_cancel {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            CANCEL_OBSERVED.load(Relaxed),
+            "closing inspected folder must cancel running disk-space thread"
+        );
     }
 }

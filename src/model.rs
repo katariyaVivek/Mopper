@@ -181,6 +181,10 @@ pub struct DirNode {
     pub name: String,
     pub bytes: u64,
     pub files: u64,
+    /// Cloud-only placeholder files inside this subtree (not stored on this PC).
+    pub cloud_files: u64,
+    /// Online logical bytes of cloud-only placeholders inside this subtree (0 B on this PC).
+    pub cloud_bytes: u64,
     /// Newest modification time inside, as Unix seconds.
     pub newest: u64,
     pub children: Vec<DirNode>,

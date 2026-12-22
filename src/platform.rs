@@ -3298,6 +3298,288 @@ pub fn rel_comps(child: &Path, parent: &Path) -> Vec<String> {
     c.get(n..).map(<[String]>::to_vec).unwrap_or_default()
 }
 
+// ------------------------------------------ on-demand allocated disk space --
+
+/// Result of an on-demand *Check space on disk* measurement for one folder.
+///
+/// Read-only: skips junctions/symlinks and cloud-only placeholders (never
+/// hydrates OneDrive files), deduplicates hard links inside the sampled
+/// folder, and reports files that also have hard links outside it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskSpaceSample {
+    /// Sum of local logical file sizes (non-cloud, non-link files) measured.
+    pub logical_bytes: u64,
+    /// Unique allocated bytes on disk (deduplicated across internal hard links).
+    pub allocated_bytes: u64,
+    /// Number of local regular files measured.
+    pub files_measured: u64,
+    /// Duplicate hard-link entries inside the sampled folder that were counted
+    /// once in `allocated_bytes`.
+    pub internal_hard_links: u64,
+    /// Allocated bytes avoided from double-counting via internal hard-link deduplication.
+    pub internal_hard_link_bytes: u64,
+    /// Unique files whose total link count exceeds the links seen inside this
+    /// folder (meaning at least one hard link exists outside this folder).
+    pub external_hard_link_files: u64,
+    /// Allocated bytes belonging to files that also have links outside this folder.
+    pub external_hard_link_bytes: u64,
+    /// Cloud-only placeholder files skipped (0 B allocated, never hydrated).
+    pub cloud_files_skipped: u64,
+    /// Files or subfolders that could not be queried.
+    pub unreadable: u64,
+    /// True if the check was cancelled before finishing.
+    pub cancelled: bool,
+}
+
+/// Tracks hard-link identities `(volume_id, file_id)` during a bounded folder
+/// disk-space sample. Single-link files (`nlink <= 1`) bypass the map so memory
+/// scales only with hard-linked files.
+#[derive(Default)]
+struct HardLinkTracker {
+    sample: DiskSpaceSample,
+    /// `(volume_id, file_id) -> (total_nlink, seen_in_folder, allocated_bytes)`
+    seen_links: std::collections::HashMap<(u64, u64), (u32, u32, u64)>,
+}
+
+impl HardLinkTracker {
+    fn record_file(&mut self, logical: u64, allocated: u64, link: Option<(u64, u64, u32)>) {
+        self.sample.logical_bytes = self.sample.logical_bytes.saturating_add(logical);
+        self.sample.files_measured = self.sample.files_measured.saturating_add(1);
+        if let Some((vol, id, nlink)) = link.filter(|&(_, _, n)| n > 1) {
+            match self.seen_links.entry((vol, id)) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    let (total_nlink, seen, alloc) = e.get_mut();
+                    *total_nlink = (*total_nlink).max(nlink);
+                    *seen = seen.saturating_add(1);
+                    self.sample.internal_hard_links =
+                        self.sample.internal_hard_links.saturating_add(1);
+                    self.sample.internal_hard_link_bytes =
+                        self.sample.internal_hard_link_bytes.saturating_add(*alloc);
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((nlink, 1, allocated));
+                    self.sample.allocated_bytes =
+                        self.sample.allocated_bytes.saturating_add(allocated);
+                }
+            }
+        } else {
+            self.sample.allocated_bytes = self.sample.allocated_bytes.saturating_add(allocated);
+        }
+    }
+
+    fn finish(mut self, cancelled: bool) -> DiskSpaceSample {
+        for &(total_nlink, seen, allocated) in self.seen_links.values() {
+            if total_nlink > seen {
+                self.sample.external_hard_link_files =
+                    self.sample.external_hard_link_files.saturating_add(1);
+                self.sample.external_hard_link_bytes = self
+                    .sample
+                    .external_hard_link_bytes
+                    .saturating_add(allocated);
+            }
+        }
+        self.sample.cancelled = cancelled;
+        self.sample
+    }
+}
+
+enum FileAllocation {
+    Measured {
+        allocated: u64,
+        link: Option<(u64, u64, u32)>,
+    },
+    #[cfg(windows)]
+    CloudOnly,
+    SkipLink,
+    Unreadable,
+}
+
+/// Writes a NUL-terminated Windows extended-length path (`\\?\<path>\0`) into
+/// `buf`, reusing its capacity. Paths already starting with `\\` (UNC or
+/// `\\?\...`) are not given another prefix.
+#[cfg(any(windows, test))]
+fn write_windows_extended_path(wide_units: impl Iterator<Item = u16>, buf: &mut Vec<u16>) {
+    buf.clear();
+    let mut it = wide_units;
+    let first = it.next();
+    let second = it.next();
+    let has_prefix = first == Some(b'\\' as u16) && second == Some(b'\\' as u16);
+    if !has_prefix {
+        buf.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+    }
+    if let Some(c) = first {
+        buf.push(c);
+    }
+    if let Some(c) = second {
+        buf.push(c);
+    }
+    buf.extend(it);
+    buf.push(0);
+}
+
+#[cfg(windows)]
+fn query_file_allocation(path: &Path, wide_buf: &mut Vec<u16>) -> FileAllocation {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, INVALID_HANDLE_VALUE, NO_ERROR,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetCompressedFileSizeW, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, INVALID_FILE_SIZE, OPEN_EXISTING,
+    };
+
+    write_windows_extended_path(path.as_os_str().encode_wide(), wide_buf);
+    unsafe {
+        // Open with FILE_READ_ATTRIBUTES + FILE_FLAG_OPEN_REPARSE_POINT so we
+        // never hydrate cloud-only files or follow symlinks/junctions.
+        let h = CreateFileW(
+            wide_buf.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            return FileAllocation::Unreadable;
+        }
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        let ok = GetFileInformationByHandle(h, &mut info) != 0;
+        CloseHandle(h);
+        if !ok {
+            return FileAllocation::Unreadable;
+        }
+        let attr = info.dwFileAttributes;
+        if attr & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return FileAllocation::SkipLink;
+        }
+        if attr
+            & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_OFFLINE)
+            != 0
+        {
+            return FileAllocation::CloudOnly;
+        }
+        let mut high = 0u32;
+        let low = GetCompressedFileSizeW(wide_buf.as_ptr(), &mut high);
+        if low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR {
+            return FileAllocation::Unreadable;
+        }
+        let allocated = ((high as u64) << 32) | low as u64;
+        let vol = info.dwVolumeSerialNumber as u64;
+        let id = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+        FileAllocation::Measured {
+            allocated,
+            link: Some((vol, id, info.nNumberOfLinks)),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn query_file_allocation(path: &Path, _wide_buf: &mut Vec<u16>) -> FileAllocation {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return FileAllocation::Unreadable;
+    };
+    if meta.file_type().is_symlink() || meta.is_dir() {
+        return FileAllocation::SkipLink;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let allocated = meta.blocks().saturating_mul(512);
+        let nlink = meta.nlink().min(u32::MAX as u64) as u32;
+        FileAllocation::Measured {
+            allocated,
+            link: Some((meta.dev(), meta.ino(), nlink)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        FileAllocation::Measured {
+            allocated: meta.len(),
+            link: None,
+        }
+    }
+}
+
+/// Measures allocated disk space and hard-link sharing for `root` on demand.
+///
+/// Bounded to `root`, cancellable via `cancel`, updates `progress` with the
+/// count of files checked, never follows junctions/symlinks, and never
+/// hydrates cloud-only placeholders.
+pub fn sample_disk_space(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress: &std::sync::atomic::AtomicU64,
+) -> DiskSpaceSample {
+    let mut tracker = HardLinkTracker::default();
+    if cancel.load(Ordering::Relaxed) {
+        return tracker.finish(true);
+    }
+    if matches!(inspect_path_kind(root), PathKind::Link) {
+        return tracker.finish(false);
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut wide_buf: Vec<u16> = Vec::with_capacity(268);
+
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return tracker.finish(true);
+        }
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut cancelled_in_dir = false;
+        let res = crate::walk::list_dir(&dir, &mut |e| {
+            if cancelled_in_dir || cancel.load(Ordering::Relaxed) {
+                cancelled_in_dir = true;
+                return;
+            }
+            if e.is_link {
+                return;
+            }
+            if e.is_dir {
+                subdirs.push(e.join_to(&dir));
+                return;
+            }
+            if e.cloud {
+                tracker.sample.cloud_files_skipped =
+                    tracker.sample.cloud_files_skipped.saturating_add(1);
+                progress.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let file_path = e.join_to(&dir);
+            match query_file_allocation(&file_path, &mut wide_buf) {
+                FileAllocation::Measured { allocated, link } => {
+                    tracker.record_file(e.size, allocated, link);
+                }
+                #[cfg(windows)]
+                FileAllocation::CloudOnly => {
+                    tracker.sample.cloud_files_skipped =
+                        tracker.sample.cloud_files_skipped.saturating_add(1);
+                }
+                FileAllocation::SkipLink => {}
+                FileAllocation::Unreadable => {
+                    tracker.sample.unreadable = tracker.sample.unreadable.saturating_add(1);
+                }
+            }
+            progress.fetch_add(1, Ordering::Relaxed);
+        });
+        if cancelled_in_dir || cancel.load(Ordering::Relaxed) {
+            return tracker.finish(true);
+        }
+        if res.is_err() {
+            tracker.sample.unreadable = tracker.sample.unreadable.saturating_add(1);
+        }
+        stack.extend(subdirs);
+    }
+
+    tracker.finish(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4882,5 +5164,103 @@ mod tests {
                 "the drive list keeps what Windows said"
             );
         }
+    }
+
+    #[test]
+    fn hard_link_tracker_deduplicates_internal_and_flags_external_links() {
+        let mut t = HardLinkTracker::default();
+        // Regular single-link compressed file: 100 KiB logical, 40 KiB allocated.
+        t.record_file(100_000, 40_000, Some((1, 10, 1)));
+        // File hard-linked twice inside this folder (nlink = 2, seen = 2 -> internal only).
+        t.record_file(50_000, 48_000, Some((1, 20, 2)));
+        t.record_file(50_000, 48_000, Some((1, 20, 2)));
+        // File hard-linked once inside this folder and twice outside (nlink = 3, seen = 1 -> external).
+        t.record_file(80_000, 80_000, Some((1, 30, 3)));
+        // File hard-linked twice inside and once outside (nlink = 3, seen = 2 -> both internal + external).
+        t.record_file(60_000, 60_000, Some((1, 40, 3)));
+        t.record_file(60_000, 60_000, Some((1, 40, 3)));
+
+        let sample = t.finish(false);
+        assert!(!sample.cancelled);
+        assert_eq!(sample.files_measured, 6);
+        assert_eq!(sample.logical_bytes, 400_000);
+        // Unique allocated: 40k + 48k + 80k + 60k = 228k (two duplicate links avoided: 48k + 60k = 108k).
+        assert_eq!(sample.allocated_bytes, 228_000);
+        assert_eq!(sample.internal_hard_links, 2);
+        assert_eq!(sample.internal_hard_link_bytes, 108_000);
+        // Files 30 (80k) and 40 (60k) have nlink > seen.
+        assert_eq!(sample.external_hard_link_files, 2);
+        assert_eq!(sample.external_hard_link_bytes, 140_000);
+    }
+
+    #[test]
+    fn write_windows_extended_path_prefixes_regular_and_preserves_unc_paths() {
+        let mut buf = Vec::new();
+        let decode = |b: &[u16]| {
+            assert_eq!(b.last(), Some(&0));
+            String::from_utf16_lossy(&b[..b.len() - 1])
+        };
+
+        write_windows_extended_path(r"C:\Windows\WinSxS\file.dll".encode_utf16(), &mut buf);
+        assert_eq!(decode(&buf), r"\\?\C:\Windows\WinSxS\file.dll");
+
+        write_windows_extended_path(r"\\?\C:\already\prefixed.bin".encode_utf16(), &mut buf);
+        assert_eq!(decode(&buf), r"\\?\C:\already\prefixed.bin");
+
+        write_windows_extended_path(r"\\server\share\file.bin".encode_utf16(), &mut buf);
+        assert_eq!(decode(&buf), r"\\server\share\file.bin");
+    }
+
+    #[test]
+    fn sample_disk_space_deduplicates_real_hard_links_and_respects_cancel() {
+        let dir =
+            std::env::temp_dir().join(format!("mopper-disk-space-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("inside");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let payload = vec![b'x'; 16 * 1024];
+        let a = sub.join("a.bin");
+        let b = sub.join("b_hardlink.bin");
+        std::fs::write(&a, &payload).unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+
+        let shared_in = sub.join("shared_in.bin");
+        let shared_out = outside.join("shared_out.bin");
+        std::fs::write(&shared_in, &payload).unwrap();
+        std::fs::hard_link(&shared_in, &shared_out).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, sub.join("link_to_outside")).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let progress = std::sync::atomic::AtomicU64::new(0);
+        let sample = sample_disk_space(&sub, &cancel, &progress);
+
+        assert!(!sample.cancelled);
+        assert_eq!(sample.files_measured, 3);
+        assert_eq!(sample.logical_bytes, 3 * 16 * 1024);
+        assert_eq!(sample.internal_hard_links, 1);
+        assert_eq!(sample.external_hard_link_files, 1);
+        assert!(sample.allocated_bytes > 0);
+        assert!(
+            sample.allocated_bytes < sample.logical_bytes,
+            "deduplicated allocated ({}) should be smaller than logical ({}) when a 16 KiB file is hard-linked twice",
+            sample.allocated_bytes,
+            sample.logical_bytes
+        );
+        assert_eq!(progress.load(Ordering::Relaxed), 3);
+
+        // Pre-cancelled run stops immediately with zero files measured.
+        let cancel_now = AtomicBool::new(true);
+        let progress2 = std::sync::atomic::AtomicU64::new(0);
+        let cancelled = sample_disk_space(&sub, &cancel_now, &progress2);
+        assert!(cancelled.cancelled);
+        assert_eq!(cancelled.files_measured, 0);
+        assert_eq!(progress2.load(Ordering::Relaxed), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
