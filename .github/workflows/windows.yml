@@ -103,7 +103,12 @@ jobs:
         # mopper.exe is a windowed app, so PowerShell must be told to wait for it.
         # Only the timing lines are printed: the rest of the report lists this
         # runner's drives and folders, and this repository's logs are public.
+        # windows-latest is a headless CI runner without interactive foreground
+        # activity, so adaptive foreground pacing is unnecessary here.
         timeout-minutes: 15
+        env:
+          MOPPER_PRIORITY: normal
+          MOPPER_THREADS: "6"
         run: |
           $ver = (& .\target\release\mopper.exe --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -111,6 +116,8 @@ jobs:
           if ($ver -notmatch '^mopper \d+\.\d+\.\d+') { throw "Unexpected --version output: $ver" }
           $p = Start-Process -FilePath .\target\release\mopper.exe -ArgumentList '--report','mopper-report.txt' -Wait -PassThru
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+          if (-not (Test-Path -Path mopper-report.txt -PathType Leaf)) { throw "Missing mopper-report.txt" }
+          if ((Get-Item mopper-report.txt).Length -eq 0) { throw "Empty mopper-report.txt" }
           Get-Content mopper-report.txt -TotalCount 7
       - name: Stage artifact
         run: |
