@@ -5352,6 +5352,12 @@ impl MopperApp {
                     });
                 a11y::landmark(&dock_resp.response, a11y::Role::Region, "Clean actions");
             });
+        let drop_alpha = motion::animate_bool(
+            ui.ctx(),
+            egui::Id::unique("drop-overlay-fade"),
+            !modal_open && hovering_files,
+            self.motion().disclosure(),
+        );
         if modal_open {
             self.close_guard_overlay(ui.ctx(), &mut c);
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -5360,8 +5366,8 @@ impl MopperApp {
                 }
                 ui.ctx().request_repaint();
             }
-        } else if hovering_files {
-            drop_overlay(ui.ctx());
+        } else if drop_alpha > 0.0 {
+            drop_overlay_alpha(ui.ctx(), drop_alpha);
         }
         let largest_files_cancellable = self.largest_files_cancellable();
         // Let visible tooltips consume Escape before dismissing the underlying panel.
@@ -6366,16 +6372,18 @@ impl MopperApp {
                 } else {
                     "Stop"
                 };
-                let stop_color = if self.stopping_scan { MIST } else { SHALLOWS };
-                let stop_g =
-                    p.layout_no_wrap(stop_label.into(), FontId::proportional(13.0), stop_color);
+                let stop_g = p.layout_no_wrap(
+                    stop_label.into(),
+                    FontId::proportional(13.0),
+                    Color32::PLACEHOLDER,
+                );
                 let stop_r = Rect::from_min_size(
                     Pos2::new(right_edge - stop_g.size().x, y - stop_g.size().y / 2.0),
                     stop_g.size(),
                 );
                 (stop_r.min.x >= name.max.x + 24.0).then(|| {
                     right_edge = stop_r.min.x - 10.0;
-                    (stop_label, stop_color, stop_g, stop_r)
+                    (stop_label, stop_g, stop_r)
                 })
             })
             .flatten();
@@ -6421,22 +6429,20 @@ impl MopperApp {
                 if status_phase == 1 { 3.0 } else { 0.0 },
             );
         }
-        if let Some((stop_label, stop_color, stop_g, stop_r)) = stop_scan {
-            p.galley(stop_r.min, stop_g, stop_color);
-            let stop_sense = if self.stopping_scan {
-                Sense::hover()
-            } else {
-                Sense::click()
-            };
+        if let Some((stop_label, stop_g, stop_r)) = stop_scan {
             let stop_hit = stop_r.expand(4.0);
-            let stop_resp = ui.interact(stop_hit, ui.scope_id().with("stop-scan"), stop_sense);
-            a11y::button(&stop_resp, stop_label, !self.stopping_scan, None);
-            if !self.stopping_scan {
-                let stop_resp = stop_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                paint_focus_ring(ui, stop_hit, 4.0, &stop_resp);
-                if stop_resp.clicked() {
-                    c.stop_scan = true;
-                }
+            let stop_resp = link_in_rect_galley(
+                ui,
+                stop_hit,
+                ui.scope_id().with("stop-scan"),
+                stop_g,
+                stop_label,
+                SHALLOWS,
+                !self.stopping_scan,
+                None,
+            );
+            if !self.stopping_scan && stop_resp.clicked() {
+                c.stop_scan = true;
             }
         }
         let pill_resp = ui.interact(
@@ -6646,14 +6652,14 @@ impl MopperApp {
             let sg = p.layout_no_wrap(
                 stop_label.into(),
                 FontId::proportional(15.0),
-                if stopping { MIST } else { FOAM },
+                Color32::PLACEHOLDER,
             );
             let sb = Rect::from_min_size(
                 Pos2::new(b.min.x - 12.0 - sg.size().x - 32.0, y - 22.0),
                 Vec2::new(sg.size().x + 32.0, 44.0),
             );
             right_edge = sb.min.x;
-            (stop_label, sg, sb)
+            (stop_label, sb)
         });
         let cancel_rect = confirm.then(|| {
             let cg = p.layout_no_wrap("Cancel".into(), FontId::proportional(15.0), FOAM);
@@ -6876,8 +6882,11 @@ impl MopperApp {
                 .size()
                 .x;
             for action in candidates {
-                let ag =
-                    p.layout_no_wrap(action.label().into(), FontId::proportional(13.0), SHALLOWS);
+                let ag = p.layout_no_wrap(
+                    action.label().into(),
+                    FontId::proportional(13.0),
+                    Color32::PLACEHOLDER,
+                );
                 let need = if kept_actions.is_empty() { 12.0 } else { sep_w } + ag.size().x;
                 if base_w + actions_w + need <= text_room {
                     actions_w += need;
@@ -6956,45 +6965,40 @@ impl MopperApp {
                 }
                 let lr =
                     Rect::from_min_size(Pos2::new(ax, sec_mid_y - ag.size().y / 2.0), ag.size());
-                p.galley(lr.min, ag, SHALLOWS);
                 let hit = lr.expand(4.0);
                 let r = ui.interact(
                     hit,
                     ui.scope_id().with(("dock-recovery", idx)),
                     Sense::click(),
                 );
-                paint_focus_ring(ui, hit, 4.0, &r);
+                paint_link(
+                    ui,
+                    LinkRects { hit, text: lr },
+                    ag,
+                    SHALLOWS,
+                    true,
+                    &r,
+                    ControlState::of(ui, &r, true),
+                );
                 a11y::link(&r, action.label());
-                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if r.clicked() {
                     action.trigger(c);
                 }
                 ax = lr.max.x;
             }
         }
-        if let Some((stop_label, sg, sb)) = stop_clean {
-            p.rect_stroke(
-                sb,
-                8.0,
-                Stroke::new(1.0, if stopping { SHORE } else { OUTLINE }),
-                egui::StrokeKind::Inside,
-            );
-            p.galley(sb.center() - sg.size() / 2.0, sg, MIST);
-            let sr = ui.interact(
+        if let Some((stop_label, sb)) = stop_clean {
+            let sr = button_in_rect(
+                ui,
                 sb,
                 ui.scope_id().with("stop-clean"),
-                if stopping {
-                    Sense::hover()
-                } else {
-                    Sense::click()
-                },
+                stop_label,
+                ButtonTone::Outline,
+                !stopping,
+                None,
             );
-            a11y::button(&sr, stop_label, !stopping, None);
-            if !stopping {
-                let sr = sr.on_hover_cursor(egui::CursorIcon::PointingHand);
-                paint_focus_ring(ui, sb, 8.0, &sr);
-                if sr.clicked() {
-                    c.clean = Some(CleanClick::Stop);
-                }
+            if !stopping && sr.clicked() {
+                c.clean = Some(CleanClick::Stop);
             }
         }
         if let Some((sb, can)) = scan_rect {
@@ -7837,54 +7841,54 @@ impl MopperApp {
             _ => format!("On-demand scan of {letter}"),
         };
 
-        Frame::new()
+        let mut prepared = Frame::new()
             .fill(if open { DEEP } else { ABYSS })
             .stroke(Stroke::new(1.0, SHORE))
             .corner_radius(8.0)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let header_w = ui.available_width();
-                let header_h = 42.0;
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(header_w, header_h), Sense::click());
-                let state = ControlState::of(ui, &resp, true);
-                paint_card_header(ui, rect, open, &resp, state);
-                let openness =
-                    motion::animate_bool(ui.ctx(), resp.id.with("chev"), open, m.chevron());
-                let p = ui.painter();
-                disclosure_rotated(
-                    p,
-                    Pos2::new(rect.min.x + 14.0, rect.min.y + 16.0),
-                    openness,
-                    0.9,
-                );
-                let title = "Largest files & types";
-                p.text(
-                    Pos2::new(rect.min.x + 26.0, rect.min.y + 16.0),
-                    Align2::LEFT_CENTER,
-                    title,
-                    FontId::new(13.0, semi()),
-                    FOAM,
-                );
-                let sub_w = (header_w - 34.0).max(40.0);
-                let sub_g = trunc(p, &sub, 11.5, MIST, sub_w, false);
-                p.galley(
-                    Pos2::new(rect.min.x + 26.0, rect.min.y + 24.0),
-                    sub_g,
-                    MIST,
-                );
-                let a11y_label = format!("{title} on {letter}, {sub}");
-                a11y::disclosure(&resp, &a11y_label, open);
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if resp.clicked() {
-                    c.largest_files_toggle = true;
-                }
+            .begin(ui);
+        let visually_open = {
+            let ui = &mut prepared.content_ui;
+            ui.set_width(ui.available_width());
+            let header_w = ui.available_width();
+            let header_h = 42.0;
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(header_w, header_h), Sense::click());
+            let body_open =
+                motion::animate_bool(ui.ctx(), resp.id.with("open"), open, m.disclosure()) > 0.0;
+            let header_open = open || body_open;
+            let state = ControlState::of(ui, &resp, true);
+            paint_card_header(ui, rect, header_open, &resp, state);
+            let openness = motion::animate_bool(ui.ctx(), resp.id.with("chev"), open, m.chevron());
+            let p = ui.painter();
+            disclosure_rotated(
+                p,
+                Pos2::new(rect.min.x + 14.0, rect.min.y + 16.0),
+                openness,
+                0.9,
+            );
+            let title = "Largest files & types";
+            p.text(
+                Pos2::new(rect.min.x + 26.0, rect.min.y + 16.0),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::new(13.0, semi()),
+                FOAM,
+            );
+            let sub_w = (header_w - 34.0).max(40.0);
+            let sub_g = trunc(p, &sub, 11.5, MIST, sub_w, false);
+            p.galley(Pos2::new(rect.min.x + 26.0, rect.min.y + 24.0), sub_g, MIST);
+            let a11y_label = format!("{title} on {letter}, {sub}");
+            a11y::disclosure(&resp, &a11y_label, open);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                c.largest_files_toggle = true;
+            }
 
-                reveal(ui, resp.id, open, m.disclosure(), |ui| {
-                    hline(ui);
-                    Frame::new()
+            let body_visible = reveal(ui, resp.id, open, m.disclosure(), |ui| {
+                hline(ui);
+                Frame::new()
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -8178,8 +8182,11 @@ impl MopperApp {
                                 }
                             }
                         });
-                });
             });
+            header_open || body_visible
+        };
+        prepared.frame.fill = if visually_open { DEEP } else { ABYSS };
+        prepared.end(ui);
     }
 
     /// Populates missing folder explanations for the active `open_folder`
@@ -8748,60 +8755,70 @@ impl MopperApp {
                 }
             });
         });
-        if self.details_open {
-            ui.add_space(8.0);
-            let mut reserve = if self.unlisted.is_empty() {
-                216.0
-            } else {
-                268.0
-            };
-            if self.retry.is_some() {
-                reserve += 44.0;
-            }
-            if self.retry_note.is_some() {
-                reserve += 40.0;
-            }
-            let details_max_h = (central_h * 0.45).min((ui.available_height() - reserve).max(80.0));
-            egui::ScrollArea::vertical()
-                .id_salt("narrow-details")
-                .max_height(details_max_h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    let total_w = (ui.available_width() - 12.0).max(200.0);
-                    let gap = 20.0;
-                    let col_w = ((total_w - gap) / 2.0).max(160.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        ui.vertical(|ui| {
-                            ui.set_width(col_w);
-                            self.largest(ui, d, c);
-                            ui.add_space(10.0);
-                            self.largest_files_card(ui, d, c);
-                        });
-                        ui.vertical(|ui| {
-                            ui.set_width(col_w);
-                            self.other_drives(ui, c);
+        let mut reserve = if self.unlisted.is_empty() {
+            216.0
+        } else {
+            268.0
+        };
+        if self.retry.is_some() {
+            reserve += 44.0;
+        }
+        if self.retry_note.is_some() {
+            reserve += 40.0;
+        }
+        let details_max_h =
+            (central_h * 0.45).min((ui.available_height() - reserve - 8.0).max(80.0));
+        let details_visible = reveal(
+            ui,
+            ui.scope_id().with("narrow-details-reveal"),
+            self.details_open,
+            self.motion().disclosure(),
+            |ui| {
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("narrow-details")
+                    .max_height(details_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let total_w = (ui.available_width() - 12.0).max(200.0);
+                        let gap = 20.0;
+                        let col_w = ((total_w - gap) / 2.0).max(160.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                self.largest(ui, d, c);
+                                ui.add_space(10.0);
+                                self.largest_files_card(ui, d, c);
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                self.other_drives(ui, c);
+                            });
                         });
                     });
+            },
+        );
+        if !details_visible {
+            if let LargestFilesStage::Scanning(walk) = &self.largest_files.stage {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                    let files = walk.counters.files.load(Relaxed);
+                    let bytes = walk.counters.bytes.load(Relaxed);
+                    let status = format!(
+                        "Scanning {} largest files… {} ({})",
+                        d.letter(),
+                        files_text(files),
+                        amount(bytes)
+                    );
+                    let r = tabular_label_wrapped(ui, &status, TypeRole::Caption, FOAM);
+                    a11y::live_status(&r, &status);
+                    if link_labeled(ui, "Cancel", "Cancel largest-files scan", 12.0) {
+                        c.largest_files_cancel = true;
+                    }
                 });
-        } else if let LargestFilesStage::Scanning(walk) = &self.largest_files.stage {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
-                let files = walk.counters.files.load(Relaxed);
-                let bytes = walk.counters.bytes.load(Relaxed);
-                let status = format!(
-                    "Scanning {} largest files… {} ({})",
-                    d.letter(),
-                    files_text(files),
-                    amount(bytes)
-                );
-                let r = tabular_label_wrapped(ui, &status, TypeRole::Caption, FOAM);
-                a11y::live_status(&r, &status);
-                if link_labeled(ui, "Cancel", "Cancel largest-files scan", 12.0) {
-                    c.largest_files_cancel = true;
-                }
-            });
+            }
         }
         self.retry_status_block(ui, c);
         // Shown without opening the details: it explains what the list lacks.
@@ -8832,10 +8849,18 @@ impl MopperApp {
                         self.launch_notice_card(ui, c);
                         ui.add_space(10.0);
                     }
-                    if self.inspected.is_some() {
-                        self.inspected_block(ui, c);
-                        ui.add_space(10.0);
-                    }
+                    reveal(
+                        ui,
+                        ui.scope_id().with("inspected-block"),
+                        self.inspected.is_some(),
+                        self.motion().disclosure(),
+                        |ui| {
+                            if self.inspected.is_some() {
+                                self.inspected_block(ui, c);
+                                ui.add_space(10.0);
+                            }
+                        },
+                    );
                     if let Some(d) = self.drives.get(self.drive_sel) {
                         if matches!(
                             d.status,
@@ -10175,10 +10200,16 @@ impl MopperApp {
                         }
                     }
                 });
-                if confirming_forget {
-                    ui.add_space(8.0);
-                    self.forget_confirm_panel(ui, c, 0.0);
-                }
+                reveal(
+                    ui,
+                    ui.scope_id().with("history-warning-forget"),
+                    confirming_forget,
+                    self.motion().disclosure(),
+                    |ui| {
+                        ui.add_space(8.0);
+                        self.forget_confirm_panel(ui, c, 0.0);
+                    },
+                );
             });
         let mut alert_text = format!("{title}. {body}");
         if let Some(err) = secondary_err.filter(|s| !s.is_empty()) {
@@ -10680,21 +10711,44 @@ impl MopperApp {
             size: size.as_deref(),
             a11y_label: &a11y_label,
         };
-        let mut clicked = false;
         let m = self.motion();
-        Frame::new()
+        let mut prepared = Frame::new()
             .fill(if open { DEEP } else { ABYSS })
             .stroke(Stroke::new(1.0, SHORE))
             .corner_radius(8.0)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let header_resp = disclosure_header(ui, m, open, &header);
-                clicked = header_resp.clicked();
-                if self.uninstall.is_some() {
-                    hline(ui);
-                    self.uninstall_panel(ui, c);
-                }
-                reveal(ui, header_resp.id, open, m.disclosure(), |ui| {
+            .begin(ui);
+        let (clicked, visually_open) = {
+            let ui = &mut prepared.content_ui;
+            ui.set_width(ui.available_width());
+            let uninstall_reveal_id = ui.scope_id().with("uninstall-panel");
+            let uninstall_anim_open = self.uninstall.is_some()
+                || motion::animate_bool(
+                    ui.ctx(),
+                    uninstall_reveal_id.with("open"),
+                    self.uninstall.is_some(),
+                    m.disclosure(),
+                ) > 0.0;
+            let header_resp =
+                disclosure_header_with_extra(ui, m, open, uninstall_anim_open, &header);
+            let clicked = header_resp.clicked();
+            let uninstall_visible = reveal(
+                ui,
+                uninstall_reveal_id,
+                self.uninstall.is_some(),
+                m.disclosure(),
+                |ui| {
+                    if self.uninstall.is_some() {
+                        hline(ui);
+                        self.uninstall_panel(ui, c);
+                    }
+                },
+            );
+            let body_visible = reveal(
+                ui,
+                header_resp.id.with(header.title),
+                open,
+                m.disclosure(),
+                |ui| {
                     let fallback;
                     let visible: &VisibleApps = match &visible_open {
                         Some(v) => v.as_ref(),
@@ -10827,8 +10881,12 @@ impl MopperApp {
                         );
                         ui.add_space(6.0);
                     }
-                });
-            });
+                },
+            );
+            (clicked, open || uninstall_visible || body_visible)
+        };
+        prepared.frame.fill = if visually_open { DEEP } else { ABYSS };
+        prepared.end(ui);
         if clicked {
             c.apps_open = true;
         }
@@ -11587,10 +11645,21 @@ impl MopperApp {
                         }
                     });
                 } else if self.history.forget_in_flight() {
-                } else if self.history.confirm_forget == Some(ForgetConfirm::HistoryBlock) {
-                    self.forget_confirm_panel(ui, c, indent);
-                } else if action(ui, "Forget history") {
-                    c.history_forget_ask = Some(ForgetConfirm::HistoryBlock);
+                } else {
+                    let confirming =
+                        self.history.confirm_forget == Some(ForgetConfirm::HistoryBlock);
+                    let panel_visible = reveal(
+                        ui,
+                        ui.scope_id().with("history-on-forget"),
+                        confirming,
+                        self.motion().disclosure(),
+                        |ui| {
+                            self.forget_confirm_panel(ui, c, indent);
+                        },
+                    );
+                    if !confirming && !panel_visible && action(ui, "Forget history") {
+                        c.history_forget_ask = Some(ForgetConfirm::HistoryBlock);
+                    }
                 }
             }
             (Some(_), history::Loaded::Unreadable(why)) => {
@@ -11620,10 +11689,16 @@ impl MopperApp {
                         c.history_forget_ask = Some(ForgetConfirm::HistoryBlock);
                     }
                 });
-                if confirming_forget {
-                    ui.add_space(6.0);
-                    self.forget_confirm_panel(ui, c, indent);
-                }
+                reveal(
+                    ui,
+                    ui.scope_id().with("history-unreadable-forget"),
+                    confirming_forget,
+                    self.motion().disclosure(),
+                    |ui| {
+                        ui.add_space(6.0);
+                        self.forget_confirm_panel(ui, c, indent);
+                    },
+                );
             }
         }
         if let Some(err) = self.history.error_message() {
@@ -11742,26 +11817,34 @@ impl MopperApp {
                     }
                 }
                 if let ManagedAction::Directions { text, command } = m.action {
-                    if self.directions == Some(text) {
-                        let key = format!("cmd:{command}");
-                        let copied = self.is_copied(&key);
-                        let copy_label = if copied { "Copied" } else { "Copy command" };
-                        let copy_color = if copied { SAFE } else { SHALLOWS };
-                        ui.horizontal(|ui| {
-                            ui.add_space(RAIL_SECTION);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.add(
-                                    egui::Label::new(RichText::new(text).size(13.0).color(FOAM))
+                    reveal(
+                        ui,
+                        managed_directions_id(text).with("reveal"),
+                        self.directions == Some(text),
+                        self.motion().disclosure(),
+                        |ui| {
+                            let key = format!("cmd:{command}");
+                            let copied = self.is_copied(&key);
+                            let copy_label = if copied { "Copied" } else { "Copy command" };
+                            let copy_color = if copied { SAFE } else { SHALLOWS };
+                            ui.horizontal(|ui| {
+                                ui.add_space(RAIL_SECTION);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(text).size(13.0).color(FOAM),
+                                        )
                                         .selectable(true),
-                                );
-                                if link_color(ui, copy_label, 13.0, copy_color) {
-                                    c.copy = Some((key, command.to_string()));
-                                }
+                                    );
+                                    if link_color(ui, copy_label, 13.0, copy_color) {
+                                        c.copy = Some((key, command.to_string()));
+                                    }
+                                });
                             });
-                        });
-                        ui.add_space(8.0);
-                    }
+                            ui.add_space(8.0);
+                        },
+                    );
                 }
             }
         }) {
@@ -11912,7 +11995,11 @@ impl MopperApp {
         };
         let show_clear = checked_count > 0 && matches!(self.clean_state, CleanState::Idle);
         let clear_link = show_clear.then(|| {
-            let cg = p.layout_no_wrap("Clear".into(), FontId::proportional(13.0), SHALLOWS);
+            let cg = p.layout_no_wrap(
+                "Clear".into(),
+                FontId::proportional(13.0),
+                Color32::PLACEHOLDER,
+            );
             let clear_max_x = (total_min_x - 12.0).min(rect.max.x - SIZE_COL - SIZE_RIGHT_INSET);
             let clear_min_x = clear_max_x - cg.size().x;
             (cg, clear_min_x)
@@ -11938,16 +12025,23 @@ impl MopperApp {
                 Pos2::new(clear_min_x, rect.center().y - cg.size().y / 2.0),
                 cg.size(),
             );
-            p.galley(lr.min, cg, SHALLOWS);
             let hit = lr.expand(4.0);
             let r = ui.interact(
                 hit,
                 ui.scope_id().with(("gclear", g as usize)),
                 Sense::click(),
             );
-            paint_focus_ring(ui, hit, 4.0, &r);
+            paint_link(
+                ui,
+                LinkRects { hit, text: lr },
+                cg,
+                SHALLOWS,
+                true,
+                &r,
+                ControlState::of(ui, &r, true),
+            );
             a11y::link(&r, &format!("Clear {name}"));
-            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if r.clicked() {
                 c.clear_group = Some(g);
             }
         }
@@ -12388,13 +12482,22 @@ impl MopperApp {
                             );
                         });
                     }
-                    if self.open_kept && !f.personal.is_empty() {
-                        let why = if f.cleanable() {
-                            "This may be your only copy. Mopper leaves it in place unless you include it here; then it goes to the Recycle Bin with the rest."
-                        } else {
-                            "This may be your only copy. Mopper leaves it in place."
-                        };
-                        ui.add(egui::Label::new(RichText::new(why).size(12.0).color(MIST)).wrap());
+                    if !f.personal.is_empty() {
+                        reveal(
+                            ui,
+                            ui.scope_id().with(("kept-reveal", i)),
+                            self.open_kept,
+                            self.motion().disclosure(),
+                            |ui| {
+                                let why = if f.cleanable() {
+                                    "This may be your only copy. Mopper leaves it in place unless you include it here; then it goes to the Recycle Bin with the rest."
+                                } else {
+                                    "This may be your only copy. Mopper leaves it in place."
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(why).size(12.0).color(MIST))
+                                        .wrap(),
+                                );
                         let count = f.personal.len();
                         let can_toggle = f.cleanable() && self.outcome[i].is_none();
                         let gap = 8.0;
@@ -12562,6 +12665,8 @@ impl MopperApp {
                                         });
                                     }
                                 });
+                            },
+                        );
                             },
                         );
                     }
@@ -12815,41 +12920,42 @@ fn technical_details_disclosure(
     } else {
         "▸ Technical details"
     };
-    let toggle_resp = ui
-        .add(
-            egui::Label::new(RichText::new(toggle_label).size(11.5).color(SHALLOWS))
-                .sense(Sense::click()),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    paint_focus_ring(ui, toggle_resp.rect.expand(2.0), 4.0, &toggle_resp);
+    let toggle_resp = inline_link_response(ui, None, toggle_label, 11.5, SHALLOWS);
     a11y::disclosure(&toggle_resp, "Technical details", is_open);
     if toggle_resp.clicked() {
         c.toggle_tech_details = Some(key.to_string());
     }
-    if is_open {
-        ui.add_space(4.0);
-        let copy_id = format!("tech:{key}");
-        let copied = copied_key == Some(copy_id.as_str());
-        let copy_label = if copied { "Copied" } else { "Copy details" };
-        let copy_color = if copied { SAFE } else { SHALLOWS };
-        Frame::new()
-            .fill(ABYSS)
-            .stroke(Stroke::new(1.0, SHORE))
-            .corner_radius(6.0)
-            .inner_margin(Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(
-                    egui::Label::new(RichText::new(details).size(11.5).color(MIST))
-                        .wrap()
-                        .selectable(true),
-                );
-                ui.add_space(4.0);
-                if link_color(ui, copy_label, 11.5, copy_color) {
-                    c.copy = Some((copy_id, details.to_string()));
-                }
-            });
-    }
+    let duration = ui.style().animation_time;
+    reveal(
+        ui,
+        ui.scope_id().with(("tech-details", key)),
+        is_open,
+        duration,
+        |ui| {
+            ui.add_space(4.0);
+            let copy_id = format!("tech:{key}");
+            let copied = copied_key == Some(copy_id.as_str());
+            let copy_label = if copied { "Copied" } else { "Copy details" };
+            let copy_color = if copied { SAFE } else { SHALLOWS };
+            Frame::new()
+                .fill(ABYSS)
+                .stroke(Stroke::new(1.0, SHORE))
+                .corner_radius(6.0)
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(RichText::new(details).size(11.5).color(MIST))
+                            .wrap()
+                            .selectable(true),
+                    );
+                    ui.add_space(4.0);
+                    if link_color(ui, copy_label, 11.5, copy_color) {
+                        c.copy = Some((copy_id, details.to_string()));
+                    }
+                });
+        },
+    );
 }
 
 /// Shared state passed to `what_happened_with_copy` for collapsed
@@ -14113,10 +14219,33 @@ struct CardHeader<'a> {
 
 /// Shared accessible disclosure card header (What grew, Windows-managed storage, Installed apps).
 fn disclosure_header(ui: &mut Ui, m: Motion, open: bool, h: &CardHeader<'_>) -> egui::Response {
+    disclosure_header_with_extra(ui, m, open, false, h)
+}
+
+fn disclosure_header_with_extra(
+    ui: &mut Ui,
+    m: Motion,
+    open: bool,
+    extra_open: bool,
+    h: &CardHeader<'_>,
+) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
+    let body_open = motion::animate_bool(
+        ui.ctx(),
+        resp.id.with(h.title).with("open"),
+        open,
+        m.disclosure(),
+    ) > 0.0;
+    let visually_open = open || extra_open || body_open;
     let p = ui.painter();
-    paint_card_header(ui, rect, open, &resp, ControlState::of(ui, &resp, true));
+    paint_card_header(
+        ui,
+        rect,
+        visually_open,
+        &resp,
+        ControlState::of(ui, &resp, true),
+    );
     let w = (rect.width() - RAIL_SECTION - SIZE_COL - SIZE_RIGHT_INSET).max(1.0);
     let title_g = two_tone_trunc(p, h.title, h.muted, 15.0, 13.0, w);
     let title_cut = title_g.elided;
@@ -14317,7 +14446,7 @@ fn finding_row(
     });
     let row_resp = ui.interact(row_rect, finding_row_id(id_key), Sense::click());
 
-    paint_row_bg(
+    paint_row_bg_with_pressed(
         ui,
         rect,
         0.0,
@@ -14325,6 +14454,7 @@ fn finding_row(
         true,
         &row_resp,
         ControlState::of(ui, &row_resp, true),
+        ABYSS,
     );
     if let Some(cb) = &cb_resp {
         paint_check_box(
@@ -15017,7 +15147,17 @@ fn verdict_pill(ui: &mut Ui, label: &str, color: Color32) {
 }
 
 /// Water-styled drop overlay shown while dragging files/folders over Mopper.
+#[cfg(test)]
 fn drop_overlay(ctx: &egui::Context) {
+    drop_overlay_alpha(ctx, 1.0);
+}
+
+fn drop_overlay_alpha(ctx: &egui::Context, alpha: f32) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+    let fade = |c: Color32| c.gamma_multiply(alpha);
     let screen = ctx.content_rect();
     let p = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
@@ -15026,17 +15166,22 @@ fn drop_overlay(ctx: &egui::Context) {
     p.rect_filled(
         screen,
         0.0,
-        Color32::from_rgba_unmultiplied(ABYSS.r(), ABYSS.g(), ABYSS.b(), 210),
+        Color32::from_rgba_unmultiplied(
+            ABYSS.r(),
+            ABYSS.g(),
+            ABYSS.b(),
+            (210.0 * alpha).round() as u8,
+        ),
     );
     let card = Rect::from_center_size(
         screen.center(),
         Vec2::new(420.0f32.min(screen.width() - 32.0), 116.0),
     );
-    p.rect_filled(card, 10.0, DEEP);
+    p.rect_filled(card, 10.0, fade(DEEP));
     p.rect_stroke(
         card,
         10.0,
-        Stroke::new(2.0, SHALLOWS),
+        Stroke::new(2.0, fade(SHALLOWS)),
         egui::StrokeKind::Inside,
     );
     p.text(
@@ -15044,14 +15189,14 @@ fn drop_overlay(ctx: &egui::Context) {
         Align2::CENTER_CENTER,
         "Drop a file or folder to inspect it",
         role_font(TypeRole::Heading),
-        FOAM,
+        fade(FOAM),
     );
     p.text(
         Pos2::new(card.center().x, card.center().y + 16.0),
         Align2::CENTER_CENTER,
         "Mopper measures only what you drop and changes nothing.",
         role_font(TypeRole::Body),
-        MIST,
+        fade(MIST),
     );
 }
 
@@ -16001,9 +16146,23 @@ fn paint_row_bg(
     resp: &egui::Response,
     state: ControlState,
 ) {
+    paint_row_bg_with_pressed(ui, rect, rounding, open, enabled, resp, state, DEEP);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_row_bg_with_pressed(
+    ui: &Ui,
+    rect: Rect,
+    rounding: f32,
+    open: bool,
+    enabled: bool,
+    resp: &egui::Response,
+    state: ControlState,
+    pressed_fill: Color32,
+) {
     let p = ui.painter();
     if state.pressed {
-        p.rect_filled(rect, rounding, DEEP);
+        p.rect_filled(rect, rounding, pressed_fill);
     } else if open {
         p.rect_filled(rect, rounding, CURRENT);
         if state.hovered {
@@ -16029,17 +16188,20 @@ fn collapsible_card(
     h: &CardHeader<'_>,
     body: impl FnOnce(&mut Ui),
 ) -> bool {
-    let mut clicked = false;
-    Frame::new()
+    let mut prepared = Frame::new()
         .fill(if open { DEEP } else { ABYSS })
         .stroke(Stroke::new(1.0, SHORE))
         .corner_radius(8.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let header = disclosure_header(ui, m, open, h);
-            clicked = header.clicked();
-            reveal(ui, header.id, open, m.disclosure(), body);
-        });
+        .begin(ui);
+    let (clicked, visually_open) = {
+        let ui = &mut prepared.content_ui;
+        ui.set_width(ui.available_width());
+        let header = disclosure_header(ui, m, open, h);
+        let body_visible = reveal(ui, header.id.with(h.title), open, m.disclosure(), body);
+        (header.clicked(), open || body_visible)
+    };
+    prepared.frame.fill = if visually_open { DEEP } else { ABYSS };
+    prepared.end(ui);
     clicked
 }
 
@@ -53717,5 +53879,774 @@ mod tests {
             CANCEL_OBSERVED.load(Relaxed),
             "closing inspected folder must cancel running disk-space thread"
         );
+    }
+
+    #[test]
+    fn collapsible_card_holds_open_fill_and_square_header_corners_until_collapse_finishes() {
+        fn run_at(
+            ctx: &egui::Context,
+            time: f64,
+            events: Vec<egui::Event>,
+            mut draw: impl FnMut(&mut Ui),
+        ) -> egui::FullOutput {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                update_keyboard_focus_mode(ui.ctx());
+                draw(ui);
+            });
+            out.textures_delta.clear();
+            out
+        }
+
+        let header = CardHeader {
+            title: "Windows-managed storage on C:",
+            muted: " · measured",
+            sub: "Hibernation file",
+            size: Some("6.4 GB"),
+            a11y_label: "Windows-managed storage on C:, 6.4 GB",
+        };
+        let has_card_fill = |shapes: &[egui::epaint::ClippedShape], fill: Color32| {
+            collect_shapes(shapes).into_iter().any(|s| {
+                matches!(
+                    s,
+                    Shape::Rect(r)
+                        if r.fill == fill
+                            && r.stroke.color == SHORE
+                            && r.corner_radius == CornerRadius::same(8)
+                )
+            })
+        };
+        let has_header_stroke_cr = |shapes: &[egui::epaint::ClippedShape], cr: CornerRadius| {
+            collect_shapes(shapes).into_iter().any(|s| {
+                matches!(
+                    s,
+                    Shape::Rect(r) if r.stroke.color == OUTLINE && r.corner_radius == cr
+                )
+            })
+        };
+        let square_bottom = CornerRadius {
+            nw: 8,
+            ne: 8,
+            sw: 0,
+            se: 0,
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let m = Motion::new(false);
+        let _ = run_at(&ctx, 0.0, vec![], |_| {});
+        let _ = run_at(&ctx, 0.016, vec![], |_| {});
+
+        // Initial open frame -> DEEP fill.
+        let out_open = run_at(&ctx, 1.0, vec![], |ui| {
+            collapsible_card(ui, m, true, &header, |ui| {
+                ui.label("Hibernation directions body");
+            });
+        });
+        assert!(
+            has_card_fill(&out_open.shapes, DEEP),
+            "open collapsible_card must paint DEEP fill"
+        );
+
+        // Toggle closed at t=1.05, then hover header mid-collapse (t=1.12, ~70ms < 180ms).
+        let hover_pos = Pos2::new(120.0, 25.0);
+        let _ = run_at(&ctx, 1.05, vec![], |ui| {
+            collapsible_card(ui, m, false, &header, |ui| {
+                ui.label("Hibernation directions body");
+            });
+        });
+        let mid_collapse = run_at(
+            &ctx,
+            1.12,
+            vec![egui::Event::PointerMoved(hover_pos)],
+            |ui| {
+                collapsible_card(ui, m, false, &header, |ui| {
+                    ui.label("Hibernation directions body");
+                });
+            },
+        );
+        assert!(
+            has_card_fill(&mid_collapse.shapes, DEEP),
+            "collapsible_card must hold DEEP fill while collapse animation is in progress"
+        );
+        assert!(
+            has_header_stroke_cr(&mid_collapse.shapes, square_bottom),
+            "paint_card_header must hold square bottom corners while collapse is in progress"
+        );
+
+        // After 180ms collapse completes -> switches to ABYSS fill and rounded bottom corners.
+        let settled = run_at(
+            &ctx,
+            1.35,
+            vec![egui::Event::PointerMoved(hover_pos)],
+            |ui| {
+                collapsible_card(ui, m, false, &header, |ui| {
+                    ui.label("Hibernation directions body");
+                });
+            },
+        );
+        assert!(
+            has_card_fill(&settled.shapes, ABYSS),
+            "collapsible_card must switch to ABYSS once collapse reaches openness == 0.0"
+        );
+        assert!(
+            has_header_stroke_cr(&settled.shapes, CornerRadius::same(8)),
+            "paint_card_header must restore rounded bottom corners once collapse completes"
+        );
+
+        // Reduced motion snaps to ABYSS in one frame without requesting extra repaints.
+        let rctx = egui::Context::default();
+        setup_style(&rctx);
+        let rm = Motion::new(true);
+        let _ = run_at(&rctx, 0.0, vec![], |_| {});
+        let _ = run_at(&rctx, 1.0, vec![], |ui| {
+            collapsible_card(ui, rm, true, &header, |ui| {
+                ui.label("Body");
+            });
+        });
+        let snapped = run_at(&rctx, 1.016, vec![], |ui| {
+            collapsible_card(ui, rm, false, &header, |ui| {
+                ui.label("Body");
+            });
+        });
+        assert!(
+            has_card_fill(&snapped.shapes, ABYSS),
+            "reduced motion must snap collapsible_card to ABYSS immediately"
+        );
+        assert_eq!(
+            snapped.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn drop_overlay_fades_via_animate_bool_and_snaps_under_reduced_motion() {
+        let run_at = |ctx: &egui::Context, time: f64, hovering: bool, m: Motion| {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 400.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let alpha = motion::animate_bool(
+                    ui.ctx(),
+                    egui::Id::unique("drop-overlay-fade-test"),
+                    hovering,
+                    m.disclosure(),
+                );
+                if alpha > 0.0 {
+                    drop_overlay_alpha(ui.ctx(), alpha);
+                }
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let scrim_alpha = |shapes: &[egui::epaint::ClippedShape]| -> Option<u8> {
+            collect_shapes(shapes).into_iter().find_map(|s| match s {
+                Shape::Rect(r) if r.rect.width() >= 600.0 && r.rect.height() >= 380.0 => {
+                    Some(r.fill.a())
+                }
+                _ => None,
+            })
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let m = Motion::new(false);
+        let _ = run_at(&ctx, 0.0, false, m);
+        let _ = run_at(&ctx, 1.0, false, m);
+
+        // Trigger hover -> mid-fade has partial scrim alpha and requests repaint.
+        let _ = run_at(&ctx, 1.016, true, m);
+        let mid_in = run_at(&ctx, 1.05, true, m);
+        let a_in = scrim_alpha(&mid_in.shapes).expect("drop overlay should paint mid fade-in");
+        assert!(
+            a_in > 0 && a_in < 210,
+            "expected partial scrim alpha during fade-in, got {a_in}"
+        );
+        assert!(mid_in.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero());
+
+        // Settled open -> full 210 scrim alpha and stops repainting.
+        let _ = run_at(&ctx, 1.25, true, m);
+        let settled_in = run_at(&ctx, 1.30, true, m);
+        assert_eq!(scrim_alpha(&settled_in.shapes), Some(210));
+        assert_eq!(
+            settled_in.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+
+        // Leave hover -> fades out smoothly and stops painting once settled.
+        let _ = run_at(&ctx, 1.316, false, m);
+        let mid_out = run_at(&ctx, 1.35, false, m);
+        let a_out = scrim_alpha(&mid_out.shapes).expect("drop overlay should paint mid fade-out");
+        assert!(
+            a_out > 0 && a_out < 210,
+            "expected partial scrim alpha during fade-out, got {a_out}"
+        );
+        let _ = run_at(&ctx, 1.55, false, m);
+        let settled_out = run_at(&ctx, 1.60, false, m);
+        assert_eq!(scrim_alpha(&settled_out.shapes), None);
+        assert_eq!(
+            settled_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+
+        // Reduced motion snaps to 210 and 0 in one frame with no repaint.
+        let rctx = egui::Context::default();
+        setup_style(&rctx);
+        let rm = Motion::new(true);
+        let _ = run_at(&rctx, 0.0, false, rm);
+        let _ = run_at(&rctx, 0.016, false, rm);
+        let snap_in = run_at(&rctx, 1.0, true, rm);
+        assert_eq!(scrim_alpha(&snap_in.shapes), Some(210));
+        assert_eq!(
+            snap_in.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+        let snap_out = run_at(&rctx, 1.016, false, rm);
+        assert_eq!(scrim_alpha(&snap_out.shapes), None);
+        assert_eq!(
+            snap_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn migrated_stop_recovery_clear_and_breadcrumb_controls_render_hover_press_and_focus() {
+        let size = Vec2::new(900.0, 260.0);
+
+        // 1. Header stop-scan: hover fill + underline, press color, focus ring.
+        {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.scans_running = 1;
+            app.stopping_scan = false;
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut stop_pos = Pos2::ZERO;
+            let base = run_frame_events(&ctx, size, vec![], |ui| {
+                app.header(ui, &mut Clicks::default());
+            });
+            for s in collect_shapes(&base.shapes) {
+                if let Shape::Text(t) = s {
+                    if t.galley.text() == "Stop" {
+                        stop_pos = t.pos + t.galley.size() / 2.0;
+                    }
+                }
+            }
+            assert_ne!(stop_pos, Pos2::ZERO, "Stop scan link must be painted");
+
+            let hovered = run_frame_events(
+                &ctx,
+                size,
+                vec![egui::Event::PointerMoved(stop_pos)],
+                |ui| app.header(ui, &mut Clicks::default()),
+            );
+            assert!(
+                has_rect_fill(&hovered.shapes, SHALLOWS.gamma_multiply(0.10)),
+                "hovering stop-scan must paint link hover fill"
+            );
+            assert!(
+                has_line_color(&hovered.shapes, SHALLOWS),
+                "hovering stop-scan must paint link underline"
+            );
+            assert_eq!(
+                hovered.platform_output.cursor_icon,
+                egui::CursorIcon::PointingHand
+            );
+
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(stop_pos),
+                    egui::Event::PointerButton {
+                        pos: stop_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                |ui| app.header(ui, &mut Clicks::default()),
+            );
+            assert!(
+                has_line_color(&pressed.shapes, SHALLOWS.gamma_multiply(0.75)),
+                "pressing stop-scan must darken link underline"
+            );
+        }
+
+        // 2. Dock stop-clean: Outline button hover (CURRENT) and press (ABYSS).
+        {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.clean_state = CleanState::Running {
+                handle: None,
+                logs: Vec::new(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut stop_pos = Pos2::ZERO;
+            let base = run_frame_events(&ctx, size, vec![], |ui| {
+                app.dock_with(ui, &mut Clicks::default(), app.selection());
+            });
+            for s in collect_shapes(&base.shapes) {
+                if let Shape::Text(t) = s {
+                    if t.galley.text() == "Stop" {
+                        stop_pos = t.pos + t.galley.size() / 2.0;
+                    }
+                }
+            }
+            assert_ne!(stop_pos, Pos2::ZERO, "Stop clean button must be painted");
+
+            let hovered = run_frame_events(
+                &ctx,
+                size,
+                vec![egui::Event::PointerMoved(stop_pos)],
+                |ui| app.dock_with(ui, &mut Clicks::default(), app.selection()),
+            );
+            assert!(
+                has_rect_fill(&hovered.shapes, CURRENT),
+                "hovering stop-clean must paint Outline button CURRENT fill"
+            );
+            assert_eq!(
+                hovered.platform_output.cursor_icon,
+                egui::CursorIcon::PointingHand
+            );
+
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(stop_pos),
+                    egui::Event::PointerButton {
+                        pos: stop_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                |ui| app.dock_with(ui, &mut Clicks::default(), app.selection()),
+            );
+            assert!(
+                has_rect_fill(&pressed.shapes, ABYSS),
+                "pressing stop-clean must paint Outline button ABYSS fill"
+            );
+        }
+
+        // 3. Dock recovery link: hover fill + underline, press color.
+        {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.last_clean = Some(Cleaned {
+                drive: 0,
+                deleted: 0,
+                recycled: 1024 * 1024,
+                refused: 0,
+                left: 0,
+                problems: 0,
+                stopped: false,
+                first_issue: None,
+            });
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut rec_pos = Pos2::ZERO;
+            let base = run_frame_events(&ctx, size, vec![], |ui| {
+                app.dock_with(ui, &mut Clicks::default(), app.selection());
+            });
+            for s in collect_shapes(&base.shapes) {
+                if let Shape::Text(t) = s {
+                    if t.galley.text() == "Open Recycle Bin" {
+                        rec_pos = t.pos + t.galley.size() / 2.0;
+                    }
+                }
+            }
+            assert_ne!(rec_pos, Pos2::ZERO, "dock recovery link must be painted");
+
+            let hovered =
+                run_frame_events(&ctx, size, vec![egui::Event::PointerMoved(rec_pos)], |ui| {
+                    app.dock_with(ui, &mut Clicks::default(), app.selection())
+                });
+            assert!(
+                has_rect_fill(&hovered.shapes, SHALLOWS.gamma_multiply(0.10)),
+                "hovering dock-recovery must paint link hover fill"
+            );
+            assert!(
+                has_line_color(&hovered.shapes, SHALLOWS),
+                "hovering dock-recovery must paint link underline"
+            );
+
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(rec_pos),
+                    egui::Event::PointerButton {
+                        pos: rec_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                |ui| app.dock_with(ui, &mut Clicks::default(), app.selection()),
+            );
+            assert!(
+                has_line_color(&pressed.shapes, SHALLOWS.gamma_multiply(0.75)),
+                "pressing dock-recovery must darken link underline"
+            );
+        }
+
+        // 4. inspected_block ancestor breadcrumbs: hover fill + underline, press color.
+        {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.inspected = Some(InspectedFolder {
+                root_path: PathBuf::from("/c/Users/Alex/AppData"),
+                rel_path: vec![],
+                show_all: false,
+                sort: FolderSort::default(),
+                stage: InspectStage::File { size: 4096 },
+                cache: None,
+                big_files_gen: 0,
+                big_files_refresh: None,
+            });
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut crumb_pos = Pos2::ZERO;
+            let base = run_frame_events(&ctx, size, vec![], |ui| {
+                app.inspected_block(ui, &mut Clicks::default());
+            });
+            for s in collect_shapes(&base.shapes) {
+                if let Shape::Text(t) = s {
+                    if t.galley.text() == "Alex" {
+                        crumb_pos = t.pos + t.galley.size() / 2.0;
+                    }
+                }
+            }
+            assert_ne!(crumb_pos, Pos2::ZERO, "ancestor breadcrumb must be painted");
+
+            let hovered = run_frame_events(
+                &ctx,
+                size,
+                vec![egui::Event::PointerMoved(crumb_pos)],
+                |ui| app.inspected_block(ui, &mut Clicks::default()),
+            );
+            assert!(
+                has_rect_fill(&hovered.shapes, MIST.gamma_multiply(0.10)),
+                "hovering ancestor breadcrumb must paint link hover fill"
+            );
+            assert!(
+                has_line_color(&hovered.shapes, MIST),
+                "hovering ancestor breadcrumb must paint link underline"
+            );
+
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(crumb_pos),
+                    egui::Event::PointerButton {
+                        pos: crumb_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                |ui| app.inspected_block(ui, &mut Clicks::default()),
+            );
+            assert!(
+                has_line_color(&pressed.shapes, MIST.gamma_multiply(0.75)),
+                "pressing ancestor breadcrumb must darken link underline"
+            );
+        }
+
+        // 5. technical_details_disclosure toggle: hover fill + underline.
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let open_set = std::collections::HashSet::new();
+            let mut toggle_pos = Pos2::ZERO;
+            let base = run_frame_events(&ctx, size, vec![], |ui| {
+                technical_details_disclosure(
+                    ui,
+                    "err1",
+                    "Access denied (os error 5)",
+                    &open_set,
+                    None,
+                    &mut Clicks::default(),
+                );
+            });
+            for s in collect_shapes(&base.shapes) {
+                if let Shape::Text(t) = s {
+                    if t.galley.text().contains("Technical details") {
+                        toggle_pos = t.pos + t.galley.size() / 2.0;
+                    }
+                }
+            }
+            assert_ne!(toggle_pos, Pos2::ZERO);
+            let hovered = run_frame_events(
+                &ctx,
+                size,
+                vec![egui::Event::PointerMoved(toggle_pos)],
+                |ui| {
+                    technical_details_disclosure(
+                        ui,
+                        "err1",
+                        "Access denied (os error 5)",
+                        &open_set,
+                        None,
+                        &mut Clicks::default(),
+                    );
+                },
+            );
+            assert!(has_rect_fill(
+                &hovered.shapes,
+                SHALLOWS.gamma_multiply(0.10)
+            ));
+            assert!(has_line_color(&hovered.shapes, SHALLOWS));
+        }
+    }
+
+    #[test]
+    fn finding_row_and_inspect_item_row_pressed_fills_stay_distinct_from_card_surfaces() {
+        let size = Vec2::new(600.0, 200.0);
+
+        // finding_row sits on a DEEP group() card -> pressing paints ABYSS (distinct from DEEP).
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut row_pos = Pos2::ZERO;
+            let _ = run_frame_events(&ctx, size, vec![], |ui| {
+                let top = ui.cursor().min;
+                let _ = finding_row(
+                    ui,
+                    0,
+                    "Browser cache",
+                    "Rebuilt next time you browse.",
+                    "120 MB",
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    0.0,
+                );
+                row_pos = Pos2::new(top.x + 200.0, top.y + 20.0);
+            });
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(row_pos),
+                    egui::Event::PointerButton {
+                        pos: row_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                |ui| {
+                    let _ = finding_row(
+                        ui,
+                        0,
+                        "Browser cache",
+                        "Rebuilt next time you browse.",
+                        "120 MB",
+                        true,
+                        false,
+                        false,
+                        false,
+                        false,
+                        0.0,
+                    );
+                },
+            );
+            assert!(
+                has_rect_fill(&pressed.shapes, ABYSS),
+                "pressed finding_row on DEEP group card must paint ABYSS"
+            );
+        }
+
+        // inspect_item_row sits on an ABYSS inspected_block card -> pressing paints DEEP.
+        {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut row_pos = Pos2::ZERO;
+            let _ = run_frame_events(&ctx, size, vec![], |ui| {
+                let top = ui.cursor().min;
+                let _ = inspect_item_row(ui, "Cache", "4.2 GB", true);
+                row_pos = Pos2::new(top.x + 120.0, top.y + 17.0);
+            });
+            let pressed = run_frame_events(
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(row_pos),
+                    egui::Event::PointerButton {
+                        pos: row_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                |ui| {
+                    let _ = inspect_item_row(ui, "Cache", "4.2 GB", true);
+                },
+            );
+            assert!(
+                has_rect_fill(&pressed.shapes, DEEP),
+                "pressed inspect_item_row on ABYSS inspected_block card must paint DEEP"
+            );
+        }
+    }
+
+    #[test]
+    fn standardized_disclosures_animate_with_reveal_and_snap_under_reduced_motion() {
+        fn run_at(
+            ctx: &egui::Context,
+            time: f64,
+            mut draw: impl FnMut(&mut Ui),
+        ) -> egui::FullOutput {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(620.0, 500.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                draw(ui);
+            });
+            out.textures_delta.clear();
+            out
+        }
+
+        // 1. narrow_strip Drive details drawer animates via reveal() and snaps under reduced motion.
+        {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+                .unwrap();
+            app.drain_events();
+            app.details_open = false;
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let _ = run_at(&ctx, 0.0, |ui| {
+                app.narrow_strip(ui, &mut Clicks::default());
+            });
+            let _ = run_at(&ctx, 1.0, |ui| {
+                app.narrow_strip(ui, &mut Clicks::default());
+            });
+
+            app.details_open = true;
+            let open_mid = run_at(&ctx, 1.016, |ui| {
+                app.narrow_strip(ui, &mut Clicks::default());
+            });
+            assert!(
+                open_mid.viewport_output[&egui::ViewportId::ROOT]
+                    .repaint_delay
+                    .is_zero(),
+                "opening narrow Drive details must animate via reveal()"
+            );
+
+            // Reduced motion snaps immediately without requesting extra animation repaints.
+            let rctx = egui::Context::default();
+            setup_style(&rctx);
+            app.reduced_motion = true;
+            app.details_open = false;
+            let _ = run_at(&rctx, 0.0, |ui| {
+                app.narrow_strip(ui, &mut Clicks::default());
+            });
+            let _ = run_at(&rctx, 0.016, |ui| {
+                app.narrow_strip(ui, &mut Clicks::default());
+            });
+            app.details_open = true;
+            let snap = run_at(&rctx, 1.0, |ui| {
+                app.narrow_strip(ui, &mut Clicks::default());
+            });
+            let snap_text: String = collect_shapes(&snap.shapes)
+                .into_iter()
+                .filter_map(|s| match s {
+                    Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                snap_text.contains("Largest files & types"),
+                "reduced motion must show Drive details on the very first frame: {snap_text}"
+            );
+            let _ = run_at(&rctx, 1.016, |ui| {
+                app.narrow_strip(ui, &mut Clicks::default());
+            });
+            let settled = run_at(&rctx, 1.032, |ui| {
+                app.narrow_strip(ui, &mut Clicks::default());
+            });
+            assert_eq!(
+                settled.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX
+            );
+        }
+
+        // 2. Hibernation directions in managed_block animates via reveal() and snaps under reduced motion.
+        {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.managed_open = true;
+            let dir_text = "Open Terminal as administrator and run: powercfg /h off.";
+            let items = vec![Managed {
+                name: "Hibernation file",
+                bytes: Some(6_400_000_000),
+                consequence: "Turning hibernation off removes it.",
+                action: ManagedAction::Directions {
+                    text: dir_text,
+                    command: "powercfg /h off",
+                },
+            }];
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let _ = run_at(&ctx, 0.0, |ui| {
+                app.managed_block(ui, &items, &mut Clicks::default());
+            });
+            let _ = run_at(&ctx, 1.0, |ui| {
+                app.managed_block(ui, &items, &mut Clicks::default());
+            });
+
+            app.directions = Some(dir_text);
+            let mid = run_at(&ctx, 1.016, |ui| {
+                app.managed_block(ui, &items, &mut Clicks::default());
+            });
+            assert!(
+                mid.viewport_output[&egui::ViewportId::ROOT]
+                    .repaint_delay
+                    .is_zero(),
+                "opening hibernation directions must animate via reveal()"
+            );
+
+            let rctx = egui::Context::default();
+            setup_style(&rctx);
+            app.reduced_motion = true;
+            app.directions = None;
+            let _ = run_at(&rctx, 0.0, |ui| {
+                app.managed_block(ui, &items, &mut Clicks::default());
+            });
+            let _ = run_at(&rctx, 0.016, |ui| {
+                app.managed_block(ui, &items, &mut Clicks::default());
+            });
+            app.directions = Some(dir_text);
+            let snap = run_at(&rctx, 1.0, |ui| {
+                app.managed_block(ui, &items, &mut Clicks::default());
+            });
+            assert_eq!(
+                snap.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX
+            );
+        }
     }
 }
