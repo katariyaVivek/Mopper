@@ -97,6 +97,12 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   drive. If nothing matches in either group, a plain `No items match "…"` card
   with *Clear search* replaces the two groups. The query clears when switching
   drives, restarting a scan, or jumping to a hidden row via *Open details*.
+- **Cards and rails:** the two cleanup groups are the raised cards (Deep,
+  1 px Shoreline border, rounded, a 4 px inset stripe in the group color).
+  Everything else in the checklist (*Installed apps*, *What grew*,
+  *Inspected folder*, prompts, history) is recessed on Abyss, turning Deep
+  when a collapsible one is open. Rows with a checkbox start their text at
+  50 px, all others at 16 px, and every size ends 40 px from the right edge.
 - **Rows.** 40 px minimum: checkbox, title (15 px), consequence (13 px,
   never truncated: the row grows to two lines instead), size in a fixed 112 px right-aligned column,
   disclosure arrow. Checkmarks are neutral; confidence is shown by the group
@@ -127,7 +133,7 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
 - **Inspected folder** (opened in place at the top of the checklist when you
   drop a folder/file onto the window, pick one with *Choose folder…* under
   *Largest on C:* or *Drive details*, or click *Inspect* on a folder row).
-  Built as an information-only card on Deep with a Shoreline border and *Close*
+  Built as an information-only card on Abyss with a Shoreline border and *Close*
   link: clickable ancestor breadcrumbs, folder name + verdict badge with a
   fixed 112 px size column, consequence first, a *Why Mopper thinks this*
   evidence box on Abyss (including the inspected folder's file count and
