@@ -2723,6 +2723,21 @@ impl MopperApp {
                 }
                 ScanEvent::DriveScanDone { drive } => {
                     self.scans_running = self.scans_running.saturating_sub(1);
+                    if self.scan_stopped
+                        && !self.auto_done
+                        && self
+                            .drives
+                            .get(drive)
+                            .is_some_and(|d| d.info.kind == DriveKind::Internal)
+                        && self
+                            .drives
+                            .iter()
+                            .filter(|d| d.info.kind == DriveKind::Internal)
+                            .all(|d| matches!(d.status, DriveStatus::Done(_)))
+                    {
+                        self.scan_stopped = false;
+                        self.auto_done = true;
+                    }
                     if self.scans_running == 0 {
                         self.stopping_scan = false;
                         self.phase = if self.auto_done {
@@ -5433,6 +5448,7 @@ impl MopperApp {
                         DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
                     ) && self.scan.commands.send(Command::ScanDrive(d)).is_ok()
                     {
+                        let root = s.info.root.clone();
                         s.status = DriveStatus::Queued;
                         s.tree = DirNode {
                             name: s.info.root.display().to_string(),
@@ -5440,10 +5456,11 @@ impl MopperApp {
                         };
                         s.root_files.clear();
                         s.denied.clear();
+                        self.bin_after_clean.retain(|p| p != &root);
                         self.scans_running += 1;
                         self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                         self.drive_search_cache = None;
-                        if self.largest_files.drive_root.as_ref() == Some(&s.info.root) {
+                        if self.largest_files.drive_root.as_ref() == Some(&root) {
                             self.reset_largest_files();
                         }
                         self.clear_drive_findings(d);
@@ -47798,5 +47815,259 @@ mod tests {
             1,
             "reduced motion narrow strip tank should show static hairline (no moving sweep mesh)"
         );
+    }
+
+    #[test]
+    fn rescanning_stopped_internal_drive_repopulates_findings_clears_bin_guard_and_finalizes_history(
+    ) {
+        let (base, dirs, _ex) = setup("ui-internal-rescan-finalize");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        app.history.dir = Some(base.join("Mopper"));
+        app.history.state = history::Loaded::On(history::History::new(1_765_000_000));
+
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let d_drive = test_drive(Path::new(r"D:\"));
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, d_drive]))
+            .unwrap();
+        events_tx.send(ScanEvent::InstalledApps(vec![])).unwrap();
+        events_tx
+            .send(ScanEvent::Finding(Box::new(test_finding(
+                "C thumbnails",
+                "Rebuilt.",
+                Some("thumbnails"),
+                10 << 20,
+                r"C:\Users\Me\AppData\Local\Explorer",
+            ))))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::Finding(Box::new(test_finding(
+                "D thumbnails",
+                "Rebuilt.",
+                Some("thumbnails"),
+                15 << 20,
+                r"D:\Users\Me\AppData\Local\Explorer",
+            ))))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveDone {
+                drive: 0,
+                seconds: 1.0,
+                files: 100,
+                dirs: 10,
+                bytes: 500 << 20,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+        events_tx.send(ScanEvent::Stopped).unwrap();
+        app.drain_events();
+
+        assert!(matches!(app.drives[0].status, DriveStatus::Done(_)));
+        assert_eq!(app.drives[1].status, DriveStatus::Stopped);
+        assert!(app.scan_stopped);
+        assert!(!app.auto_done);
+
+        // Simulate prior cleanings having guarded RecycleBin updates on both drives.
+        app.bin_after_clean.push(PathBuf::from(r"C:\"));
+        app.bin_after_clean.push(PathBuf::from(r"D:\"));
+
+        // Rescan stopped internal drive D:.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        assert!(
+            !app.bin_after_clean.contains(&PathBuf::from(r"D:\")),
+            "rescanning D: must clear D: from bin_after_clean"
+        );
+        assert!(
+            app.bin_after_clean.contains(&PathBuf::from(r"C:\")),
+            "rescanning D: must leave C: in bin_after_clean"
+        );
+        assert_eq!(app.findings.len(), 1);
+        assert_eq!(app.findings[0].title, "C thumbnails");
+
+        // D: finishes walk, Recycle Bin query, and targeted scan.
+        events_tx
+            .send(ScanEvent::DriveDone {
+                drive: 1,
+                seconds: 1.2,
+                files: 50,
+                dirs: 5,
+                bytes: 200 << 20,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::RecycleBin {
+                drive: 1,
+                bytes: 12 << 20,
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::Finding(Box::new(test_finding(
+                "D thumbnails",
+                "Rebuilt.",
+                Some("thumbnails"),
+                22 << 20,
+                r"D:\Users\Me\AppData\Local\Explorer",
+            ))))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
+        app.drain_events();
+
+        // Findings repopulated without duplicates, C: intact, RecycleBin updated.
+        assert_eq!(app.drives[1].info.recycle_bin, 12 << 20);
+        assert_eq!(app.findings.len(), 2);
+        app.drive_sel = 0;
+        assert_eq!(app.on_drive_iter(Group::CachesTemp).count(), 1);
+        assert_eq!(app.selection().all(), 10 << 20);
+        app.drive_sel = 1;
+        assert_eq!(app.on_drive_iter(Group::CachesTemp).count(), 1);
+        assert_eq!(app.selection().all(), 22 << 20);
+
+        // All internal drives are now Done: stopped state clears and history records.
+        assert!(!app.scan_stopped);
+        assert!(app.auto_done);
+        assert_eq!(app.phase, "Scan complete");
+        assert!(app.history.recorded_once);
+
+        let base_hist = history::History::new(1_765_000_000);
+        app.history.kept_keys.clear();
+        let prep = app.prepare_scan_measurements(&base_hist, &[]);
+        assert!(
+            prep.is_some(),
+            "history recording must resume once all internal drives complete"
+        );
+        let (_next, keys, _changes) = prep.unwrap();
+        assert!(!keys.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rescanning_partial_internal_drives_keeps_stopped_until_all_internal_complete() {
+        let (base, dirs, _ex) = setup("ui-internal-rescan-partial");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        app.history.dir = Some(base.join("Mopper"));
+        app.history.state = history::Loaded::On(history::History::new(1_765_000_000));
+
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let d_drive = test_drive(Path::new(r"D:\"));
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, d_drive, e_drive]))
+            .unwrap();
+        events_tx.send(ScanEvent::Stopped).unwrap();
+        app.drain_events();
+        assert!(app.scan_stopped && !app.auto_done);
+        assert_eq!(app.drives[0].status, DriveStatus::Stopped);
+        assert_eq!(app.drives[1].status, DriveStatus::Stopped);
+        assert_eq!(app.drives[2].status, DriveStatus::NotScanned);
+
+        // Rescan only D: while C: remains Stopped.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(1))));
+        events_tx
+            .send(ScanEvent::DriveDone {
+                drive: 1,
+                seconds: 1.0,
+                files: 10,
+                dirs: 2,
+                bytes: 10 << 20,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
+        app.drain_events();
+
+        assert!(app.scan_stopped);
+        assert!(!app.auto_done);
+        assert_eq!(app.phase, "Scan stopped");
+        let base_hist = history::History::new(1_765_000_000);
+        assert!(app.prepare_scan_measurements(&base_hist, &[]).is_none());
+
+        // Completing a removable drive while C: is still Stopped must not finalize.
+        app.apply(Clicks {
+            scan_drive: Some(2),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(2))));
+        events_tx
+            .send(ScanEvent::DriveDone {
+                drive: 2,
+                seconds: 0.5,
+                files: 5,
+                dirs: 1,
+                bytes: 5 << 20,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 2 })
+            .unwrap();
+        app.drain_events();
+        assert!(app.scan_stopped);
+        assert!(!app.auto_done);
+
+        // Now complete the last remaining internal drive C:.
+        app.apply(Clicks {
+            scan_drive: Some(0),
+            ..Default::default()
+        });
+        assert!(matches!(commands_rx.try_recv(), Ok(Command::ScanDrive(0))));
+        events_tx
+            .send(ScanEvent::DriveDone {
+                drive: 0,
+                seconds: 1.5,
+                files: 100,
+                dirs: 10,
+                bytes: 100 << 20,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 0 })
+            .unwrap();
+        app.drain_events();
+
+        assert!(!app.scan_stopped);
+        assert!(app.auto_done);
+        assert_eq!(app.phase, "Scan complete");
+        assert!(app.prepare_scan_measurements(&base_hist, &[]).is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
