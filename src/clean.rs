@@ -276,6 +276,9 @@ thread_local! {
     static CLOUD_OF: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Tests only: listing the running programs fails.
     static FAIL_PROCESS_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests only: no program is running, whatever this PC runs. For a test of
+    /// what a clean deletes, not of the running-program check.
+    static NO_PROCESSES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests only: called at "before pin" (folder, ""), "listed" and "opened"
     /// (folder, file name) and "before recycle" (parent folder, name), so a
     /// test can change things at that moment.
@@ -310,6 +313,10 @@ fn running_processes() -> std::io::Result<Vec<platform::Proc>> {
     #[cfg(test)]
     if FAIL_PROCESS_LIST.with(std::cell::Cell::get) {
         return Err(std::io::Error::other("injected for a test"));
+    }
+    #[cfg(test)]
+    if NO_PROCESSES.with(std::cell::Cell::get) {
+        return Ok(Vec::new());
     }
     platform::running_processes()
 }
@@ -1998,6 +2005,7 @@ pub(crate) mod tests {
         FAIL_DETAILS_OF.with(|c| *c.borrow_mut() = None);
         CLOUD_OF.with(|c| *c.borrow_mut() = None);
         FAIL_PROCESS_LIST.with(|c| c.set(false));
+        NO_PROCESSES.with(|c| c.set(false));
     }
 
     #[test]
@@ -5743,7 +5751,6 @@ pub(crate) mod tests {
 
     #[test]
     fn firefox_cleanup_deletes_only_cache2_and_preserves_profile_data() {
-        let _firefox = fake_firefox_lock();
         let (base, dirs, _) = setup("ff-boundary");
         let profiles = dirs
             .local_appdata
@@ -5790,7 +5797,13 @@ pub(crate) mod tests {
         scan(&mut f);
         assert_eq!((f.files, f.bytes), (3, 230));
 
-        let r = clean(&f, &dirs, &base).unwrap();
+        // A CI runner sometimes runs its own Firefox in the background, which
+        // would rightly refuse this clean. The check has its own test
+        // (`refuses_while_the_app_that_uses_it_runs`).
+        NO_PROCESSES.with(|c| c.set(true));
+        let r = clean(&f, &dirs, &base);
+        clear_faults();
+        let r = r.unwrap();
         assert!(r.problems.is_empty(), "{:?}", r.problems);
         assert_eq!((r.deleted.files, r.deleted.bytes), (3, 230));
         assert!(!p1.join("cache2").join("entries").join("entry1").exists());
