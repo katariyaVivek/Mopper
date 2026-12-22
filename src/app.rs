@@ -54530,6 +54530,7 @@ mod tests {
         // 1. narrow_strip Drive details drawer animates via reveal() and snaps under reduced motion.
         {
             let (mut app, tx) = bare_app(KnownDirs::default());
+            app.reduced_motion = false;
             tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
                 .unwrap();
             app.drain_events();
@@ -54597,6 +54598,7 @@ mod tests {
         // 2. Hibernation directions in managed_block animates via reveal() and snaps under reduced motion.
         {
             let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.reduced_motion = false;
             app.managed_open = true;
             let dir_text = "Open Terminal as administrator and run: powercfg /h off.";
             let items = vec![Managed {
