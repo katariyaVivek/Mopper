@@ -4354,6 +4354,9 @@ impl MopperApp {
     /// *Check again* after an uninstaller closed while Windows still listed
     /// the app (e.g. a stub uninstaller that handed off to another window).
     fn check_uninstall_again(&mut self) {
+        if self.uninstall_blocker().is_some() {
+            return;
+        }
         let Some(mut job) = self.uninstall.take() else {
             return;
         };
@@ -10391,7 +10394,13 @@ impl MopperApp {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 16.0;
-                        if link(ui, "Check again", 13.0) {
+                        if link_with_blocker(
+                            ui,
+                            ui.scope_id().with("uninstall-check-again"),
+                            "Check again",
+                            13.0,
+                            self.uninstall_blocker(),
+                        ) {
                             c.uninstall_check = true;
                         }
                         if link_labeled(ui, "Close", &format!("Close: Uninstall {name}"), 13.0) {
@@ -18760,6 +18769,195 @@ mod tests {
         assert_eq!(app.findings[rows[0]].paths, vec![lo.clone()]);
         assert!(app.apps_view[0].gone);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// *Check again* in `Stage::StillListed` is guarded by `uninstall_blocker()`
+    /// in both the handler and UI across active cleanup, pending confirmation,
+    /// admin retry, and active scan states, while keeping *Close* enabled.
+    #[test]
+    fn check_again_is_blocked_by_uninstall_blocker_in_handler_and_ui() {
+        static LISTED_CALLS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        const OS: uninstall::Os = uninstall::Os {
+            start: |_| Ok(None),
+            listed: |_| {
+                LISTED_CALLS.fetch_add(1, Ordering::SeqCst);
+                false
+            },
+            apps: |_| vec![],
+        };
+
+        let make_app = || {
+            let mut app = showcase();
+            app.os = OS;
+            app.apps_open = true;
+            app.apps_view = app.app_rows();
+            let target = app.apps_view[0].app.clone();
+            app.uninstall = Some(UninstallJob {
+                app: target,
+                stage: Stage::StillListed {
+                    checked_again: false,
+                },
+            });
+            app
+        };
+
+        // Idle: Stage::StillListed never self-blocks Check again.
+        let idle = make_app();
+        assert_eq!(idle.uninstall_blocker(), None);
+        let idle_tree = a11y_tree(|ui| idle.uninstall_panel(ui, &mut Clicks::default()));
+        let idle_check = find_a11y(&idle_tree, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Check again")
+        });
+        assert!(
+            !idle_check.is_disabled(),
+            "Check again must be enabled when idle"
+        );
+        assert_eq!(idle_check.description(), None);
+
+        type SetupFn = fn(&mut MopperApp);
+        let cases: [(&str, &str, SetupFn); 5] = [
+            (
+                "active cleanup",
+                "Available once the cleaning that's running finishes.",
+                |app: &mut MopperApp| {
+                    app.clean_state = CleanState::Running {
+                        handle: None,
+                        logs: vec![(0, CleanLog::default())],
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        stopping: false,
+                    };
+                },
+            ),
+            (
+                "pending clean confirmation",
+                "Cancel or confirm the pending cleanup first.",
+                |app: &mut MopperApp| {
+                    app.clean_state = CleanState::Confirm;
+                },
+            ),
+            (
+                "admin retry active",
+                "Available once measuring as administrator finishes.",
+                |app: &mut MopperApp| {
+                    let (_tx, rx) = std::sync::mpsc::channel();
+                    app.retry = Some(RetryState {
+                        handle: Some(std::thread::spawn(|| Ok(0))),
+                        rx,
+                        jobs: Vec::new(),
+                        results: vec![None],
+                        done: 0,
+                        cancel: elevated::RetryCancel::new(),
+                        cancelling: false,
+                    });
+                },
+            ),
+            (
+                "drive scan running",
+                "Available once the scan finishes.",
+                |app: &mut MopperApp| {
+                    app.scans_running = 1;
+                },
+            ),
+            (
+                "scan restarting",
+                "Available once the scan finishes.",
+                |app: &mut MopperApp| {
+                    app.restarting = true;
+                },
+            ),
+        ];
+
+        for (label, expected_reason, set_blocker) in cases {
+            LISTED_CALLS.store(0, Ordering::SeqCst);
+            let mut app = make_app();
+            let app_name = app.uninstall.as_ref().unwrap().app.name.clone();
+            set_blocker(&mut app);
+            assert_eq!(app.uninstall_blocker(), Some(expected_reason), "{label}");
+
+            // Handler guard: blocked Check again must not call os.listed or enter Stage::Waiting.
+            app.apply(Clicks {
+                uninstall_check: true,
+                ..Default::default()
+            });
+            assert_eq!(
+                LISTED_CALLS.load(Ordering::SeqCst),
+                0,
+                "check_uninstall_again must not call os.listed when {label}"
+            );
+            assert!(
+                matches!(
+                    app.uninstall.as_ref().map(|j| &j.stage),
+                    Some(Stage::StillListed {
+                        checked_again: false
+                    })
+                ),
+                "check_uninstall_again must stay in Stage::StillListed when {label}"
+            );
+
+            // UI guard: Check again is disabled with blocker description; Close stays enabled.
+            let tree = a11y_tree(|ui| app.uninstall_panel(ui, &mut Clicks::default()));
+            let check_btn = find_a11y(&tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some("Check again")
+            });
+            assert!(
+                check_btn.is_disabled(),
+                "Check again must be disabled in UI when {label}"
+            );
+            assert_eq!(
+                check_btn.description(),
+                Some(expected_reason),
+                "Check again a11y description mismatch when {label}"
+            );
+            let close_label = format!("Close: Uninstall {app_name}");
+            let close_btn = find_a11y(&tree, |n| {
+                n.role() == a11y::Role::Link && n.label() == Some(close_label.as_str())
+            });
+            assert!(
+                !close_btn.is_disabled(),
+                "Close must remain enabled in Stage::StillListed when {label}"
+            );
+
+            // Keyboard focus shows blocker tooltip and Enter must not activate Check again.
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let run_panel = |events: Vec<egui::Event>| {
+                let mut clicks = Clicks::default();
+                let shapes = run_ui_settled(&ctx, events, |ui| {
+                    ui.allocate_ui(Vec2::new(720.0, 220.0), |ui| {
+                        app.uninstall_panel(ui, &mut clicks);
+                    });
+                });
+                (shapes, clicks)
+            };
+            run_panel(vec![]);
+            let (shapes, _) = run_panel(vec![tooltip_key_event(
+                egui::Key::Tab,
+                egui::Modifiers::NONE,
+            )]);
+            assert!(
+                shapes_contain_text(&shapes, expected_reason),
+                "Disabled Check again should show blocker tooltip when {label}"
+            );
+            let (_, clicks) = run_panel(vec![tooltip_key_event(
+                egui::Key::Enter,
+                egui::Modifiers::NONE,
+            )]);
+            assert!(
+                !clicks.uninstall_check,
+                "Disabled Check again must not activate on Enter when {label}"
+            );
+
+            // Clicking Close still dismisses the non-busy Stage::StillListed banner while blocked.
+            app.apply(Clicks {
+                uninstall_close: true,
+                ..Default::default()
+            });
+            assert!(
+                app.uninstall.is_none(),
+                "Close must still dismiss Stage::StillListed when {label}"
+            );
+        }
     }
 
     /// A null process handle falls back to 1-second registry polling with a
