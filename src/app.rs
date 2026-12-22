@@ -339,6 +339,7 @@ struct Clicks {
     inspect_descendant: Option<Vec<String>>,
     inspect_breadcrumb: Option<PathBuf>,
     inspect_show_all: bool,
+    inspect_sort: Option<FolderSort>,
     inspect_query: Option<String>,
     inspect_search_all: bool,
     largest_files_toggle: bool,
@@ -568,6 +569,7 @@ struct InspectedFolder {
     root_path: PathBuf,
     rel_path: Vec<String>,
     show_all: bool,
+    sort: FolderSort,
     stage: InspectStage,
     cache: Option<InspectedCache>,
     big_files_gen: u64,
@@ -663,6 +665,125 @@ impl AppSort {
             AppSort::NameDesc => "Name Z-A",
         }
     }
+}
+
+/// Sort order for child folders in *Inspected folder* (defaults to Largest).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FolderSort {
+    #[default]
+    Largest,
+    MostFiles,
+    Newest,
+    NameAsc,
+}
+
+impl FolderSort {
+    const ALL: [FolderSort; 4] = [
+        FolderSort::Largest,
+        FolderSort::MostFiles,
+        FolderSort::Newest,
+        FolderSort::NameAsc,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            FolderSort::Largest => "Largest",
+            FolderSort::MostFiles => "Most files",
+            FolderSort::Newest => "Newest",
+            FolderSort::NameAsc => "Name A-Z",
+        }
+    }
+}
+
+/// Allocation-free ASCII case-insensitive string comparison.
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.bytes().map(|c| c.to_ascii_lowercase());
+    let mut bi = b.bytes().map(|c| c.to_ascii_lowercase());
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(&y);
+                }
+            }
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => return std::cmp::Ordering::Equal,
+        }
+    }
+}
+
+/// Returns a sorted index list into `children` without mutating `DirNode.children`.
+fn sorted_child_indices(children: &[DirNode], sort: FolderSort) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..children.len()).collect();
+    match sort {
+        FolderSort::Largest => {
+            indices.sort_by(|&a, &b| children[b].bytes.cmp(&children[a].bytes).then(a.cmp(&b)));
+        }
+        FolderSort::MostFiles => {
+            indices.sort_by(|&a, &b| {
+                children[b]
+                    .files
+                    .cmp(&children[a].files)
+                    .then_with(|| children[b].bytes.cmp(&children[a].bytes))
+                    .then_with(|| cmp_ascii_ci(&children[a].name, &children[b].name))
+            });
+        }
+        FolderSort::Newest => {
+            indices.sort_by(|&a, &b| {
+                children[b]
+                    .newest
+                    .cmp(&children[a].newest)
+                    .then_with(|| children[b].bytes.cmp(&children[a].bytes))
+                    .then_with(|| cmp_ascii_ci(&children[a].name, &children[b].name))
+            });
+        }
+        FolderSort::NameAsc => {
+            indices.sort_by(|&a, &b| {
+                cmp_ascii_ci(&children[a].name, &children[b].name)
+                    .then_with(|| children[a].name.cmp(&children[b].name))
+                    .then_with(|| children[b].bytes.cmp(&children[a].bytes))
+            });
+        }
+    }
+    indices
+}
+
+/// Share ratio of `bytes` within `parent_bytes`, clamped to `0.0..=1.0`.
+/// Returns `0.0` when `parent_bytes == 0`.
+fn share_ratio(bytes: u64, parent_bytes: u64) -> f32 {
+    if parent_bytes == 0 {
+        0.0
+    } else {
+        ((bytes as f64 / parent_bytes as f64) as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Formats a clamped `0.0..=1.0` share ratio as a compact percentage string.
+fn fmt_share_pct(ratio: f32) -> String {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let pct = (clamped * 100.0).round() as u32;
+    if pct == 0 && clamped > 0.0 {
+        "<1%".to_string()
+    } else {
+        format!("{pct}%")
+    }
+}
+
+/// Builds a muted `" · "`-separated metadata string from optional share ratio,
+/// file count, and newest modification timestamp (omitting age when `0`).
+fn folder_meta_text(share: Option<f32>, files: Option<u64>, newest: Option<u64>) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if let Some(ratio) = share {
+        parts.push(fmt_share_pct(ratio));
+    }
+    if let Some(n) = files {
+        parts.push(files_text(n));
+    }
+    if let Some(ts) = newest.filter(|&t| t > 0) {
+        parts.push(fmt_age(ts));
+    }
+    parts.join(" · ")
 }
 
 /// Filtered and sorted indices into `MopperApp::apps_view`.
@@ -1492,6 +1613,7 @@ impl MopperApp {
                     root_path: path,
                     rel_path: vec![],
                     show_all: false,
+                    sort: FolderSort::default(),
                     stage: InspectStage::NeedConsent {
                         drive_label,
                         drive_kind,
@@ -1599,6 +1721,7 @@ impl MopperApp {
             root_path: path,
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage,
             cache: None,
             big_files_gen: 0,
@@ -5507,6 +5630,11 @@ impl MopperApp {
                 insp.show_all = !insp.show_all;
             }
         }
+        if let Some(sort) = c.inspect_sort {
+            if let Some(insp) = self.inspected.as_mut() {
+                insp.sort = sort;
+            }
+        }
         if let Some(q) = c.inspect_query {
             if q != self.inspect_query {
                 self.inspect_query = q;
@@ -5557,10 +5685,23 @@ impl MopperApp {
         let y = rect.center().y;
         // Small tank mark and title anchored on the left.
         let mark = Rect::from_min_size(Pos2::new(rect.min.x, y - 9.0), Vec2::new(14.0, 18.0));
+        p.rect_filled(mark.shrink(1.0), 2.0, DEEP);
         p.rect_filled(
             Rect::from_min_max(Pos2::new(mark.min.x, mark.center().y), mark.max),
-            3.0,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 3,
+                se: 3,
+            },
             WATER,
+        );
+        p.line_segment(
+            [
+                Pos2::new(mark.min.x + 2.0, mark.center().y + 0.5),
+                Pos2::new(mark.max.x - 2.0, mark.center().y + 0.5),
+            ],
+            Stroke::new(1.0, FOAM),
         );
         p.rect_stroke(
             mark,
@@ -6451,95 +6592,89 @@ impl MopperApp {
         small_wrapped(ui, why, 0.0);
     }
 
-    /// The tank: Windows' measured occupancy (layered depth gradient) and the
-    /// level after the current selection (translucent reclaimable zone + dashed
-    /// projection line). Both ease with cubic ease-out and settle to idle.
+    /// The hero tank: Windows' measured occupancy (layered depth gradient) and
+    /// the level after the current selection (translucent reclaimable zone +
+    /// dashed projection line). Both ease with cubic ease-out and settle to idle.
     fn tank(&self, ui: &mut Ui, d: &DriveState, now: u64, size: Vec2) -> Rect {
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        self.render_tank(ui, d, now, size, TankStyle::HERO)
+    }
+
+    /// Unified viewport-agnostic tank renderer shared by the hero tank
+    /// (`88×320` px) and narrow strip tank (`44×68` px).
+    fn render_tank(
+        &self,
+        ui: &mut Ui,
+        d: &DriveState,
+        now: u64,
+        size: Vec2,
+        style: TankStyle,
+    ) -> Rect {
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter();
         let inner = rect.shrink(2.0);
-        let total = d.info.total.max(1) as f32;
-        let used = d.info.total.saturating_sub(d.info.free) as f32;
+        let used_frac = if d.info.total == 0 {
+            0.0
+        } else {
+            (d.info.total.saturating_sub(d.info.free) as f32 / d.info.total as f32).clamp(0.0, 1.0)
+        };
+        let raw_proj_frac = if d.info.total == 0 {
+            0.0
+        } else {
+            (now as f32 / d.info.total as f32).clamp(0.0, 1.0)
+        };
+
         let ctx = ui.ctx();
         let m = self.motion();
-        let base_id = ui.scope_id().with(("tank", self.drive_sel));
-        let target = inner.height() * used / total;
-        let water_h = motion::animate_f32(ctx, base_id.with("level"), target, m.tank_level());
-        p.rect_filled(inner, 4.0, DEEP);
-        let top = (inner.max.y - water_h).clamp(inner.min.y, inner.max.y);
-        let water_rect = Rect::from_min_max(Pos2::new(inner.min.x, top), inner.max);
-        if water_rect.height() > 0.5 {
-            paint_vgradient_3(
-                p,
-                water_rect,
-                WATER,
-                blend(WATER, CURRENT, 0.55),
-                blend(CURRENT, DEEP, 0.72),
-                0.42,
-            );
-        }
-
-        let raw_proj = inner.height() * now as f32 / total;
-        let has_proj = raw_proj >= 1.0;
-        let proj_alpha =
-            motion::animate_bool(ctx, base_id.with("proj_vis"), has_proj, m.projection_fade());
-        let proj_last_id = base_id.with("proj_last");
-        let proj_target = if has_proj {
-            ctx.data_mut(|data| data.insert_temp(proj_last_id, raw_proj));
-            raw_proj
+        // Drive-independent slot key animating normalized fractions so switching
+        // drives (in wide or narrow mode) eases smoothly with cubic ease-out.
+        let base_id = Id::unique("mopper_primary_tank");
+        let water_frac = if style.animate {
+            motion::animate_f32(ctx, base_id.with("level"), used_frac, m.tank_level())
         } else {
-            ctx.data(|data| data.get_temp::<f32>(proj_last_id))
-                .unwrap_or(0.0)
+            used_frac
         };
-        let proj_h = motion::animate_f32(ctx, base_id.with("proj_h"), proj_target, m.tank_level());
-        if proj_alpha > 0.001 && proj_h >= 0.5 {
-            let y = (top + proj_h).clamp(top, inner.max.y);
-            let zone = Rect::from_min_max(Pos2::new(inner.min.x, top), Pos2::new(inner.max.x, y));
-            if zone.height() > 0.5 {
-                paint_vgradient(
-                    p,
-                    zone,
-                    SHALLOWS.gamma_multiply(0.28 * proj_alpha),
-                    SHALLOWS.gamma_multiply(0.14 * proj_alpha),
-                );
-            }
-            p.extend(Shape::dashed_line(
-                &[Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)],
-                Stroke::new(2.0, SHALLOWS.gamma_multiply(proj_alpha)),
-                6.0,
-                4.0,
-            ));
-        }
 
-        p.line_segment(
-            [
-                Pos2::new(inner.min.x, top + 1.0),
-                Pos2::new(inner.max.x, top + 1.0),
-            ],
-            Stroke::new(2.0, FOAM),
-        );
-        let animate_sweep = self.sweep_animated(ctx);
-        let (sweep_alpha, sweep_phase) = self.active_sweep(ctx);
-        if sweep_alpha > 0.001 {
-            let surf = Rect::from_min_max(
-                Pos2::new(inner.min.x, top),
-                Pos2::new(inner.max.x, (top + 2.5).min(inner.max.y)),
-            );
-            paint_progress_edge(p, surf, sweep_phase, sweep_alpha, !animate_sweep);
+        let (proj_frac, proj_alpha) = if style.show_projection {
+            let has_proj = inner.height() * raw_proj_frac >= 1.0;
+            let proj_alpha = if style.animate {
+                motion::animate_bool(ctx, base_id.with("proj_vis"), has_proj, m.projection_fade())
+            } else if has_proj {
+                1.0
+            } else {
+                0.0
+            };
+            let proj_last_id = base_id.with("proj_last");
+            let proj_target = if has_proj {
+                ctx.data_mut(|data| data.insert_temp(proj_last_id, raw_proj_frac));
+                raw_proj_frac
+            } else {
+                ctx.data(|data| data.get_temp::<f32>(proj_last_id))
+                    .unwrap_or(0.0)
+            };
+            let proj_frac = if style.animate {
+                motion::animate_f32(ctx, base_id.with("proj_h"), proj_target, m.tank_level())
+            } else {
+                proj_target
+            };
+            (proj_frac, proj_alpha)
+        } else {
+            (0.0, 0.0)
+        };
+
+        let sweep = if style.show_sweep {
+            let animate_sweep = self.sweep_animated(ctx);
+            let (sweep_alpha, sweep_phase) = self.active_sweep(ctx);
+            Some((sweep_alpha, sweep_phase, !animate_sweep))
+        } else {
+            None
+        };
+
+        paint_tank_core(p, rect, style, water_frac, proj_frac, proj_alpha, sweep);
+
+        if style.show_tooltip {
+            let tip = tank_tooltip_text(d, now);
+            accessible_tooltip(&resp, &tip);
         }
-        for k in 1..=4 {
-            let y = inner.max.y - inner.height() * k as f32 / 5.0;
-            p.line_segment(
-                [Pos2::new(inner.min.x, y), Pos2::new(inner.min.x + 8.0, y)],
-                Stroke::new(1.0, FOAM.gamma_multiply(0.75)),
-            );
-        }
-        p.rect_stroke(
-            rect,
-            6.0,
-            Stroke::new(2.0, OUTLINE),
-            egui::StrokeKind::Inside,
-        );
         rect
     }
 
@@ -6757,6 +6892,9 @@ impl MopperApp {
                         FolderRow {
                             name: entry.name,
                             bytes: entry.bytes,
+                            parent_bytes: Some(d.tree.bytes),
+                            files: entry.files,
+                            newest: entry.newest,
                             partial: entry.unreadable > 0,
                             can_open: entry.is_dir,
                             open,
@@ -7562,6 +7700,16 @@ impl MopperApp {
         if !ex.evidence.is_empty() {
             ui.add_space(2.0);
         }
+        let parent_bytes =
+            node_at(&d.tree, &path[..path.len() - 1]).map_or(d.tree.bytes, |p| p.bytes);
+        let detail_meta = folder_meta_text(
+            Some(share_ratio(node.bytes, parent_bytes)),
+            Some(node.files),
+            Some(node.newest),
+        );
+        if !detail_meta.is_empty() {
+            small_note(ui, &detail_meta, indent);
+        }
         if ex.verdict == knowledge::Verdict::Personal {
             small_note(ui, "Your own files. Mopper never selects these.", indent);
         }
@@ -7600,6 +7748,9 @@ impl MopperApp {
                 FolderRow {
                     name: &child.name,
                     bytes: child.bytes,
+                    parent_bytes: Some(node.bytes),
+                    files: Some(child.files),
+                    newest: Some(child.newest),
                     partial: child.unreadable > 0,
                     can_open,
                     open,
@@ -7690,6 +7841,9 @@ impl MopperApp {
                 FolderRow {
                     name: "Files and small folders",
                     bytes: node.other_bytes,
+                    parent_bytes: Some(node.bytes),
+                    files: None,
+                    newest: None,
                     partial: false,
                     can_open: false,
                     open: false,
@@ -7752,8 +7906,7 @@ impl MopperApp {
         let central_h = ui.available_height();
         let now = sel.can_now;
         ui.horizontal_top(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(44.0, 68.0), Sense::hover());
-            mini_tank(ui.painter(), r, d);
+            let _ = self.render_tank(ui, d, now, Vec2::new(44.0, 68.0), TankStyle::NARROW);
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 let row_w = ui.available_width();
@@ -8247,7 +8400,12 @@ impl MopperApp {
                         // Why Mopper thinks this (evidence box)
                         let node_opt = insp.current_node(&self.drives);
                         let extra_unreadable = node_opt.map_or(0, |n| n.unreadable);
-                        if !ex.evidence.is_empty() || extra_unreadable > 0 {
+                        let show_node_stats = node_opt.is_some()
+                            && matches!(
+                                insp.stage,
+                                InspectStage::Ready { .. } | InspectStage::Measuring { .. }
+                            );
+                        if !ex.evidence.is_empty() || extra_unreadable > 0 || show_node_stats {
                             Frame::new()
                                 .fill(ABYSS)
                                 .stroke(Stroke::new(1.0, SHORE))
@@ -8260,6 +8418,21 @@ impl MopperApp {
                                     a11y::heading(&ev_resp, "Why Mopper thinks this", 3);
                                     for line in &ex.evidence {
                                         ui.add(egui::Label::new(RichText::new(line).size(12.0).color(MIST)).wrap());
+                                    }
+                                    if let Some(node) = node_opt.filter(|_| show_node_stats) {
+                                        let stats = if node.newest == 0 {
+                                            format!("{}.", files_text(node.files))
+                                        } else {
+                                            format!(
+                                                "{}. Newest file Mopper found was changed {}.",
+                                                files_text(node.files),
+                                                fmt_age(node.newest)
+                                            )
+                                        };
+                                        ui.add(
+                                            egui::Label::new(RichText::new(stats).size(12.0).color(MIST))
+                                                .wrap(),
+                                        );
                                     }
                                     if extra_unreadable > 0 {
                                         ui.add(
@@ -8370,6 +8543,14 @@ impl MopperApp {
                                                         &m.rel_display,
                                                         &sz,
                                                         true,
+                                                        InspectItemMeta {
+                                                            share: Some(share_ratio(
+                                                                m.bytes,
+                                                                node.bytes,
+                                                            )),
+                                                            files: None,
+                                                            newest: None,
+                                                        },
                                                     ) {
                                                         c.inspect_descendant =
                                                             Some(m.rel_path.clone());
@@ -8417,7 +8598,22 @@ impl MopperApp {
                                     || !big_files.is_empty()
                                     || rest_other > 0;
                                 if has_rows {
+                                    if node.children.len() > 1 {
+                                        ui.add_space(2.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 12.0;
+                                            ui.label(RichText::new("Sort:").size(12.0).color(MIST));
+                                            for sort in FolderSort::ALL {
+                                                let active = insp.sort == sort;
+                                                if sort_link(ui, sort.label(), active) && !active {
+                                                    c.inspect_sort = Some(sort);
+                                                }
+                                            }
+                                        });
+                                    }
                                     ui.add_space(2.0);
+                                    let child_order =
+                                        sorted_child_indices(&node.children, insp.sort);
                                     let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
                                     // Keep later auto ids (Show all, file rows, the
                                     // checklist below) independent of how many rows
@@ -8430,7 +8626,7 @@ impl MopperApp {
                                             fid == inspect_child_row_id(list_scope, child_idx)
                                         },
                                         |ui, child_idx| {
-                                            let child = &node.children[child_idx];
+                                            let child = &node.children[child_order[child_idx]];
                                             ui.push_id(child_idx, |ui| {
                                                 let id = ui.scope_id().with("inspect_item");
                                                 hline(ui);
@@ -8445,6 +8641,14 @@ impl MopperApp {
                                                     &child.name,
                                                     &sz,
                                                     true,
+                                                    InspectItemMeta {
+                                                        share: Some(share_ratio(
+                                                            child.bytes,
+                                                            node.bytes,
+                                                        )),
+                                                        files: Some(child.files),
+                                                        newest: Some(child.newest),
+                                                    },
                                                 ) {
                                                     c.inspect_child = Some(child.name.clone());
                                                 }
@@ -8474,15 +8678,30 @@ impl MopperApp {
                                     }
                                     for (fname, fbytes) in big_files {
                                         hline(ui);
-                                        inspect_item_row(ui, fname, &amount(*fbytes), false);
+                                        inspect_item_row_with_meta(
+                                            ui,
+                                            fname,
+                                            &amount(*fbytes),
+                                            false,
+                                            InspectItemMeta {
+                                                share: Some(share_ratio(*fbytes, node.bytes)),
+                                                files: None,
+                                                newest: None,
+                                            },
+                                        );
                                     }
                                     if rest_other > 0 {
                                         hline(ui);
-                                        inspect_item_row(
+                                        inspect_item_row_with_meta(
                                             ui,
                                             "Files and small folders",
                                             &amount(rest_other),
                                             false,
+                                            InspectItemMeta {
+                                                share: Some(share_ratio(rest_other, node.bytes)),
+                                                files: None,
+                                                newest: None,
+                                            },
                                         );
                                     }
                                 } else if matches!(insp.stage, InspectStage::Ready { .. }) {
@@ -12057,44 +12276,159 @@ fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-fn paint_vgradient(p: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+fn lerp_premultiplied(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_premultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
+
+/// Exact horizontal span `[x_left, x_right]` inside the rounded rectangle
+/// `(bounds, radius)` at vertical coordinate `y`.
+fn rounded_rect_x_span(bounds: Rect, radius: f32, y: f32) -> (f32, f32) {
+    let r = radius.clamp(0.0, 0.5 * bounds.width().min(bounds.height()));
+    if r <= 0.0 {
+        return (bounds.min.x, bounds.max.x);
+    }
+    let y = y.clamp(bounds.min.y, bounds.max.y);
+    let dy = if y < bounds.min.y + r {
+        (bounds.min.y + r) - y
+    } else if y > bounds.max.y - r {
+        y - (bounds.max.y - r)
+    } else {
+        0.0
+    };
+    if dy <= 0.0 {
+        return (bounds.min.x, bounds.max.x);
+    }
+    let dx = (r * r - dy * dy).max(0.0).sqrt();
+    let inset = (r - dx).max(0.0);
+    let xl = (bounds.min.x + inset).min(bounds.center().x);
+    let xr = (bounds.max.x - inset).max(bounds.center().x);
+    (xl, xr)
+}
+
+/// Tessellates a vertical color gradient for `rect` clipped cleanly inside the
+/// rounded rectangle `(bounds, radius)` as a single `egui::Mesh`.
+fn paint_rounded_vgradient(
+    p: &egui::Painter,
+    bounds: Rect,
+    radius: f32,
+    rect: Rect,
+    extra_ys: &[f32],
+    color_at: impl Fn(f32) -> Color32,
+) {
+    if rect.width() <= 0.0
+        || rect.height() <= 0.0
+        || bounds.width() <= 0.0
+        || bounds.height() <= 0.0
+    {
         return;
     }
+    let y0 = rect.min.y.max(bounds.min.y);
+    let y1 = rect.max.y.min(bounds.max.y);
+    if y1 <= y0 {
+        return;
+    }
+
+    let r = radius.clamp(0.0, 0.5 * bounds.width().min(bounds.height()));
+    let mut ys = Vec::with_capacity(24);
+    ys.push(y0);
+    ys.push(y1);
+    for &ey in extra_ys {
+        if ey > y0 + 1e-4 && ey < y1 - 1e-4 {
+            ys.push(ey);
+        }
+    }
+    if r > 0.0 {
+        const ARC_STEPS: usize = 8;
+        let top_join = bounds.min.y + r;
+        let bot_join = bounds.max.y - r;
+        if top_join > y0 + 1e-4 && top_join < y1 - 1e-4 {
+            ys.push(top_join);
+        }
+        if bot_join > y0 + 1e-4 && bot_join < y1 - 1e-4 {
+            ys.push(bot_join);
+        }
+        for k in 1..ARC_STEPS {
+            let theta = std::f32::consts::FRAC_PI_2 * (k as f32) / (ARC_STEPS as f32);
+            let offset = r * (1.0 - theta.cos());
+            let yt = bounds.min.y + offset;
+            if yt > y0 + 1e-4 && yt < y1 - 1e-4 {
+                ys.push(yt);
+            }
+            let yb = bounds.max.y - offset;
+            if yb > y0 + 1e-4 && yb < y1 - 1e-4 {
+                ys.push(yb);
+            }
+        }
+    }
+    ys.sort_by(|a, b| a.total_cmp(b));
+    ys.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+    if ys.len() < 2 {
+        return;
+    }
+
     let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), top);
-    mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(rect.right_bottom(), bottom);
-    mesh.colored_vertex(rect.left_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
+    let inv_h = 1.0 / rect.height();
+    for &y in &ys {
+        let (xl, xr) = rounded_rect_x_span(bounds, r, y);
+        let t = ((y - rect.min.y) * inv_h).clamp(0.0, 1.0);
+        let c = color_at(t);
+        mesh.colored_vertex(Pos2::new(xl, y), c);
+        mesh.colored_vertex(Pos2::new(xr, y), c);
+    }
+    for i in 0..(ys.len() - 1) {
+        let base = (i * 2) as u32;
+        mesh.add_triangle(base, base + 1, base + 3);
+        mesh.add_triangle(base, base + 3, base + 2);
+    }
     p.add(Shape::mesh(mesh));
 }
 
-fn paint_vgradient_3(
+fn paint_vgradient_rounded(
     p: &egui::Painter,
+    bounds: Rect,
+    radius: f32,
     rect: Rect,
     top: Color32,
-    mid: Color32,
     bottom: Color32,
+) {
+    paint_rounded_vgradient(p, bounds, radius, rect, &[], |t| {
+        lerp_premultiplied(top, bottom, t)
+    });
+}
+
+fn paint_vgradient_3_rounded(
+    p: &egui::Painter,
+    bounds: Rect,
+    radius: f32,
+    rect: Rect,
+    colors: [Color32; 3],
     mid_frac: f32,
 ) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
-    }
-    let my = rect.min.y + rect.height() * mid_frac.clamp(0.0, 1.0);
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), top);
-    mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(Pos2::new(rect.right(), my), mid);
-    mesh.colored_vertex(Pos2::new(rect.left(), my), mid);
-    mesh.colored_vertex(rect.right_bottom(), bottom);
-    mesh.colored_vertex(rect.left_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    mesh.add_triangle(3, 2, 4);
-    mesh.add_triangle(3, 4, 5);
-    p.add(Shape::mesh(mesh));
+    let [top, mid, bottom] = colors;
+    let mf = mid_frac.clamp(0.0, 1.0);
+    let my = rect.min.y + rect.height() * mf;
+    paint_rounded_vgradient(p, bounds, radius, rect, &[my], |t| {
+        if mf <= 0.0 {
+            lerp_premultiplied(mid, bottom, t)
+        } else if mf >= 1.0 {
+            lerp_premultiplied(top, mid, t)
+        } else if t <= mf {
+            lerp_premultiplied(top, mid, t / mf)
+        } else {
+            lerp_premultiplied(mid, bottom, (t - mf) / (1.0 - mf))
+        }
+    });
 }
 
 /// Subtle `SHALLOWS` progress sweep along a horizontal edge while an operation
@@ -12935,35 +13269,252 @@ fn drive_row(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TankStyle {
+    outer_radius: f32,
+    inner_radius: f32,
+    animate: bool,
+    show_projection: bool,
+    show_sweep: bool,
+    show_ticks: bool,
+    show_tooltip: bool,
+    three_stop_gradient: bool,
+    meniscus_width: f32,
+    meniscus_color: Color32,
+    dash_len: f32,
+    dash_gap: f32,
+}
+
+impl TankStyle {
+    const HERO: Self = Self {
+        outer_radius: 6.0,
+        inner_radius: 4.0,
+        animate: true,
+        show_projection: true,
+        show_sweep: true,
+        show_ticks: true,
+        show_tooltip: true,
+        three_stop_gradient: true,
+        meniscus_width: 2.0,
+        meniscus_color: FOAM,
+        dash_len: 6.0,
+        dash_gap: 4.0,
+    };
+
+    const NARROW: Self = Self {
+        outer_radius: 4.0,
+        inner_radius: 2.0,
+        animate: true,
+        show_projection: true,
+        show_sweep: true,
+        show_ticks: false,
+        show_tooltip: true,
+        three_stop_gradient: true,
+        meniscus_width: 2.0,
+        meniscus_color: FOAM,
+        dash_len: 4.0,
+        dash_gap: 3.0,
+    };
+
+    const THUMBNAIL: Self = Self {
+        outer_radius: 3.0,
+        inner_radius: 2.0,
+        animate: false,
+        show_projection: false,
+        show_sweep: false,
+        show_ticks: false,
+        show_tooltip: false,
+        three_stop_gradient: false,
+        meniscus_width: 1.0,
+        meniscus_color: Color32::from_rgba_premultiplied(0x5D, 0x8C, 0xA6, 0xA6),
+        dash_len: 0.0,
+        dash_gap: 0.0,
+    };
+}
+
+fn tank_tooltip_text(d: &DriveState, now: u64) -> String {
+    let letter = d.letter();
+    if d.info.total == 0 {
+        return match &d.status {
+            DriveStatus::Failed(_) => format!("{letter} · Drive unavailable"),
+            DriveStatus::Scanning(_) | DriveStatus::Queued => {
+                format!("{letter} · Checking drive space…")
+            }
+            _ => format!("{letter} · Not scanned yet"),
+        };
+    }
+    let used = d.info.total.saturating_sub(d.info.free);
+    let pct = (used as f64 / d.info.total as f64 * 100.0).clamp(0.0, 100.0);
+    let after = if now > 0 {
+        format!(
+            "After cleaning: {} free (+{})",
+            amount(d.info.free.saturating_add(now)),
+            amount(now)
+        )
+    } else {
+        format!("After cleaning: {} free", amount(d.info.free))
+    };
+    format!(
+        "{letter} · {pct:.1}% full\n{} used · {} free\n{after}",
+        amount(used),
+        amount(d.info.free),
+    )
+}
+
+fn paint_tank_core(
+    p: &egui::Painter,
+    rect: Rect,
+    style: TankStyle,
+    water_frac: f32,
+    proj_frac: f32,
+    proj_alpha: f32,
+    sweep: Option<(f32, f32, bool)>,
+) {
+    let inner = rect.shrink(2.0);
+    p.rect_filled(inner, style.inner_radius, DEEP);
+
+    let water_h = inner.height() * water_frac.clamp(0.0, 1.0);
+    let top = (inner.max.y - water_h).clamp(inner.min.y, inner.max.y);
+    let water_rect = Rect::from_min_max(Pos2::new(inner.min.x, top), inner.max);
+    if water_rect.height() > 0.5 {
+        if style.three_stop_gradient {
+            paint_vgradient_3_rounded(
+                p,
+                inner,
+                style.inner_radius,
+                water_rect,
+                [
+                    WATER,
+                    blend(WATER, CURRENT, 0.55),
+                    blend(CURRENT, DEEP, 0.72),
+                ],
+                0.42,
+            );
+        } else {
+            paint_vgradient_rounded(
+                p,
+                inner,
+                style.inner_radius,
+                water_rect,
+                WATER,
+                blend(CURRENT, DEEP, 0.75),
+            );
+        }
+    }
+
+    if style.show_projection && proj_alpha > 0.001 {
+        let proj_h = inner.height() * proj_frac.clamp(0.0, 1.0);
+        if proj_h >= 0.5 {
+            let y = (top + proj_h).clamp(top, inner.max.y);
+            let zone = Rect::from_min_max(Pos2::new(inner.min.x, top), Pos2::new(inner.max.x, y));
+            if zone.height() > 0.5 {
+                paint_vgradient_rounded(
+                    p,
+                    inner,
+                    style.inner_radius,
+                    zone,
+                    SHALLOWS.gamma_multiply(0.28 * proj_alpha),
+                    SHALLOWS.gamma_multiply(0.14 * proj_alpha),
+                );
+            }
+            let (xl, xr) = rounded_rect_x_span(inner, style.inner_radius, y);
+            if xr > xl + 0.5 {
+                p.extend(Shape::dashed_line(
+                    &[Pos2::new(xl, y), Pos2::new(xr, y)],
+                    Stroke::new(2.0, SHALLOWS.gamma_multiply(proj_alpha)),
+                    style.dash_len,
+                    style.dash_gap,
+                ));
+            }
+        }
+    }
+
+    let min_meniscus_h = if style.animate { 0.5 } else { 2.0 };
+    if water_rect.height() > min_meniscus_h {
+        let half_w = style.meniscus_width * 0.5;
+        let line_y = (top + half_w).clamp(inner.min.y + half_w, inner.max.y - half_w);
+        let (xl, xr) = rounded_rect_x_span(inner, style.inner_radius, line_y);
+        if xr > xl + 0.5 {
+            p.line_segment(
+                [Pos2::new(xl, line_y), Pos2::new(xr, line_y)],
+                Stroke::new(style.meniscus_width, style.meniscus_color),
+            );
+        }
+    }
+
+    if let Some((sweep_alpha, sweep_phase, static_hairline)) = sweep {
+        if sweep_alpha > 0.001 {
+            let sweep_top = top.min((inner.max.y - 2.5).max(inner.min.y));
+            let sweep_bot = (sweep_top + 2.5).min(inner.max.y);
+            let (xl_t, xr_t) = rounded_rect_x_span(inner, style.inner_radius, sweep_top);
+            let (xl_b, xr_b) = rounded_rect_x_span(inner, style.inner_radius, sweep_bot);
+            let xl = xl_t.max(xl_b);
+            let xr = xr_t.min(xr_b);
+            if xr > xl + 0.5 {
+                let surf = Rect::from_min_max(Pos2::new(xl, sweep_top), Pos2::new(xr, sweep_bot));
+                paint_progress_edge(p, surf, sweep_phase, sweep_alpha, static_hairline);
+            }
+        }
+    }
+
+    if style.show_ticks {
+        let tick_stroke = Stroke::new(1.0, FOAM.gamma_multiply(0.75));
+        let label_color = FOAM.gamma_multiply(0.85);
+        for (frac, label) in [(0.25_f32, "25%"), (0.50_f32, "50%"), (0.75_f32, "75%")] {
+            let y = inner.max.y - inner.height() * frac;
+            p.line_segment(
+                [Pos2::new(inner.min.x, y), Pos2::new(inner.min.x + 8.0, y)],
+                tick_stroke,
+            );
+            p.text(
+                Pos2::new(inner.min.x + 11.0, y),
+                Align2::LEFT_CENTER,
+                label,
+                role_font(TypeRole::Caption),
+                label_color,
+            );
+        }
+    }
+
+    p.rect_stroke(
+        rect,
+        style.outer_radius,
+        Stroke::new(2.0, OUTLINE),
+        egui::StrokeKind::Inside,
+    );
+}
+
 fn mini_tank(p: &egui::Painter, r: Rect, d: &DriveState) {
     let frac = if d.info.total == 0 {
         0.0
     } else {
         (1.0 - d.info.free as f32 / d.info.total as f32).clamp(0.0, 1.0)
     };
-    let inner = r.shrink(2.0);
-    p.rect_filled(inner, 2.0, DEEP);
-    let fill_h = inner.height() * frac;
-    if fill_h > 0.5 {
-        let fill = Rect::from_min_max(Pos2::new(inner.min.x, inner.max.y - fill_h), inner.max);
-        paint_vgradient(p, fill, WATER, blend(CURRENT, DEEP, 0.75));
-        if fill_h > 2.0 {
-            p.line_segment(
-                [
-                    Pos2::new(inner.min.x, fill.min.y + 0.5),
-                    Pos2::new(inner.max.x, fill.min.y + 0.5),
-                ],
-                Stroke::new(1.0, SHALLOWS.gamma_multiply(0.65)),
-            );
-        }
-    }
-    p.rect_stroke(r, 3.0, Stroke::new(2.0, OUTLINE), egui::StrokeKind::Inside);
+    paint_tank_core(p, r, TankStyle::THUMBNAIL, frac, 0.0, 0.0, None);
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct InspectItemMeta {
+    share: Option<f32>,
+    files: Option<u64>,
+    newest: Option<u64>,
 }
 
 /// One row inside the *Inspected folder* card. Reserves `SIZE_COL` on the right
 /// first so sizes never truncate or clip.
+#[cfg(test)]
 fn inspect_item_row(ui: &mut Ui, name: &str, size: &str, is_dir: bool) -> bool {
-    inspect_item_row_inner(ui, None, name, size, is_dir)
+    inspect_item_row_inner(ui, None, name, size, is_dir, InspectItemMeta::default())
+}
+
+fn inspect_item_row_with_meta(
+    ui: &mut Ui,
+    name: &str,
+    size: &str,
+    is_dir: bool,
+    meta: InspectItemMeta,
+) -> bool {
+    inspect_item_row_inner(ui, None, name, size, is_dir, meta)
 }
 
 fn inspect_item_row_with_id(
@@ -12972,8 +13523,9 @@ fn inspect_item_row_with_id(
     name: &str,
     size: &str,
     is_dir: bool,
+    meta: InspectItemMeta,
 ) -> bool {
-    inspect_item_row_inner(ui, Some(id), name, size, is_dir)
+    inspect_item_row_inner(ui, Some(id), name, size, is_dir, meta)
 }
 
 fn inspect_item_row_inner(
@@ -12982,12 +13534,26 @@ fn inspect_item_row_inner(
     name: &str,
     size: &str,
     is_dir: bool,
+    meta: InspectItemMeta,
 ) -> bool {
     let h = if is_dir { 34.0 } else { 30.0 };
     let width = ui.available_width();
-    let name_w = (width - INSPECT_SIZE_RIGHT_INSET - SIZE_COL - 12.0).max(40.0);
+    let avail_mid = (width - INSPECT_SIZE_RIGHT_INSET - SIZE_COL - 12.0).max(40.0);
     let color = if is_dir { FOAM } else { MIST };
-    let ng = trunc(ui.painter(), name, 13.0, color, name_w, false);
+    let meta_text = folder_meta_text(meta.share, meta.files, meta.newest);
+    let (ng, mg) = {
+        let p = ui.painter();
+        let mg = if !meta_text.is_empty() && avail_mid >= 160.0 {
+            let max_meta_w = (avail_mid - 100.0 - 12.0).max(48.0);
+            Some(trunc(p, &meta_text, 12.0, MIST, max_meta_w, false))
+        } else {
+            None
+        };
+        let meta_reserve = mg.as_ref().map_or(0.0, |g| g.size().x + 12.0);
+        let name_w = (avail_mid - meta_reserve).max(40.0);
+        let ng = trunc(p, name, 13.0, color, name_w, false);
+        (ng, mg)
+    };
     let cut = ng.elided;
     let sense = if is_dir {
         Sense::click()
@@ -13010,6 +13576,21 @@ fn inspect_item_row_inner(
     let state = ControlState::of(ui, &resp, is_dir);
     paint_row_bg(ui, rect, 4.0, false, is_dir, &resp, state);
     let p = ui.painter();
+    if let Some(share) = meta.share {
+        let clamped = share.clamp(0.0, 1.0);
+        if clamped > 0.0 {
+            let bar_w = (rect.width() * clamped).max(1.0).min(rect.width());
+            let bar_rect = Rect::from_min_size(
+                Pos2::new(rect.min.x, rect.min.y + 2.0),
+                Vec2::new(bar_w, (rect.height() - 4.0).max(2.0)),
+            );
+            p.rect_filled(
+                bar_rect,
+                3.0,
+                Color32::from_rgba_unmultiplied(WATER.r(), WATER.g(), WATER.b(), 44),
+            );
+        }
+    }
     let name_x = rect.min.x;
     let size_right = rect.max.x - INSPECT_SIZE_RIGHT_INSET;
     p.galley(
@@ -13017,6 +13598,15 @@ fn inspect_item_row_inner(
         ng,
         color,
     );
+    if let Some(mg) = mg {
+        let meta_right = size_right - SIZE_COL - 12.0;
+        let meta_x = (meta_right - mg.size().x).max(name_x);
+        p.galley(
+            Pos2::new(meta_x, rect.center().y - mg.size().y / 2.0),
+            mg,
+            MIST,
+        );
+    }
     paint_tabular(
         p,
         Pos2::new(size_right, rect.center().y),
@@ -13214,6 +13804,8 @@ struct RootEntry<'a> {
     bytes: u64,
     is_dir: bool,
     unreadable: u32,
+    files: Option<u64>,
+    newest: Option<u64>,
 }
 
 /// Zero-clone two-pointer merge over descending-sorted root directories and
@@ -13260,6 +13852,8 @@ impl<'a> Iterator for MergedRootEntries<'a> {
                         bytes: d.bytes,
                         is_dir: true,
                         unreadable: d.unreadable,
+                        files: Some(d.files),
+                        newest: Some(d.newest),
                     })
                 } else {
                     self.fi += 1;
@@ -13268,6 +13862,8 @@ impl<'a> Iterator for MergedRootEntries<'a> {
                         bytes: f.1,
                         is_dir: false,
                         unreadable: 0,
+                        files: None,
+                        newest: None,
                     })
                 }
             }
@@ -13278,6 +13874,8 @@ impl<'a> Iterator for MergedRootEntries<'a> {
                     bytes: d.bytes,
                     is_dir: true,
                     unreadable: d.unreadable,
+                    files: Some(d.files),
+                    newest: Some(d.newest),
                 })
             }
             (None, Some(f)) => {
@@ -13287,6 +13885,8 @@ impl<'a> Iterator for MergedRootEntries<'a> {
                     bytes: f.1,
                     is_dir: false,
                     unreadable: 0,
+                    files: None,
+                    newest: None,
                 })
             }
             (None, None) => None,
@@ -13294,9 +13894,13 @@ impl<'a> Iterator for MergedRootEntries<'a> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
 struct FolderRow<'a> {
     name: &'a str,
     bytes: u64,
+    parent_bytes: Option<u64>,
+    files: Option<u64>,
+    newest: Option<u64>,
     partial: bool,
     can_open: bool,
     open: bool,
@@ -13313,6 +13917,9 @@ fn folder_row_with_id(ui: &mut Ui, id: Option<egui::Id>, row: FolderRow<'_>) -> 
     let FolderRow {
         name,
         bytes,
+        parent_bytes,
+        files,
+        newest,
         partial,
         can_open,
         open,
@@ -13370,6 +13977,25 @@ fn folder_row_with_id(ui: &mut Ui, id: Option<egui::Id>, row: FolderRow<'_>) -> 
     let state = ControlState::of(ui, &resp, can_open);
     paint_row_bg(ui, rect, 6.0, open && depth == 0, can_open, &resp, state);
     let p = ui.painter();
+    let share = parent_bytes.map(|pb| share_ratio(bytes, pb));
+    if let Some(ratio) = share {
+        if ratio > 0.0 {
+            let bar_left = rect.min.x + name_x_off;
+            let bar_max_w = (rect.max.x - 6.0 - bar_left).max(0.0);
+            if bar_max_w > 0.0 {
+                let bar_w = (bar_max_w * ratio).max(1.0).min(bar_max_w);
+                let bar_rect = Rect::from_min_size(
+                    Pos2::new(bar_left, rect.max.y - 3.0),
+                    Vec2::new(bar_w, 2.0),
+                );
+                p.rect_filled(
+                    bar_rect,
+                    1.0,
+                    Color32::from_rgba_unmultiplied(WATER.r(), WATER.g(), WATER.b(), 190),
+                );
+            }
+        }
+    }
     let x = rect.min.x + x_off;
     if can_open {
         let c = Pos2::new(x + 4.0, rect.center().y);
@@ -13386,8 +14012,19 @@ fn folder_row_with_id(ui: &mut Ui, id: Option<egui::Id>, row: FolderRow<'_>) -> 
     if !can_open && cut {
         paint_focus_ring(ui, rect, 6.0, &resp);
     }
+    let meta_text = folder_meta_text(share, files, newest);
+    let tip = if meta_text.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}\n{meta_text}")
+    };
     if cut {
-        accessible_tooltip(&resp, name);
+        accessible_tooltip(&resp, &tip);
+    } else if !meta_text.is_empty() {
+        // Hover only: a tooltip opened by focus takes the next Escape, so
+        // moving to a row would make closing a panel need two presses.
+        a11y::describe(&resp, &tip);
+        resp.clone().on_hover_text(&tip);
     }
     if can_open {
         a11y::disclosure(&resp, &format!("{name}, {size}"), open);
@@ -22087,6 +22724,7 @@ mod tests {
             root_path: root.clone(),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: Some(CachedPreviewRef {
                     drive_idx: 0,
@@ -22333,6 +22971,7 @@ mod tests {
             root_path: big_dir.clone(),
             rel_path: vec!["Sub".into()],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: Some(preview_ref.clone()),
                 walk: InspectWalk {
@@ -22590,6 +23229,7 @@ mod tests {
             root_path: PathBuf::from("/c/Active"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: None,
                 walk: InspectWalk {
@@ -22677,6 +23317,7 @@ mod tests {
             root_path: PathBuf::from("/c/Warm"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "Warm".into(),
@@ -22694,6 +23335,7 @@ mod tests {
             root_path: PathBuf::from("/c"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: root,
                 big_files: vec![],
@@ -23034,6 +23676,7 @@ mod tests {
             root_path: PathBuf::from("/c/LargeFolder"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: None,
                 walk: InspectWalk {
@@ -23126,6 +23769,7 @@ mod tests {
             root_path: PathBuf::from("/c/LargeFolder2"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: None,
                 walk: InspectWalk {
@@ -24008,6 +24652,7 @@ mod tests {
                         open: false,
                         openness: 0.0,
                         depth: 0,
+                        ..Default::default()
                     },
                 );
                 rect = ui.min_rect();
@@ -24025,6 +24670,7 @@ mod tests {
                             open: false,
                             openness: 0.0,
                             depth: 0,
+                            ..Default::default()
                         },
                     );
                 });
@@ -24057,6 +24703,7 @@ mod tests {
                             open: false,
                             openness: 0.0,
                             depth: 0,
+                            ..Default::default()
                         },
                     );
                 },
@@ -24074,6 +24721,7 @@ mod tests {
                         open: false,
                         openness: 0.0,
                         depth: 0,
+                        ..Default::default()
                     },
                 );
             });
@@ -24094,6 +24742,7 @@ mod tests {
                         open: false,
                         openness: 0.0,
                         depth: 1,
+                        ..Default::default()
                     },
                 );
                 nrect = ui.min_rect();
@@ -24113,6 +24762,7 @@ mod tests {
                             open: false,
                             openness: 0.0,
                             depth: 1,
+                            ..Default::default()
                         },
                     );
                 },
@@ -24448,6 +25098,7 @@ mod tests {
                     open: false,
                     openness: 0.0,
                     depth: 0,
+                    ..Default::default()
                 },
             );
             link(ui, "Action link", 13.0);
@@ -25122,6 +25773,7 @@ mod tests {
             root_path: PathBuf::from("/c/Users"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "Users".into(),
@@ -26620,6 +27272,7 @@ mod tests {
             root_path: acme_dir.clone(),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -26828,6 +27481,7 @@ mod tests {
             root_path: PathBuf::from("/c/ManyFolders"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![("big.bin".into(), 50 * MB)],
@@ -27005,6 +27659,7 @@ mod tests {
             root_path: PathBuf::from("/c/EdgeFolder"),
             rel_path: vec![],
             show_all: true,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -27075,6 +27730,7 @@ mod tests {
             root_path: PathBuf::from("/c/TabFolder"),
             rel_path: vec![],
             show_all: true,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -27159,6 +27815,10 @@ mod tests {
 
     /// Collect all shapes emitted while drawing `draw`.
     fn painted_shapes(draw: impl FnMut(&mut Ui)) -> Vec<egui::Shape> {
+        painted_shapes_in(Vec2::new(1280.0, 800.0), draw)
+    }
+
+    fn painted_shapes_in(size: Vec2, draw: impl FnMut(&mut Ui)) -> Vec<egui::Shape> {
         fn flatten(s: &egui::Shape, out: &mut Vec<egui::Shape>) {
             match s {
                 egui::Shape::Vec(v) => v.iter().for_each(|c| flatten(c, out)),
@@ -27168,7 +27828,7 @@ mod tests {
         let ctx = egui::Context::default();
         setup_style(&ctx);
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, draw);
@@ -27447,7 +28107,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(tick_colors.len(), 4, "tank should draw 4 interval ticks");
+        assert_eq!(
+            tick_colors.len(),
+            3,
+            "tank should draw 3 labeled quarter ticks (25%, 50%, 75%)"
+        );
         for color in tick_colors {
             assert_eq!(color, FOAM.gamma_multiply(0.75));
             assert!(contrast_ratio(color, WATER) >= 3.0);
@@ -28915,7 +29579,10 @@ mod tests {
             "depth-4 child should never expand: {texts:?}"
         );
 
-        let shapes = painted_shapes(|ui| {
+        // Tall enough that every row stays in view with Windows' taller fonts
+        // and the note under each open folder; rows out of view aren't drawn.
+        let size = Vec2::new(1280.0, 1600.0);
+        let shapes = painted_shapes_in(size, |ui| {
             ui.set_width(198.0);
             app.largest(ui, &app.drives[0], &mut Clicks::default());
         });
@@ -28947,7 +29614,7 @@ mod tests {
         setup_style(&ctx);
         let mut clicks = Clicks::default();
         let press = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             events: vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -28965,7 +29632,7 @@ mod tests {
         });
         out.textures_delta.clear();
         let release = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             events: vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -29505,6 +30172,7 @@ mod tests {
                                 open: false,
                                 openness: 0.0,
                                 depth: 0,
+                                ..Default::default()
                             },
                         );
                         activated |= folder_row(
@@ -29517,6 +30185,7 @@ mod tests {
                                 open: false,
                                 openness: 0.0,
                                 depth: 0,
+                                ..Default::default()
                             },
                         );
                     });
@@ -30159,6 +30828,7 @@ mod tests {
                     open: true,
                     openness: 1.0,
                     depth: 0,
+                    ..Default::default()
                 },
             );
         });
@@ -30526,6 +31196,7 @@ mod tests {
                     open: false,
                     openness: 0.0,
                     depth: 2,
+                    ..Default::default()
                 },
             );
             folder_row(
@@ -30538,6 +31209,7 @@ mod tests {
                     open: false,
                     openness: 0.0,
                     depth: 0,
+                    ..Default::default()
                 },
             );
         });
@@ -30570,6 +31242,7 @@ mod tests {
                     open: false,
                     openness: 0.0,
                     depth: 0,
+                    ..Default::default()
                 },
             );
         });
@@ -30787,6 +31460,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\DemoFolder"),
             rel_path: Vec::new(),
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: Vec::new(),
@@ -32750,6 +33424,7 @@ mod tests {
             rel_path: vec![],
             cache: None,
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Measuring {
                 preview: None,
                 walk: InspectWalk {
@@ -37027,6 +37702,7 @@ mod tests {
             root_path: root_path.clone(),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -37890,6 +38566,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\System Volume Information"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "System Volume Information".into(),
@@ -37924,6 +38601,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\ProgramData\LockedParent"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "LockedParent".into(),
@@ -37958,6 +38636,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\Users\Demo\EmptyDir"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "EmptyDir".into(),
@@ -38213,6 +38892,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\Workspace"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -39012,6 +39692,7 @@ mod tests {
             root_path: PathBuf::from("/c/SearchRoot"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -39291,6 +39972,7 @@ mod tests {
             root_path: PathBuf::from("/c/BenchInspect"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "BenchInspect".into(),
@@ -39697,6 +40379,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\Windows"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "Windows".into(),
@@ -40427,6 +41110,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\DemoFolder"),
             rel_path: Vec::new(),
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: insp_root,
                 big_files: Vec::new(),
@@ -42196,6 +42880,7 @@ mod tests {
             root_path: PathBuf::from(r"C:\Workspace"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "Workspace".into(),
@@ -43615,6 +44300,7 @@ mod tests {
             root_path: PathBuf::from("/c/InspectRoot"),
             rel_path: vec![],
             show_all: true,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node,
                 big_files: vec![],
@@ -44271,6 +44957,7 @@ mod tests {
                 root_path: path.clone(),
                 rel_path: vec![],
                 show_all: false,
+                sort: FolderSort::default(),
                 stage,
                 cache: None,
                 big_files_gen: 0,
@@ -44309,6 +44996,7 @@ mod tests {
             root_path: path.clone(),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: node,
                 big_files: vec![("blob.bin".into(), 1 << 30)],
@@ -45414,6 +46102,7 @@ mod tests {
                 root_path: PathBuf::from(raw),
                 rel_path: vec![],
                 show_all: false,
+                sort: FolderSort::default(),
                 stage: InspectStage::Ready {
                     root_node: node("folder", GB),
                     big_files: vec![],
@@ -45472,6 +46161,7 @@ mod tests {
             root_path: PathBuf::from(path_str),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: node("Documents", GB),
                 big_files: vec![],
@@ -45534,6 +46224,7 @@ mod tests {
             root_path: PathBuf::from("/c/report.pdf"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::File { size: 4096 },
             cache: None,
             big_files_gen: 0,
@@ -45556,6 +46247,7 @@ mod tests {
             root_path: PathBuf::from("/c/shortcut"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Link,
             cache: None,
             big_files_gen: 0,
@@ -45714,6 +46406,7 @@ mod tests {
             root_path: PathBuf::from("/c/Users/Alex/AppData/Local/ShaderCache"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::File {
                 size: 4_800_000_000,
             },
@@ -45838,6 +46531,7 @@ mod tests {
             root_path: inspect_path,
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: DirNode {
                     name: "UnknownReviewFolder".into(),
@@ -45862,6 +46556,855 @@ mod tests {
     }
 
     #[test]
+    fn share_ratio_and_folder_meta_edge_cases() {
+        // Division by zero guard: parent == 0 -> 0.0 and "0%".
+        assert_eq!(share_ratio(0, 0), 0.0);
+        assert_eq!(share_ratio(500, 0), 0.0);
+        assert_eq!(fmt_share_pct(share_ratio(500, 0)), "0%");
+
+        // Clamping when partial / >= measurements exceed parent total.
+        assert_eq!(share_ratio(2_000, 1_000), 1.0);
+        assert_eq!(fmt_share_pct(share_ratio(2_000, 1_000)), "100%");
+
+        // Tiny positive share renders "<1%".
+        assert_eq!(fmt_share_pct(share_ratio(1, 10_000)), "<1%");
+        assert_eq!(fmt_share_pct(share_ratio(500, 1_000)), "50%");
+
+        // newest == 0 omits age; newest > 0 includes fmt_age.
+        let recent = crate::model::now_unix().saturating_sub(3 * 86_400);
+        let with_age = folder_meta_text(Some(0.5), Some(42), Some(recent));
+        assert_eq!(
+            with_age,
+            format!("50% · {} · {}", files_text(42), fmt_age(recent))
+        );
+
+        let no_age = folder_meta_text(Some(0.25), Some(1), Some(0));
+        assert_eq!(no_age, "25% · 1 file");
+        assert!(!no_age.contains("unknown"));
+
+        // big_files / Files and small folders omit file count and age.
+        let share_only = folder_meta_text(Some(0.1), None, None);
+        assert_eq!(share_only, "10%");
+    }
+
+    #[test]
+    fn inspected_block_renders_share_bars_metadata_and_zero_byte_parent() {
+        let now = crate::model::now_unix();
+        let three_days_ago = now.saturating_sub(3 * 86_400);
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let root_node = DirNode {
+            name: "Projects".into(),
+            bytes: 1_000,
+            files: 120,
+            newest: three_days_ago,
+            other_bytes: 200,
+            children: vec![
+                DirNode {
+                    name: "Alpha".into(),
+                    bytes: 600,
+                    files: 80,
+                    newest: three_days_ago,
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "Beta".into(),
+                    bytes: 200,
+                    files: 40,
+                    newest: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Projects"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![("archive.zip".into(), 100)],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let texts = painted(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let joined = texts.join("\n");
+        let expected_age = fmt_age(three_days_ago);
+
+        // Inspected folder's own file count and newest age in evidence box.
+        assert!(
+            joined.contains(&format!(
+                "120 files. Newest file Mopper found was changed {expected_age}."
+            )),
+            "expected inspected folder stats in:\n{joined}"
+        );
+        // Child with newest > 0 shows share %, file count, and age.
+        assert!(
+            joined.contains(&format!("60% · 80 files · {expected_age}")),
+            "expected Alpha metadata in:\n{joined}"
+        );
+        // Child with newest == 0 shows share % and file count, omitting age.
+        assert!(
+            joined.contains("20% · 40 files"),
+            "expected Beta metadata in:\n{joined}"
+        );
+        assert!(
+            !joined.contains("unknown"),
+            "newest == 0 must omit age instead of printing unknown:\n{joined}"
+        );
+        // big_files and Files and small folders show share % only (no file count/age).
+        assert!(texts.iter().any(|t| t == "archive.zip"), "{joined}");
+        assert!(
+            texts.iter().any(|t| t == "Files and small folders"),
+            "{joined}"
+        );
+        assert!(texts.iter().any(|t| t == "10%"), "{joined}");
+
+        // Count subtle Water storage bars painted on non-zero vs zero-byte parent.
+        let water_bar_fill = Color32::from_rgba_unmultiplied(WATER.r(), WATER.g(), WATER.b(), 44);
+        let count_water_bars = |app: &MopperApp| {
+            fn count(s: &egui::Shape, target: Color32) -> usize {
+                match s {
+                    egui::Shape::Rect(r) if r.fill == target => 1,
+                    egui::Shape::Vec(v) => v.iter().map(|c| count(c, target)).sum(),
+                    _ => 0,
+                }
+            }
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1200.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.inspected_block(ui, &mut Clicks::default()));
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .map(|c| count(&c.shape, water_bar_fill))
+                .sum::<usize>()
+        };
+        assert!(
+            count_water_bars(&app) >= 4,
+            "expected Water storage bars for child folders, big_files, and rest_other"
+        );
+
+        // Zero-byte parent: renders 0% share and zero Water bars, omits age when newest == 0.
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Empty"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Empty".into(),
+                    bytes: 0,
+                    files: 0,
+                    newest: 0,
+                    children: vec![DirNode {
+                        name: "Sub".into(),
+                        bytes: 0,
+                        files: 0,
+                        newest: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let zero_texts = painted(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let zero_joined = zero_texts.join("\n");
+        assert!(zero_joined.contains("0 files."), "{zero_joined}");
+        assert!(zero_joined.contains("0% · 0 files"), "{zero_joined}");
+        assert!(!zero_joined.contains("unknown"), "{zero_joined}");
+        assert_eq!(
+            count_water_bars(&app),
+            0,
+            "zero-byte parent must render zero-width (no) storage bars"
+        );
+    }
+
+    fn point_inside_rounded_rect(bounds: Rect, radius: f32, pt: Pos2) -> bool {
+        let eps = 1e-2;
+        if pt.x < bounds.min.x - eps
+            || pt.x > bounds.max.x + eps
+            || pt.y < bounds.min.y - eps
+            || pt.y > bounds.max.y + eps
+        {
+            return false;
+        }
+        let r = radius.clamp(0.0, 0.5 * bounds.width().min(bounds.height()));
+        let (xl, xr) = rounded_rect_x_span(bounds, r, pt.y);
+        pt.x >= xl - eps && pt.x <= xr + eps
+    }
+
+    fn collect_meshes(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Mesh> {
+        fn walk(s: &egui::Shape, out: &mut Vec<egui::Mesh>) {
+            match s {
+                egui::Shape::Mesh(m) => out.push((**m).clone()),
+                egui::Shape::Vec(v) => {
+                    for c in v {
+                        walk(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn drive_with_occupancy(letter: &str, total: u64, free: u64) -> DriveState {
+        DriveState {
+            info: Drive {
+                root: PathBuf::from(format!(r"{letter}:\")),
+                label: format!("Drive {letter}"),
+                kind: DriveKind::Internal,
+                total,
+                free,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            },
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        }
+    }
+
+    #[test]
+    fn unified_tank_gradients_stay_inside_rounded_inner_frame_at_0_50_and_100_percent() {
+        let cases = [
+            ("hero", Vec2::new(88.0, 320.0), TankStyle::HERO),
+            ("narrow", Vec2::new(44.0, 68.0), TankStyle::NARROW),
+            ("thumbnail", Vec2::new(18.0, 26.0), TankStyle::THUMBNAIL),
+        ];
+        for (name, size, style) in cases {
+            for &fill_pct in &[0u64, 50, 100] {
+                let total = 100 << 30;
+                let free = (100 - fill_pct) << 30;
+                let d = drive_with_occupancy("C", total, free);
+                let now = if fill_pct >= 50 && style.show_projection {
+                    15 << 30
+                } else {
+                    0
+                };
+                let (mut app, _tx) = bare_app(KnownDirs::default());
+                app.scans_running = 0;
+                app.scan.progress.drive.store(usize::MAX, Relaxed);
+                app.reduced_motion = true;
+                app.drives.push(d);
+
+                let ctx = egui::Context::default();
+                setup_style(&ctx);
+                let mut drawn = Rect::NOTHING;
+                let out = run_timed_frame(&ctx, 1.0, |ui| {
+                    if style.animate {
+                        drawn = app.render_tank(ui, &app.drives[0], now, size, style);
+                    } else {
+                        let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                        drawn = r;
+                        mini_tank(ui.painter(), r, &app.drives[0]);
+                    }
+                });
+                let inner = drawn.shrink(2.0);
+                let meshes = collect_meshes(&out.shapes);
+                let expected_meshes = if fill_pct == 0 {
+                    0
+                } else if now > 0 {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(
+                    meshes.len(),
+                    expected_meshes,
+                    "{name} at {fill_pct}% should emit {expected_meshes} gradient meshes"
+                );
+                for (mi, mesh) in meshes.iter().enumerate() {
+                    assert!(!mesh.vertices.is_empty(), "{name} mesh {mi} empty");
+                    for v in &mesh.vertices {
+                        assert!(
+                            point_inside_rounded_rect(inner, style.inner_radius, v.pos),
+                            "{name} at {fill_pct}% mesh {mi} vertex {:?} bleeds outside rounded inner {:?} (r={})",
+                            v.pos,
+                            inner,
+                            style.inner_radius
+                        );
+                    }
+                }
+                for shape in flatten_shapes(&out) {
+                    if let egui::Shape::LineSegment { points, .. } = shape {
+                        for pt in points {
+                            assert!(
+                                point_inside_rounded_rect(inner, style.inner_radius, pt),
+                                "{name} at {fill_pct}% line endpoint {:?} bleeds outside rounded inner {:?} (r={})",
+                                pt,
+                                inner,
+                                style.inner_radius
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn header_brand_mark_has_flat_top_surface_and_rounded_bottom_corners() {
+        let (app, _tx) = bare_app(KnownDirs::default());
+        let shapes = painted_shapes(|ui| app.header(ui, &mut Clicks::default()));
+        let water_fill = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.fill == WATER && r.stroke.width == 0.0 => Some(r.clone()),
+                _ => None,
+            })
+            .expect("header brand mark should emit a WATER fill rect");
+        assert_eq!(
+            water_fill.corner_radius.nw, 0,
+            "header brand mark top-left corner must be flat"
+        );
+        assert_eq!(
+            water_fill.corner_radius.ne, 0,
+            "header brand mark top-right corner must be flat"
+        );
+        assert!(
+            water_fill.corner_radius.sw > 0 && water_fill.corner_radius.se > 0,
+            "header brand mark bottom corners must be rounded: {:?}",
+            water_fill.corner_radius
+        );
+        assert!(
+            (water_fill.rect.width() - 14.0).abs() < 0.01
+                && (water_fill.rect.height() - 9.0).abs() < 0.01,
+            "header brand mark fill should be the bottom half of 14x18 px, got {:?}",
+            water_fill.rect
+        );
+        let has_flat_meniscus = shapes.iter().any(|s| {
+            matches!(
+                s,
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == FOAM
+                        && (points[0].y - points[1].y).abs() < 0.01
+                        && (points[0].y - (water_fill.rect.min.y + 0.5)).abs() < 0.01
+            )
+        });
+        assert!(
+            has_flat_meniscus,
+            "header brand mark should paint a flat horizontal FOAM meniscus at the midline"
+        );
+    }
+
+    #[test]
+    fn inspected_block_sort_selector_orders_without_mutating_children() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let children = vec![
+            DirNode {
+                name: "Zulu".into(),
+                bytes: 500,
+                files: 5,
+                newest: 1_000,
+                ..Default::default()
+            },
+            DirNode {
+                name: "Alpha".into(),
+                bytes: 300,
+                files: 50,
+                newest: 2_000,
+                ..Default::default()
+            },
+            DirNode {
+                name: "Middle".into(),
+                bytes: 100,
+                files: 20,
+                newest: 5_000,
+                ..Default::default()
+            },
+        ];
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\SortTest"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::Largest,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "SortTest".into(),
+                    bytes: 900,
+                    files: 75,
+                    newest: 5_000,
+                    children,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let rendered_names = |app: &MopperApp| -> Vec<String> {
+            painted(|ui| app.inspected_block(ui, &mut Clicks::default()))
+                .into_iter()
+                .filter(|t| matches!(t.as_str(), "Zulu" | "Alpha" | "Middle"))
+                .collect()
+        };
+
+        // Sort toolbar is visible when there are > 1 children.
+        let initial_text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        for sort in FolderSort::ALL {
+            assert!(
+                initial_text.contains(sort.label()),
+                "missing sort label {} in:\n{initial_text}",
+                sort.label()
+            );
+        }
+
+        // Largest (default): Zulu (500), Alpha (300), Middle (100).
+        assert_eq!(rendered_names(&app), vec!["Zulu", "Alpha", "Middle"]);
+
+        // MostFiles: Alpha (50), Middle (20), Zulu (5).
+        app.apply(Clicks {
+            inspect_sort: Some(FolderSort::MostFiles),
+            ..Default::default()
+        });
+        assert_eq!(rendered_names(&app), vec!["Alpha", "Middle", "Zulu"]);
+
+        // Newest: Middle (5000), Alpha (2000), Zulu (1000).
+        app.apply(Clicks {
+            inspect_sort: Some(FolderSort::Newest),
+            ..Default::default()
+        });
+        assert_eq!(rendered_names(&app), vec!["Middle", "Alpha", "Zulu"]);
+
+        // NameAsc: Alpha, Middle, Zulu.
+        app.apply(Clicks {
+            inspect_sort: Some(FolderSort::NameAsc),
+            ..Default::default()
+        });
+        assert_eq!(rendered_names(&app), vec!["Alpha", "Middle", "Zulu"]);
+
+        // Underlying DirNode.children must remain immutable in its original order.
+        let InspectStage::Ready { root_node, .. } = &app.inspected.as_ref().unwrap().stage else {
+            panic!("expected Ready stage");
+        };
+        let raw_names: Vec<&str> = root_node.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(raw_names, vec!["Zulu", "Alpha", "Middle"]);
+
+        // Sort toolbar is hidden when node.children.len() <= 1.
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Single"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::Largest,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Single".into(),
+                    bytes: 100,
+                    files: 1,
+                    newest: 0,
+                    children: vec![DirNode {
+                        name: "Only".into(),
+                        bytes: 100,
+                        files: 1,
+                        newest: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let single_text = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !single_text.contains("Most files"),
+            "sort toolbar should hide for <= 1 child:\n{single_text}"
+        );
+    }
+
+    #[test]
+    fn switching_drives_eases_water_and_projection_with_cubic_out_and_snaps_when_reduced() {
+        for &narrow in &[false, true] {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.scans_running = 0;
+            app.scan.progress.drive.store(usize::MAX, Relaxed);
+            app.reduced_motion = false;
+            app.drives
+                .push(drive_with_occupancy("C", 100 << 30, 20 << 30)); // 80% used
+            app.drives
+                .push(drive_with_occupancy("D", 100 << 30, 70 << 30)); // 30% used
+            app.drive_sel = 0;
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let _ = run_timed_frame(&ctx, 0.0, |_| {});
+            let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+            let draw_tank = |app: &MopperApp, ui: &mut Ui, now: u64| {
+                if narrow {
+                    let sel = Sel {
+                        can_now: now,
+                        ..Default::default()
+                    };
+                    app.narrow_strip_with(ui, &mut Clicks::default(), sel);
+                } else {
+                    let d = &app.drives[app.drive_sel];
+                    let _ = app.tank(ui, d, now, Vec2::new(88.0, 320.0));
+                }
+            };
+
+            let mesh_bounds = |out: &egui::FullOutput| -> (f32, f32) {
+                let meshes = collect_meshes(&out.shapes);
+                assert_eq!(meshes.len(), 2, "expected water + projection meshes");
+                let water_top = meshes[0]
+                    .vertices
+                    .iter()
+                    .map(|v| v.pos.y)
+                    .fold(f32::INFINITY, f32::min);
+                let proj_h = meshes[1]
+                    .vertices
+                    .iter()
+                    .map(|v| v.pos.y)
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    - meshes[1]
+                        .vertices
+                        .iter()
+                        .map(|v| v.pos.y)
+                        .fold(f32::INFINITY, f32::min);
+                (water_top, proj_h)
+            };
+
+            // Initial settled frame on C: (80% full, 10% reclaimable).
+            let out_c = run_timed_frame(&ctx, 1.0, |ui| draw_tank(&app, ui, 10 << 30));
+            let (water_c, proj_c) = mesh_bounds(&out_c);
+
+            // Switch to D: (30% full, 20% reclaimable) at t=1.0.
+            app.drive_sel = 1;
+            let _ = run_timed_frame(&ctx, 1.0, |ui| draw_tank(&app, ui, 20 << 30));
+
+            // Mid-transition frame: water level and projection height ease smoothly (cubic ease-out).
+            let out_mid = run_timed_frame(&ctx, 1.0 + (motion::TANK_LEVEL_S as f64) * 0.35, |ui| {
+                draw_tank(&app, ui, 20 << 30);
+            });
+            let (water_mid, proj_mid) = mesh_bounds(&out_mid);
+            assert!(
+                out_mid.viewport_output[&egui::ViewportId::ROOT]
+                    .repaint_delay
+                    .is_zero(),
+                "narrow={narrow}: drive switch should request repaints mid-transition"
+            );
+
+            // Settled frame on D:.
+            let _ = run_timed_frame(&ctx, 1.0 + (motion::TANK_LEVEL_S as f64) + 0.15, |ui| {
+                draw_tank(&app, ui, 20 << 30);
+            });
+            let out_d = run_timed_frame(&ctx, 1.0 + (motion::TANK_LEVEL_S as f64) + 0.30, |ui| {
+                draw_tank(&app, ui, 20 << 30);
+            });
+            let (water_d, proj_d) = mesh_bounds(&out_d);
+            assert!(
+                water_mid > water_c + 0.5 && water_mid < water_d - 0.5,
+                "narrow={narrow}: water top should ease smoothly from {water_c} to {water_d}, got {water_mid}"
+            );
+            assert!(
+                proj_mid > proj_c + 0.5 && proj_mid < proj_d - 0.5,
+                "narrow={narrow}: projection height should ease smoothly from {proj_c} to {proj_d}, got {proj_mid}"
+            );
+            assert_eq!(
+                out_d.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX,
+                "narrow={narrow}: repaints must stop once drive-switch transition settles"
+            );
+
+            // Reduced motion: switching back to C: snaps in one frame with zero repaints.
+            app.reduced_motion = true;
+            app.drive_sel = 0;
+            let out_snap = run_timed_frame(&ctx, 2.0, |ui| draw_tank(&app, ui, 10 << 30));
+            let (water_snap, proj_snap) = mesh_bounds(&out_snap);
+            assert!(
+                (water_snap - water_c).abs() < 0.05 && (proj_snap - proj_c).abs() < 0.05,
+                "narrow={narrow}: reduced motion must snap to target in one frame"
+            );
+            assert_eq!(
+                out_snap.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX,
+                "narrow={narrow}: reduced motion snap must not schedule repaints"
+            );
+        }
+    }
+
+    #[test]
+    fn hero_tank_shows_labeled_quarter_ticks_and_hover_capacity_tooltip() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = true;
+        app.drives
+            .push(drive_with_occupancy("C", 100 << 30, 20 << 30)); // 80% full
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut tank_rect = Rect::NOTHING;
+        let out_idle = run_timed_frame(&ctx, 1.0, |ui| {
+            tank_rect = app.tank(ui, &app.drives[0], 10 << 30, Vec2::new(88.0, 320.0));
+        });
+        let texts: Vec<String> = placed(&out_idle).into_iter().map(|p| p.text).collect();
+        for tick in ["25%", "50%", "75%"] {
+            assert!(
+                texts.iter().any(|t| t == tick),
+                "hero tank should display labeled quarter tick {tick}, got {texts:?}"
+            );
+        }
+
+        // Hover over the hero tank -> tooltip shows occupancy %, used/free bytes, and projected free space.
+        let _ = run_ui_settled(
+            &ctx,
+            vec![egui::Event::PointerMoved(Pos2::new(700.0, 500.0))],
+            |ui| {
+                tank_rect = app.tank(ui, &app.drives[0], 10 << 30, Vec2::new(88.0, 320.0));
+            },
+        );
+        let hover_shapes = run_ui_settled(
+            &ctx,
+            vec![egui::Event::PointerMoved(tank_rect.center())],
+            |ui| {
+                let _ = app.tank(ui, &app.drives[0], 10 << 30, Vec2::new(88.0, 320.0));
+            },
+        );
+        let hover_text = shape_texts(&hover_shapes).join("\n");
+        assert!(
+            hover_text.contains("80.0% full"),
+            "tooltip should show occupancy %, got:\n{hover_text}"
+        );
+        assert!(
+            hover_text.contains("used") && hover_text.contains("free"),
+            "tooltip should show used and free bytes, got:\n{hover_text}"
+        );
+        assert!(
+            hover_text.contains("After cleaning:"),
+            "tooltip should show projected free space after cleaning, got:\n{hover_text}"
+        );
+
+        // Secondary drive-row mini_tank must stay free of tick labels and projection bands.
+        let out_mini = run_timed_frame(&ctx, 1.3, |ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 26.0), Sense::hover());
+            mini_tank(ui.painter(), r, &app.drives[0]);
+        });
+        let mini_texts: Vec<String> = placed(&out_mini).into_iter().map(|p| p.text).collect();
+        assert!(
+            mini_texts.is_empty(),
+            "drive-row thumbnail must not draw tick labels, got {mini_texts:?}"
+        );
+        assert_eq!(
+            count_meshes(&out_mini.shapes),
+            1,
+            "drive-row thumbnail must draw only the water fill mesh (no projection band)"
+        );
+    }
+
+    #[test]
+    fn folder_row_bars_and_folder_detail_metadata() {
+        let water_bar_fill = Color32::from_rgba_unmultiplied(WATER.r(), WATER.g(), WATER.b(), 190);
+        let count_bars = |row: FolderRow<'_>| {
+            fn count(s: &egui::Shape, target: Color32) -> usize {
+                match s {
+                    egui::Shape::Rect(r) if r.fill == target => 1,
+                    egui::Shape::Vec(v) => v.iter().map(|c| count(c, target)).sum(),
+                    _ => 0,
+                }
+            }
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(198.0, 120.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.allocate_ui(Vec2::new(198.0, 60.0), |ui| {
+                    let _ = folder_row(ui, row);
+                });
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .map(|c| count(&c.shape, water_bar_fill))
+                .sum::<usize>()
+        };
+
+        assert_eq!(
+            count_bars(FolderRow {
+                name: "Users",
+                bytes: 500,
+                parent_bytes: Some(1_000),
+                files: Some(10),
+                newest: Some(0),
+                can_open: true,
+                ..Default::default()
+            }),
+            1,
+            "folder_row with positive share must paint a slim Water bar"
+        );
+        assert_eq!(
+            count_bars(FolderRow {
+                name: "Empty",
+                bytes: 0,
+                parent_bytes: Some(0),
+                files: Some(0),
+                newest: Some(0),
+                can_open: true,
+                ..Default::default()
+            }),
+            0,
+            "folder_row with zero-byte parent must paint no bar"
+        );
+
+        // folder_detail prints share percentage, file count, and age (omitting age when 0).
+        let recent = crate::model::now_unix().saturating_sub(2 * 86_400);
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        tx.send(ScanEvent::DriveChild {
+            drive: 0,
+            node: DirNode {
+                name: "Games".into(),
+                bytes: 750,
+                files: 320,
+                newest: recent,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        tx.send(ScanEvent::DriveChild {
+            drive: 0,
+            node: DirNode {
+                name: "Logs".into(),
+                bytes: 250,
+                files: 15,
+                newest: 0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        app.drain_events();
+        app.drives[0].status = DriveStatus::Done(1.0);
+
+        let games_text = painted(|ui| {
+            app.folder_detail(
+                ui,
+                &app.drives[0],
+                &["Games".to_string()],
+                &mut Clicks::default(),
+                1,
+            );
+        })
+        .join("\n");
+        assert!(
+            games_text.contains(&format!("75% · 320 files · {}", fmt_age(recent))),
+            "expected folder_detail metadata for Games:\n{games_text}"
+        );
+
+        let logs_text = painted(|ui| {
+            app.folder_detail(
+                ui,
+                &app.drives[0],
+                &["Logs".to_string()],
+                &mut Clicks::default(),
+                1,
+            );
+        })
+        .join("\n");
+        assert!(
+            logs_text.contains("25% · 15 files"),
+            "expected folder_detail metadata for Logs:\n{logs_text}"
+        );
+        assert!(
+            !logs_text.contains("unknown"),
+            "folder_detail must omit age when newest == 0:\n{logs_text}"
+        );
+    }
+
+    #[test]
+    fn narrow_strip_tank_has_full_parity_with_projection_and_active_sweep() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = false;
+        app.drives
+            .push(drive_with_occupancy("C", 100 << 30, 20 << 30));
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = run_timed_frame(&ctx, 0.0, |_| {});
+        let _ = run_timed_frame(&ctx, 0.016, |_| {});
+
+        // With positive sel.can_now: narrow strip tank renders water gradient + SHALLOWS reclaimable band + dashed line.
+        let sel = Sel {
+            can_now: 15 << 30,
+            ..Default::default()
+        };
+        let out_proj = run_timed_frame(&ctx, 1.0, |ui| {
+            app.narrow_strip_with(ui, &mut Clicks::default(), sel);
+        });
+        assert_eq!(
+            count_meshes(&out_proj.shapes),
+            2,
+            "narrow strip tank should emit water gradient + reclaimable projection meshes"
+        );
+        let has_dashed_projection = flatten_shapes(&out_proj).iter().any(|s| {
+            matches!(
+                s,
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == SHALLOWS
+            )
+        });
+        assert!(
+            has_dashed_projection,
+            "narrow strip tank should paint dashed SHALLOWS projection line"
+        );
+
+        // Active scan: narrow strip tank runs paint_progress_edge sweep mesh even with no selection.
+        app.scans_running = 1;
+        let out_active = run_timed_frame(&ctx, 1.5, |ui| {
+            app.narrow_strip_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert!(
+            count_meshes(&out_active.shapes) >= 2,
+            "narrow strip tank should paint water gradient + active progress sweep mesh"
+        );
+
+        // Reduced motion during active scan: static hairline (no moving sweep mesh).
+        app.reduced_motion = true;
+        app.motion().apply_to_ctx(&ctx);
+        let out_reduced = run_timed_frame(&ctx, 2.0, |ui| {
+            app.narrow_strip_with(ui, &mut Clicks::default(), Sel::default());
+        });
+        assert_eq!(
+            count_meshes(&out_reduced.shapes),
+            1,
+            "reduced motion narrow strip tank should show static hairline (no moving sweep mesh)"
+        );
+    }
+
+    #[test]
     fn checklist_sizes_and_left_rails_lock_to_shared_coordinates() {
         let mut app = showcase();
         let child_node = DirNode {
@@ -45879,6 +47422,7 @@ mod tests {
             root_path: PathBuf::from("/c/Users/Alex/AppData/Local/ShaderCache"),
             rel_path: vec![],
             show_all: false,
+            sort: FolderSort::default(),
             stage: InspectStage::Ready {
                 root_node: inspect_tree,
                 big_files: vec![],
