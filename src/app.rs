@@ -6066,6 +6066,9 @@ impl MopperApp {
         {
             return 1;
         }
+        if self.retry.is_some() {
+            return 6;
+        }
         match self.drives.get(self.drive_sel).map(|d| &d.status) {
             Some(DriveStatus::Done(_)) => 2,
             Some(DriveStatus::NotScanned) => 3,
@@ -6100,6 +6103,17 @@ impl MopperApp {
                 _ => {}
             }
             return parts;
+        }
+        if let Some(r) = &self.retry {
+            if r.cancelling {
+                return vec!["Cancelling measuring as administrator…".into()];
+            }
+            let total = r.jobs.len();
+            let unit = if total == 1 { "folder" } else { "folders" };
+            return vec![format!(
+                "Measuring as administrator · {} of {} {unit}",
+                r.done, total
+            )];
         }
         let Some(sel) = self.drives.get(self.drive_sel) else {
             return if self.phase.is_empty() {
@@ -6740,6 +6754,7 @@ impl MopperApp {
     fn left_column_with(&self, ui: &mut Ui, c: &mut Clicks, sel: Sel) {
         let Some(d) = self.drives.get(self.drive_sel) else {
             ui.label(RichText::new("Looking for drives…").color(MIST));
+            self.retry_status_block(ui, c);
             return;
         };
         let now = sel.can_now;
@@ -6799,6 +6814,7 @@ impl MopperApp {
         };
         ui.add_space(2.0);
         tabular_label(ui, &cap, TypeRole::Caption, MIST);
+        self.retry_status_block(ui, c);
         ui.add_space(12.0);
         self.largest_files_card(ui, d, c);
         ui.add_space(16.0);
@@ -7271,12 +7287,28 @@ impl MopperApp {
                 .size(12.0)
                 .color(MIST),
         );
-        self.retry_block(ui, c);
+        self.retry_offer_block(ui, c);
     }
 
-    /// Folders Windows didn't let Mopper read (decision 20): offer to
-    /// measure just those as administrator, and say what came of it.
-    fn retry_block(&self, ui: &mut Ui, c: &mut Clicks) {
+    /// Idle elevated retry prompt (decision 20): offer to measure only the
+    /// folders Windows refused, shown inside `largest` when no retry is active.
+    fn retry_offer_block(&self, ui: &mut Ui, c: &mut Clicks) {
+        if self.retry.is_none() && self.can_retry() {
+            ui.add_space(6.0);
+            if link(ui, "Retry as administrator", 13.0) {
+                c.retry = true;
+            }
+            small_wrapped(
+                ui,
+                "Measures only the folders Windows refused. Windows asks first; Mopper changes nothing.",
+                0.0,
+            );
+        }
+    }
+
+    /// Active elevated retry progress, Cancel link, and completion/error note
+    /// (decision 20), rendered persistently across all drive states and widths.
+    fn retry_status_block(&self, ui: &mut Ui, c: &mut Clicks) {
         let retry_anim_id = Id::unique("mopper_retry_progress").with(self.retry_gen);
         if let Some(r) = &self.retry {
             ui.add_space(6.0);
@@ -7341,13 +7373,6 @@ impl MopperApp {
             });
         } else {
             motion::reset_f32(ui.ctx(), retry_anim_id);
-            if self.can_retry() {
-                ui.add_space(6.0);
-                if link(ui, "Retry as administrator", 13.0) {
-                    c.retry = true;
-                }
-                small_wrapped(ui, "Measures only the folders Windows refused. Windows asks first; Mopper changes nothing.", 0.0);
-            }
         }
         if let Some(n) = &self.retry_note {
             ui.add_space(4.0);
@@ -7365,6 +7390,14 @@ impl MopperApp {
                 );
             }
         }
+    }
+
+    /// Folders Windows didn't let Mopper read (decision 20): offer to
+    /// measure just those as administrator, and say what came of it.
+    #[cfg(test)]
+    fn retry_block(&self, ui: &mut Ui, c: &mut Clicks) {
+        self.retry_offer_block(ui, c);
+        self.retry_status_block(ui, c);
     }
 
     /// Collapsed, read-only *Largest files & types* card under *Largest on C:*.
@@ -8181,6 +8214,7 @@ impl MopperApp {
 
     fn narrow_strip_with(&self, ui: &mut Ui, c: &mut Clicks, sel: Sel) {
         let Some(d) = self.drives.get(self.drive_sel) else {
+            self.retry_status_block(ui, c);
             return;
         };
         let central_h = ui.available_height();
@@ -8292,11 +8326,17 @@ impl MopperApp {
         });
         if self.details_open {
             ui.add_space(8.0);
-            let reserve = if self.unlisted.is_empty() {
+            let mut reserve = if self.unlisted.is_empty() {
                 216.0
             } else {
                 268.0
             };
+            if self.retry.is_some() {
+                reserve += 44.0;
+            }
+            if self.retry_note.is_some() {
+                reserve += 40.0;
+            }
             let details_max_h = (central_h * 0.45).min((ui.available_height() - reserve).max(80.0));
             egui::ScrollArea::vertical()
                 .id_salt("narrow-details")
@@ -8339,6 +8379,7 @@ impl MopperApp {
                 }
             });
         }
+        self.retry_status_block(ui, c);
         // Shown without opening the details: it explains what the list lacks.
         self.unlisted_note(ui);
         ui.add_space(8.0);
@@ -21245,8 +21286,7 @@ mod tests {
             .into_iter()
             .map(|j| (j.job.path, j.targets))
             .collect();
-        let largest =
-            |app: &MopperApp| painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default()));
+        let largest = |app: &MopperApp| painted(|ui| app.left_column(ui, &mut Clicks::default()));
         let offered = largest(&app);
         // The row counts only files older than its age limit, the drive
         // everything: the same folder is measured both ways.
@@ -32659,7 +32699,7 @@ mod tests {
         }
         app.drain_retry();
 
-        let during = painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default()));
+        let during = painted(|ui| app.left_column(ui, &mut Clicks::default()));
         assert!(
             during
                 .iter()
@@ -32677,7 +32717,7 @@ mod tests {
             .retry
             .as_ref()
             .is_some_and(|r| r.cancelling && r.cancel.is_cancelled()));
-        let cancelling = painted(|ui| app.largest(ui, &app.drives[0], &mut Clicks::default()));
+        let cancelling = painted(|ui| app.left_column(ui, &mut Clicks::default()));
         assert!(
             cancelling.iter().any(|t| t == "Cancelling…"),
             "{cancelling:?}"
@@ -50331,5 +50371,312 @@ mod tests {
         assert!(app.prepare_scan_measurements(&base_hist, &[]).is_some());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn test_retry_state(done: usize, total: usize, cancelling: bool) -> RetryState {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let jobs: Vec<RetryJob> = (0..total)
+            .map(|i| RetryJob {
+                job: elevated::Job {
+                    path: PathBuf::from(format!("/c/Refused{i}")),
+                    older_than: 0,
+                },
+                targets: vec![],
+            })
+            .collect();
+        RetryState {
+            handle: None,
+            jobs,
+            rx,
+            results: vec![None; total],
+            done,
+            cancel: elevated::RetryCancel::new(),
+            cancelling,
+        }
+    }
+
+    #[test]
+    fn elevated_retry_status_and_cancel_stay_visible_in_left_column_across_drive_states() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.drives.push(DriveState {
+            info: test_drive(Path::new("/c")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::NotScanned,
+            denied: vec![PathBuf::from("/c/Refused0")],
+        });
+        app.retry = Some(test_retry_state(1, 3, false));
+        let note = "Previous elevated retry measured 2 folders.";
+        app.retry_note = Some(note.into());
+
+        // NotScanned drive: progress, Cancel, and retry_note must all be visible.
+        let not_scanned = painted(|ui| {
+            ui.set_width(340.0);
+            app.left_column(ui, &mut Clicks::default());
+        });
+        let not_scanned_joined = not_scanned.join("\n");
+        assert!(
+            not_scanned_joined.contains("Measuring as administrator · 1 of 3 folders…"),
+            "NotScanned left_column must show retry progress: {not_scanned_joined}"
+        );
+        assert_eq!(
+            not_scanned
+                .iter()
+                .filter(|t| t.as_str() == "Cancel")
+                .count(),
+            1,
+            "NotScanned left_column must show one Cancel link: {not_scanned_joined}"
+        );
+        assert!(
+            not_scanned_joined.contains(note),
+            "NotScanned left_column must show retry_note: {not_scanned_joined}"
+        );
+
+        // Failed drive: progress, Cancel, and retry_note must all be visible.
+        app.drives[0].status = DriveStatus::Failed("access denied".into());
+        let failed = painted(|ui| {
+            ui.set_width(340.0);
+            app.left_column(ui, &mut Clicks::default());
+        });
+        let failed_joined = failed.join("\n");
+        assert!(
+            failed_joined.contains("Measuring as administrator · 1 of 3 folders…"),
+            "Failed left_column must show retry progress: {failed_joined}"
+        );
+        assert_eq!(
+            failed.iter().filter(|t| t.as_str() == "Cancel").count(),
+            1,
+            "Failed left_column must show one Cancel link: {failed_joined}"
+        );
+        assert!(
+            failed_joined.contains(note),
+            "Failed left_column must show retry_note: {failed_joined}"
+        );
+
+        // Done drive: progress, Cancel, and retry_note must appear once (no duplication).
+        app.drives[0].status = DriveStatus::Done(1.0);
+        let done = painted(|ui| {
+            ui.set_width(340.0);
+            app.left_column(ui, &mut Clicks::default());
+        });
+        let done_joined = done.join("\n");
+        assert_eq!(
+            done.iter().filter(|t| t.as_str() == "Cancel").count(),
+            1,
+            "Done left_column must render exactly one Cancel link: {done_joined}"
+        );
+        assert_eq!(
+            done.iter()
+                .filter(|t| t.contains("Previous elevated retry"))
+                .count(),
+            1,
+            "Done left_column must render retry_note once: {done_joined}"
+        );
+
+        // Empty drives list: still render retry status and Cancel before returning.
+        app.drives.clear();
+        let empty = painted(|ui| {
+            ui.set_width(340.0);
+            app.left_column(ui, &mut Clicks::default());
+        });
+        let empty_joined = empty.join("\n");
+        assert!(
+            empty_joined.contains("Measuring as administrator · 1 of 3 folders…"),
+            "empty drives left_column must still show retry progress: {empty_joined}"
+        );
+        assert_eq!(
+            empty.iter().filter(|t| t.as_str() == "Cancel").count(),
+            1,
+            "empty drives left_column must show one Cancel link: {empty_joined}"
+        );
+        assert!(
+            empty_joined.contains(note),
+            "empty drives left_column must show retry_note: {empty_joined}"
+        );
+    }
+
+    #[test]
+    fn elevated_retry_status_and_cancel_stay_visible_in_narrow_strip() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.drives.push(DriveState {
+            info: test_drive(Path::new("/c")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![PathBuf::from("/c/Refused0")],
+        });
+        app.retry = Some(test_retry_state(2, 4, false));
+        let note = "Elevated retry note stays visible in narrow view.";
+        app.retry_note = Some(note.into());
+
+        // Collapsed details: progress, Cancel, and retry_note must be visible.
+        app.details_open = false;
+        let collapsed = painted(|ui| {
+            ui.set_width(760.0);
+            app.narrow_strip(ui, &mut Clicks::default());
+        });
+        let collapsed_joined = collapsed.join("\n");
+        assert!(
+            collapsed_joined.contains("Measuring as administrator · 2 of 4 folders…"),
+            "collapsed narrow_strip must show retry progress: {collapsed_joined}"
+        );
+        assert_eq!(
+            collapsed.iter().filter(|t| t.as_str() == "Cancel").count(),
+            1,
+            "collapsed narrow_strip must show one Cancel link: {collapsed_joined}"
+        );
+        assert!(
+            collapsed_joined.contains(note),
+            "collapsed narrow_strip must show retry_note: {collapsed_joined}"
+        );
+
+        // Clicking Cancel in collapsed narrow_strip sets c.retry_cancel.
+        let ctx = egui::Context::default();
+        let mut first = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 500.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.narrow_strip(ui, &mut Clicks::default());
+                });
+            },
+        );
+        first.textures_delta.clear();
+        let cancel_rect = placed(&first)
+            .into_iter()
+            .find(|p| p.text == "Cancel")
+            .expect("Cancel link rect in narrow_strip")
+            .rect;
+        let center = cancel_rect.center();
+        let mut clicked = Clicks::default();
+        let mut second = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 500.0))),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.narrow_strip(ui, &mut clicked);
+                });
+            },
+        );
+        second.textures_delta.clear();
+        assert!(
+            clicked.retry_cancel,
+            "clicking Cancel in collapsed narrow_strip must set retry_cancel"
+        );
+
+        // Expanded details: progress, Cancel, and retry_note must appear once (no duplication).
+        app.details_open = true;
+        let expanded = painted(|ui| {
+            ui.set_width(760.0);
+            app.narrow_strip(ui, &mut Clicks::default());
+        });
+        let expanded_joined = expanded.join("\n");
+        assert!(
+            expanded_joined.contains("Measuring as administrator · 2 of 4 folders…"),
+            "expanded narrow_strip must show retry progress: {expanded_joined}"
+        );
+        assert_eq!(
+            expanded.iter().filter(|t| t.as_str() == "Cancel").count(),
+            1,
+            "expanded narrow_strip must render exactly one Cancel link: {expanded_joined}"
+        );
+        assert_eq!(
+            expanded
+                .iter()
+                .filter(|t| t.contains("Elevated retry note stays visible"))
+                .count(),
+            1,
+            "expanded narrow_strip must render retry_note once: {expanded_joined}"
+        );
+
+        // Empty drives list: narrow_strip still renders retry status and Cancel.
+        app.drives.clear();
+        let empty = painted(|ui| {
+            ui.set_width(760.0);
+            app.narrow_strip(ui, &mut Clicks::default());
+        });
+        let empty_joined = empty.join("\n");
+        assert!(
+            empty_joined.contains("Measuring as administrator · 2 of 4 folders…"),
+            "empty drives narrow_strip must still show retry progress: {empty_joined}"
+        );
+        assert_eq!(
+            empty.iter().filter(|t| t.as_str() == "Cancel").count(),
+            1,
+            "empty drives narrow_strip must show one Cancel link: {empty_joined}"
+        );
+    }
+
+    #[test]
+    fn status_parts_and_status_phase_report_active_and_cancelling_elevated_retry() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.drives.push(DriveState {
+            info: test_drive(Path::new(r"C:\")),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(1.0),
+            denied: vec![],
+        });
+
+        // Active multi-folder retry.
+        app.retry = Some(test_retry_state(1, 3, false));
+        assert_eq!(app.status_phase(), 6);
+        assert_eq!(
+            app.status_parts(),
+            vec!["Measuring as administrator · 1 of 3 folders"]
+        );
+
+        // Active single-folder retry uses singular unit.
+        app.retry = Some(test_retry_state(0, 1, false));
+        assert_eq!(app.status_phase(), 6);
+        assert_eq!(
+            app.status_parts(),
+            vec!["Measuring as administrator · 0 of 1 folder"]
+        );
+
+        // Cancelling retry reports cancelling message in status strip.
+        app.retry = Some(test_retry_state(1, 3, true));
+        assert_eq!(app.status_phase(), 6);
+        assert_eq!(
+            app.status_parts(),
+            vec!["Cancelling measuring as administrator…"]
+        );
+
+        // Active drive scan keeps existing scan progress behavior.
+        app.retry = None;
+        app.drives[0].status = DriveStatus::Scanning(Instant::now());
+        assert_eq!(app.status_phase(), 1);
+        assert!(
+            app.status_parts()
+                .first()
+                .is_some_and(|s| s.starts_with("Scanning C:")),
+            "scanning drive must preserve scan progress in status_parts: {:?}",
+            app.status_parts()
+        );
     }
 }
