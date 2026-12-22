@@ -1867,6 +1867,14 @@ impl MopperApp {
         self.largest_files.is_scanning()
     }
 
+    fn largest_files_cancellable(&self) -> bool {
+        self.largest_files_running()
+            || matches!(
+                self.largest_files.stage,
+                LargestFilesStage::NeedConsent { .. }
+            )
+    }
+
     /// Why an on-demand largest-files scan is currently unavailable.
     fn largest_files_blocker(&self) -> Option<&'static str> {
         if self.restarting || self.scans_running > 0 {
@@ -2102,6 +2110,8 @@ impl MopperApp {
             Some("Available once the cleaning that's running finishes.")
         } else if self.retry.is_some() {
             Some("Available once measuring as administrator finishes.")
+        } else if self.largest_files_running() {
+            Some("Available once the largest-files scan finishes.")
         } else if self.uninstall_busy() {
             Some("Available once the app being uninstalled is done.")
         } else {
@@ -2119,6 +2129,8 @@ impl MopperApp {
             Some("Cancel or confirm the pending cleanup first.")
         } else if self.retry.is_some() {
             Some("Available once measuring as administrator finishes.")
+        } else if self.largest_files_running() {
+            Some("Available once the largest-files scan finishes.")
         } else if self.uninstall_busy() {
             Some("Available once the app being uninstalled is done.")
         } else if !(self.auto_done || self.scan_stopped)
@@ -3339,6 +3351,15 @@ impl MopperApp {
             });
             if let Some(target) = refresh_target {
                 self.start_inspect(target, true, false);
+            }
+            if matches!(self.largest_files.stage, LargestFilesStage::Ready(_))
+                && self
+                    .largest_files
+                    .drive_root
+                    .as_ref()
+                    .is_some_and(|root| cleaned_paths.iter().any(|p| is_within(p, root)))
+            {
+                self.cancel_largest_files();
             }
         }
     }
@@ -4824,6 +4845,7 @@ impl MopperApp {
         } else if hovering_files {
             drop_overlay(ui.ctx());
         }
+        let largest_files_cancellable = self.largest_files_cancellable();
         // Let visible tooltips consume Escape before dismissing the underlying panel.
         let can_escape = !modal_open
             && (matches!(self.clean_state, CleanState::Confirm)
@@ -4832,7 +4854,8 @@ impl MopperApp {
                 || self.open_row.is_some()
                 || self.directions.is_some()
                 || !self.open_folder.is_empty()
-                || self.inspected.is_some());
+                || self.inspected.is_some()
+                || largest_files_cancellable);
         if can_escape && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if matches!(self.clean_state, CleanState::Confirm) {
                 c.clean = Some(CleanClick::Cancel);
@@ -4857,6 +4880,8 @@ impl MopperApp {
                 self.restore_focus(return_id, None);
             } else if self.inspected.is_some() {
                 c.inspect_close = true;
+            } else if largest_files_cancellable {
+                c.largest_files_cancel = true;
             }
             ui.ctx().request_repaint();
         }
@@ -5454,6 +5479,9 @@ impl MopperApp {
         if c.details {
             self.details_open = !self.details_open;
             self.history.confirm_forget = None;
+            if !self.details_open && self.largest_files_cancellable() {
+                self.cancel_largest_files();
+            }
         }
         if c.stop_scan {
             self.stop_scan();
@@ -5649,12 +5677,7 @@ impl MopperApp {
         if c.largest_files_toggle {
             if self.largest_files.open {
                 self.largest_files.open = false;
-                if self.largest_files_running()
-                    || matches!(
-                        self.largest_files.stage,
-                        LargestFilesStage::NeedConsent { .. }
-                    )
-                {
+                if self.largest_files_cancellable() {
                     self.cancel_largest_files();
                 }
             } else {
@@ -8121,6 +8144,24 @@ impl MopperApp {
                         });
                     });
                 });
+        } else if let LargestFilesStage::Scanning(walk) = &self.largest_files.stage {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                let files = walk.counters.files.load(Relaxed);
+                let bytes = walk.counters.bytes.load(Relaxed);
+                let status = format!(
+                    "Scanning {} largest files… {} ({})",
+                    d.letter(),
+                    files_text(files),
+                    amount(bytes)
+                );
+                let r = tabular_label_wrapped(ui, &status, TypeRole::Caption, FOAM);
+                a11y::live_status(&r, &status);
+                if link_labeled(ui, "Cancel", "Cancel largest-files scan", 12.0) {
+                    c.largest_files_cancel = true;
+                }
+            });
         }
         // Shown without opening the details: it explains what the list lacks.
         self.unlisted_note(ui);
@@ -45560,6 +45601,413 @@ mod tests {
             }),
             "missing Inspect folder link"
         );
+    }
+
+    #[test]
+    fn largest_files_blocks_clean_and_uninstall_in_priority_order() {
+        let mut app = showcase();
+        assert_eq!(app.clean_blocker(), None);
+        assert_eq!(app.uninstall_blocker(), None);
+
+        // NeedConsent is not an active drive walk and must not block clean or uninstall.
+        app.largest_files.open = true;
+        app.largest_files.stage = LargestFilesStage::NeedConsent {
+            drive_label: Some("USB".into()),
+            drive_kind: Some(DriveKind::Removable),
+        };
+        assert_eq!(app.clean_blocker(), None);
+        assert_eq!(app.uninstall_blocker(), None);
+
+        // Active largest-files scan blocks both clean and uninstall with consistent copy.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_worker = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            while !c_worker.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            walk::LargestFilesScan {
+                cancelled: true,
+                ..Default::default()
+            }
+        });
+        app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+            handle: Some(handle),
+            cancel: cancel.clone(),
+            counters: Arc::new(walk::Counters::default()),
+        });
+        let expected = Some("Available once the largest-files scan finishes.");
+        assert_eq!(app.clean_blocker(), expected);
+        assert_eq!(app.uninstall_blocker(), expected);
+
+        // Handlers refuse to start clean confirmation or uninstall while blocked.
+        app.apply(Clicks {
+            clean: Some(CleanClick::Ask),
+            ..Default::default()
+        });
+        assert!(matches!(app.clean_state, CleanState::Idle));
+        app.apps_open = true;
+        app.apps_view = app.app_rows();
+        if let Some(row) = app.apps_view.iter().position(|r| r.app.removable) {
+            app.apply(Clicks {
+                uninstall_ask: Some(row),
+                ..Default::default()
+            });
+            assert!(app.uninstall.is_none());
+        }
+
+        // Priority: largest_files_running() takes precedence over uninstall_busy().
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "Other App".into(),
+                removable: true,
+                ..Default::default()
+            },
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        assert_eq!(app.clean_blocker(), expected);
+        assert_eq!(app.uninstall_blocker(), expected);
+
+        // Priority: elevated retry takes precedence over largest_files_running().
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.retry = Some(RetryState {
+            handle: Some(std::thread::spawn(|| Ok(0))),
+            rx,
+            jobs: Vec::new(),
+            results: vec![None],
+            done: 0,
+            cancel: elevated::RetryCancel::new(),
+            cancelling: false,
+        });
+        assert_eq!(
+            app.clean_blocker(),
+            Some("Available once measuring as administrator finishes.")
+        );
+        assert_eq!(
+            app.uninstall_blocker(),
+            Some("Available once measuring as administrator finishes.")
+        );
+
+        app.cancel_largest_files();
+        assert!(cancel.load(Relaxed));
+    }
+
+    #[test]
+    fn largest_files_ready_invalidated_on_same_drive_clean_only() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let d0 = test_drive(Path::new("/c"));
+        let d1 = test_drive(Path::new("/d"));
+        let mut f_c =
+            crate::clean::tests::finding_for(vec![PathBuf::from("/c/Temp")], "thumbnails");
+        f_c.bytes = 1024;
+        f_c.files = 1;
+        let mut f_d =
+            crate::clean::tests::finding_for(vec![PathBuf::from("/d/Temp")], "thumbnails");
+        f_d.bytes = 2048;
+        f_d.files = 1;
+        tx.send(ScanEvent::Drives(vec![d0, d1])).unwrap();
+        tx.send(ScanEvent::Finding(Box::new(f_c))).unwrap();
+        tx.send(ScanEvent::Finding(Box::new(f_d))).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        app.largest_files.open = true;
+        app.largest_files.show_all = true;
+        app.largest_files.drive_root = Some(PathBuf::from("/c"));
+        app.largest_files.stage = LargestFilesStage::Ready(walk::LargestFilesScan {
+            total_files: 5,
+            total_bytes: 500 << 20,
+            ..Default::default()
+        });
+
+        // Cleaning a finding on /d must keep /c largest-files results intact.
+        let mut receipt_d = Receipt::default();
+        receipt_d.deleted.files = 1;
+        receipt_d.deleted.bytes = 2048;
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(1, Ok(receipt_d))],
+                removed_personal: std::collections::HashMap::new(),
+                bin: None,
+                stopped: false,
+            })),
+            logs: vec![(1, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.finish_cleaning();
+        assert!(
+            matches!(app.largest_files.stage, LargestFilesStage::Ready(_)),
+            "cleaning another drive must keep cached largest-files results"
+        );
+        assert!(app.largest_files.show_all);
+
+        // Cleaning a finding on /c must invalidate /c largest-files results.
+        let mut receipt_c = Receipt::default();
+        receipt_c.deleted.files = 1;
+        receipt_c.deleted.bytes = 1024;
+        app.clean_state = CleanState::Running {
+            handle: Some(std::thread::spawn(move || CleanResult {
+                outcomes: vec![(0, Ok(receipt_c))],
+                removed_personal: std::collections::HashMap::new(),
+                bin: None,
+                stopped: false,
+            })),
+            logs: vec![(0, CleanLog::default())],
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopping: false,
+        };
+        app.finish_cleaning();
+        assert!(
+            matches!(app.largest_files.stage, LargestFilesStage::Idle),
+            "cleaning on the same drive must reset largest-files stage to Idle"
+        );
+        assert!(!app.largest_files.show_all);
+    }
+
+    #[test]
+    fn largest_files_cancels_on_details_collapse_only_when_scanning_or_need_consent() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // 1) Collapsing Details cancels an active Scanning walk.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_worker = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            while !c_worker.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            walk::LargestFilesScan {
+                cancelled: true,
+                ..Default::default()
+            }
+        });
+        app.details_open = true;
+        app.largest_files.open = true;
+        app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+            handle: Some(handle),
+            cancel: cancel.clone(),
+            counters: Arc::new(walk::Counters::default()),
+        });
+        app.apply(Clicks {
+            details: true,
+            ..Default::default()
+        });
+        assert!(!app.details_open);
+        assert!(cancel.load(Relaxed));
+        assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+
+        // 2) Collapsing Details cancels NeedConsent.
+        app.details_open = true;
+        app.largest_files.stage = LargestFilesStage::NeedConsent {
+            drive_label: Some("USB".into()),
+            drive_kind: Some(DriveKind::Removable),
+        };
+        app.apply(Clicks {
+            details: true,
+            ..Default::default()
+        });
+        assert!(!app.details_open);
+        assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+
+        // 3) Collapsing Details preserves cached Ready results.
+        app.details_open = true;
+        app.largest_files.stage = LargestFilesStage::Ready(walk::LargestFilesScan {
+            total_files: 4,
+            total_bytes: 300 << 20,
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            details: true,
+            ..Default::default()
+        });
+        assert!(!app.details_open);
+        assert!(matches!(
+            app.largest_files.stage,
+            LargestFilesStage::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn largest_files_cancels_on_escape_after_higher_priority_confirmations() {
+        let mut app = showcase();
+        let ctx = egui::Context::default();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_worker = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            while !c_worker.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            walk::LargestFilesScan {
+                cancelled: true,
+                ..Default::default()
+            }
+        });
+        app.largest_files.open = true;
+        app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+            handle: Some(handle),
+            cancel: cancel.clone(),
+            counters: Arc::new(walk::Counters::default()),
+        });
+        app.clean_state = CleanState::Confirm;
+        app.history.confirm_forget = Some(ForgetConfirm::HistoryBlock);
+
+        // 1st Escape dismisses CleanState::Confirm first.
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        assert!(matches!(app.clean_state, CleanState::Idle));
+        assert!(app.history.confirm_forget.is_some());
+        assert!(app.largest_files_running());
+
+        // 2nd Escape dismisses history.confirm_forget before cancelling largest-files scan.
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        assert!(app.history.confirm_forget.is_none());
+        assert!(app.largest_files_running());
+
+        // 3rd Escape cancels the running largest-files scan.
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        assert!(cancel.load(Relaxed));
+        assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+
+        // Escape also cancels NeedConsent when no higher-priority overlay is open.
+        app.largest_files.stage = LargestFilesStage::NeedConsent {
+            drive_label: Some("USB".into()),
+            drive_kind: Some(DriveKind::Removable),
+        };
+        let _ = run_keyboard_frame(&ctx, vec![key_event(egui::Key::Escape)], |ui| app.draw(ui));
+        assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+    }
+
+    #[test]
+    fn largest_files_narrow_strip_shows_inline_status_and_cancel_when_details_closed() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        app.details_open = false;
+
+        // Idle state must not show the inline largest-files scanning status.
+        let idle_texts = painted(|ui| {
+            ui.set_width(760.0);
+            app.narrow_strip(ui, &mut Clicks::default());
+        })
+        .join("\n");
+        assert!(
+            !idle_texts.contains("largest files"),
+            "idle narrow strip should not show scanning status: {idle_texts}"
+        );
+
+        // Active scan with details closed must render inline status and clickable Cancel link.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_worker = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            while !c_worker.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            walk::LargestFilesScan {
+                cancelled: true,
+                ..Default::default()
+            }
+        });
+        let counters = Arc::new(walk::Counters::default());
+        counters.files.store(42, Relaxed);
+        counters.bytes.store(128 << 20, Relaxed);
+        app.largest_files.open = true;
+        app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+            handle: Some(handle),
+            cancel: cancel.clone(),
+            counters,
+        });
+
+        let texts = painted(|ui| {
+            ui.set_width(760.0);
+            app.narrow_strip(ui, &mut Clicks::default());
+        })
+        .join("\n");
+        assert!(
+            texts.contains("largest files") && texts.contains("42 files"),
+            "expected inline scanning status in narrow strip: {texts}"
+        );
+        assert!(
+            texts.contains("Cancel"),
+            "expected inline Cancel link in narrow strip: {texts}"
+        );
+
+        let tree = a11y_tree(|ui| {
+            ui.set_width(760.0);
+            app.narrow_strip(ui, &mut Clicks::default());
+        });
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Link && n.label() == Some("Cancel largest-files scan")
+            }),
+            "expected accessible Cancel largest-files scan link in narrow strip"
+        );
+
+        // Clicking the inline Cancel link sets c.largest_files_cancel and cancels the scan.
+        let ctx = egui::Context::default();
+        let mut first = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.narrow_strip(ui, &mut Clicks::default());
+                });
+            },
+        );
+        first.textures_delta.clear();
+        let cancel_rect = placed(&first)
+            .into_iter()
+            .find(|p| p.text == "Cancel")
+            .expect("Cancel link rect")
+            .rect;
+        let center = cancel_rect.center();
+        let mut clicked = Clicks::default();
+        let mut second = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 400.0))),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.narrow_strip(ui, &mut clicked);
+                });
+            },
+        );
+        second.textures_delta.clear();
+        assert!(
+            clicked.largest_files_cancel,
+            "clicking inline Cancel in narrow strip must set largest_files_cancel"
+        );
+        app.apply(clicked);
+        assert!(cancel.load(Relaxed));
+        assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
     }
 
     #[test]
