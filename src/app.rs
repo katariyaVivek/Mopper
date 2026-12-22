@@ -1180,8 +1180,11 @@ impl CleanError {
         matches!(
             self,
             CleanError::Refused(
-                clean::Refused::AppRunning { .. } | clean::Refused::RunningInside(_)
-            )
+                clean::Refused::AppRunning { .. }
+                    | clean::Refused::RunningInside(_)
+                    | clean::Refused::CantOpen(..)
+                    | clean::Refused::CantCheckRunning(_)
+            ) | CleanError::SpawnFailed(_)
         )
     }
 }
@@ -12401,6 +12404,11 @@ fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Click
                 if button(ui, "Try again", ButtonTone::Standard, can_retry) {
                     c.retry_clean = Some(i);
                 }
+            } else if can_scan_again
+                && matches!(why, CleanError::Refused(clean::Refused::FolderChanged(_)))
+            {
+                ui.add_space(8.0);
+                recovery_link(ui, RecoveryAction::ScanAgain, 12.0, c);
             }
             return;
         }
@@ -12483,7 +12491,7 @@ fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Click
         ui.add_space(4.0);
     }
     let mut actions = Vec::new();
-    if !r.recycled.is_empty() {
+    if !r.recycled.is_empty() || !r.no_bin.is_empty() {
         actions.push(RecoveryAction::Tool(WinTool::RecycleBin));
     }
     if can_scan_again && (!r.in_use.is_empty() || !r.changed.is_empty() || r.stopped) {
@@ -27149,6 +27157,125 @@ mod tests {
         );
     }
 
+    #[test]
+    fn clean_error_can_retry_inline_matches_transient_failures_only() {
+        assert!(CleanError::Refused(clean::Refused::AppRunning {
+            app: "Google Chrome".into(),
+            exe: "chrome.exe".into(),
+        })
+        .can_retry_inline());
+        assert!(
+            CleanError::Refused(clean::Refused::RunningInside("tool.exe".into()))
+                .can_retry_inline()
+        );
+        assert!(CleanError::Refused(clean::Refused::CantOpen(
+            PathBuf::from(r"C:\Temp"),
+            "sharing violation".into(),
+        ))
+        .can_retry_inline());
+        assert!(CleanError::Refused(clean::Refused::CantCheckRunning(
+            "process snapshot failed".into(),
+        ))
+        .can_retry_inline());
+        assert!(CleanError::SpawnFailed("os error 12".into()).can_retry_inline());
+
+        assert!(!CleanError::Refused(clean::Refused::NotCleanable).can_retry_inline());
+        assert!(
+            !CleanError::Refused(clean::Refused::FolderChanged(PathBuf::from(r"C:\missing")))
+                .can_retry_inline()
+        );
+        assert!(
+            !CleanError::Refused(clean::Refused::Linked(PathBuf::from(r"C:\link")))
+                .can_retry_inline()
+        );
+        assert!(
+            !CleanError::Refused(clean::Refused::NowInstalled("Example".into())).can_retry_inline()
+        );
+    }
+
+    #[test]
+    fn what_happened_transient_failures_render_try_again_and_confirm() {
+        let vp = Vec2::new(400.0, 400.0);
+        let transient_cases = [
+            CleanError::Refused(clean::Refused::CantOpen(
+                PathBuf::from(r"C:\Temp"),
+                "sharing violation".into(),
+            )),
+            CleanError::Refused(clean::Refused::CantCheckRunning(
+                "process snapshot failed".into(),
+            )),
+            CleanError::SpawnFailed("os error 12".into()),
+        ];
+
+        for err in transient_cases {
+            let outcome: Result<Receipt, CleanError> = Err(err);
+            let texts = painted(|ui| {
+                ui.set_width(300.0);
+                what_happened(ui, 0, &outcome, "C:", true, true, &mut Clicks::default());
+            });
+            assert!(
+                texts.iter().any(|t| t == "Try again"),
+                "expected Try again for {outcome:?}: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t == "Scan again"),
+                "unexpected Scan again for {outcome:?}: {texts:?}"
+            );
+
+            let clicks = click_text_in(vp, "Try again", |ui, c| {
+                ui.set_width(300.0);
+                what_happened(ui, 0, &outcome, "C:", true, true, c);
+            });
+            assert_eq!(clicks.retry_clean, Some(0));
+
+            let (mut app, _events) = bare_app(KnownDirs::default());
+            let root = PathBuf::from(r"C:\");
+            app.drives.push(DriveState {
+                info: test_drive(&root),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(0.0),
+                denied: vec![],
+            });
+            let f = crate::clean::tests::finding_for(vec![root.join("Temp")], "thumbnails");
+            app.order[f.group as usize].push(0);
+            app.checked.push(true);
+            app.outcome.push(Some(outcome));
+            app.findings.push(f);
+            app.apply(Clicks {
+                retry_clean: Some(0),
+                ..Default::default()
+            });
+            assert!(
+                matches!(app.clean_state, CleanState::Confirm),
+                "inline retry must route through CleanState::Confirm"
+            );
+            assert_eq!(app.retry_only, Some(0));
+        }
+
+        // Non-retryable refusals do not render Try again or enter Confirm.
+        let permanent_cases = [
+            CleanError::Refused(clean::Refused::NotCleanable),
+            CleanError::Refused(clean::Refused::Linked(PathBuf::from(r"C:\link"))),
+            CleanError::Refused(clean::Refused::NowInstalled("Example".into())),
+        ];
+        for err in permanent_cases {
+            let outcome: Result<Receipt, CleanError> = Err(err);
+            let texts = painted(|ui| {
+                ui.set_width(300.0);
+                what_happened(ui, 0, &outcome, "C:", true, true, &mut Clicks::default());
+            });
+            assert!(
+                !texts.iter().any(|t| t == "Try again"),
+                "must omit Try again for {outcome:?}: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t == "Scan again"),
+                "must omit Scan again for {outcome:?}: {texts:?}"
+            );
+        }
+    }
+
     /// Tests that start a fake `chrome.exe` and tests that need no Chrome
     /// running share the real process list; this keeps them from overlapping.
     static CHROME_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -29872,6 +29999,106 @@ mod tests {
             what_happened(ui, 0, &changed_outcome, "C:", true, true, c);
         });
         assert!(c_changed.scan_again);
+    }
+
+    #[test]
+    fn what_happened_folder_changed_renders_scan_again_with_busy_guard() {
+        let outcome: Result<Receipt, CleanError> = Err(CleanError::Refused(
+            clean::Refused::FolderChanged(PathBuf::from(r"C:\Temp\stale")),
+        ));
+        let vp = Vec2::new(400.0, 400.0);
+
+        let texts = painted(|ui| {
+            ui.set_width(260.0);
+            what_happened(ui, 0, &outcome, "C:", true, true, &mut Clicks::default());
+        });
+        assert!(
+            texts.iter().any(|t| t == "Scan again"),
+            "expected Scan again for FolderChanged: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Try again"),
+            "must omit Try again for FolderChanged: {texts:?}"
+        );
+
+        let clicks = click_text_in(vp, "Scan again", |ui, c| {
+            ui.set_width(260.0);
+            what_happened(ui, 0, &outcome, "C:", true, true, c);
+        });
+        assert!(clicks.scan_again);
+
+        let busy_texts = painted(|ui| {
+            ui.set_width(260.0);
+            what_happened(ui, 0, &outcome, "C:", false, false, &mut Clicks::default());
+        });
+        assert!(
+            !busy_texts.iter().any(|t| t == "Scan again"),
+            "must omit Scan again when busy: {busy_texts:?}"
+        );
+    }
+
+    #[test]
+    fn what_happened_no_bin_receipt_renders_single_open_recycle_bin_link() {
+        let vp = Vec2::new(400.0, 600.0);
+
+        // no_bin-only receipt shows Open Recycle Bin and wires it to WinTool::RecycleBin.
+        let mut no_bin_only = Receipt {
+            measured: 800,
+            ..Default::default()
+        };
+        no_bin_only.no_bin.count = 1;
+        no_bin_only.no_bin.bytes = 800;
+        let outcome: Result<Receipt, CleanError> = Ok(no_bin_only);
+
+        let texts = painted(|ui| {
+            ui.set_width(240.0);
+            what_happened(ui, 0, &outcome, "C:", true, true, &mut Clicks::default());
+        });
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|t| t.as_str() == "Open Recycle Bin")
+                .count(),
+            1,
+            "{texts:?}"
+        );
+
+        let clicks = click_text_in(vp, "Open Recycle Bin", |ui, c| {
+            ui.set_width(240.0);
+            what_happened(ui, 0, &outcome, "C:", true, true, c);
+        });
+        assert_eq!(clicks.tool, Some(WinTool::RecycleBin));
+
+        // When both recycled and no_bin are non-empty, Open Recycle Bin appears only once.
+        let mut both = Receipt {
+            measured: 1_000,
+            ..Default::default()
+        };
+        both.recycled.add("old.dat".into(), 200);
+        both.no_bin.count = 1;
+        both.no_bin.bytes = 800;
+        let both_outcome: Result<Receipt, CleanError> = Ok(both);
+
+        let both_texts = painted(|ui| {
+            ui.set_width(240.0);
+            what_happened(
+                ui,
+                0,
+                &both_outcome,
+                "C:",
+                true,
+                true,
+                &mut Clicks::default(),
+            );
+        });
+        assert_eq!(
+            both_texts
+                .iter()
+                .filter(|t| t.as_str() == "Open Recycle Bin")
+                .count(),
+            1,
+            "{both_texts:?}"
+        );
     }
 
     #[test]
