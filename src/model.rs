@@ -252,6 +252,13 @@ pub enum ScanEvent {
         total: u64,
         free: u64,
     },
+    /// Refreshed free space (and optional Recycle Bin size) for an
+    /// already-scanned drive after a single-drive tree rescan.
+    DriveSpace {
+        drive: usize,
+        free: u64,
+        recycle_bin: Option<u64>,
+    },
     /// Known folders on none of the listed drives (e.g. a `\\server\share`
     /// path). Mopper never reads them; the window says so.
     Unlisted(Vec<(&'static str, std::path::PathBuf)>),

@@ -134,6 +134,18 @@ pub fn run(out_path: &str, include_paths: bool) -> std::io::Result<()> {
                     d.free = free;
                 }
             }
+            ScanEvent::DriveSpace {
+                drive,
+                free,
+                recycle_bin,
+            } => {
+                if let Some(d) = drives.get_mut(drive) {
+                    d.free = free;
+                    if let Some(bytes) = recycle_bin {
+                        d.recycle_bin = bytes;
+                    }
+                }
+            }
             ScanEvent::DriveDone {
                 drive,
                 seconds,

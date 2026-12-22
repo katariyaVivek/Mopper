@@ -343,6 +343,7 @@ struct Clicks {
     inspect: Option<PathBuf>,
     inspect_trigger: Option<egui::Id>,
     inspect_confirm: bool,
+    inspect_refresh: bool,
     inspect_close: bool,
     inspect_child: Option<String>,
     inspect_descendant: Option<Vec<String>>,
@@ -364,10 +365,12 @@ enum InspectOutcome {
     Ready {
         root_node: DirNode,
         big_files: Vec<(String, u64)>,
+        free_space: Option<u64>,
     },
     Link,
     File {
         size: u64,
+        free_space: Option<u64>,
     },
     Error(String),
 }
@@ -1637,15 +1640,21 @@ impl MopperApp {
         }
     }
 
-    /// Reuse cached `DriveState.tree` data by reference as an immediate preview
-    /// when the folder is already above 1 MiB.
-    fn cached_preview(&self, path: &Path) -> Option<CachedPreviewRef> {
-        let (drive_idx, d) = self
-            .drives
+    /// Index of the drive with the longest root prefix containing `path`.
+    fn owning_drive_index(&self, path: &Path) -> Option<usize> {
+        self.drives
             .iter()
             .enumerate()
             .filter(|(_, d)| is_within(path, &d.info.root))
-            .max_by_key(|(_, d)| platform::norm(&d.info.root).len())?;
+            .max_by_key(|(_, d)| platform::norm(&d.info.root).len())
+            .map(|(idx, _)| idx)
+    }
+
+    /// Reuse cached `DriveState.tree` data by reference as an immediate preview
+    /// when the folder is already above 1 MiB.
+    fn cached_preview(&self, path: &Path) -> Option<CachedPreviewRef> {
+        let drive_idx = self.owning_drive_index(path)?;
+        let d = self.drives.get(drive_idx)?;
         let rel_path = platform::rel_comps(path, &d.info.root);
         let node = if rel_path.is_empty() {
             Some(&d.tree)
@@ -1665,6 +1674,30 @@ impl MopperApp {
     fn open_inspect(&mut self, raw_path: PathBuf, confirmed: bool) {
         self.scroll_to_inspect = true;
         self.start_inspect(raw_path, confirmed, true);
+    }
+
+    /// Re-measure the active *Inspected folder* card in place without reusing
+    /// stale `cached_preview` data, preserving `root_path` and `rel_path`.
+    fn refresh_inspect(&mut self) {
+        let Some(insp) = self.inspected.as_ref() else {
+            return;
+        };
+        if !matches!(
+            insp.stage,
+            InspectStage::Ready { .. } | InspectStage::File { .. }
+        ) {
+            return;
+        }
+        let root_path = insp.root_path.clone();
+        let prev_rel_path = insp.rel_path.clone();
+        let prev_sort = insp.sort;
+        let prev_show_all = insp.show_all;
+        self.start_inspect(root_path, true, false);
+        if let Some(insp) = self.inspected.as_mut() {
+            insp.rel_path = prev_rel_path;
+            insp.sort = prev_sort;
+            insp.show_all = prev_show_all;
+        }
     }
 
     fn start_inspect(&mut self, raw_path: PathBuf, confirmed: bool, use_preview: bool) {
@@ -1702,6 +1735,10 @@ impl MopperApp {
             )
         } else {
             let preview = use_preview.then(|| self.cached_preview(&path)).flatten();
+            let owning_drive_root = self
+                .owning_drive_index(&path)
+                .and_then(|idx| self.drives.get(idx))
+                .map(|d| d.info.root.clone());
             let cancel = Arc::new(AtomicBool::new(false));
             let counters = Arc::new(walk::Counters::default());
             let c_flag = cancel.clone();
@@ -1731,7 +1768,11 @@ impl MopperApp {
                     }
                     let outcome = match kind {
                         platform::PathKind::Link => InspectOutcome::Link,
-                        platform::PathKind::File(size) => InspectOutcome::File { size },
+                        platform::PathKind::File(size) => {
+                            let free_space =
+                                owning_drive_root.as_deref().and_then(platform::free_space);
+                            InspectOutcome::File { size, free_space }
+                        }
                         platform::PathKind::NotFound => {
                             InspectOutcome::Error("That folder wasn't found.".into())
                         }
@@ -1752,19 +1793,22 @@ impl MopperApp {
                                 };
                                 let (mut node, big_files) =
                                     w.walk_with_top_files(&walk_path, name, 5);
-                                let big_files = if c_flag.load(Relaxed) {
-                                    Vec::new()
+                                let (big_files, free_space) = if c_flag.load(Relaxed) {
+                                    (Vec::new(), None)
                                 } else {
                                     prune_inspect_tree(
                                         &mut node,
                                         INSPECT_MAX_NODES,
                                         INSPECT_PRUNE_MIN_BYTES,
                                     );
-                                    big_files
+                                    let free =
+                                        owning_drive_root.as_deref().and_then(platform::free_space);
+                                    (big_files, free)
                                 };
                                 InspectOutcome::Ready {
                                     root_node: node,
                                     big_files,
+                                    free_space,
                                 }
                             }
                         }
@@ -1872,6 +1916,7 @@ impl MopperApp {
                 if walk.handle.as_ref().is_some_and(|h| h.is_finished())
         );
         if walk_finished {
+            let mut updated_free: Option<(PathBuf, u64)> = None;
             if let Some(insp) = self.inspected.as_mut() {
                 let old = std::mem::replace(&mut insp.stage, InspectStage::Error(String::new()));
                 if let InspectStage::Measuring { mut walk, .. } = old {
@@ -1879,21 +1924,54 @@ impl MopperApp {
                         Some(Ok(InspectOutcome::Ready {
                             root_node,
                             big_files,
-                        })) => InspectStage::Ready {
-                            root_node,
-                            big_files,
-                        },
-                        Some(Ok(InspectOutcome::Link)) => InspectStage::Link,
-                        Some(Ok(InspectOutcome::File { size })) => InspectStage::File { size },
-                        Some(Ok(InspectOutcome::Error(msg))) => InspectStage::Error(msg),
-                        _ => InspectStage::Error(
-                            "Measuring that folder stopped unexpectedly.".into(),
-                        ),
+                            free_space,
+                        })) => {
+                            while !insp.rel_path.is_empty()
+                                && node_at(&root_node, &insp.rel_path).is_none()
+                            {
+                                insp.rel_path.pop();
+                            }
+                            if let Some(free) = free_space {
+                                updated_free = Some((insp.root_path.clone(), free));
+                            }
+                            InspectStage::Ready {
+                                root_node,
+                                big_files,
+                            }
+                        }
+                        Some(Ok(InspectOutcome::Link)) => {
+                            insp.rel_path.clear();
+                            InspectStage::Link
+                        }
+                        Some(Ok(InspectOutcome::File { size, free_space })) => {
+                            insp.rel_path.clear();
+                            if let Some(free) = free_space {
+                                updated_free = Some((insp.root_path.clone(), free));
+                            }
+                            InspectStage::File { size }
+                        }
+                        Some(Ok(InspectOutcome::Error(msg))) => {
+                            insp.rel_path.clear();
+                            InspectStage::Error(msg)
+                        }
+                        _ => {
+                            insp.rel_path.clear();
+                            InspectStage::Error(
+                                "Measuring that folder stopped unexpectedly.".into(),
+                            )
+                        }
                     };
                     insp.cache = None;
                     if matches!(insp.stage, InspectStage::Ready { .. }) && !insp.rel_path.is_empty()
                     {
                         insp.refresh_big_files();
+                    }
+                }
+            }
+            if let Some((path, free)) = updated_free {
+                if let Some(idx) = self.owning_drive_index(&path) {
+                    if let Some(d) = self.drives.get_mut(idx) {
+                        d.info.free = free;
                     }
                 }
             }
@@ -2815,6 +2893,20 @@ impl MopperApp {
                         d.info.label = label;
                         d.info.total = total;
                         d.info.free = free;
+                    }
+                }
+                ScanEvent::DriveSpace {
+                    drive,
+                    free,
+                    recycle_bin,
+                } => {
+                    if let Some(d) = self.drives.get_mut(drive) {
+                        d.info.free = free;
+                        if let Some(bytes) = recycle_bin {
+                            if !self.bin_after_clean.contains(&d.info.root) {
+                                d.info.recycle_bin = bytes;
+                            }
+                        }
                     }
                 }
                 ScanEvent::DriveDone {
@@ -4898,7 +4990,23 @@ impl MopperApp {
             CloseGuard::Prompt | CloseGuard::Draining { .. }
         );
 
-        // Global keyboard shortcuts (Escape cancellation and F5 / Ctrl+R scan).
+        // Global keyboard shortcuts (Ctrl+F5 inspected-folder refresh and F5 / Ctrl+R full scan).
+        let can_refresh_inspect = self.inspected.as_ref().is_some_and(|insp| {
+            matches!(
+                insp.stage,
+                InspectStage::Ready { .. } | InspectStage::File { .. }
+            )
+        });
+        if !modal_open
+            && can_refresh_inspect
+            && ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::CTRL, egui::Key::F5)
+                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::F5)
+            })
+        {
+            c.inspect_refresh = true;
+            ui.ctx().request_repaint();
+        }
         if !modal_open
             && self.can_scan_again()
             && ui.input_mut(|i| {
@@ -5636,33 +5744,52 @@ impl MopperApp {
             }
         }
         if let Some(d) = c.scan_drive {
-            if self.scan_drive_blocker().is_none() {
+            let is_rescan = self
+                .drives
+                .get(d)
+                .is_some_and(|s| matches!(s.status, DriveStatus::Done(_)));
+            let allowed = if is_rescan {
+                self.scan_again_blocker().is_none()
+            } else {
+                self.scan_drive_blocker().is_none()
+            };
+            if allowed {
                 if let Some(s) = self.drives.get_mut(d) {
-                    if matches!(
+                    let cmd = if is_rescan {
+                        Some(Command::RescanDriveTree(d))
+                    } else if matches!(
                         s.status,
                         DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
-                    ) && self.scan.commands.send(Command::ScanDrive(d)).is_ok()
-                    {
-                        let root = s.info.root.clone();
-                        s.status = DriveStatus::Queued;
-                        let old_tree = std::mem::replace(
-                            &mut s.tree,
-                            DirNode {
-                                name: s.info.root.display().to_string(),
-                                ..Default::default()
-                            },
-                        );
-                        drop_tree_off_ui(old_tree);
-                        s.root_files.clear();
-                        s.denied.clear();
-                        self.bin_after_clean.retain(|p| p != &root);
-                        self.scans_running += 1;
-                        self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
-                        self.drive_search_cache = None;
-                        if self.largest_files.drive_root.as_ref() == Some(&root) {
-                            self.reset_largest_files();
+                    ) {
+                        Some(Command::ScanDrive(d))
+                    } else {
+                        None
+                    };
+                    if let Some(cmd) = cmd {
+                        if self.scan.commands.send(cmd).is_ok() {
+                            let root = s.info.root.clone();
+                            s.status = DriveStatus::Queued;
+                            let old_tree = std::mem::replace(
+                                &mut s.tree,
+                                DirNode {
+                                    name: s.info.root.display().to_string(),
+                                    ..Default::default()
+                                },
+                            );
+                            drop_tree_off_ui(old_tree);
+                            s.root_files.clear();
+                            s.denied.clear();
+                            self.bin_after_clean.retain(|p| p != &root);
+                            self.scans_running += 1;
+                            self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+                            self.drive_search_cache = None;
+                            if self.largest_files.drive_root.as_ref() == Some(&root) {
+                                self.reset_largest_files();
+                            }
+                            if !is_rescan {
+                                self.clear_drive_findings(d);
+                            }
                         }
-                        self.clear_drive_findings(d);
                     }
                 }
             }
@@ -5822,6 +5949,9 @@ impl MopperApp {
             if let Some(path) = self.inspected.as_ref().map(|i| i.root_path.clone()) {
                 self.open_inspect(path, true);
             }
+        }
+        if c.inspect_refresh {
+            self.refresh_inspect();
         }
         if c.inspect_close && self.inspected.is_some() {
             self.history.confirm_forget = None;
@@ -8239,11 +8369,17 @@ impl MopperApp {
 
     fn other_drives(&self, ui: &mut Ui, c: &mut Clicks) {
         let scan_blocker = self.scan_drive_blocker();
+        let rescan_blocker = self.scan_again_blocker();
         for (i, d) in self.drives.iter().enumerate() {
             if i == self.drive_sel {
                 continue;
             }
-            match drive_row(ui, i, d, scan_blocker) {
+            let blocker = if matches!(d.status, DriveStatus::Done(_)) {
+                rescan_blocker
+            } else {
+                scan_blocker
+            };
+            match drive_row(ui, i, d, blocker) {
                 DriveRowAction::Scan => c.scan_drive = Some(i),
                 DriveRowAction::Select => c.drive = Some(i),
                 DriveRowAction::None => {}
@@ -9137,9 +9273,42 @@ impl MopperApp {
                         | InspectStage::Error(_)
                         | InspectStage::Measuring { preview: None, .. } => None,
                     };
+                    let can_refresh = matches!(
+                        insp.stage,
+                        InspectStage::Ready { .. } | InspectStage::File { .. }
+                    );
+                    if matches!(insp.stage, InspectStage::Ready { .. }) {
+                        if let Some(letter) = self
+                            .owning_drive_index(&current_path)
+                            .and_then(|idx| self.drives.get(idx))
+                            .map(DriveState::letter)
+                        {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Drive overview updates when you rescan {letter}."
+                                    ))
+                                    .size(12.0)
+                                    .color(MIST),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        if can_refresh {
+                            if link_labeled(
+                                ui,
+                                "Refresh (Ctrl+F5)",
+                                &format!("Refresh: {title}"),
+                                13.0,
+                            ) {
+                                c.inspect_refresh = true;
+                            }
+                            ui.label(RichText::new("·").size(13.0).color(MIST));
+                        }
                         if link_labeled(
                             ui,
                             "Show in Explorer",
@@ -13831,14 +14000,17 @@ fn drive_row(
     scan_blocker: Option<&str>,
 ) -> DriveRowAction {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
-    let can_scan = matches!(
-        d.status,
-        DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
-    );
+    let is_rescan = matches!(d.status, DriveStatus::Done(_));
+    let can_scan = is_rescan
+        || matches!(
+            d.status,
+            DriveStatus::NotScanned | DriveStatus::Failed(_) | DriveStatus::Stopped
+        );
     let scan_rect = can_scan.then(|| {
+        let width = if is_rescan { 54.0 } else { 48.0 };
         Rect::from_min_size(
-            Pos2::new(rect.max.x - 52.0, rect.center().y - 12.0),
-            Vec2::new(48.0, 24.0),
+            Pos2::new(rect.max.x - (width + 4.0), rect.center().y - 12.0),
+            Vec2::new(width, 24.0),
         )
     });
     let row_rect = match scan_rect {
@@ -13913,7 +14085,9 @@ fn drive_row(
     }
 
     if let Some(sr) = scan_rect {
-        let lbl = if matches!(d.status, DriveStatus::Failed(_)) {
+        let lbl = if is_rescan {
+            "Rescan"
+        } else if matches!(d.status, DriveStatus::Failed(_)) {
             "Retry"
         } else {
             "Scan"
@@ -23050,6 +23224,7 @@ mod tests {
             .try_iter()
             .map(|c| match c {
                 Command::ScanDrive(i) => format!("ScanDrive({i})"),
+                Command::RescanDriveTree(i) => format!("RescanDriveTree({i})"),
                 Command::Rescan => "Rescan".into(),
                 Command::Stop => "Stop".into(),
             })
@@ -23663,6 +23838,7 @@ mod tests {
                         InspectOutcome::Ready {
                             root_node: finished_root,
                             big_files: vec![("root_big.bin".into(), 2048)],
+                            free_space: None,
                         }
                     })),
                     cancel: Arc::new(AtomicBool::new(false)),
@@ -34914,6 +35090,7 @@ mod tests {
                         InspectOutcome::Ready {
                             root_node: DirNode::default(),
                             big_files: vec![],
+                            free_space: None,
                         }
                     })),
                     cancel: Arc::new(AtomicBool::new(false)),
@@ -51555,5 +51732,406 @@ mod tests {
             "scanning drive must preserve scan progress in status_parts: {:?}",
             app.status_parts()
         );
+    }
+
+    #[test]
+    fn ctrl_f5_and_refresh_link_remeasure_inspected_folder_bypass_preview_and_update_free_space() {
+        let (base, dirs, _ex) = setup("ui-inspect-refresh");
+        let downloads = base.join("Downloads");
+        let sub = downloads.join("Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.bin"), vec![1u8; 4096]).unwrap();
+        std::fs::write(sub.join("b.bin"), vec![2u8; 8192]).unwrap();
+
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        let mut d = test_drive(&base);
+        d.free = 123;
+        events_tx.send(ScanEvent::Drives(vec![d])).unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+        // Seed a large cached tree entry (> 1 MiB) so `cached_preview` would match on open_inspect.
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.drives[0].tree = DirNode {
+            name: base.display().to_string(),
+            bytes: 5 * 1024 * 1024,
+            files: 2,
+            children: vec![DirNode {
+                name: "Downloads".into(),
+                bytes: 5 * 1024 * 1024,
+                files: 2,
+                children: vec![DirNode {
+                    name: "Sub".into(),
+                    bytes: 5 * 1024 * 1024,
+                    files: 2,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Open Downloads, finish initial walk, then navigate into Sub.
+        app.open_inspect(downloads.clone(), true);
+        assert!(matches!(
+            app.inspected.as_ref().map(|i| &i.stage),
+            Some(InspectStage::Measuring {
+                preview: Some(_),
+                ..
+            })
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.poll_inspect().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.apply(Clicks {
+            inspect_child: Some("Sub".into()),
+            ..Default::default()
+        });
+        while app.poll_inspect().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Verify Refresh (Ctrl+F5) link and helper note render in inspected_block.
+        let texts = painted(|ui| {
+            ui.set_width(720.0);
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("Refresh (Ctrl+F5)"),
+            "expected Refresh (Ctrl+F5) link in inspected_block: {joined}"
+        );
+        assert!(
+            joined.contains("Drive overview updates when you rescan"),
+            "expected drive overview helper note in inspected_block: {joined}"
+        );
+
+        // Delete b.bin externally, reset drive free space to sentinel 123, and press Ctrl+F5.
+        std::fs::remove_file(sub.join("b.bin")).unwrap();
+        app.drives[0].info.free = 123;
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let _ = step(
+            &ctx,
+            key_input(egui::Key::F5, egui::Modifiers::CTRL),
+            &mut app,
+        );
+
+        assert!(
+            commands_rx.try_recv().is_err(),
+            "Ctrl+F5 must not send Command::Rescan"
+        );
+        assert!(!app.restarting, "Ctrl+F5 must not trigger full Scan again");
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Measuring { preview: None, .. })
+            ),
+            "Refresh must bypass cached_preview so stale sizes never flash"
+        );
+        assert_eq!(
+            app.inspected.as_ref().map(|i| i.rel_path.clone()),
+            Some(vec!["Sub".to_string()]),
+            "Refresh must preserve rel_path"
+        );
+
+        while app.poll_inspect().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.poll_inspect().is_none(),
+            "poll_inspect must return None once idle (zero idle repaints)"
+        );
+        let node = app
+            .inspected
+            .as_ref()
+            .and_then(|i| i.current_node(&app.drives))
+            .expect("Sub node after refresh");
+        assert_eq!(node.bytes, 4096, "refreshed Sub size must reflect deletion");
+        assert_eq!(
+            app.inspected.as_ref().map(|i| i.rel_path.clone()),
+            Some(vec!["Sub".to_string()]),
+            "rel_path must remain intact when Sub still exists"
+        );
+        assert_ne!(
+            app.drives[0].info.free, 123,
+            "owning drive free space must update from platform::free_space"
+        );
+
+        // Delete Sub completely and refresh via Clicks::inspect_refresh -> rel_path clamps back to root.
+        std::fs::remove_dir_all(&sub).unwrap();
+        app.apply(Clicks {
+            inspect_refresh: true,
+            ..Default::default()
+        });
+        while app.poll_inspect().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.inspected.as_ref().map(|i| i.rel_path.clone()),
+            Some(Vec::<String>::new()),
+            "deleted subfolder rel_path must clamp back to root_path"
+        );
+
+        // Plain F5 must remain mapped to full Scan again.
+        let _ = step(
+            &ctx,
+            key_input(egui::Key::F5, egui::Modifiers::NONE),
+            &mut app,
+        );
+        assert!(
+            matches!(commands_rx.try_recv(), Ok(Command::Rescan)),
+            "F5 must still trigger full Command::Rescan"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn single_drive_rescan_from_drive_row_preserves_other_drives_findings_and_respects_blockers() {
+        let (base, dirs, _ex) = setup("ui-single-drive-rescan");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (commands, commands_rx) = std::sync::mpsc::channel();
+        let scan = Scan {
+            events,
+            commands,
+            cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+        };
+        let mut app = MopperApp::with(scan, dirs);
+        let c_drive = test_drive(Path::new(r"C:\"));
+        let mut d_drive = test_drive(Path::new(r"D:\"));
+        d_drive.label = "Data".into();
+        let mut e_drive = test_drive(Path::new(r"E:\"));
+        e_drive.kind = DriveKind::Removable;
+        e_drive.label = "Backup".into();
+
+        events_tx
+            .send(ScanEvent::Drives(vec![c_drive, d_drive, e_drive]))
+            .unwrap();
+        events_tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        // Mark all three drives as already scanned (including opted-in external E:).
+        for (idx, name) in [(0, "Users"), (1, "Games"), (2, "Photos")] {
+            app.drives[idx].status = DriveStatus::Done(1.5);
+            app.drives[idx].tree.bytes = 10 * 1024 * 1024;
+            app.drives[idx].tree.children.push(DirNode {
+                name: name.into(),
+                bytes: 10 * 1024 * 1024,
+                files: 5,
+                ..Default::default()
+            });
+            app.drives[idx].root_files = vec![("root.dat".into(), 1024)];
+            app.drives[idx].denied = vec![app.drives[idx].info.root.join("Locked")];
+        }
+
+        // Seed existing findings on C: and D:.
+        events_tx
+            .send(ScanEvent::Finding(Box::new(Finding {
+                group: Group::CachesTemp,
+                title: "C cache".into(),
+                app: "AppC".into(),
+                paths: vec![PathBuf::from(r"C:\Cache")],
+                bytes: 5 * 1024 * 1024,
+                files: 3,
+                newest: 0,
+                confidence: Confidence::Verified,
+                action: Action::DeleteNow,
+                consequence: "Rebuilt.".into(),
+                evidence: vec![],
+                personal: vec![],
+                inside: vec![],
+                preselect: true,
+                rebuilt: true,
+                rule: Some("thumbnails"),
+                scope: Scope::default(),
+                seen: vec![],
+                measured_at: 0,
+                unreadable: 0,
+                exclude: vec![],
+                denied: vec![],
+                left_by: None,
+            })))
+            .unwrap();
+        events_tx
+            .send(ScanEvent::Finding(Box::new(Finding {
+                group: Group::Leftovers,
+                title: "D leftover".into(),
+                app: "AppD".into(),
+                paths: vec![PathBuf::from(r"D:\OldApp")],
+                bytes: 8 * 1024 * 1024,
+                files: 4,
+                newest: 0,
+                confidence: Confidence::Possible,
+                action: Action::Recycle,
+                consequence: "Recycled.".into(),
+                evidence: vec![],
+                personal: vec![],
+                inside: vec![],
+                preselect: false,
+                rebuilt: false,
+                rule: None,
+                scope: Scope::default(),
+                seen: vec![],
+                measured_at: 0,
+                unreadable: 0,
+                exclude: vec![],
+                denied: vec![],
+                left_by: None,
+            })))
+            .unwrap();
+        app.drain_events();
+        assert_eq!(app.findings.len(), 2);
+
+        // With C: selected, D: and E: both expose enabled "Rescan" links in other_drives.
+        app.drive_sel = 0;
+        let tree = a11y_tree(|ui| app.other_drives(ui, &mut Clicks::default()));
+        let rescan_d = find_a11y(&tree, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Rescan D:")
+        });
+        let rescan_e = find_a11y(&tree, |n| {
+            n.role() == a11y::Role::Button && n.label() == Some("Rescan E:")
+        });
+        assert!(
+            !rescan_d.is_disabled(),
+            "Rescan D: should be enabled when idle"
+        );
+        assert!(
+            !rescan_e.is_disabled(),
+            "Rescan E: should be enabled when idle"
+        );
+
+        // Blockers disable Rescan D: and reject dispatch.
+        let check_blocked = |app: &mut MopperApp, label: &str| {
+            let reason = app
+                .scan_again_blocker()
+                .expect("expected scan_again_blocker");
+            let blocked_tree = a11y_tree(|ui| app.other_drives(ui, &mut Clicks::default()));
+            let btn = find_a11y(&blocked_tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some("Rescan D:")
+            });
+            assert!(btn.is_disabled(), "{label}: Rescan D: must be disabled");
+            assert_eq!(btn.description(), Some(reason), "{label}");
+            app.apply(Clicks {
+                scan_drive: Some(1),
+                ..Default::default()
+            });
+            assert!(
+                commands_rx.try_recv().is_err(),
+                "{label}: blocked Rescan D: must not send any command"
+            );
+            assert!(matches!(app.drives[1].status, DriveStatus::Done(_)));
+        };
+
+        app.scans_running = 1;
+        check_blocked(&mut app, "active scan");
+        app.scans_running = 0;
+
+        app.clean_state = CleanState::Confirm;
+        check_blocked(&mut app, "cleanup confirm");
+        app.clean_state = CleanState::Idle;
+
+        app.retry = Some(test_retry_state(0, 1, false));
+        check_blocked(&mut app, "admin retry");
+        app.retry = None;
+
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "Zzq".into(),
+                removable: true,
+                ..Default::default()
+            },
+            stage: Stage::Waiting {
+                checked: Instant::now(),
+                gone: None,
+                process: None,
+                started: Instant::now(),
+                exited: None,
+            },
+        });
+        check_blocked(&mut app, "active uninstall");
+        app.uninstall = None;
+
+        // Dispatch Rescan on D: (index 1) while idle.
+        app.apply(Clicks {
+            scan_drive: Some(1),
+            ..Default::default()
+        });
+        assert!(
+            matches!(commands_rx.try_recv(), Ok(Command::RescanDriveTree(1))),
+            "Rescan on Done drive must send Command::RescanDriveTree(1)"
+        );
+        assert_eq!(app.drives[1].status, DriveStatus::Queued);
+        assert!(app.drives[1].tree.children.is_empty());
+        assert!(app.drives[1].root_files.is_empty());
+        assert!(app.drives[1].denied.is_empty());
+
+        // C: and opted-in external E: remain completely intact.
+        assert!(matches!(app.drives[0].status, DriveStatus::Done(_)));
+        assert_eq!(app.drives[0].tree.children.len(), 1);
+        assert!(matches!(app.drives[2].status, DriveStatus::Done(_)));
+        assert_eq!(app.drives[2].tree.children.len(), 1);
+        // Existing findings are preserved (not cleared or duplicated).
+        assert_eq!(app.findings.len(), 2);
+
+        // Complete the single-drive rescan with updated free space and Recycle Bin.
+        events_tx
+            .send(ScanEvent::DriveRootFiles {
+                drive: 1,
+                files: vec![],
+                bytes: 0,
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveChild {
+                drive: 1,
+                node: DirNode {
+                    name: "Games".into(),
+                    bytes: 4 * 1024 * 1024,
+                    files: 2,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveDone {
+                drive: 1,
+                seconds: 0.4,
+                files: 2,
+                dirs: 1,
+                bytes: 4 * 1024 * 1024,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveSpace {
+                drive: 1,
+                free: 999_000_000,
+                recycle_bin: Some(12_345),
+            })
+            .unwrap();
+        events_tx
+            .send(ScanEvent::DriveScanDone { drive: 1 })
+            .unwrap();
+        app.drain_events();
+
+        assert!(matches!(app.drives[1].status, DriveStatus::Done(_)));
+        assert_eq!(app.drives[1].tree.bytes, 4 * 1024 * 1024);
+        assert_eq!(app.drives[1].info.free, 999_000_000);
+        assert_eq!(app.drives[1].info.recycle_bin, 12_345);
+        assert_eq!(app.scans_running, 0);
+        assert_eq!(app.findings.len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

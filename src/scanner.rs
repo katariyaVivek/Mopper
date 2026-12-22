@@ -22,6 +22,10 @@ const MB: u64 = 1024 * 1024;
 
 pub enum Command {
     ScanDrive(usize),
+    /// Re-walk one already-scanned drive and refresh its free space and
+    /// Recycle Bin without re-running targeted cache/leftover scans or
+    /// clearing other drives.
+    RescanDriveTree(usize),
     /// Start over: list the drives and known folders again and scan as at
     /// start. Drives that wait for *Scan* wait again (decision 7).
     Rescan,
@@ -213,6 +217,22 @@ pub(crate) fn serve(
                 }
                 // Sent even for a drive that isn't listed, so the window
                 // never waits for a scan that won't happen.
+                if cx.cancelled() {
+                    cx.send(ScanEvent::DriveScanStopped { drive: i });
+                } else {
+                    cx.send(ScanEvent::DriveScanDone { drive: i });
+                }
+            }
+            Ok(Command::RescanDriveTree(i)) => {
+                if cx.cancelled() {
+                    cx.send(ScanEvent::DriveScanStopped { drive: i });
+                    continue;
+                }
+                if let Some(d) = drives.get(i) {
+                    pace::set_active(true);
+                    pool.install(|| rescan_drive_tree(&cx, i, d));
+                    pace::set_active(false);
+                }
                 if cx.cancelled() {
                     cx.send(ScanEvent::DriveScanStopped { drive: i });
                 } else {
@@ -438,6 +458,38 @@ fn opted_in_with(
             |cx| leftovers::candidates_cancellable(&cx.dirs, &cx.cancel),
         );
         cx.dirs = internal;
+    }
+}
+
+/// Re-walks one already-scanned drive and refreshes its free space and Recycle
+/// Bin without re-running targeted cache/leftover scans (so existing checklist
+/// rows are never duplicated).
+fn rescan_drive_tree(cx: &Ctx, i: usize, d: &Drive) {
+    rescan_drive_tree_with(cx, i, d, &platform::free_space, &platform::recycle_bin);
+}
+
+fn rescan_drive_tree_with(
+    cx: &Ctx,
+    i: usize,
+    d: &Drive,
+    measure_free: &impl Fn(&Path) -> Option<u64>,
+    measure_bin: &impl Fn(&Path) -> u64,
+) {
+    if cx.cancelled() || !walk_drive(cx, i, d) {
+        return;
+    }
+    let free = measure_free(&d.root);
+    let recycle_bin = (d.kind != DriveKind::Network).then(|| measure_bin(&d.root));
+    if !cx.cancelled() {
+        if let Some(free) = free {
+            cx.send(ScanEvent::DriveSpace {
+                drive: i,
+                free,
+                recycle_bin,
+            });
+        } else if let Some(bytes) = recycle_bin {
+            cx.send(ScanEvent::RecycleBin { drive: i, bytes });
+        }
     }
 }
 
@@ -1345,6 +1397,15 @@ pub(crate) mod tests {
                 } => {
                     format!(
                         "DriveInfo {{ drive: {drive}, label: {label:?}, total: {total}, free: {free} }}"
+                    )
+                }
+                ScanEvent::DriveSpace {
+                    drive,
+                    free,
+                    recycle_bin,
+                } => {
+                    format!(
+                        "DriveSpace {{ drive: {drive}, free: {free}, recycle_bin: {recycle_bin:?} }}"
                     )
                 }
                 ScanEvent::DriveDone { drive, .. } => format!("DriveDone {{ drive: {drive} }}"),
@@ -3542,5 +3603,164 @@ pub(crate) mod tests {
         let _ = (serial_fast, serial_apps);
 
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn rescan_drive_tree_rewalks_drive_refreshes_space_and_skips_targeted_findings() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-rescan-drive-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let c_root = base.join("C");
+        let d_root = base.join("D");
+        let local_appdata = c_root.join("AppData").join("Local");
+        let explorer = local_appdata
+            .join("Microsoft")
+            .join("Windows")
+            .join("Explorer");
+        let d_games = d_root.join("Games");
+        fs::create_dir_all(&explorer).unwrap();
+        fs::create_dir_all(&d_games).unwrap();
+        // > 1 MiB thumbnail cache on C: that `targeted` would normally report as a Finding.
+        fs::write(
+            explorer.join("thumbcache_256.db"),
+            vec![1u8; 2 * 1024 * 1024],
+        )
+        .unwrap();
+        // Two files on D: totaling > 2 MiB.
+        fs::write(d_games.join("a.bin"), vec![2u8; 1500 * 1024]).unwrap();
+        fs::write(d_games.join("b.bin"), vec![3u8; 1500 * 1024]).unwrap();
+
+        let dirs = KnownDirs {
+            local_appdata: Some(local_appdata),
+            ..Default::default()
+        };
+        let c_drive = Drive {
+            root: c_root.clone(),
+            label: "System".into(),
+            kind: DriveKind::Internal,
+            total: 100 * 1024 * 1024,
+            free: 10 * 1024 * 1024,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+        let d_drive = Drive {
+            root: d_root.clone(),
+            label: "Data".into(),
+            kind: DriveKind::Internal,
+            total: 200 * 1024 * 1024,
+            free: 20 * 1024 * 1024,
+            recycle_bin: 0,
+            bus: None,
+            hotplug: None,
+        };
+
+        // 1. Direct unit check of `rescan_drive_tree_with`: emits DriveSpace + tree events, zero Findings.
+        let (cx, rx) = ctx(dirs.clone());
+        rescan_drive_tree_with(&cx, 0, &c_drive, &|_| Some(777_000_000), &|_| 42_000);
+        let evs: Vec<ScanEvent> = rx.try_iter().collect();
+        assert!(
+            evs.iter().any(|e| matches!(
+                e,
+                ScanEvent::DriveSpace {
+                    drive: 0,
+                    free: 777_000_000,
+                    recycle_bin: Some(42_000)
+                }
+            )),
+            "expected DriveSpace event, got: {:?}",
+            summary(&evs)
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, ScanEvent::DriveDone { drive: 0, .. })),
+            "expected DriveDone for drive 0, got: {:?}",
+            summary(&evs)
+        );
+        assert!(
+            !evs.iter().any(|e| matches!(e, ScanEvent::Finding(_))),
+            "rescan_drive_tree must not emit duplicate Finding events: {:?}",
+            summary(&evs)
+        );
+
+        // 2. End-to-end `Command::RescanDriveTree(1)` through `serve`:
+        //    re-walks only D:, reflects deleted file, emits DriveSpace and DriveScanDone,
+        //    leaves C: untouched, and emits zero Finding events.
+        let (tx, events) = channel();
+        let (commands, cmd_rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Progress::default());
+        let serve_cx = Ctx {
+            tx: Mutex::new(tx),
+            repaint: Arc::new(|| {}),
+            cancel: cancel.clone(),
+            shutdown: shutdown.clone(),
+            progress: progress.clone(),
+            dirs: KnownDirs::default(),
+        };
+        let ds_init = vec![c_drive, d_drive];
+        let dirs_init = dirs;
+        let handle = std::thread::spawn(move || {
+            serve(
+                serve_cx,
+                cmd_rx,
+                move || ds_init.clone(),
+                move || dirs_init.clone(),
+            );
+        });
+
+        let initial = until_done(&events);
+        assert!(
+            initial.iter().any(|e| matches!(e, ScanEvent::Finding(_))),
+            "initial pass should find C: thumbnail cache"
+        );
+
+        // Delete one 1.5 MiB file on D: and trigger single-drive rescan for D: (index 1).
+        fs::remove_file(d_games.join("b.bin")).unwrap();
+        commands.send(Command::RescanDriveTree(1)).unwrap();
+        let rescan_evs = until_drive_done(&events, 1);
+
+        assert!(
+            !rescan_evs
+                .iter()
+                .any(|e| matches!(e, ScanEvent::Finding(_))),
+            "single-drive rescan must never duplicate findings: {:?}",
+            summary(&rescan_evs)
+        );
+        assert!(
+            !rescan_evs.iter().any(|e| matches!(
+                e,
+                ScanEvent::DriveChild { drive: 0, .. }
+                    | ScanEvent::DriveRootFiles { drive: 0, .. }
+                    | ScanEvent::DriveDone { drive: 0, .. }
+                    | ScanEvent::DriveSpace { drive: 0, .. }
+            )),
+            "single-drive rescan of D: must not touch C:: {:?}",
+            summary(&rescan_evs)
+        );
+        let d_games_bytes = rescan_evs.iter().find_map(|e| match e {
+            ScanEvent::DriveChild { drive: 1, node } if node.name == "Games" => Some(node.bytes),
+            _ => None,
+        });
+        assert_eq!(
+            d_games_bytes,
+            Some(1500 * 1024),
+            "D:\\Games size must reflect deleted file: {:?}",
+            summary(&rescan_evs)
+        );
+        assert!(
+            rescan_evs
+                .iter()
+                .any(|e| matches!(e, ScanEvent::DriveSpace { drive: 1, .. })),
+            "single-drive rescan must emit DriveSpace for drive 1: {:?}",
+            summary(&rescan_evs)
+        );
+
+        shutdown.store(true, Relaxed);
+        cancel.store(true, Relaxed);
+        drop(commands);
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 }
