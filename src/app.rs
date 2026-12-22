@@ -9064,24 +9064,26 @@ impl MopperApp {
                 if !crumbs.is_empty() {
                     let last_idx = crumbs.len() - 1;
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        ui.spacing_mut().interact_size.y = MIN_TARGET;
                         for (idx, (label, full_path)) in crumbs.iter().enumerate() {
                             if idx > 0 {
                                 ui.label(RichText::new("›").size(12.0).color(MIST));
                             }
                             if idx == last_idx {
-                                ui.label(RichText::new(label).size(12.0).color(FOAM));
-                            } else {
-                                let r = ui.add(
-                                    egui::Label::new(RichText::new(label).size(12.0).color(MIST))
-                                        .sense(Sense::click()),
-                                );
-                                if r.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                let text = RichText::new(label).size(12.0).color(FOAM);
+                                let single_w = ui
+                                    .painter()
+                                    .layout_no_wrap(label.into(), FontId::proportional(12.0), FOAM)
+                                    .size()
+                                    .x;
+                                if single_w <= ui.max_rect().width() {
+                                    ui.add(egui::Label::new(text).extend());
+                                } else {
+                                    ui.add(egui::Label::new(text).wrap());
                                 }
-                                if r.clicked() {
-                                    c.inspect_breadcrumb = Some(full_path.clone());
-                                }
+                            } else if link_color_response(ui, label, 12.0, MIST).clicked() {
+                                c.inspect_breadcrumb = Some(full_path.clone());
                             }
                         }
                     });
@@ -9158,7 +9160,10 @@ impl MopperApp {
                         );
                     }
                     InspectStage::Error(msg) => {
-                        ui.add(egui::Label::new(RichText::new(msg).size(13.0).color(CAUTION)).wrap());
+                        let resp = ui.add(
+                            egui::Label::new(RichText::new(msg).size(13.0).color(CAUTION)).wrap(),
+                        );
+                        a11y::live_alert(&resp, msg);
                     }
                     InspectStage::File { .. } | InspectStage::Measuring { .. } | InspectStage::Ready { .. } => {
                         // Consequence first (decision 8)
@@ -9259,12 +9264,22 @@ impl MopperApp {
                         // Live progress while measuring
                         if let InspectStage::Measuring { walk, .. } = &insp.stage {
                             let files = walk.counters.files.load(Relaxed);
-                            let status = if node_opt.is_some() {
-                                format!("Showing cached overview while measuring exact contents… {} scanned", files_text(files))
+                            let (phase, status) = if node_opt.is_some() {
+                                (
+                                    2u8,
+                                    format!(
+                                        "Showing cached overview while measuring exact contents… {} scanned",
+                                        files_text(files)
+                                    ),
+                                )
                             } else {
-                                format!("Measuring folder… {} scanned", files_text(files))
+                                (1u8, format!("Measuring folder… {} scanned", files_text(files)))
                             };
-                            tabular_label_wrapped(ui, &status, TypeRole::Caption, MIST);
+                            ui.push_id("inspect_measuring_status", |ui| {
+                                let resp =
+                                    tabular_label_wrapped(ui, &status, TypeRole::Caption, MIST);
+                                a11y::live_status_throttled(&resp, phase, &status, 2.0);
+                            });
                         }
 
                         // Child folders, top direct files, and Files and small folders summary
@@ -14837,6 +14852,16 @@ fn inspect_item_row_inner(
             c + Vec2::new(-2.0, 4.0),
         ];
         p.add(Shape::convex_polygon(pts, MIST, Stroke::NONE));
+    }
+    if is_dir {
+        a11y::button(
+            &resp,
+            &format!("{name}, {size}"),
+            true,
+            (!cut).then_some("Open folder in inspector"),
+        );
+    } else {
+        a11y::row_summary(&resp, &[name, size]);
     }
     if !is_dir && cut {
         paint_focus_ring(ui, rect, 4.0, &resp);
@@ -32102,6 +32127,366 @@ mod tests {
             n.role() == a11y::Role::Button && n.label() == Some("Scan again")
         });
         assert!(!scan_again.is_disabled());
+    }
+
+    #[test]
+    fn a11y_inspected_block_breadcrumbs_and_child_rows() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let mut root_node = node("Target", 16_384);
+        root_node.children = vec![node("Alpha", 8_192), node("Beta", 4_096)];
+        root_node.other_bytes = 4_096;
+        let alpha_size = amount(8_192);
+        let beta_size = amount(4_096);
+        let file_size = amount(4_096);
+
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\a\src\Target"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![("readme.txt".into(), 4_096)],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let tree = a11y_tree_at(&ctx, 0.0, |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+
+        // Every clickable ancestor breadcrumb has Role::Link and >= 24x24px hit target.
+        for label in ["C:", "a", "src"] {
+            let link = find_a11y(&tree, |n| {
+                n.role() == a11y::Role::Link && n.label() == Some(label)
+            });
+            let bounds = link.bounds().expect("breadcrumb link must have bounds");
+            let w = (bounds.x1 - bounds.x0) as f32;
+            let h = (bounds.y1 - bounds.y0) as f32;
+            assert!(
+                w >= MIN_TARGET - 0.5 && h >= MIN_TARGET - 0.5,
+                "breadcrumb {label:?} target too small: {w}x{h} (need >= {MIN_TARGET}x{MIN_TARGET})"
+            );
+        }
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == a11y::Role::Link && n.label() == Some("Target")),
+            "current folder breadcrumb segment must not be an interactive link"
+        );
+
+        // Child directory rows expose Role::Button with name, size, and description.
+        for (name, sz) in [("Alpha", alpha_size.as_str()), ("Beta", beta_size.as_str())] {
+            let expected = format!("{name}, {sz}");
+            let btn = find_a11y(&tree, |n| {
+                n.role() == a11y::Role::Button && n.label() == Some(expected.as_str())
+            });
+            assert!(!btn.is_disabled());
+            assert_eq!(btn.description(), Some("Open folder in inspector"));
+        }
+
+        // Non-directory file row exposes Role::Label (never Role::Button).
+        let file_label = format!("readme.txt, {file_size}");
+        let file_node = find_a11y(&tree, |n| {
+            n.role() == a11y::Role::Label && n.label() == Some(file_label.as_str())
+        });
+        assert_eq!(file_node.role(), a11y::Role::Label);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == a11y::Role::Button
+                    && n.label() == Some(file_label.as_str())),
+            "file row must not expose Role::Button"
+        );
+
+        // Wrapped breadcrumbs keep >= 4px vertical separation and centered separators/final label.
+        {
+            let wrap_ctx = egui::Context::default();
+            setup_style(&wrap_ctx);
+            app.inspected.as_mut().unwrap().root_path =
+                PathBuf::from(r"C:\alpha\bravo\charlie\delta\echo\Target");
+            let wrap_tree = a11y_tree_at(&wrap_ctx, 0.0, |ui| {
+                ui.allocate_ui(Vec2::new(180.0, 400.0), |ui| {
+                    app.inspected_block(ui, &mut Clicks::default());
+                });
+            });
+            let link_bounds: Vec<egui::accesskit::Rect> =
+                ["C:", "alpha", "bravo", "charlie", "delta", "echo"]
+                    .iter()
+                    .map(|lbl| {
+                        find_a11y(&wrap_tree, |n| {
+                            n.role() == a11y::Role::Link && n.label() == Some(*lbl)
+                        })
+                        .bounds()
+                        .expect("wrapped breadcrumb link must have bounds")
+                    })
+                    .collect();
+            let mut row_ys: Vec<(f64, f64)> = Vec::new();
+            for b in &link_bounds {
+                if row_ys.iter().all(|(y0, _)| (y0 - b.y0).abs() > 1.0) {
+                    row_ys.push((b.y0, b.y1));
+                }
+            }
+            row_ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert!(
+                row_ys.len() >= 2,
+                "expected wrapped breadcrumb rows in 180px width, got {row_ys:?}"
+            );
+            for pair in row_ys.windows(2) {
+                let gap = pair[1].0 - pair[0].1;
+                assert!(
+                    gap >= 4.0 - 0.5,
+                    "wrapped breadcrumb row gap {gap:.2} < 4.0 logical px"
+                );
+            }
+            let row_centers: Vec<f64> = row_ys.iter().map(|(y0, y1)| (y0 + y1) * 0.5).collect();
+            let seps: Vec<_> = wrap_tree
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| {
+                    (n.role() == a11y::Role::Label && n.value().or_else(|| n.label()) == Some("›"))
+                        .then_some(n)
+                })
+                .collect();
+            assert_eq!(seps.len(), 6, "expected 6 breadcrumb separators");
+            for sep in seps {
+                let sep_b = sep.bounds().expect("separator must have bounds");
+                let sep_cy = (sep_b.y0 + sep_b.y1) * 0.5;
+                assert!(
+                    row_centers.iter().any(|cy| (sep_cy - cy).abs() <= 1.5),
+                    "separator center y {sep_cy:.2} not aligned with any 24px breadcrumb row {row_centers:?}"
+                );
+            }
+            let current_crumb = find_a11y(&wrap_tree, |n| {
+                n.role() == a11y::Role::Label && n.value().or_else(|| n.label()) == Some("Target")
+            });
+            let cur_b = current_crumb
+                .bounds()
+                .expect("current breadcrumb label must have bounds");
+            let cur_cy = (cur_b.y0 + cur_b.y1) * 0.5;
+            assert!(
+                row_centers
+                    .iter()
+                    .any(|cy| (cur_cy - cy).abs() <= 1.5)
+                    || (cur_cy - (row_centers.last().unwrap() + 28.0)).abs() <= 1.5,
+                "current breadcrumb center y {cur_cy:.2} not aligned with 24px breadcrumb rows {row_centers:?}"
+            );
+        }
+
+        // Keyboard Tab paints 2px SHALLOWS focus rings on ancestor breadcrumbs and child directory rows,
+        // and never on non-elided file rows.
+        {
+            app.inspected.as_mut().unwrap().root_path = PathBuf::from(r"C:\a\src\Target");
+            let tab_ctx = egui::Context::default();
+            setup_style(&tab_ctx);
+            tab_ctx.enable_accesskit();
+            let size = Vec2::new(640.0, 600.0);
+            let run = |input: egui::RawInput| {
+                let mut out = tab_ctx.run_ui(input, |ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    app.inspected_block(ui, &mut Clicks::default());
+                });
+                out.textures_delta.clear();
+                out
+            };
+            let _ = run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            });
+
+            let mut focused_labels = Vec::new();
+            for _ in 0..20 {
+                let _ = run(tab_input(size));
+                let out = run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                });
+                let focused_id = tab_ctx.memory(|m| m.focused());
+                if let (Some(fid), Some(upd)) =
+                    (focused_id, out.platform_output.accesskit_update.as_ref())
+                {
+                    if let Some((_, n)) = upd.nodes.iter().find(|(id, _)| *id == fid.accesskit_id())
+                    {
+                        if let Some(lbl) = n.label() {
+                            if !focus_rings(&out).is_empty() {
+                                focused_labels.push((n.role(), lbl.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            for crumb in ["C:", "a", "src"] {
+                assert!(
+                    focused_labels
+                        .iter()
+                        .any(|(r, l)| *r == a11y::Role::Link && l == crumb),
+                    "expected 2px SHALLOWS focus ring on breadcrumb {crumb:?}; saw {focused_labels:?}"
+                );
+            }
+            for dir_lbl in [format!("Alpha, {alpha_size}"), format!("Beta, {beta_size}")] {
+                assert!(
+                    focused_labels
+                        .iter()
+                        .any(|(r, l)| *r == a11y::Role::Button && l == &dir_lbl),
+                    "expected 2px SHALLOWS focus ring on directory row {dir_lbl:?}; saw {focused_labels:?}"
+                );
+            }
+            assert!(
+                !focused_labels.iter().any(|(_, l)| l == &file_label),
+                "non-elided file row must not receive focus or paint a focus ring; saw {focused_labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a11y_inspected_block_error_alert_and_measuring_status_throttling() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        // 1. InspectStage::Error emits Role::Alert, Live::Assertive, atomic.
+        let err_msg = "Access denied while inspecting folder.";
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Secret"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Error(err_msg.into()),
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let err_tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let alert = find_a11y(&err_tree, |n| {
+            n.role() == a11y::Role::Alert && n.label() == Some(err_msg)
+        });
+        assert_eq!(alert.live(), Some(a11y::Live::Assertive));
+        assert!(alert.is_live_atomic());
+
+        // 2. InspectStage::Measuring emits Role::Status, Live::Polite, atomic,
+        //    throttles within 2s, and announces phase transitions immediately even when
+        //    the conditional evidence box appears above the status label.
+        let mut preview = node("Work", 12_288);
+        preview.files = 42;
+        app.drives[0].tree.children.push(preview);
+
+        let counters = Arc::new(walk::Counters::default());
+        counters.files.store(10, Relaxed);
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Work"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Measuring {
+                preview: None,
+                walk: InspectWalk {
+                    handle: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    counters: Arc::clone(&counters),
+                },
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let t0 = a11y_tree_at(&ctx, 0.0, |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        let s0 = find_a11y(&t0, |n| n.role() == a11y::Role::Status);
+        assert_eq!(s0.live(), Some(a11y::Live::Polite));
+        assert!(s0.is_live_atomic());
+        assert!(
+            s0.label().unwrap().contains("Measuring folder")
+                && s0.label().unwrap().contains("10 files"),
+            "{:?}",
+            s0.label()
+        );
+
+        // Rapid counter update inside 2.0s window is held.
+        counters.files.store(250, Relaxed);
+        let t1 = a11y_tree_at(&ctx, 1.0, |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        let s1 = find_a11y(&t1, |n| n.role() == a11y::Role::Status);
+        assert!(
+            s1.label().unwrap().contains("10 files"),
+            "expected throttled measuring status, got {:?}",
+            s1.label()
+        );
+
+        // After >= 2.0s, milestone is announced.
+        let t2 = a11y_tree_at(&ctx, 2.2, |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        let s2 = find_a11y(&t2, |n| n.role() == a11y::Role::Status);
+        assert!(
+            s2.label().unwrap().contains("250 files"),
+            "{:?}",
+            s2.label()
+        );
+
+        // Phase transition to cached preview measuring announces immediately even inside 2.0s,
+        // despite the evidence box appearing above the status label.
+        counters.files.store(300, Relaxed);
+        if let Some(InspectedFolder {
+            stage: InspectStage::Measuring { preview, .. },
+            ..
+        }) = app.inspected.as_mut()
+        {
+            *preview = Some(CachedPreviewRef {
+                drive_idx: 0,
+                drive_root: PathBuf::from(r"C:\"),
+                rel_path: vec!["Work".into()],
+            });
+        }
+        let t3 = a11y_tree_at(&ctx, 2.5, |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        let s3 = find_a11y(&t3, |n| n.role() == a11y::Role::Status);
+        assert!(
+            s3.label().unwrap().contains("cached overview")
+                && s3.label().unwrap().contains("300 files"),
+            "expected immediate phase-transition announcement, got {:?}",
+            s3.label()
+        );
+
+        // Subsequent rapid update in phase 2 is held within 2.0s.
+        counters.files.store(600, Relaxed);
+        let t4 = a11y_tree_at(&ctx, 3.2, |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        let s4 = find_a11y(&t4, |n| n.role() == a11y::Role::Status);
+        assert!(
+            s4.label().unwrap().contains("300 files"),
+            "expected throttled phase-2 status, got {:?}",
+            s4.label()
+        );
+
+        // After >= 2.0s in phase 2, milestone is announced.
+        let t5 = a11y_tree_at(&ctx, 4.6, |ui| {
+            app.inspected_block(ui, &mut Clicks::default());
+        });
+        let s5 = find_a11y(&t5, |n| n.role() == a11y::Role::Status);
+        assert!(
+            s5.label().unwrap().contains("600 files"),
+            "{:?}",
+            s5.label()
+        );
     }
 
     fn test_finding(
