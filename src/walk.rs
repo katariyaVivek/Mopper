@@ -81,6 +81,24 @@ impl Entry<'_> {
         }
     }
 
+    /// Passes the entry's lowercased file extension (without leading dot) to
+    /// `f`, or `None` if it has no extension (no dot, leading dot only, or
+    /// trailing dot). Avoids decoding the full filename on Windows and avoids
+    /// heap allocation for ASCII extensions up to `EXT_STACK_LEN` bytes.
+    #[cfg(windows)]
+    pub fn with_ext_lower<R>(&self, f: impl FnOnce(Option<&str>) -> R) -> R {
+        with_ext_lower_utf16(self.raw_name, f)
+    }
+
+    /// Passes the entry's lowercased file extension (without leading dot) to
+    /// `f`, or `None` if it has no extension (no dot, leading dot only, or
+    /// trailing dot). Avoids heap allocation for ASCII extensions up to
+    /// `EXT_STACK_LEN` bytes.
+    #[cfg(not(windows))]
+    pub fn with_ext_lower<R>(&self, f: impl FnOnce(Option<&str>) -> R) -> R {
+        self.with_name(|name| with_ext_lower_str(name, f))
+    }
+
     /// Joins this entry's raw name onto `dir`.
     #[cfg(windows)]
     pub fn join_to(&self, dir: &Path) -> PathBuf {
@@ -606,14 +624,66 @@ impl PartialOrd for HeapFile {
     }
 }
 
+/// Scans a Windows UTF-16 filename backwards for the last `.` and passes the
+/// lowercased extension slice (without leading dot) to `f`, or `None` when no
+/// dot exists, the dot is at index 0, or the dot is last. Lowercases ASCII
+/// extensions up to `EXT_STACK_LEN` code units on the stack with zero heap
+/// allocations, falling back to decoding only the extension slice otherwise.
+#[cfg(any(windows, test))]
+fn with_ext_lower_utf16<R>(raw_name: &[u16], f: impl FnOnce(Option<&str>) -> R) -> R {
+    let Some(dot) = raw_name.iter().rposition(|&c| c == b'.' as u16) else {
+        return f(None);
+    };
+    if dot == 0 || dot + 1 >= raw_name.len() {
+        return f(None);
+    }
+    let ext = &raw_name[dot + 1..];
+    if ext.len() <= EXT_STACK_LEN {
+        let mut buf = [0u8; EXT_STACK_LEN];
+        let mut all_ascii = true;
+        for (dst, &cu) in buf.iter_mut().zip(ext) {
+            if cu <= 0x7F {
+                *dst = (cu as u8).to_ascii_lowercase();
+            } else {
+                all_ascii = false;
+                break;
+            }
+        }
+        if all_ascii {
+            return f(Some(std::str::from_utf8(&buf[..ext.len()]).unwrap()));
+        }
+    }
+    let lower = String::from_utf16_lossy(ext).to_lowercase();
+    f(Some(&lower))
+}
+
 /// Extracts the file extension slice (without leading dot) from a file name.
 /// Dotfiles like `.gitignore` without another dot have no extension.
+#[cfg(not(windows))]
 fn extract_ext(name: &str) -> Option<&str> {
     let dot = name.rfind('.')?;
     if dot == 0 || dot + 1 >= name.len() {
         return None;
     }
     Some(&name[dot + 1..])
+}
+
+#[cfg(not(windows))]
+fn with_ext_lower_str<R>(name: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
+    let Some(raw_ext) = extract_ext(name) else {
+        return f(None);
+    };
+    if raw_ext.is_ascii() && raw_ext.len() <= EXT_STACK_LEN {
+        let mut stack_buf = [0u8; EXT_STACK_LEN];
+        for (dst, &src) in stack_buf.iter_mut().zip(raw_ext.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&stack_buf[..raw_ext.len()]).unwrap();
+        f(Some(lower))
+    } else {
+        let lower = raw_ext.to_lowercase();
+        f(Some(&lower))
+    }
 }
 
 /// Bounded collector for the on-demand largest-files and file-type scan.
@@ -666,49 +736,41 @@ impl LargestFilesCollector {
         self.total_files += 1;
         self.total_bytes += e.size;
 
-        e.with_name(|name| self.record_type(name, e.size));
+        e.with_ext_lower(|ext| self.record_ext_lower(ext, e.size));
 
         if self.max_files > 0 && e.size >= self.min_file_bytes {
-            let qualifies = self.heap.len() < self.max_files
-                || self.heap.peek().is_some_and(|min| e.size > min.0.size);
-            if qualifies {
-                if self.heap.len() == self.max_files {
-                    self.heap.pop();
-                }
-                self.heap.push(Reverse(HeapFile {
+            let may_qualify = self.heap.len() < self.max_files
+                || self.heap.peek().is_some_and(|min| e.size >= min.0.size);
+            if may_qualify {
+                self.push_heap_file(HeapFile {
                     size: e.size,
                     path: e.join_to(dir),
-                }));
+                });
             }
         }
     }
 
-    fn record_type(&mut self, name: &str, size: u64) {
-        let Some(raw_ext) = extract_ext(name) else {
-            let idx = FileCategory::Other as usize;
-            self.cat_bytes[idx] += size;
-            self.cat_files[idx] += 1;
-            self.add_ext_key("", size);
+    fn push_heap_file(&mut self, cand: HeapFile) {
+        if self.max_files == 0 {
             return;
-        };
-
-        let mut stack_buf = [0u8; EXT_STACK_LEN];
-        if raw_ext.is_ascii() && raw_ext.len() <= EXT_STACK_LEN {
-            for (dst, &src) in stack_buf.iter_mut().zip(raw_ext.as_bytes()) {
-                *dst = src.to_ascii_lowercase();
-            }
-            let lower = std::str::from_utf8(&stack_buf[..raw_ext.len()]).unwrap();
-            let cat = FileCategory::from_ext_lower(lower) as usize;
-            self.cat_bytes[cat] += size;
-            self.cat_files[cat] += 1;
-            self.add_ext_key(lower, size);
-        } else {
-            let lower = raw_ext.to_lowercase();
-            let cat = FileCategory::from_ext_lower(&lower) as usize;
-            self.cat_bytes[cat] += size;
-            self.cat_files[cat] += 1;
-            self.add_ext_key(&lower, size);
         }
+        if self.heap.len() < self.max_files {
+            self.heap.push(Reverse(cand));
+        } else if self.heap.peek().is_some_and(|min| cand > min.0) {
+            self.heap.pop();
+            self.heap.push(Reverse(cand));
+        }
+    }
+
+    fn record_ext_lower(&mut self, ext_lower: Option<&str>, size: u64) {
+        let (cat, key) = match ext_lower {
+            Some(ext) => (FileCategory::from_ext_lower(ext), ext),
+            None => (FileCategory::Other, ""),
+        };
+        let idx = cat as usize;
+        self.cat_bytes[idx] += size;
+        self.cat_files[idx] += 1;
+        self.add_ext_key(key, size);
     }
 
     fn add_ext_key(&mut self, key: &str, size: u64) {
@@ -720,6 +782,46 @@ impl LargestFilesCollector {
         } else {
             self.overflow_ext_bytes += size;
             self.overflow_ext_files += 1;
+        }
+    }
+
+    /// Combines another collector's totals, top-N heap, and extension map into
+    /// `self` while enforcing `max_files` and `MAX_TRACKED_EXTENSIONS` without
+    /// extra `String` allocations.
+    pub fn merge(&mut self, other: Self) {
+        self.total_bytes += other.total_bytes;
+        self.total_files += other.total_files;
+        self.unreadable_dirs += other.unreadable_dirs;
+        self.cloud_files_skipped += other.cloud_files_skipped;
+        for (dst, src) in self.cat_bytes.iter_mut().zip(other.cat_bytes) {
+            *dst += src;
+        }
+        for (dst, src) in self.cat_files.iter_mut().zip(other.cat_files) {
+            *dst += src;
+        }
+        if self.heap.is_empty() && self.max_files == other.max_files {
+            self.heap = other.heap;
+        } else {
+            for Reverse(file) in other.heap {
+                self.push_heap_file(file);
+            }
+        }
+        self.overflow_ext_bytes += other.overflow_ext_bytes;
+        self.overflow_ext_files += other.overflow_ext_files;
+        if self.ext_totals.is_empty() {
+            self.ext_totals = other.ext_totals;
+        } else {
+            for (ext, (bytes, files)) in other.ext_totals {
+                if let Some((b, c)) = self.ext_totals.get_mut(&ext) {
+                    *b += bytes;
+                    *c += files;
+                } else if self.ext_totals.len() < MAX_TRACKED_EXTENSIONS {
+                    self.ext_totals.insert(ext, (bytes, files));
+                } else {
+                    self.overflow_ext_bytes += bytes;
+                    self.overflow_ext_files += files;
+                }
+            }
         }
     }
 
@@ -782,6 +884,71 @@ impl LargestFilesCollector {
     }
 }
 
+fn walk_largest_dir(
+    dir: &Path,
+    collector: &mut LargestFilesCollector,
+    cancel: &AtomicBool,
+    counters: &Counters,
+) {
+    if cancel.load(Relaxed) {
+        return;
+    }
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut dir_files = 0u64;
+    let mut dir_bytes = 0u64;
+    let res = list_dir(dir, &mut |e| {
+        if e.is_link {
+            return;
+        }
+        if e.is_dir {
+            subdirs.push(e.join_to(dir));
+            return;
+        }
+        if !e.cloud {
+            dir_files += 1;
+            dir_bytes += e.size;
+        }
+        collector.consider_entry(dir, &e);
+    });
+    if res.is_err() {
+        collector.unreadable_dirs += 1;
+        counters.denied.fetch_add(1, Relaxed);
+    }
+    counters.files.fetch_add(dir_files, Relaxed);
+    counters.bytes.fetch_add(dir_bytes, Relaxed);
+    counters.dirs.fetch_add(1, Relaxed);
+
+    if cancel.load(Relaxed) || subdirs.is_empty() {
+        return;
+    }
+    if subdirs.len() == 1 {
+        let sub = subdirs.pop().unwrap();
+        drop(subdirs);
+        walk_largest_dir(&sub, collector, cancel, counters);
+        return;
+    }
+
+    let min_file_bytes = collector.min_file_bytes;
+    let max_files = collector.max_files;
+    let merged = subdirs
+        .into_par_iter()
+        .fold(
+            || LargestFilesCollector::new(min_file_bytes, max_files),
+            |mut acc, sub| {
+                walk_largest_dir(&sub, &mut acc, cancel, counters);
+                acc
+            },
+        )
+        .reduce(
+            || LargestFilesCollector::new(min_file_bytes, max_files),
+            |mut a, b| {
+                a.merge(b);
+                a
+            },
+        );
+    collector.merge(merged);
+}
+
 /// Walks `root` on demand using `list_dir` (obeying `pace::obey()` and
 /// cooperative `cancel`), collecting up to `max_files` largest local non-link
 /// files (`>= min_file_bytes`) and file-type totals without touching
@@ -794,37 +961,7 @@ pub fn scan_largest_files_and_types(
     counters: &Counters,
 ) -> LargestFilesScan {
     let mut collector = LargestFilesCollector::new(min_file_bytes, max_files);
-    let mut stack = vec![root.to_path_buf()];
-
-    while let Some(dir) = stack.pop() {
-        if cancel.load(Relaxed) {
-            return collector.into_result(true);
-        }
-        let mut dir_files = 0u64;
-        let mut dir_bytes = 0u64;
-        let res = list_dir(&dir, &mut |e| {
-            if e.is_link {
-                return;
-            }
-            if e.is_dir {
-                stack.push(e.join_to(&dir));
-                return;
-            }
-            if !e.cloud {
-                dir_files += 1;
-                dir_bytes += e.size;
-            }
-            collector.consider_entry(&dir, &e);
-        });
-        if res.is_err() {
-            collector.unreadable_dirs += 1;
-            counters.denied.fetch_add(1, Relaxed);
-        }
-        counters.files.fetch_add(dir_files, Relaxed);
-        counters.bytes.fetch_add(dir_bytes, Relaxed);
-        counters.dirs.fetch_add(1, Relaxed);
-    }
-
+    walk_largest_dir(root, &mut collector, cancel, counters);
     collector.into_result(cancel.load(Relaxed))
 }
 
@@ -1859,6 +1996,216 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let counters = Counters::default();
         let res = scan_largest_files_and_types(&dir, 100, 50, &cancel, &counters);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(res.cancelled);
+        assert_eq!(res.total_files, 0);
+        assert_eq!(counters.dirs.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn utf16_ext_lower_handles_ascii_unicode_edge_cases_and_surrogates() {
+        let ext_of = |s: &str| -> Option<String> {
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            with_ext_lower_utf16(&wide, |ext| ext.map(str::to_owned))
+        };
+
+        assert_eq!(ext_of("video.mp4").as_deref(), Some("mp4"));
+        assert_eq!(ext_of("CLIP.MP4").as_deref(), Some("mp4"));
+        assert_eq!(ext_of("archive.tar.GZ").as_deref(), Some("gz"));
+        assert_eq!(ext_of(".env.LOCAL").as_deref(), Some("local"));
+        assert_eq!(ext_of("README"), None);
+        assert_eq!(ext_of(""), None);
+        assert_eq!(ext_of("."), None);
+        assert_eq!(ext_of(".."), None);
+        assert_eq!(ext_of(".gitignore"), None);
+        assert_eq!(ext_of("file."), None);
+
+        // Exact stack buffer boundary (32) and heap fallback (33).
+        let ext32 = "A".repeat(EXT_STACK_LEN);
+        let ext33 = "B".repeat(EXT_STACK_LEN + 1);
+        assert_eq!(
+            ext_of(&format!("name.{ext32}")).as_deref(),
+            Some("a".repeat(EXT_STACK_LEN).as_str())
+        );
+        assert_eq!(
+            ext_of(&format!("name.{ext33}")).as_deref(),
+            Some("b".repeat(EXT_STACK_LEN + 1).as_str())
+        );
+
+        // Non-ASCII extensions decode and lowercase via UTF-16 lossy fallback.
+        assert_eq!(ext_of("doc.Ü").as_deref(), Some("ü"));
+        assert_eq!(ext_of("doc.日本語").as_deref(), Some("日本語"));
+
+        // Unpaired surrogate in prefix does not affect ASCII extension extraction.
+        let bad_prefix: Vec<u16> = vec![0xD800, b'.' as u16, b'P' as u16, b'D' as u16, b'F' as u16];
+        assert_eq!(
+            with_ext_lower_utf16(&bad_prefix, |ext| ext.map(str::to_owned)).as_deref(),
+            Some("pdf")
+        );
+
+        // Unpaired surrogate in extension maps to U+FFFD, matching String::from_utf16_lossy.
+        let bad_ext: Vec<u16> = vec![b'f' as u16, b'.' as u16, 0xD800, b'X' as u16];
+        assert_eq!(
+            with_ext_lower_utf16(&bad_ext, |ext| ext.map(str::to_owned)).as_deref(),
+            Some("\u{FFFD}x")
+        );
+    }
+
+    #[test]
+    fn largest_files_parallel_matches_serial_with_ties_nested_dirs_and_unreadable() {
+        let dir =
+            std::env::temp_dir().join(format!("mopper-largest-parity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        for branch in ["branch_c", "branch_a", "branch_b", "branch_d"] {
+            fs::create_dir_all(dir.join(branch).join("sub1/deep")).unwrap();
+            fs::create_dir_all(dir.join(branch).join("sub2")).unwrap();
+            // Same-size tie candidates across every branch at the heap boundary.
+            fs::write(dir.join(branch).join("tie.BIN"), vec![0u8; 1_000]).unwrap();
+            fs::write(dir.join(branch).join("sub1/clip.MP4"), vec![0u8; 700]).unwrap();
+            fs::write(dir.join(branch).join("sub1/deep/note.TXT"), vec![0u8; 300]).unwrap();
+            fs::write(dir.join(branch).join("sub2/.gitignore"), vec![0u8; 120]).unwrap();
+            fs::write(dir.join(branch).join("sub2/README"), vec![0u8; 80]).unwrap();
+            fs::write(dir.join(branch).join("sub2/trailing."), vec![0u8; 50]).unwrap();
+        }
+        // One strictly larger file in branch_d to ensure it always ranks #1.
+        fs::write(dir.join("branch_d/sub2/biggest.ISO"), vec![0u8; 2_500]).unwrap();
+
+        #[cfg(unix)]
+        let locked = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join("branch_b/locked");
+            fs::create_dir_all(&p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+            p
+        };
+
+        // Serial reference walk using LargestFilesCollector directly.
+        let mut serial_collector = LargestFilesCollector::new(500, 3);
+        let mut stack = vec![dir.clone()];
+        while let Some(cur) = stack.pop() {
+            let res = list_dir(&cur, &mut |e| {
+                if e.is_link {
+                    return;
+                }
+                if e.is_dir {
+                    stack.push(e.join_to(&cur));
+                    return;
+                }
+                serial_collector.consider_entry(&cur, &e);
+            });
+            if res.is_err() {
+                serial_collector.unreadable_dirs += 1;
+            }
+        }
+        let serial = serial_collector.into_result(false);
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let counters = Counters::default();
+        let parallel =
+            pool.install(|| scan_largest_files_and_types(&dir, 500, 3, &cancel, &counters));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(parallel, serial);
+        assert_eq!(parallel.files.len(), 3);
+        assert_eq!(parallel.files[0].size, 2_500);
+        assert!(parallel.files[0]
+            .path
+            .ends_with("branch_d/sub2/biggest.ISO"));
+        // Size ties (1_000) break deterministically by lexicographically smallest path.
+        assert_eq!(parallel.files[1].size, 1_000);
+        assert!(parallel.files[1].path.ends_with("branch_a/tie.BIN"));
+        assert_eq!(parallel.files[2].size, 1_000);
+        assert!(parallel.files[2].path.ends_with("branch_b/tie.BIN"));
+        assert_eq!(counters.files.load(Relaxed), serial.total_files);
+        assert_eq!(counters.bytes.load(Relaxed), serial.total_bytes);
+        #[cfg(unix)]
+        {
+            assert_eq!(parallel.unreadable_dirs, 1);
+            assert_eq!(counters.denied.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn largest_files_merge_enforces_extension_cap_and_order_independent_ties() {
+        let mut a = LargestFilesCollector::new(100, 2);
+        let mut b = LargestFilesCollector::new(100, 2);
+
+        // Fill `a` to MAX_TRACKED_EXTENSIONS distinct extensions, plus 1 overflow.
+        for i in 0..=MAX_TRACKED_EXTENSIONS {
+            let ext = format!("e{i:04}");
+            a.record_ext_lower(Some(&ext), 10);
+            a.total_files += 1;
+            a.total_bytes += 10;
+        }
+        // `b` overlaps on `e0000` (must accumulate into existing key) and adds
+        // two brand-new extensions (must fold into overflow during merge).
+        b.record_ext_lower(Some("e0000"), 5_000);
+        b.record_ext_lower(Some("new_ext_1"), 2_000);
+        b.record_ext_lower(Some("new_ext_2"), 3_000);
+        b.total_files += 3;
+        b.total_bytes += 10_000;
+
+        a.merge(b);
+        assert_eq!(a.ext_totals.len(), MAX_TRACKED_EXTENSIONS);
+        let res = a.into_result(false);
+        assert_eq!(res.extensions[0].ext, "e0000");
+        assert_eq!(res.extensions[0].bytes, 5_010);
+        assert_eq!(res.extensions[0].files, 2);
+        let other = res
+            .extensions
+            .iter()
+            .find(|e| e.ext == "other")
+            .expect("overflow extensions must fold into other");
+        assert_eq!(other.bytes, 5_010);
+        assert_eq!(other.files, 3);
+
+        // Order-independent size tie-breaking across merge directions.
+        let build = |paths: &[&str]| {
+            let mut c = LargestFilesCollector::new(100, 2);
+            for p in paths {
+                c.push_heap_file(HeapFile {
+                    size: 500,
+                    path: PathBuf::from(p),
+                });
+            }
+            c
+        };
+        let mut ab = build(&["/z.bin", "/c.bin"]);
+        ab.merge(build(&["/b.bin", "/a.bin"]));
+        let mut ba = build(&["/b.bin", "/a.bin"]);
+        ba.merge(build(&["/z.bin", "/c.bin"]));
+        assert_eq!(ab.into_result(false).files, ba.into_result(false).files);
+    }
+
+    #[test]
+    fn largest_files_parallel_cancellation_stops_without_hanging() {
+        let dir =
+            std::env::temp_dir().join(format!("mopper-largest-par-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for i in 0..8 {
+            fs::create_dir_all(dir.join(format!("d{i}/sub"))).unwrap();
+            fs::write(dir.join(format!("d{i}/sub/f.bin")), vec![0u8; 200]).unwrap();
+        }
+
+        let cancel = AtomicBool::new(true);
+        let counters = Counters::default();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let res = pool.install(|| scan_largest_files_and_types(&dir, 100, 10, &cancel, &counters));
         fs::remove_dir_all(&dir).unwrap();
 
         assert!(res.cancelled);
