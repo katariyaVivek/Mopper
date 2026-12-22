@@ -7705,6 +7705,10 @@ impl MopperApp {
                                                 sg.size(),
                                             );
                                             p.galley(s_rect.min, sg, MIST);
+                                            a11y::static_text(
+                                                &r_resp,
+                                                &format!("{fname}, {size_txt}"),
+                                            );
                                             r_resp.on_hover_text(f.path.display().to_string());
 
                                             ui.horizontal_wrapped(|ui| {
@@ -14844,7 +14848,7 @@ fn paint_compact_size_row(ui: &mut Ui, label: &str, size_txt: &str) {
         (sg, lg)
     };
     let row_h = lg.size().y.max(sg.size().y).max(16.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
     let p = ui.painter();
     p.galley(
         Pos2::new(rect.min.x, rect.center().y - lg.size().y / 2.0),
@@ -14854,6 +14858,7 @@ fn paint_compact_size_row(ui: &mut Ui, label: &str, size_txt: &str) {
     let s_rect =
         Align2::RIGHT_CENTER.anchor_size(Pos2::new(rect.max.x, rect.center().y), sg.size());
     p.galley(s_rect.min, sg, MIST);
+    a11y::static_text(&resp, &format!("{label}, {size_txt}"));
 }
 
 fn small_note(ui: &mut Ui, text: &str, indent: f32) {
@@ -47354,11 +47359,18 @@ mod tests {
                 bytes: 2 << 30,
                 files: 12,
             }],
-            extensions: vec![walk::ExtensionTotal {
-                ext: "mp4".into(),
-                bytes: 2 << 30,
-                files: 12,
-            }],
+            extensions: vec![
+                walk::ExtensionTotal {
+                    ext: "mp4".into(),
+                    bytes: 2 << 30,
+                    files: 12,
+                },
+                walk::ExtensionTotal {
+                    ext: String::new(),
+                    bytes: 64 << 20,
+                    files: 1,
+                },
+            ],
             total_bytes: 2 << 30,
             total_files: 12,
             unreadable_dirs: 2,
@@ -47412,6 +47424,59 @@ mod tests {
                 n.role() == a11y::Role::Link && n.label() == Some("Inspect folder: clip_00.mp4")
             }),
             "missing Inspect folder link"
+        );
+
+        let expected_file_label = format!("clip_00.mp4, {}", amount(120 << 20));
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Label && n.label() == Some(expected_file_label.as_str())
+            }),
+            "missing AccessKit Label node for largest file row: {expected_file_label}"
+        );
+        let hidden_file_label = format!("clip_11.mp4, {}", amount(109 << 20));
+        assert!(
+            !tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Label && n.label() == Some(hidden_file_label.as_str())
+            }),
+            "hidden file row beyond top 10 should not appear in AccessKit tree"
+        );
+        let expected_cat_label = format!("Videos, ≥\u{a0}{}", amount(2 << 30));
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Label && n.label() == Some(expected_cat_label.as_str())
+            }),
+            "missing AccessKit Label node for File types row: {expected_cat_label}"
+        );
+        let expected_ext_label = format!(".mp4, ≥\u{a0}{}", amount(2 << 30));
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Label && n.label() == Some(expected_ext_label.as_str())
+            }),
+            "missing AccessKit Label node for Top extensions row: {expected_ext_label}"
+        );
+        let expected_no_ext_label = format!("(no extension), ≥\u{a0}{}", amount(64 << 20));
+        assert!(
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Label && n.label() == Some(expected_no_ext_label.as_str())
+            }),
+            "missing AccessKit Label node for (no extension) fallback row: {expected_no_ext_label}"
+        );
+
+        // Even when a narrow card visually elides a long filename, AccessKit exposes the full name.
+        let long_name = "extremely_long_archive_backup_2026_final_v2.tar.gz";
+        if let LargestFilesStage::Ready(res) = &mut app.largest_files.stage {
+            res.files[0].path = PathBuf::from(format!("/c/Videos/{long_name}"));
+        }
+        let narrow_tree = a11y_tree(|ui| {
+            ui.set_width(140.0);
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        let expected_long_label = format!("{long_name}, {}", amount(120 << 20));
+        assert!(
+            narrow_tree.nodes.iter().any(|(_, n)| {
+                n.role() == a11y::Role::Label && n.label() == Some(expected_long_label.as_str())
+            }),
+            "elided file row must still expose full un-truncated filename in AccessKit tree"
         );
     }
 
