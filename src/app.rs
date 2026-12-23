@@ -1320,9 +1320,45 @@ enum Stage {
     },
     /// It ended without anything to ask, in words, with an optional recovery action.
     Note {
-        text: String,
+        error: crate::errors::UserError,
         action: Option<RecoveryAction>,
     },
+}
+
+fn format_uninstall_failed(name: &str, err: crate::errors::UserError) -> crate::errors::UserError {
+    let summary = err.summary.trim();
+    let reason = if summary.is_empty() {
+        String::new()
+    } else if summary.ends_with(['.', '!', '?']) {
+        format!(" {summary}")
+    } else {
+        format!(" {summary}.")
+    };
+    let next_step = match err
+        .next_step
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(next) => format!("Nothing changed. {next}"),
+        None => "Nothing changed.".to_string(),
+    };
+    let mut out = crate::errors::UserError::with_next_step(
+        format!("{name} wasn't uninstalled.{reason}"),
+        next_step,
+    );
+    out.technical = err.technical;
+    out
+}
+
+fn start_looking_spawn_error(name: String, err: &std::io::Error) -> Stage {
+    Stage::Note {
+        error: crate::errors::classify_io_error(
+            err,
+            crate::errors::IoContext::StartLeftoverLookupThread { app: name },
+        ),
+        action: Some(RecoveryAction::ScanAgain),
+    }
 }
 
 struct FoundView<'a> {
@@ -3101,6 +3137,7 @@ impl MopperApp {
         self.apps_sizes_updated = false;
         self.visible_apps_cache = None;
         self.uninstall = None;
+        self.open_tech_details.remove("uninstall-note");
         self.scans_running = 1;
         self.scan_stopped = false;
         self.stopping_scan = false;
@@ -4744,6 +4781,7 @@ impl MopperApp {
             self.launch_tool(WinTool::InstalledApps);
             return;
         }
+        self.open_tech_details.remove("uninstall-note");
         self.uninstall = Some(UninstallJob {
             app: r.app.clone(),
             stage: Stage::Ask,
@@ -4763,6 +4801,7 @@ impl MopperApp {
         else {
             return;
         };
+        self.open_tech_details.remove("uninstall-note");
         let (app, start, ctx) = (job.app.clone(), self.os.start, crate::UI_CTX.get().cloned());
         job.stage = match std::thread::Builder::new()
             .name("mopper-uninstall".into())
@@ -4775,13 +4814,12 @@ impl MopperApp {
             }) {
             Ok(h) => Stage::Starting(h),
             Err(e) => Stage::Note {
-                text: crate::errors::classify_io_error(
+                error: crate::errors::classify_io_error(
                     &e,
                     crate::errors::IoContext::StartUninstallThread {
                         app: job.app.name.clone(),
                     },
-                )
-                .message(),
+                ),
                 action: Some(RecoveryAction::Tool(WinTool::InstalledApps)),
             },
         };
@@ -4800,7 +4838,9 @@ impl MopperApp {
                     Stage::Waiting { checked: now, gone: None, process, started: now, exited: None }
                 }
                 Ok(Err(platform::NotStarted::Declined)) => Stage::Note {
-                    text: format!("You said no to Windows' prompt, so {name} wasn't uninstalled. Nothing changed."),
+                    error: crate::errors::UserError::plain(format!(
+                        "You said no to Windows' prompt, so {name} wasn't uninstalled. Nothing changed."
+                    )),
                     action: None,
                 },
                 Ok(Err(platform::NotStarted::AlreadyRemoved)) => {
@@ -4818,12 +4858,14 @@ impl MopperApp {
                     again = Some(Duration::from_millis(250));
                     self.start_looking(&job.app)
                 }
-                Ok(Err(platform::NotStarted::Failed(why))) => Stage::Note {
-                    text: format!("Windows didn't start the uninstaller for {name}: {why}. Nothing changed."),
+                Ok(Err(platform::NotStarted::Failed(err))) => Stage::Note {
+                    error: format_uninstall_failed(&name, err),
                     action: Some(RecoveryAction::Tool(WinTool::InstalledApps)),
                 },
                 Err(_) => Stage::Note {
-                    text: format!("Mopper couldn't tell whether the uninstaller for {name} started. If it did, Scan again finds what it left once it's done."),
+                    error: crate::errors::UserError::plain(format!(
+                        "Mopper couldn't tell whether the uninstaller for {name} started. If it did, Scan again finds what it left once it's done."
+                    )),
                     action: Some(RecoveryAction::ScanAgain),
                 },
             },
@@ -4873,14 +4915,18 @@ impl MopperApp {
                         self.visible_apps_cache = None;
                     }
                     Stage::Note {
-                        text: format!("Windows no longer lists {name}. Stopped looking for what it left. Scan again looks again."),
+                        error: crate::errors::UserError::plain(format!(
+                            "Windows no longer lists {name}. Stopped looking for what it left. Scan again looks again."
+                        )),
                         action: Some(RecoveryAction::ScanAgain),
                     }
                 } else {
                     match handle.join() {
                         Ok(left) => self.found(&job.app, left),
                         Err(_) => Stage::Note {
-                            text: format!("Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again."),
+                            error: crate::errors::UserError::plain(format!(
+                                "Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again."
+                            )),
                             action: Some(RecoveryAction::ScanAgain),
                         },
                     }
@@ -4959,23 +5005,22 @@ impl MopperApp {
             crate::UI_CTX.get().cloned(),
         );
         let name = app.name.clone();
-        match std::thread::Builder::new().name("mopper-left".into()).spawn(move || {
-            let now = apps_now(&dirs);
-            let left = uninstall::left_behind(&app, now, &dirs, &listed, &cancel_worker);
-            if let Some(c) = ctx {
-                c.request_repaint();
-            }
-            left
-        }) {
+        match std::thread::Builder::new()
+            .name("mopper-left".into())
+            .spawn(move || {
+                let now = apps_now(&dirs);
+                let left = uninstall::left_behind(&app, now, &dirs, &listed, &cancel_worker);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+                left
+            }) {
             Ok(handle) => Stage::Looking {
                 handle,
                 cancel,
                 stopping: false,
             },
-            Err(e) => Stage::Note {
-                text: format!("Windows no longer lists {name}. Mopper couldn't look for what it left ({e}); Scan again looks again."),
-                action: Some(RecoveryAction::ScanAgain),
-            },
+            Err(e) => start_looking_spawn_error(name, &e),
         }
     }
 
@@ -6291,7 +6336,10 @@ impl MopperApp {
                 match &mut job.stage {
                     Stage::Waiting { .. } => {
                         job.stage = Stage::Note {
-                            text: format!("Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.", job.app.name),
+                            error: crate::errors::UserError::plain(format!(
+                                "Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.",
+                                job.app.name
+                            )),
                             action: Some(RecoveryAction::ScanAgain),
                         };
                     }
@@ -6311,6 +6359,7 @@ impl MopperApp {
         if c.uninstall_close && !self.uninstall_busy() && self.uninstall.is_some() {
             let target = self.uninstall_return_focus();
             self.uninstall = None;
+            self.open_tech_details.remove("uninstall-note");
             if let Some(target) = target {
                 self.request_focus(target);
             }
@@ -11512,8 +11561,19 @@ impl MopperApp {
                     },
                     c,
                 ),
-                Stage::Note { text, action } => {
-                    say(ui, text);
+                Stage::Note { error, action } => {
+                    say(ui, &error.message());
+                    if let Some(tech) = error.technical() {
+                        ui.add_space(4.0);
+                        technical_details_disclosure(
+                            ui,
+                            "uninstall-note",
+                            tech,
+                            &self.open_tech_details,
+                            self.copied_key(),
+                            c,
+                        );
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         if let Some(act) = *action {
@@ -19867,10 +19927,10 @@ mod tests {
             uninstall_stop: true,
             ..Default::default()
         });
-        let Some(Stage::Note { text: t, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else {
+        let Some(Stage::Note { error: t, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else {
             panic!("no note")
         };
-        assert_eq!(t, "Stopped waiting while Windows still lists Zzq. If you uninstall it later, Scan again finds what it left.");
+        assert_eq!(*t, "Stopped waiting while Windows still lists Zzq. If you uninstall it later, Scan again finds what it left.");
         assert!(!app.uninstall_busy());
     }
 
@@ -28144,7 +28204,7 @@ mod tests {
         app.uninstall = Some(UninstallJob {
             app: beta.clone(),
             stage: Stage::Note {
-                text: "Nothing changed.".into(),
+                error: "Nothing changed.".into(),
                 action: None,
             },
         });
@@ -28162,7 +28222,7 @@ mod tests {
         app.uninstall = Some(UninstallJob {
             app: alpha.clone(),
             stage: Stage::Note {
-                text: "Already removed.".into(),
+                error: "Already removed.".into(),
                 action: None,
             },
         });
@@ -33931,7 +33991,13 @@ mod tests {
 
         // Uninstaller start failure -> Open Installed apps.
         app.os = uninstall::Os {
-            start: |_| Err(platform::NotStarted::Failed("file not found".into())),
+            start: |_| {
+                Err(platform::NotStarted::Failed(
+                    crate::errors::UserError::plain(
+                        "The uninstaller Windows lists isn't there any more.",
+                    ),
+                ))
+            },
             listed: |_| true,
             apps: |_| vec![],
         };
@@ -34003,6 +34069,159 @@ mod tests {
             unreachable!()
         };
         assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+    }
+
+    #[test]
+    fn uninstall_note_hides_raw_os_error_behind_collapsed_disclosure_without_stuttering() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let app_info = InstalledApp {
+            name: "ZzqBroken".into(),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps = vec![app_info.clone()];
+        app.apps_view = app.app_rows();
+
+        // 1. NotStarted::Failed(UserError) -> single-clause consequence-first banner,
+        // no duplicate "Windows didn't start", raw OS error hidden until expanded.
+        app.os = uninstall::Os {
+            start: |_| {
+                let raw = std::io::Error::other("ShellExecuteExW failed (os error 193)");
+                Err(platform::NotStarted::Failed(
+                    crate::errors::classify_io_error(
+                        &raw,
+                        crate::errors::IoContext::StartUninstaller,
+                    ),
+                ))
+            },
+            listed: |_| true,
+            apps: |_| vec![],
+        };
+        app.uninstall = Some(UninstallJob {
+            app: app_info.clone(),
+            stage: Stage::Ask,
+        });
+        app.apply(Clicks {
+            uninstall_go: true,
+            ..Default::default()
+        });
+        poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
+        let Some(Stage::Note { error, action }) = app.uninstall.as_ref().map(|j| &j.stage) else {
+            unreachable!()
+        };
+        assert_eq!(*action, Some(RecoveryAction::Tool(WinTool::InstalledApps)));
+        let msg = error.message();
+        assert_eq!(
+            msg,
+            "ZzqBroken wasn't uninstalled. Windows couldn't start its uninstaller. Nothing changed."
+        );
+        assert!(
+            !msg.contains("Windows didn't start"),
+            "must not stutter with duplicate Windows didn't start prefix: {msg}"
+        );
+        assert!(
+            !msg.contains("ShellExecuteExW") && !msg.contains("193"),
+            "raw OS error leaked into banner message: {msg}"
+        );
+        assert_eq!(
+            error.technical(),
+            Some("ShellExecuteExW failed (os error 193)")
+        );
+
+        let collapsed = painted(|ui| app.uninstall_panel(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            collapsed.contains("ZzqBroken wasn't uninstalled."),
+            "{collapsed}"
+        );
+        assert!(collapsed.contains("Technical details"), "{collapsed}");
+        assert!(
+            !collapsed.contains("ShellExecuteExW") && !collapsed.contains("193"),
+            "raw OS detail must stay collapsed by default: {collapsed}"
+        );
+
+        // Expanding reveals the raw OS diagnostic.
+        let toggle_clicks =
+            click_text_in(Vec2::new(600.0, 240.0), "▸ Technical details", |ui, c| {
+                app.uninstall_panel(ui, c)
+            });
+        assert_eq!(
+            toggle_clicks.toggle_tech_details.as_deref(),
+            Some("uninstall-note")
+        );
+        app.apply(toggle_clicks);
+        assert!(app.open_tech_details.contains("uninstall-note"));
+        let expanded = painted(|ui| app.uninstall_panel(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            expanded.contains("ShellExecuteExW failed (os error 193)"),
+            "expanded disclosure must show raw OS detail: {expanded}"
+        );
+
+        // Closing the uninstall note clears the expanded disclosure key.
+        app.apply(Clicks {
+            uninstall_close: true,
+            ..Default::default()
+        });
+        assert!(app.uninstall.is_none());
+        assert!(
+            !app.open_tech_details.contains("uninstall-note"),
+            "closing uninstall must clear uninstall-note disclosure state"
+        );
+
+        // 2. Non-error note (Declined) has no technical details and omits the disclosure toggle.
+        app.os = uninstall::Os {
+            start: |_| Err(platform::NotStarted::Declined),
+            listed: |_| true,
+            apps: |_| vec![],
+        };
+        app.open_tech_details.insert("uninstall-note".into());
+        app.ask_uninstall(0);
+        assert!(
+            !app.open_tech_details.contains("uninstall-note"),
+            "starting a new uninstall must clear stale uninstall-note disclosure state"
+        );
+        app.apply(Clicks {
+            uninstall_go: true,
+            ..Default::default()
+        });
+        poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
+        let declined = painted(|ui| app.uninstall_panel(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            declined.contains("You said no to Windows' prompt"),
+            "{declined}"
+        );
+        assert!(
+            !declined.contains("Technical details"),
+            "non-error note must not show Technical details toggle: {declined}"
+        );
+
+        // 3. start_looking thread-spawn error hides raw OS error behind collapsed disclosure.
+        let spawn_err = std::io::Error::other("pthread_create failed (os error 11)");
+        app.uninstall = Some(UninstallJob {
+            app: app_info,
+            stage: start_looking_spawn_error("ZzqBroken".into(), &spawn_err),
+        });
+        let look_collapsed =
+            painted(|ui| app.uninstall_panel(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            look_collapsed.contains("Windows no longer lists ZzqBroken. Mopper couldn't look for what it left. Scan again looks again."),
+            "{look_collapsed}"
+        );
+        assert!(
+            look_collapsed.contains("Technical details"),
+            "{look_collapsed}"
+        );
+        assert!(
+            !look_collapsed.contains("pthread_create") && !look_collapsed.contains("os error 11"),
+            "raw thread-spawn error leaked into default banner: {look_collapsed}"
+        );
+        app.open_tech_details.insert("uninstall-note".into());
+        let look_expanded = painted(|ui| app.uninstall_panel(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            look_expanded.contains("pthread_create failed (os error 11)"),
+            "expanded disclosure must show thread-spawn error: {look_expanded}"
+        );
     }
 
     #[test]
@@ -40454,10 +40673,10 @@ mod tests {
         let rev_before = app.apps_view_rev;
         tx.send(()).unwrap();
         poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
-        let Some(Stage::Note { text, action }) = app.uninstall.as_ref().map(|j| &j.stage) else {
+        let Some(Stage::Note { error, action }) = app.uninstall.as_ref().map(|j| &j.stage) else {
             unreachable!()
         };
-        assert!(text.contains("Stopped looking"), "{text}");
+        assert!(error.contains("Stopped looking"), "{error}");
         assert_ne!(
             app.apps_view_rev, rev_before,
             "marking the app gone must invalidate the cached apps header summary"
@@ -51178,7 +51397,7 @@ mod tests {
         app.uninstall = Some(UninstallJob {
             app: solo,
             stage: Stage::Note {
-                text: "Windows no longer lists Solo App. Stopped looking for what it left. Scan again looks again.".into(),
+                error: "Windows no longer lists Solo App. Stopped looking for what it left. Scan again looks again.".into(),
                 action: Some(RecoveryAction::ScanAgain),
             },
         });
@@ -51260,7 +51479,7 @@ mod tests {
                 stopped: false,
             },
             Stage::Note {
-                text: "Stopped waiting while Windows still lists Sample Editor.".into(),
+                error: "Stopped waiting while Windows still lists Sample Editor.".into(),
                 action: None,
             },
         ] {

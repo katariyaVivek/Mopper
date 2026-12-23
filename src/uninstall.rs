@@ -36,10 +36,11 @@ pub const WINDOWS: Os = Os {
 };
 
 fn start_on_windows(app: &InstalledApp) -> Result<Option<platform::UninstallProcess>, NotStarted> {
-    let entry = app
-        .entry
-        .as_ref()
-        .ok_or_else(|| NotStarted::Failed("Windows has no uninstaller for it".into()))?;
+    let entry = app.entry.as_ref().ok_or_else(|| {
+        NotStarted::Failed(crate::errors::UserError::plain(
+            "Windows has no uninstaller for it.",
+        ))
+    })?;
     let cmd = platform::uninstall_command(entry)?;
     platform::start_uninstaller(&cmd)
 }
