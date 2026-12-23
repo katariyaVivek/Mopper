@@ -20,6 +20,8 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
+#[cfg(any(windows, test))]
+use std::sync::{Condvar, Mutex};
 
 /// One folder to measure, with the rule's age limit (Unix time; 0 = count
 /// everything), so it is measured exactly as the scan would have.
@@ -101,7 +103,13 @@ impl RetryCancel {
 #[cfg(any(windows, test))]
 const PIPE_PREFIX: &str = r"\\.\pipe\mopper-retry-";
 #[cfg(any(windows, test))]
-const MAGIC: &[u8; 8] = b"MOPRTRY2";
+const MAGIC: &[u8; 8] = b"MOPRTRY3";
+/// Frame tag preceding a `Measured` record in the helper's response stream.
+#[cfg(any(windows, test))]
+pub const FRAME_RESULT: u8 = 0x01;
+/// Single-byte keepalive frame sent while a directory walk is making progress.
+#[cfg(any(windows, test))]
+pub const FRAME_HEARTBEAT: u8 = 0x02;
 /// Single-byte cancel signal sent from parent to helper over the duplex pipe.
 #[cfg(any(windows, test))]
 pub const CANCEL_BYTE: u8 = 0x18;
@@ -116,6 +124,12 @@ const RESULT_LEN: usize = 8 * 3 + 4 + 1;
 /// Bounded idle timeout for each pipe I/O wait (milliseconds).
 #[cfg(windows)]
 const IO_TIMEOUT_MS: u32 = 60_000;
+/// How often the helper checks walk progress to send a keepalive heartbeat.
+#[cfg(windows)]
+const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+/// Bounded timeout for sending `CANCEL_BYTE` before disconnecting the pipe.
+#[cfg(windows)]
+const CANCEL_WRITE_TIMEOUT_MS: u32 = 1_000;
 
 #[cfg(any(windows, test))]
 fn path_units(p: &std::path::Path) -> Vec<u16> {
@@ -279,17 +293,26 @@ pub fn write_result_header(w: &mut impl Write, count: usize) -> io::Result<()> {
     w.flush()
 }
 
-/// Writes a single folder measurement record and flushes immediately so the
-/// parent receives live per-folder progress.
+/// Writes a single folder measurement record preceded by `FRAME_RESULT` and
+/// flushes immediately so the parent receives live per-folder progress.
 #[cfg(any(windows, test))]
 pub fn write_one_result(w: &mut impl Write, m: &Measured) -> io::Result<()> {
-    let mut buf = [0u8; RESULT_LEN];
-    buf[0..8].copy_from_slice(&m.bytes.to_le_bytes());
-    buf[8..16].copy_from_slice(&m.files.to_le_bytes());
-    buf[16..24].copy_from_slice(&m.newest.to_le_bytes());
-    buf[24..28].copy_from_slice(&m.unreadable.to_le_bytes());
-    buf[28] = m.listed as u8;
+    let mut buf = [0u8; 1 + RESULT_LEN];
+    buf[0] = FRAME_RESULT;
+    buf[1..9].copy_from_slice(&m.bytes.to_le_bytes());
+    buf[9..17].copy_from_slice(&m.files.to_le_bytes());
+    buf[17..25].copy_from_slice(&m.newest.to_le_bytes());
+    buf[25..29].copy_from_slice(&m.unreadable.to_le_bytes());
+    buf[29] = m.listed as u8;
     w.write_all(&buf)?;
+    w.flush()
+}
+
+/// Writes a single `FRAME_HEARTBEAT` byte to keep the pipe alive while a long
+/// directory walk is actively making progress.
+#[cfg(any(windows, test))]
+pub fn write_heartbeat(w: &mut impl Write) -> io::Result<()> {
+    w.write_all(&[FRAME_HEARTBEAT])?;
     w.flush()
 }
 
@@ -307,7 +330,8 @@ pub fn read_result_header(r: &mut impl Read, expected: usize) -> io::Result<()> 
     Ok(())
 }
 
-/// Reads and validates a single streamed `Measured` record.
+/// Reads and validates a single streamed `Measured` payload (after its
+/// `FRAME_RESULT` tag has been consumed).
 #[cfg(any(windows, test))]
 pub fn read_one_result(r: &mut impl Read) -> io::Result<Measured> {
     let (bytes, files, newest, unreadable) =
@@ -328,8 +352,23 @@ pub fn read_one_result(r: &mut impl Read) -> io::Result<Measured> {
     })
 }
 
-/// Writes the cooperative cancel signal byte to the pipe.
+/// Reads the next `Measured` record from the framed response stream, skipping
+/// any interleaved `FRAME_HEARTBEAT` bytes and rejecting unknown frame tags.
 #[cfg(any(windows, test))]
+pub fn read_next_result(r: &mut impl Read) -> io::Result<Measured> {
+    let mut tag = [0u8; 1];
+    loop {
+        r.read_exact(&mut tag)?;
+        match tag[0] {
+            FRAME_HEARTBEAT => continue,
+            FRAME_RESULT => return read_one_result(r),
+            _ => return Err(bad("answer frame")),
+        }
+    }
+}
+
+/// Writes the cooperative cancel signal byte to the pipe.
+#[cfg(test)]
 pub fn write_cancel(w: &mut impl Write) -> io::Result<()> {
     w.write_all(&[CANCEL_BYTE])?;
     w.flush()
@@ -349,7 +388,7 @@ pub fn write_results(w: &mut impl Write, results: &[Measured]) -> io::Result<()>
 #[cfg(test)]
 pub fn read_results(r: &mut impl Read, n: usize) -> io::Result<Vec<Measured>> {
     read_result_header(r, n)?;
-    (0..n).map(|_| read_one_result(r)).collect()
+    (0..n).map(|_| read_next_result(r)).collect()
 }
 
 /// Validates that `path` and every ancestor on the way to it is a real local
@@ -378,11 +417,14 @@ fn pin_local_job_dir(path: &std::path::Path) -> Option<crate::platform::Held> {
 
 /// Lists each folder the way the scan does, streaming each completed folder to
 /// `on_measured` and checking `cancel` between folders and inside `Walker::walk`.
-/// Never emits a half-walked folder if `cancel` is triggered mid-walk.
+/// Updates `counters` atomically during traversal so a heartbeat thread can
+/// verify live progress. Never emits a half-walked folder if `cancel` is
+/// triggered mid-walk.
 #[cfg(any(windows, test))]
 pub fn measure_streaming(
     jobs: &[Job],
     cancel: &AtomicBool,
+    counters: &Counters,
     mut on_measured: impl FnMut(usize, Measured) -> io::Result<()>,
 ) -> io::Result<usize> {
     let mut completed = 0usize;
@@ -404,10 +446,9 @@ pub fn measure_streaming(
         };
         let n = {
             let _held = held;
-            let counters = Counters::default();
             let w = Walker {
                 cancel,
-                counters: &counters,
+                counters,
                 keep_min: u64::MAX,
                 max_depth: usize::MAX,
                 older_than: j.older_than,
@@ -433,13 +474,69 @@ pub fn measure_streaming(
     Ok(completed)
 }
 
+/// Combined progress counter used to gate keepalive heartbeats so a stalled
+/// helper stops emitting heartbeats and still triggers the idle timeout.
+#[cfg(any(windows, test))]
+fn counter_progress(counters: &Counters) -> u64 {
+    counters
+        .dirs
+        .load(Relaxed)
+        .wrapping_add(counters.files.load(Relaxed))
+        .wrapping_add(counters.denied.load(Relaxed))
+}
+
+/// Spawns a lightweight thread that wakes every `interval` and sends
+/// `FRAME_HEARTBEAT` through `writer` only if `counters` advanced since the
+/// previous tick. Wakes immediately when `stop` is signaled.
+#[cfg(any(windows, test))]
+fn spawn_heartbeat_thread<W: Write + Send + 'static>(
+    writer: Arc<Mutex<W>>,
+    counters: Arc<Counters>,
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    interval: std::time::Duration,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("mopper-retry-hb".into())
+        .spawn(move || {
+            let mut last = counter_progress(&counters);
+            loop {
+                {
+                    let guard = stop.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let (guard, _) = stop
+                        .1
+                        .wait_timeout_while(guard, interval, |stopped| !*stopped)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard || done.load(Relaxed) || cancel.load(Relaxed) {
+                        break;
+                    }
+                }
+                let now = counter_progress(&counters);
+                if now == last {
+                    continue;
+                }
+                last = now;
+                let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+                if done.load(Relaxed) || cancel.load(Relaxed) {
+                    break;
+                }
+                if write_heartbeat(&mut *w).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok()
+}
+
 /// Lists each folder the way the scan does, without keeping a tree: links
 /// are not followed, nothing is opened except to list it.
 #[cfg(test)]
 fn measure(jobs: &[Job]) -> Vec<Measured> {
     let cancel = AtomicBool::new(false);
+    let counters = Counters::default();
     let mut out = Vec::with_capacity(jobs.len());
-    let _ = measure_streaming(jobs, &cancel, |_, m| {
+    let _ = measure_streaming(jobs, &cancel, &counters, |_, m| {
         out.push(m);
         Ok(())
     });
@@ -485,15 +582,42 @@ fn serve_one(pipe: &str, parent: u32) -> io::Result<()> {
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let watcher = win::spawn_cancel_watcher(&f, cancel.clone(), done.clone());
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let pipe_out = Arc::new(Mutex::new(f));
+    let mut heartbeat = None;
     let res = (|| -> io::Result<()> {
-        write_result_header(&mut f, jobs.len())?;
-        measure_streaming(&jobs, &cancel, |_, m| write_one_result(&mut f, &m))?;
+        {
+            let mut w = pipe_out.lock().unwrap_or_else(|e| e.into_inner());
+            write_result_header(&mut *w, jobs.len())?;
+        }
+        let counters = Arc::new(Counters::default());
+        heartbeat = spawn_heartbeat_thread(
+            pipe_out.clone(),
+            counters.clone(),
+            cancel.clone(),
+            done.clone(),
+            stop.clone(),
+            HEARTBEAT_INTERVAL,
+        );
+        measure_streaming(&jobs, &cancel, &counters, |_, m| {
+            let mut w = pipe_out.lock().unwrap_or_else(|e| e.into_inner());
+            write_one_result(&mut *w, &m)
+        })?;
         Ok(())
     })();
     done.store(true, Relaxed);
+    {
+        let mut stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        stop.1.notify_all();
+    }
+    if let Some(h) = heartbeat {
+        let _ = h.join();
+    }
     if let Some(h) = watcher {
         let _ = h.join();
     }
+    drop(pipe_out);
     res
 }
 
@@ -939,6 +1063,8 @@ mod win {
 
         /// One read or write with bounded `WaitForMultipleObjects` watching the
         /// overlapped I/O event, parent cancel event, and helper process handle.
+        /// On cancellation, leaves the pipe connected so `retry_streaming` can
+        /// deliver `CANCEL_BYTE` before disconnecting.
         fn io(
             &self,
             buf: *mut u8,
@@ -949,7 +1075,6 @@ mod win {
             timeout_ms: u32,
         ) -> io::Result<usize> {
             if cancel.is_cancelled() {
-                unsafe { DisconnectNamedPipe(self.pipe.0) };
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
             let mut ov = self.overlapped();
@@ -982,7 +1107,6 @@ mod win {
                             WAIT_OBJECT_0 + 1
                         };
                         if !cancel_h.is_null() && w == WAIT_OBJECT_0 + 1 {
-                            DisconnectNamedPipe(self.pipe.0);
                             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
                         }
                         if w == WAIT_TIMEOUT {
@@ -1007,6 +1131,53 @@ mod win {
                 }
             }
             Ok(n as usize)
+        }
+
+        /// Writes `CANCEL_BYTE` directly over the still-connected pipe without
+        /// checking `RetryCancel`, bounded by `timeout_ms` or helper exit.
+        fn write_cancel_byte(&self, helper: HANDLE, timeout_ms: u32) -> io::Result<()> {
+            let byte = [CANCEL_BYTE];
+            let mut ov = self.overlapped();
+            let mut n = 0u32;
+            unsafe {
+                let ok = WriteFile(self.pipe.0, byte.as_ptr(), 1, &mut n, &mut ov);
+                if ok == 0 {
+                    if GetLastError() != ERROR_IO_PENDING {
+                        return Err(last_error("write cancel"));
+                    }
+                    let handles = [self.event.0, helper];
+                    let w = WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms);
+                    if w != WAIT_OBJECT_0 {
+                        CancelIoEx(self.pipe.0, &ov);
+                        let mut ignored = 0u32;
+                        GetOverlappedResult(self.pipe.0, &ov, &mut ignored, 1);
+                        if w == WAIT_TIMEOUT {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out sending cancel",
+                            ));
+                        }
+                        if w == WAIT_OBJECT_0 + 1 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "the measuring helper stopped before cancel",
+                            ));
+                        }
+                        return Err(last_error("write cancel"));
+                    }
+                    if GetOverlappedResult(self.pipe.0, &ov, &mut n, 0) == 0 {
+                        return Err(last_error("write cancel"));
+                    }
+                }
+            }
+            if n == 1 {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short cancel write",
+                ))
+            }
         }
     }
 
@@ -1179,15 +1350,22 @@ mod win {
                 cancel,
                 timeout_ms: IO_TIMEOUT_MS,
             };
-            write_jobs(&mut s, jobs).map_err(|e| map_io_err(e, cancel))?;
-            read_result_header(&mut s, jobs.len()).map_err(|e| map_io_err(e, cancel))?;
+            let map_connected_err = |e: io::Error| {
+                let failure = map_io_err(e, cancel);
+                if matches!(failure, Failure::Cancelled) {
+                    let _ = server.write_cancel_byte(helper.0, CANCEL_WRITE_TIMEOUT_MS);
+                }
+                failure
+            };
+            write_jobs(&mut s, jobs).map_err(&map_connected_err)?;
+            read_result_header(&mut s, jobs.len()).map_err(&map_connected_err)?;
             let mut completed = 0usize;
             for idx in 0..jobs.len() {
                 if cancel.is_cancelled() {
-                    let _ = write_cancel(&mut s);
+                    let _ = server.write_cancel_byte(helper.0, CANCEL_WRITE_TIMEOUT_MS);
                     return Err(Failure::Cancelled);
                 }
-                let m = read_one_result(&mut s).map_err(|e| map_io_err(e, cancel))?;
+                let m = read_next_result(&mut s).map_err(&map_connected_err)?;
                 on_measured(idx, m);
                 completed += 1;
             }
@@ -1201,6 +1379,49 @@ mod win {
             let _ = c.wait();
         }
         result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cancel_keeps_pipe_open_for_direct_cancel_byte_before_disconnect() {
+            let name = pipe_name();
+            let server = Server::create(&name).unwrap();
+            let pid = std::process::id();
+            let client_name = name.clone();
+            let client = std::thread::spawn(move || {
+                let mut f = connect(&client_name, pid).unwrap();
+                let mut byte = [0u8; 1];
+                f.read_exact(&mut byte).unwrap();
+                byte[0]
+            });
+
+            let cancel = RetryCancel::new();
+            let self_proc = unsafe { GetCurrentProcess() };
+            let connected_pid = server.accept(self_proc, &cancel, 5_000).unwrap();
+            assert_eq!(connected_pid, pid);
+
+            cancel.cancel();
+            let mut s = ServerIo {
+                server: &server,
+                helper: self_proc,
+                cancel: &cancel,
+                timeout_ms: 1_000,
+            };
+            let mut scratch = [0u8; 1];
+            let err = s.read(&mut scratch).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+            // Pipe must still be connected so CANCEL_BYTE reaches the helper
+            // before DisconnectNamedPipe tears down the channel.
+            server.write_cancel_byte(self_proc, 1_000).unwrap();
+            let received = client.join().unwrap();
+            assert_eq!(received, CANCEL_BYTE);
+
+            unsafe { DisconnectNamedPipe(server.pipe.0) };
+        }
     }
 }
 
@@ -1237,18 +1458,20 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         write_results(&mut out, &results).unwrap();
         assert_eq!(RESULT_LEN, 29);
-        assert_eq!(out.len(), 12 + results.len() * RESULT_LEN);
+        assert_eq!(out.len(), 12 + results.len() * (1 + RESULT_LEN));
         assert_eq!(read_results(&mut out.as_slice(), 2).unwrap(), results);
         // Malformed: wrong count, cut short, wrong header, relative path,
         // absurd sizes.
         assert!(read_results(&mut out.as_slice(), 3).is_err());
         assert!(read_results(&mut &out[..out.len() - 1], 2).is_err());
-        let mut old_hdr = out.clone();
-        old_hdr[..8].copy_from_slice(b"MOPRTRY1");
-        assert!(read_results(&mut old_hdr.as_slice(), 2).is_err());
-        let mut old_jobs = buf.clone();
-        old_jobs[..8].copy_from_slice(b"MOPRTRY1");
-        assert!(read_jobs(&mut old_jobs.as_slice()).is_err());
+        for old_magic in [b"MOPRTRY1", b"MOPRTRY2"] {
+            let mut old_hdr = out.clone();
+            old_hdr[..8].copy_from_slice(old_magic);
+            assert!(read_results(&mut old_hdr.as_slice(), 2).is_err());
+            let mut old_jobs = buf.clone();
+            old_jobs[..8].copy_from_slice(old_magic);
+            assert!(read_jobs(&mut old_jobs.as_slice()).is_err());
+        }
         let mut odd = out.clone();
         *odd.last_mut().unwrap() = 2;
         assert!(
@@ -1504,7 +1727,7 @@ pub(crate) mod tests {
         read_result_header(&mut cursor, sample.len()).unwrap();
         let mut back = Vec::new();
         for _ in 0..sample.len() {
-            back.push(read_one_result(&mut cursor).unwrap());
+            back.push(read_next_result(&mut cursor).unwrap());
         }
         assert_eq!(back, sample);
 
@@ -1535,8 +1758,9 @@ pub(crate) mod tests {
             },
         ];
         let cancel = AtomicBool::new(false);
+        let counters = Counters::default();
         let mut got = Vec::new();
-        let count = measure_streaming(&jobs, &cancel, |idx, m| {
+        let count = measure_streaming(&jobs, &cancel, &counters, |idx, m| {
             got.push((idx, m));
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(())
@@ -1606,8 +1830,9 @@ pub(crate) mod tests {
             },
         ];
         let cancel = AtomicBool::new(false);
+        let counters = Counters::default();
         let mut results = Vec::new();
-        let count = measure_streaming(&jobs, &cancel, |idx, m| {
+        let count = measure_streaming(&jobs, &cancel, &counters, |idx, m| {
             results.push((idx, m));
             Ok(())
         })
@@ -1652,5 +1877,146 @@ pub(crate) mod tests {
             (50, 1, 0, true)
         );
         let _ = fs::remove_dir_all(&fixture);
+    }
+
+    #[test]
+    fn read_next_result_skips_interleaved_heartbeats_and_rejects_unknown_frame_tags() {
+        let first = Measured {
+            bytes: 4096,
+            files: 7,
+            newest: 1_700_000_000,
+            unreadable: 1,
+            listed: true,
+        };
+        let second = Measured {
+            bytes: 0,
+            files: 0,
+            newest: 0,
+            unreadable: 2,
+            listed: false,
+        };
+
+        let mut stream = Vec::new();
+        write_result_header(&mut stream, 2).unwrap();
+        write_heartbeat(&mut stream).unwrap();
+        write_heartbeat(&mut stream).unwrap();
+        write_one_result(&mut stream, &first).unwrap();
+        write_heartbeat(&mut stream).unwrap();
+        write_one_result(&mut stream, &second).unwrap();
+
+        let mut cursor = stream.as_slice();
+        read_result_header(&mut cursor, 2).unwrap();
+        assert_eq!(read_next_result(&mut cursor).unwrap(), first);
+        assert_eq!(read_next_result(&mut cursor).unwrap(), second);
+
+        for invalid_tag in [0x00u8, 0x03, 0xFF] {
+            let bad_stream = [invalid_tag];
+            let err = read_next_result(&mut bad_stream.as_slice()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                err.to_string().contains("answer frame"),
+                "unexpected error for tag {invalid_tag:#x}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn heartbeat_thread_emits_only_when_counters_advance_and_stops_promptly() {
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let counters = Arc::new(Counters::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let hb = spawn_heartbeat_thread(
+            out.clone(),
+            counters.clone(),
+            cancel.clone(),
+            done.clone(),
+            stop.clone(),
+            std::time::Duration::from_millis(20),
+        )
+        .expect("heartbeat thread should spawn");
+
+        // No counter progress -> no heartbeats (stalled helper still times out).
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        assert!(out.lock().unwrap().is_empty());
+
+        // Advancing counters produces at least one FRAME_HEARTBEAT.
+        counters.dirs.fetch_add(1, Relaxed);
+        counters.files.fetch_add(3, Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while out.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let after_first = {
+            let guard = out.lock().unwrap();
+            assert!(
+                !guard.is_empty(),
+                "expected heartbeat after counter progress"
+            );
+            assert!(guard.iter().all(|&b| b == FRAME_HEARTBEAT));
+            guard.len()
+        };
+
+        // Once progress stops again, no further heartbeats are emitted.
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        assert_eq!(out.lock().unwrap().len(), after_first);
+
+        // Interleaving a result under the same mutex still decodes cleanly.
+        let sample = Measured {
+            bytes: 512,
+            files: 2,
+            newest: 123,
+            unreadable: 0,
+            listed: true,
+        };
+        {
+            let mut w = out.lock().unwrap();
+            write_one_result(&mut *w, &sample).unwrap();
+        }
+
+        // Stop wakes the heartbeat thread immediately.
+        done.store(true, Relaxed);
+        {
+            let mut stopped = stop.0.lock().unwrap();
+            *stopped = true;
+            stop.1.notify_all();
+        }
+        hb.join().unwrap();
+
+        let bytes = out.lock().unwrap().clone();
+        assert_eq!(read_next_result(&mut bytes.as_slice()).unwrap(), sample);
+    }
+
+    #[test]
+    fn measure_streaming_updates_shared_counters_during_walk() {
+        let base =
+            std::env::temp_dir().join(format!("mopper-elev-counters-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::write(base.join("a.bin"), vec![1u8; 64]).unwrap();
+        fs::write(base.join("sub").join("b.bin"), vec![2u8; 128]).unwrap();
+
+        let jobs = vec![Job {
+            path: base.clone(),
+            older_than: 0,
+        }];
+        let cancel = AtomicBool::new(false);
+        let counters = Counters::default();
+        let mut results = Vec::new();
+        let count = measure_streaming(&jobs, &cancel, &counters, |idx, m| {
+            results.push((idx, m));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(results[0].1.bytes, 192);
+        assert_eq!(results[0].1.files, 2);
+        assert!(counters.dirs.load(Relaxed) >= 2);
+        assert_eq!(counters.files.load(Relaxed), 2);
+        assert!(counter_progress(&counters) >= 4);
+        let _ = fs::remove_dir_all(&base);
     }
 }
