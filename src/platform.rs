@@ -5514,6 +5514,39 @@ mod tests {
         assert_eq!(decode_prefix(&buf), r"\\server\share\");
     }
 
+    /// CompactOS (WOF) files must report their size on disk, not their full
+    /// size, however Windows presents their attributes. WinSxS is full of them.
+    #[cfg(windows)]
+    #[test]
+    fn sample_disk_space_reports_compactos_files_at_their_size_on_disk() {
+        let dir =
+            std::env::temp_dir().join(format!("mopper-disk-space-wof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("packed.bin");
+        let logical = 4u64 << 20;
+        std::fs::write(&file, vec![b'w'; logical as usize]).unwrap();
+
+        let out = std::process::Command::new("compact.exe")
+            .args(["/c", "/exe:xpress4k"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "compact.exe failed: {out:?}");
+
+        let cancel = AtomicBool::new(false);
+        let progress = std::sync::atomic::AtomicU64::new(0);
+        let sample = sample_disk_space(&dir, &cancel, &progress);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sample.files_measured, 1);
+        assert_eq!(sample.logical_bytes, logical);
+        assert!(
+            sample.allocated_bytes < logical / 2,
+            "a CompactOS file was reported at {} of {logical} bytes",
+            sample.allocated_bytes
+        );
+    }
+
     #[test]
     fn sample_disk_space_parallel_multi_subdir_deduplicates_across_branches() {
         let dir = std::env::temp_dir().join(format!(
