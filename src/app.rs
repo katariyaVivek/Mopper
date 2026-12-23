@@ -2708,9 +2708,9 @@ impl MopperApp {
                 handle: Some(handle),
                 cancel,
             }),
-            Err(e) => PreviewStage::Error(UserError::with_next_step(
-                format!("Mopper couldn't start the file preview: {e}."),
-                "Try opening Preview files again.",
+            Err(_) => PreviewStage::Error(UserError::with_next_step(
+                "Mopper couldn't start the file preview.",
+                "Close other busy apps, then open Preview files again.",
             )),
         };
         self.preview = Some(FindingPreviewState {
