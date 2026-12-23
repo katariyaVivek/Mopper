@@ -16,6 +16,7 @@ mod model;
 mod motion;
 mod pace;
 mod platform;
+mod preview;
 mod report;
 mod rules;
 mod scanner;

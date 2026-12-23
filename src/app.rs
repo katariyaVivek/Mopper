@@ -18,6 +18,7 @@ use crate::motion::{self, Motion};
 use crate::platform::{
     self, is_within, AppSource, ExplorerTarget, InstalledApp, KnownDirs, WinTool,
 };
+use crate::preview;
 use crate::scanner::{Command, Scan};
 use crate::uninstall;
 use crate::walk;
@@ -342,6 +343,8 @@ struct Clicks {
     uninstall_check: bool,
     uninstall_close: bool,
     uninstall_clean: bool,
+    found_toggle_check: Option<usize>,
+    toggle_preview: Option<(PreviewSlot, usize)>,
     choose_folder: bool,
     inspect: Option<PathBuf>,
     inspect_trigger: Option<egui::Id>,
@@ -442,6 +445,39 @@ impl LargestFilesState {
     fn is_scanning(&self) -> bool {
         matches!(self.stage, LargestFilesStage::Scanning(_))
     }
+}
+
+/// Where an inline scoped file preview is currently open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewSlot {
+    /// Inside an expanded checklist row (`MopperApp::opened`).
+    Row(usize),
+    /// Inside a post-uninstall leftover item (`MopperApp::found_panel`).
+    FoundLeftover(usize),
+}
+
+/// A running `mopper-preview` background thread. Dropping it cancels the walk.
+struct PreviewWalk {
+    handle: Option<std::thread::JoinHandle<preview::PreviewResult>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for PreviewWalk {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+enum PreviewStage {
+    Loading(PreviewWalk),
+    Ready(preview::PreviewResult),
+    Error(crate::errors::UserError),
+}
+
+struct FindingPreviewState {
+    slot: PreviewSlot,
+    finding: usize,
+    stage: PreviewStage,
 }
 
 type BigFilesResult = (u64, walk::DirectTopFiles);
@@ -1692,6 +1728,10 @@ pub struct MopperApp {
     /// Personal data you chose to include in cleaning: (finding, which).
     /// Everything else in `personal` is kept (decision 13).
     include_personal: std::collections::HashSet<(usize, usize)>,
+    /// Active inline scoped file preview (expanded row or post-uninstall leftover).
+    preview: Option<FindingPreviewState>,
+    /// Post-uninstall leftover finding indices explicitly unchecked in `found_panel`.
+    found_unchecked: std::collections::HashSet<usize>,
     open_folder: Vec<String>,
     largest_all: bool,
     /// Live search query inside *Largest on C:* (in-memory `d.tree` search).
@@ -1860,6 +1900,8 @@ impl MopperApp {
             scroll_to_row: None,
             open_kept: false,
             include_personal: Default::default(),
+            preview: None,
+            found_unchecked: Default::default(),
             open_folder: vec![],
             largest_all: false,
             drive_query: String::new(),
@@ -2602,6 +2644,122 @@ impl MopperApp {
         }
     }
 
+    fn preview_is_open(&self, slot: PreviewSlot, finding: usize) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(|p| p.slot == slot && p.finding == finding)
+    }
+
+    fn cancel_preview(&mut self) {
+        // Dropping `PreviewWalk` sets its atomic cancel flag immediately.
+        self.preview = None;
+    }
+
+    fn cancel_preview_if(&mut self, pred: impl FnOnce(PreviewSlot) -> bool) {
+        if self.preview.as_ref().is_some_and(|p| pred(p.slot)) {
+            self.preview = None;
+        }
+    }
+
+    fn toggle_preview(&mut self, slot: PreviewSlot, finding: usize) {
+        if self.preview_is_open(slot, finding) {
+            self.cancel_preview();
+            return;
+        }
+        self.start_preview(slot, finding);
+    }
+
+    fn start_preview(&mut self, slot: PreviewSlot, finding: usize) {
+        self.cancel_preview();
+        let Some(f) = self.findings.get(finding) else {
+            return;
+        };
+        // Named-file rules (Scope::only_files) render Finding::seen immediately
+        // with zero disk I/O.
+        if !f.scope.only_files.is_empty() {
+            self.preview = Some(FindingPreviewState {
+                slot,
+                finding,
+                stage: PreviewStage::Ready(preview::from_seen(f)),
+            });
+            return;
+        }
+        let kept_personal: Vec<PathBuf> = f
+            .personal
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| !self.include_personal.contains(&(finding, k)))
+            .map(|(_, p)| p.path.clone())
+            .collect();
+        let snapshot = f.clone();
+        let now_unix = (self.clock)();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
+        let repaint = repaint_window();
+        let stage = match std::thread::Builder::new()
+            .name("mopper-preview".into())
+            .spawn(move || {
+                let res =
+                    preview::preview_finding(&snapshot, &kept_personal, now_unix, &cancel_worker);
+                repaint();
+                res
+            }) {
+            Ok(handle) => PreviewStage::Loading(PreviewWalk {
+                handle: Some(handle),
+                cancel,
+            }),
+            Err(e) => PreviewStage::Error(UserError::with_next_step(
+                format!("Mopper couldn't start the file preview: {e}."),
+                "Try opening Preview files again.",
+            )),
+        };
+        self.preview = Some(FindingPreviewState {
+            slot,
+            finding,
+            stage,
+        });
+    }
+
+    /// Poll the `mopper-preview` worker thread. Returns `Some(Duration)` only
+    /// while loading so idle repaints stay at zero.
+    fn poll_preview(&mut self) -> Option<Duration> {
+        let finished = matches!(
+            self.preview.as_ref().map(|p| &p.stage),
+            Some(PreviewStage::Loading(walk))
+                if walk.handle.as_ref().is_some_and(|h| h.is_finished())
+        );
+        if finished {
+            if let Some(mut state) = self.preview.take() {
+                if let PreviewStage::Loading(mut walk) = state.stage {
+                    match walk.handle.take().map(|h| h.join()) {
+                        Some(Ok(res)) if res.cancelled => {
+                            // Cancelled before completion: leave closed.
+                        }
+                        Some(Ok(res)) => {
+                            state.stage = PreviewStage::Ready(res);
+                            self.preview = Some(state);
+                        }
+                        _ => {
+                            state.stage = PreviewStage::Error(UserError::with_next_step(
+                                "Listing matching files stopped unexpectedly.",
+                                "Try opening Preview files again.",
+                            ));
+                            self.preview = Some(state);
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(
+            self.preview.as_ref().map(|p| &p.stage),
+            Some(PreviewStage::Loading(_))
+        ) {
+            Some(Duration::from_millis(120))
+        } else {
+            None
+        }
+    }
+
     fn motion(&self) -> Motion {
         Motion::new(self.reduced_motion)
     }
@@ -3162,6 +3320,8 @@ impl MopperApp {
         self.scroll_to_row = None;
         self.open_kept = false;
         self.include_personal.clear();
+        self.cancel_preview();
+        self.found_unchecked.clear();
         self.open_folder.clear();
         self.largest_all = false;
         self.reset_largest_files();
@@ -3576,6 +3736,12 @@ impl MopperApp {
             .drain()
             .filter_map(|(i, k)| remap.get(i).copied().flatten().map(|new_i| (new_i, k)))
             .collect();
+        self.cancel_preview();
+        self.found_unchecked = self
+            .found_unchecked
+            .drain()
+            .filter_map(|i| remap.get(i).copied().flatten())
+            .collect();
         if let Some(UninstallJob {
             stage: Stage::Found { rows, .. },
             ..
@@ -3866,6 +4032,7 @@ impl MopperApp {
     ) where
         P: FnMut(&Path) -> std::io::Result<M> + Send + 'static,
     {
+        self.cancel_preview();
         struct CleanJob {
             index: usize,
             finding: Finding,
@@ -4855,9 +5022,12 @@ impl MopperApp {
             self.launch_tool(WinTool::InstalledApps);
             return;
         }
+        let app = r.app.clone();
         self.open_tech_details.remove("uninstall-note");
+        self.cancel_preview_if(|s| matches!(s, PreviewSlot::FoundLeftover(_)));
+        self.found_unchecked.clear();
         self.uninstall = Some(UninstallJob {
-            app: r.app.clone(),
+            app,
             stage: Stage::Ask,
         });
         self.request_focus(uninstall_cancel_id());
@@ -5162,6 +5332,7 @@ impl MopperApp {
             self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
             self.visible_apps_cache = None;
         }
+        self.found_unchecked.clear();
         Stage::Found {
             rows,
             shared: left.shared,
@@ -5170,8 +5341,8 @@ impl MopperApp {
         }
     }
 
-    /// *Recycle* under the uninstalled app: cleans exactly what it left, as
-    /// the dock would, without touching what else is ticked.
+    /// *Recycle* under the uninstalled app: cleans the checked rows it left, as
+    /// the dock would, without touching unchecked folders or what else is ticked.
     fn clean_left(&mut self) {
         let Some(UninstallJob {
             stage: Stage::Found { rows, .. },
@@ -5183,7 +5354,11 @@ impl MopperApp {
         let rows: Vec<usize> = rows
             .iter()
             .copied()
-            .filter(|&i| self.outcome[i].is_none() && self.findings[i].cleanable())
+            .filter(|&i| {
+                self.outcome[i].is_none()
+                    && self.findings[i].cleanable()
+                    && !self.found_unchecked.contains(&i)
+            })
             .collect();
         if rows.is_empty() || self.clean_blocker().is_some() {
             return;
@@ -5448,6 +5623,9 @@ impl MopperApp {
         if let Some(after) = self.poll_largest_files() {
             ui.ctx().request_repaint_after(after);
         }
+        if let Some(after) = self.poll_preview() {
+            ui.ctx().request_repaint_after(after);
+        }
         if let Some((_, at)) = &self.copied {
             let elapsed = at.elapsed();
             if elapsed >= COPIED_FOR {
@@ -5664,6 +5842,7 @@ impl MopperApp {
                 c.history_forget_dismiss = true;
             } else if let Some(row) = self.open_row.take() {
                 self.open_kept = false;
+                self.cancel_preview_if(|s| matches!(s, PreviewSlot::Row(_)));
                 self.request_focus(finding_row_id(row));
             } else if self.directions.is_some() {
                 c.dismiss_directions = true;
@@ -6108,9 +6287,13 @@ impl MopperApp {
                         self.show_more[group_idx] = true;
                     }
                 }
+                let prev_open = self.open_row;
                 self.open_row = Some(i);
                 self.open_kept = false;
                 self.scroll_to_row = Some(i);
+                if prev_open != self.open_row {
+                    self.cancel_preview_if(|s| matches!(s, PreviewSlot::Row(_)));
+                }
             } else {
                 self.open_row = if self.open_row == Some(i) {
                     None
@@ -6118,6 +6301,7 @@ impl MopperApp {
                     Some(i)
                 };
                 self.open_kept = false;
+                self.cancel_preview_if(|s| matches!(s, PreviewSlot::Row(_)));
             }
         }
         if c.kept {
@@ -6126,6 +6310,14 @@ impl MopperApp {
         if let Some(pk) = c.personal {
             if !self.include_personal.remove(&pk) && self.findings[pk.0].cleanable() {
                 self.include_personal.insert(pk);
+            }
+            if let Some(slot) = self
+                .preview
+                .as_ref()
+                .filter(|p| p.finding == pk.0)
+                .map(|p| p.slot)
+            {
+                self.start_preview(slot, pk.0);
             }
         }
         if let Some(g) = c.group_box {
@@ -6246,6 +6438,7 @@ impl MopperApp {
                 self.folder_children_all.clear();
                 self.open_row = None;
                 self.scroll_to_row = None;
+                self.cancel_preview();
                 self.history.confirm_forget = None;
             }
         }
@@ -6289,6 +6482,7 @@ impl MopperApp {
                             self.scans_running += 1;
                             self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                             self.drive_search_cache = None;
+                            self.cancel_preview();
                             if self.largest_files.drive_root.as_ref() == Some(&root) {
                                 self.reset_largest_files();
                             }
@@ -6433,6 +6627,8 @@ impl MopperApp {
         if c.uninstall_close && !self.uninstall_busy() && self.uninstall.is_some() {
             let target = self.uninstall_return_focus();
             self.uninstall = None;
+            self.cancel_preview_if(|s| matches!(s, PreviewSlot::FoundLeftover(_)));
+            self.found_unchecked.clear();
             self.open_tech_details.remove("uninstall-note");
             if let Some(target) = target {
                 self.request_focus(target);
@@ -6441,8 +6637,16 @@ impl MopperApp {
         if visible_apps_dirty {
             self.sync_visible_apps();
         }
+        if let Some(i) = c.found_toggle_check {
+            if !self.found_unchecked.remove(&i) {
+                self.found_unchecked.insert(i);
+            }
+        }
         if c.uninstall_clean {
             self.clean_left();
+        }
+        if let Some((slot, i)) = c.toggle_preview {
+            self.toggle_preview(slot, i);
         }
         if c.choose_folder {
             self.inspect_return_focus = Some(choose_folder_id());
@@ -11775,10 +11979,15 @@ impl MopperApp {
             .copied()
             .filter(|&i| self.outcome[i].is_none())
             .collect();
-        let to_clean: Vec<usize> = waiting
+        let waiting_cleanable: Vec<usize> = waiting
             .iter()
             .copied()
             .filter(|&i| self.findings[i].cleanable())
+            .collect();
+        let to_clean: Vec<usize> = waiting_cleanable
+            .iter()
+            .copied()
+            .filter(|&i| !self.found_unchecked.contains(&i))
             .collect();
         let running = matches!(self.clean_state, CleanState::Running { .. });
         let stopping = matches!(self.clean_state, CleanState::Running { stopping: true, .. });
@@ -11846,7 +12055,12 @@ impl MopperApp {
         }
         for &i in rows {
             let f = &self.findings[i];
-            let mut line = format!("{} · ", f.paths[0].display());
+            let path_display = f
+                .paths
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let mut line = format!("{path_display} · ");
             let needs_details = match &self.outcome[i] {
                 None if stopped && !mine_running => {
                     line.push_str(&format!("not started · {}", amount(self.reclaimable(i))));
@@ -11890,19 +12104,78 @@ impl MopperApp {
             if let Some(label) = self.kept_label(i) {
                 line.push_str(&format!(" · {label} kept, {}", amount(self.kept(i))));
             }
-            if needs_details {
+            let can_check = self.outcome[i].is_none() && f.cleanable();
+            let is_checked = !self.found_unchecked.contains(&i);
+            let preview_open = self.preview_is_open(PreviewSlot::FoundLeftover(i), i);
+            let preview_label = if preview_open {
+                "Hide preview"
+            } else {
+                "Preview files"
+            };
+            ui.push_id(("found-leftover", i), |ui| {
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new("·").size(13.0).color(MIST));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(RichText::new(&line).size(13.0).color(MIST));
-                        recovery_link(ui, RecoveryAction::OpenFinding(i), 13.0, c);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if can_check {
+                        let (hit_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(MIN_TARGET), Sense::hover());
+                        let box_rect = Rect::from_center_size(hit_rect.center(), Vec2::splat(16.0));
+                        let cb_label = format!("Recycle leftover folder: {path_display}");
+                        let resp = check_box(
+                            ui,
+                            box_rect,
+                            ui.scope_id().with(("found-check", i)),
+                            if is_checked { 2 } else { 0 },
+                            !running,
+                            &cb_label,
+                        );
+                        if !running && resp.clicked() {
+                            c.found_toggle_check = Some(i);
+                        }
+                    } else {
+                        ui.label(RichText::new("·").size(13.0).color(MIST));
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&line)
+                                    .size(13.0)
+                                    .color(if can_check && is_checked { FOAM } else { MIST }),
+                            )
+                            .wrap(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            if disclosure_link_labeled(
+                                ui,
+                                preview_label,
+                                &format!("{preview_label}: {path_display}"),
+                                12.0,
+                                preview_open,
+                            ) {
+                                c.toggle_preview = Some((PreviewSlot::FoundLeftover(i), i));
+                            }
+                            if let Some(dir) = f.paths.first() {
+                                if link_labeled(
+                                    ui,
+                                    "Show in Explorer",
+                                    &format!("Show in Explorer: {path_display}"),
+                                    12.0,
+                                ) {
+                                    c.explorer = Some(ExplorerTarget::Folder(dir.clone()));
+                                }
+                            }
+                            if needs_details {
+                                recovery_link(ui, RecoveryAction::OpenFinding(i), 12.0, c);
+                            }
+                        });
+                        if preview_open {
+                            let panel_w = ui.available_width();
+                            self.preview_panel(ui, i, panel_w);
+                        }
                     });
                 });
-            } else {
-                bullet(ui, &line);
-            }
+            });
         }
         for (path, why) in shared {
             bullet(ui, &format!("Kept {}: {why}.", path.display()));
@@ -11937,17 +12210,17 @@ impl MopperApp {
             || rows
                 .iter()
                 .any(|&i| matches!(&self.outcome[i], Some(Ok(r)) if r.stopped));
-        if !to_clean.is_empty() && !mine_running {
+        if !waiting_cleanable.is_empty() && !mine_running {
             let total: u64 = to_clean.iter().map(|&i| self.reclaimable(i)).sum();
             let block = self.clean_blocker();
-            let can = block.is_none();
+            let can = block.is_none() && !to_clean.is_empty();
             if stopped {
-                let note = if to_clean.len() == 1 {
+                let note = if waiting_cleanable.len() == 1 {
                     "1 folder wasn't started yet. You can recycle it now or leave it under App leftovers.".to_string()
                 } else {
                     format!(
                         "{} folders weren't started yet. You can recycle them now or leave them under App leftovers.",
-                        to_clean.len()
+                        waiting_cleanable.len()
                     )
                 };
                 small(ui, &note);
@@ -11972,14 +12245,17 @@ impl MopperApp {
             } else {
                 small(
                     ui,
-                    if to_clean.len() == 1 {
+                    if to_clean.is_empty() {
+                        "Tick at least one folder above to send it to the Recycle Bin. Unchecked folders stay where they are."
+                    } else if to_clean.len() == 1 {
                         "Send it to the Recycle Bin? You can restore it from there. Anything that looks like your own files stays where it is. It's also listed under App leftovers."
                     } else {
                         "Send them to the Recycle Bin? You can restore them from there. Anything that looks like your own files stays where it is. They're also listed under App leftovers."
                     },
                 );
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     if button(
                         ui,
                         &format!("Recycle {}", amount(total)),
@@ -11988,7 +12264,9 @@ impl MopperApp {
                     ) {
                         c.uninstall_clean = true;
                     }
-                    ui.add_space(12.0);
+                    if recycled_any {
+                        recovery_link(ui, RecoveryAction::Tool(WinTool::RecycleBin), 13.0, c);
+                    }
                     if button(ui, "Keep them", ButtonTone::Outline, !running) {
                         c.uninstall_close = true;
                     }
@@ -11997,7 +12275,7 @@ impl MopperApp {
             if let Some(why) = block {
                 small(ui, why);
             }
-        } else if !waiting.is_empty() && to_clean.is_empty() {
+        } else if !waiting.is_empty() && waiting_cleanable.is_empty() {
             small(ui, &format!("{LATER_SHORT}: they're listed under App leftovers, and Mopper leaves them where they are."));
             if link_labeled(ui, "Close", &format!("Close: {name} leftovers"), 13.0) {
                 c.uninstall_close = true;
@@ -12971,14 +13249,41 @@ impl MopperApp {
                     for (idx, path) in f.paths.iter().take(3).enumerate() {
                         let text = path.display().to_string();
                         let key = format!("path:{i}:{idx}");
-                        if path_copy_row(ui, &text, self.is_copied(&key)) {
+                        let (copied_click, explorer_click) =
+                            path_action_row(ui, &text, self.is_copied(&key), true);
+                        if copied_click {
                             c.copy = Some((key, text));
+                        }
+                        if explorer_click {
+                            c.explorer = Some(ExplorerTarget::Folder(path.clone()));
                         }
                     }
                     if f.paths.len() > 3 {
                         bullet(ui, &format!("and {} more folders", f.paths.len() - 3));
                     }
                     ui.add_space(6.0);
+                    let preview_open = self.preview_is_open(PreviewSlot::Row(i), i);
+                    let preview_label = if preview_open {
+                        "Hide preview"
+                    } else {
+                        "Preview files"
+                    };
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(MIN_TARGET);
+                        if disclosure_link_labeled(
+                            ui,
+                            preview_label,
+                            &format!("{preview_label}: {}", f.title),
+                            13.0,
+                            preview_open,
+                        ) {
+                            c.toggle_preview = Some((PreviewSlot::Row(i), i));
+                        }
+                    });
+                    if preview_open {
+                        self.preview_panel(ui, i, left_w);
+                        ui.add_space(4.0);
+                    }
                     let explorer_a11y = format!("Show in Explorer: {}", f.title);
                     let explorer_w = link_hit_size(
                         ui.painter()
@@ -13305,6 +13610,218 @@ impl MopperApp {
             });
         });
     }
+
+    /// Inline read-only scoped file preview shown inside an expanded row or
+    /// post-uninstall leftover item.
+    fn preview_panel(&self, ui: &mut Ui, i: usize, max_w: f32) {
+        let Some(state) = self.preview.as_ref().filter(|p| p.finding == i) else {
+            return;
+        };
+        let Some(f) = self.findings.get(i) else {
+            return;
+        };
+        let (action_text, action_color) = match f.action {
+            Action::DeleteNow => ("Delete now", CAUTION),
+            Action::Recycle => ("Recycle Bin", MIST),
+        };
+        Frame::new()
+            .fill(ABYSS)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(4.0)
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width((max_w - 22.0).max(160.0));
+                ui.spacing_mut().item_spacing.y = 4.0;
+                match &state.stage {
+                    PreviewStage::Loading(_) => {
+                        let msg = "Listing matching files…";
+                        let resp = ui.add(
+                            egui::Label::new(RichText::new(msg).size(12.0).color(MIST)).wrap(),
+                        );
+                        a11y::live_status(&resp, msg);
+                    }
+                    PreviewStage::Error(err) => {
+                        let msg = err.message();
+                        let resp = ui.add(
+                            egui::Label::new(RichText::new(&msg).size(12.0).color(CAUTION)).wrap(),
+                        );
+                        a11y::live_alert(&resp, &msg);
+                    }
+                    PreviewStage::Ready(res) => {
+                        let summary = if res.total_matched == 0 {
+                            format!("No matching files found · {action_text}")
+                        } else if res.total_matched > res.items.len() as u64 {
+                            format!(
+                                "Showing largest {} of {} matched files ({}) · {action_text}",
+                                fmt_count(res.items.len() as u64),
+                                fmt_count(res.total_matched),
+                                amount(res.total_bytes),
+                            )
+                        } else {
+                            let noun = if res.total_matched == 1 {
+                                "file"
+                            } else {
+                                "files"
+                            };
+                            format!(
+                                "{} matched {noun} ({}) · {action_text}",
+                                fmt_count(res.total_matched),
+                                amount(res.total_bytes),
+                            )
+                        };
+                        let resp = ui.add(
+                            egui::Label::new(RichText::new(&summary).size(12.0).color(FOAM)).wrap(),
+                        );
+                        a11y::live_status(&resp, &summary);
+
+                        if let Some(excl) = preview_exclusion_summary(res, f.scope.min_age_days) {
+                            ui.add(
+                                egui::Label::new(RichText::new(excl).size(12.0).color(MIST)).wrap(),
+                            );
+                        }
+                        if res.unreadable_dirs > 0 {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} couldn't be listed.",
+                                        plural(res.unreadable_dirs, "folder", "folders")
+                                    ))
+                                    .size(12.0)
+                                    .color(MIST),
+                                )
+                                .wrap(),
+                            );
+                        }
+
+                        if !res.items.is_empty() {
+                            ui.add_space(2.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("preview-list", i))
+                                .max_height(200.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    for item in &res.items {
+                                        let size_str = amount(item.bytes);
+                                        let age_str = if item.mtime > 0 {
+                                            fmt_age(item.mtime)
+                                        } else {
+                                            "from scan".to_string()
+                                        };
+                                        ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            let meta_text = format!("{size_str} · {age_str}");
+                                            let meta_w = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    meta_text.clone(),
+                                                    FontId::proportional(12.0),
+                                                    MIST,
+                                                )
+                                                .size()
+                                                .x;
+                                            let act_w = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    action_text.into(),
+                                                    FontId::proportional(12.0),
+                                                    action_color,
+                                                )
+                                                .size()
+                                                .x;
+                                            let right_w = meta_w + act_w + 16.0;
+                                            let path_w = (ui.available_width() - right_w).max(80.0);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(path_w, 0.0),
+                                                egui::Layout::top_down(egui::Align::Min),
+                                                |ui| {
+                                                    ui.set_width(path_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&item.rel_path)
+                                                                .size(12.0)
+                                                                .color(FOAM),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                },
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Min),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(action_text)
+                                                            .size(12.0)
+                                                            .color(action_color),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(meta_text)
+                                                            .size(12.0)
+                                                            .color(MIST),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
+                        }
+                    }
+                }
+            });
+    }
+}
+
+fn preview_exclusion_summary(res: &preview::PreviewResult, min_age_days: u32) -> Option<String> {
+    if !res.has_exclusions() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if res.excluded_by_age > 0 {
+        if min_age_days > 0 {
+            parts.push(format!(
+                "{} newer than {} kept",
+                plural(res.excluded_by_age, "file", "files"),
+                plural(min_age_days as u64, "day", "days")
+            ));
+        } else {
+            parts.push(format!(
+                "{} outside scope",
+                plural(res.excluded_by_age, "file", "files")
+            ));
+        }
+    }
+    if res.excluded_changed > 0 {
+        parts.push(format!(
+            "{} changed since scan",
+            plural(res.excluded_changed, "file", "files")
+        ));
+    }
+    if res.excluded_personal > 0 {
+        parts.push(format!(
+            "{} kept",
+            plural(res.excluded_personal, "personal item", "personal items")
+        ));
+    }
+    if res.excluded_cache > 0 {
+        parts.push(format!(
+            "{} excluded",
+            plural(res.excluded_cache, "separate cache", "separate caches")
+        ));
+    }
+    if res.skipped_links > 0 {
+        parts.push(format!(
+            "{} skipped",
+            plural(res.skipped_links, "link", "links")
+        ));
+    }
+    if res.skipped_cloud > 0 {
+        parts.push(format!(
+            "{} skipped",
+            plural(res.skipped_cloud, "cloud-only file", "cloud-only files")
+        ));
+    }
+    Some(format!("Untouched: {}.", parts.join(", ")))
 }
 
 // ------------------------------------------------------------- copy --
@@ -17088,10 +17605,16 @@ fn bullet(ui: &mut Ui, text: &str) {
     });
 }
 
+#[cfg(test)]
 fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
+    path_action_row(ui, text, copied, false).0
+}
+
+fn path_action_row(ui: &mut Ui, text: &str, copied: bool, show_explorer: bool) -> (bool, bool) {
     let label = if copied { "Copied" } else { "Copy" };
     let color = if copied { SAFE } else { SHALLOWS };
-    let mut clicked = false;
+    let mut copy_clicked = false;
+    let mut explorer_clicked = false;
     let frame_resp = Frame::new()
         .fill(ABYSS)
         .stroke(Stroke::new(1.0, SHORE))
@@ -17107,7 +17630,20 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
                     .size()
                     .x
                     + 4.0;
-                let text_w = (ui.available_width() - copy_w - 8.0).max(40.0);
+                let explorer_w = if show_explorer {
+                    ui.painter()
+                        .layout_no_wrap(
+                            "Show in Explorer".into(),
+                            FontId::proportional(12.0),
+                            SHALLOWS,
+                        )
+                        .size()
+                        .x
+                        + 12.0
+                } else {
+                    0.0
+                };
+                let text_w = (ui.available_width() - copy_w - explorer_w - 8.0).max(40.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(text_w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
@@ -17122,7 +17658,18 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     if link_color_labeled(ui, label, &format!("{label}: {text}"), 12.0, color) {
-                        clicked = true;
+                        copy_clicked = true;
+                    }
+                    if show_explorer
+                        && link_color_labeled(
+                            ui,
+                            "Show in Explorer",
+                            &format!("Show in Explorer: {text}"),
+                            12.0,
+                            SHALLOWS,
+                        )
+                    {
+                        explorer_clicked = true;
                     }
                 });
             });
@@ -17133,7 +17680,7 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
         Sense::hover(),
     );
     a11y::live_status(&status_resp, if copied { "Copied" } else { "" });
-    clicked
+    (copy_clicked, explorer_clicked)
 }
 
 /// Inline copy action link that switches to `"Copied"` in `SAFE` and emits a
@@ -17467,6 +18014,18 @@ fn disclosure_link_color(
 ) -> bool {
     let resp = inline_link_response(ui, None, text, size, color);
     a11y::disclosure(&resp, text, expanded);
+    resp.clicked()
+}
+
+fn disclosure_link_labeled(
+    ui: &mut Ui,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+    expanded: bool,
+) -> bool {
+    let resp = inline_link_response(ui, None, text, size, SHALLOWS);
+    a11y::disclosure(&resp, accessible_label, expanded);
     resp.clicked()
 }
 
@@ -57734,6 +58293,352 @@ mod tests {
         assert!(
             !clicked(None),
             "after Cancel the folding panel must not delete history"
+        );
+    }
+
+    #[test]
+    fn named_file_finding_preview_opens_instantaneously_from_seen_without_disk_io() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let mut f = test_finding(
+            "Thumbnails",
+            "Windows rebuilds thumbnail caches as you browse.",
+            Some("thumbnails"),
+            4 << 20,
+            r"C:\Nonexistent\Explorer",
+        );
+        f.action = Action::DeleteNow;
+        f.scope = Scope {
+            min_age_days: 0,
+            only_files: &["thumbcache_", "iconcache_"],
+        };
+        f.seen = vec![
+            ("thumbcache_256.db".into(), 3 << 20),
+            ("iconcache_32.db".into(), 1 << 20),
+        ];
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+
+        app.apply(Clicks {
+            toggle_preview: Some((PreviewSlot::Row(0), 0)),
+            ..Default::default()
+        });
+
+        let state = app
+            .preview
+            .as_ref()
+            .expect("preview should open immediately");
+        assert_eq!(state.slot, PreviewSlot::Row(0));
+        assert_eq!(state.finding, 0);
+        let PreviewStage::Ready(res) = &state.stage else {
+            panic!("named-file rule preview must be Ready immediately without background thread");
+        };
+        assert!(res.from_seen);
+        assert_eq!(res.total_matched, 2);
+        assert_eq!(res.items[0].rel_path, "thumbcache_256.db");
+        assert_eq!(res.items[1].rel_path, "iconcache_32.db");
+        assert!(
+            app.poll_preview().is_none(),
+            "zero idle repaints for instant named-file preview"
+        );
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| app.opened(ui, 0, &mut Clicks::default()),
+        );
+        out.textures_delta.clear();
+        let shapes = flatten_shapes(&out);
+        assert!(
+            text_rect_in_shapes(&shapes, "thumbcache_256.db").is_some(),
+            "preview should render matched seen filename"
+        );
+        assert!(
+            text_rect_in_shapes(&shapes, "Delete now").is_some(),
+            "preview should label permanent deletion targets as Delete now"
+        );
+    }
+
+    #[test]
+    fn multi_folder_finding_exposes_show_in_explorer_for_each_displayed_root() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let mut f = test_finding(
+            "Browser cache",
+            "Browser reloads web files when needed.",
+            Some("user-temp"),
+            30 << 20,
+            r"C:\Users\Demo\CacheOne",
+        );
+        f.paths.push(PathBuf::from(r"C:\Users\Demo\CacheTwo"));
+        f.paths.push(PathBuf::from(r"C:\Users\Demo\CacheThree"));
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+
+        let tree = a11y_tree(|ui| app.opened(ui, 0, &mut Clicks::default()));
+        let link_labels: Vec<&str> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == a11y::Role::Link)
+            .filter_map(|(_, n)| n.label())
+            .collect();
+        for expected in [
+            r"Show in Explorer: C:\Users\Demo\CacheOne",
+            r"Show in Explorer: C:\Users\Demo\CacheTwo",
+            r"Show in Explorer: C:\Users\Demo\CacheThree",
+        ] {
+            assert!(
+                link_labels.contains(&expected),
+                "missing per-root Explorer link {expected:?}; got {link_labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_walk_cancels_on_row_collapse_row_switch_scan_and_clean() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        for idx in 0..2 {
+            let f = test_finding(
+                &format!("Temp {idx}"),
+                "Old temporary files.",
+                Some("user-temp"),
+                10 << 20,
+                &format!(r"C:\Temp\{idx}"),
+            );
+            app.findings.push(f);
+            app.checked.push(true);
+            app.order[Group::CachesTemp as usize].push(idx);
+            app.outcome.push(None);
+        }
+
+        let install_loading = |app: &mut MopperApp, slot: PreviewSlot, finding: usize| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.preview = Some(FindingPreviewState {
+                slot,
+                finding,
+                stage: PreviewStage::Loading(PreviewWalk {
+                    handle: None,
+                    cancel: cancel.clone(),
+                }),
+            });
+            cancel
+        };
+
+        // 1. Collapsing the open row cancels its preview walk.
+        app.open_row = Some(0);
+        let c1 = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            toggle_open: Some(0),
+            ..Default::default()
+        });
+        assert!(c1.load(Relaxed), "collapsing row must cancel preview walk");
+        assert!(app.preview.is_none());
+
+        // 2. Switching to another row cancels the previous row's preview walk.
+        app.open_row = Some(0);
+        let c2 = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            toggle_open: Some(1),
+            ..Default::default()
+        });
+        assert!(c2.load(Relaxed), "switching rows must cancel preview walk");
+        assert!(app.preview.is_none());
+
+        // 3. Starting a scan cancels any active preview walk.
+        app.scans_running = 0;
+        let c3 = install_loading(&mut app, PreviewSlot::Row(1), 1);
+        app.scan_again();
+        assert!(c3.load(Relaxed), "starting scan must cancel preview walk");
+        assert!(app.preview.is_none());
+
+        // 4. Starting cleanup cancels any active preview walk.
+        let f = test_finding(
+            "Temp clean",
+            "Old temporary files.",
+            Some("user-temp"),
+            10 << 20,
+            r"C:\Temp\clean",
+        );
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        let c4 = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.start_cleaning_these_with(vec![0], |_| {
+            Err(std::io::Error::other("test: do not spawn cleaner"))
+        });
+        assert!(
+            c4.load(Relaxed),
+            "starting cleanup must cancel preview walk"
+        );
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn found_panel_checkboxes_update_recycle_total_and_leave_unchecked_untouched() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+        app.scans_running = 0;
+
+        let mut f0 = test_finding(
+            "OldApp Config",
+            "Left by OldApp.",
+            Some("leftover"),
+            10 << 20,
+            r"C:\Users\Demo\AppData\Roaming\OldApp",
+        );
+        f0.group = Group::Leftovers;
+        f0.action = Action::Recycle;
+        f0.left_by = Some("OldApp".into());
+
+        let mut f1 = test_finding(
+            "OldApp Cache",
+            "Left by OldApp.",
+            Some("leftover"),
+            25 << 20,
+            r"C:\Users\Demo\AppData\Local\OldApp",
+        );
+        f1.group = Group::Leftovers;
+        f1.action = Action::Recycle;
+        f1.left_by = Some("OldApp".into());
+
+        app.findings.push(f0);
+        app.findings.push(f1);
+        app.checked.extend([false, false]);
+        app.order[Group::Leftovers as usize].extend([0, 1]);
+        app.outcome.extend([None, None]);
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "OldApp".into(),
+                ..Default::default()
+            },
+            stage: Stage::Found {
+                rows: vec![0, 1],
+                shared: vec![],
+                elsewhere: None,
+                stopped: false,
+            },
+        });
+
+        let render_found = |app: &MopperApp| {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.found_panel(
+                        ui,
+                        FoundView {
+                            name: "OldApp",
+                            rows: &[0, 1],
+                            shared: &[],
+                            elsewhere: None,
+                            stopped: false,
+                        },
+                        &mut Clicks::default(),
+                    )
+                },
+            );
+            out.textures_delta.clear();
+            flatten_shapes(&out)
+        };
+
+        // Initially both folders are checked: 10 MB + 25 MB = 35 MB.
+        let shapes_both = render_found(&app);
+        assert!(
+            text_rect_in_shapes(&shapes_both, &format!("Recycle {}", amount(35 << 20))).is_some(),
+            "initially Recycle button should total both leftover folders (35 MB)"
+        );
+        assert!(
+            text_rect_in_shapes(&shapes_both, "Preview files").is_some(),
+            "found_panel should expose Preview files toggle"
+        );
+        assert!(
+            text_rect_in_shapes(&shapes_both, "Show in Explorer").is_some(),
+            "found_panel should expose Show in Explorer link"
+        );
+
+        // Uncheck folder 0 (10 MB): Recycle button should drop to 25 MB.
+        app.apply(Clicks {
+            found_toggle_check: Some(0),
+            ..Default::default()
+        });
+        assert!(app.found_unchecked.contains(&0));
+        let shapes_one = render_found(&app);
+        assert!(
+            text_rect_in_shapes(&shapes_one, &format!("Recycle {}", amount(25 << 20))).is_some(),
+            "unchecking 10 MB folder must update Recycle button total to 25 MB"
+        );
+
+        // Verify a11y tree exposes checkboxes for both leftover folders with expected states.
+        let tree = a11y_tree(|ui| {
+            app.found_panel(
+                ui,
+                FoundView {
+                    name: "OldApp",
+                    rows: &[0, 1],
+                    shared: &[],
+                    elsewhere: None,
+                    stopped: false,
+                },
+                &mut Clicks::default(),
+            )
+        });
+        let checkboxes: Vec<(&str, Option<a11y::Toggled>)> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == a11y::Role::CheckBox)
+            .filter_map(|(_, n)| n.label().map(|l| (l, n.toggled())))
+            .collect();
+        assert_eq!(checkboxes.len(), 2, "expected 2 leftover checkboxes");
+        assert!(checkboxes.contains(&(
+            r"Recycle leftover folder: C:\Users\Demo\AppData\Roaming\OldApp",
+            Some(a11y::Toggled::False)
+        )));
+        assert!(checkboxes.contains(&(
+            r"Recycle leftover folder: C:\Users\Demo\AppData\Local\OldApp",
+            Some(a11y::Toggled::True)
+        )));
+
+        // Calling clean_left() should only queue the checked folder (index 1) and leave index 0 untouched.
+        app.clean_left();
+        let CleanState::Running { logs, .. } = &app.clean_state else {
+            panic!("clean_left should start cleaning checked leftover folder");
+        };
+        let queued: Vec<usize> = logs.iter().map(|(idx, _)| *idx).collect();
+        assert_eq!(
+            queued,
+            vec![1],
+            "clean_left must recycle only checked folder 1 and leave unchecked folder 0 untouched"
+        );
+        assert!(
+            app.outcome[0].is_none(),
+            "unchecked leftover folder 0 must remain untouched"
         );
     }
 }
