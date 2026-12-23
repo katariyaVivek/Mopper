@@ -2548,15 +2548,20 @@ mod win {
                     return if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
                         PathKind::NotFound
                     } else {
-                        PathKind::Unreadable(
-                            std::io::Error::from_raw_os_error(err as i32).to_string(),
-                        )
+                        let io_err = std::io::Error::from_raw_os_error(err as i32);
+                        PathKind::Unreadable(crate::errors::classify_io_error(
+                            &io_err,
+                            crate::errors::IoContext::InspectFolder,
+                        ))
                     };
                 }
                 return if attr & FILE_ATTRIBUTE_DIRECTORY != 0 {
                     PathKind::Dir
                 } else {
-                    PathKind::Unreadable("Not a folder".into())
+                    PathKind::Unreadable(crate::errors::UserError::with_next_step(
+                        "Mopper couldn't open that path because it isn't a folder.",
+                        "Choose a folder and try again.",
+                    ))
                 };
             }
             let trimmed = raw_s.trim_end_matches(['\\', '/']);
@@ -2573,7 +2578,11 @@ mod win {
                 return if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
                     PathKind::NotFound
                 } else {
-                    PathKind::Unreadable(std::io::Error::from_raw_os_error(err as i32).to_string())
+                    let io_err = std::io::Error::from_raw_os_error(err as i32);
+                    PathKind::Unreadable(crate::errors::classify_io_error(
+                        &io_err,
+                        crate::errors::IoContext::InspectFolder,
+                    ))
                 };
             }
             FindClose(h);
@@ -2972,9 +2981,15 @@ pub fn inspect_path_kind(path: &Path) -> PathKind {
         Ok(m) if m.file_type().is_symlink() => PathKind::Link,
         Ok(m) if m.is_dir() => PathKind::Dir,
         Ok(m) if m.is_file() => PathKind::File(m.len()),
-        Ok(_) => PathKind::Unreadable("Not a regular file or folder".into()),
+        Ok(_) => PathKind::Unreadable(crate::errors::UserError::with_next_step(
+            "Mopper couldn't open that item because it isn't a regular file or folder.",
+            "Choose a regular folder or file and try again.",
+        )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => PathKind::NotFound,
-        Err(e) => PathKind::Unreadable(e.to_string()),
+        Err(e) => PathKind::Unreadable(crate::errors::classify_io_error(
+            &e,
+            crate::errors::IoContext::InspectFolder,
+        )),
     }
 }
 
@@ -2992,7 +3007,7 @@ pub enum PathKind {
     File(u64),
     Link,
     NotFound,
-    Unreadable(String),
+    Unreadable(crate::errors::UserError),
 }
 
 /// Normalize a user-supplied path (from drag-and-drop or folder picker) without

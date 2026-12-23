@@ -133,6 +133,12 @@ pub enum IoContext {
     StartUninstallThread { app: String },
     /// Starting the background disk-space check thread.
     StartDiskSpaceThread,
+    /// Checking or opening a folder to inspect it.
+    InspectFolder,
+    /// Starting the background folder-inspection thread.
+    StartInspectThread,
+    /// Starting the background largest-files scan thread.
+    StartLargestFilesThread,
     /// Starting the elevated measuring helper (`ShellExecuteExW` / process spawn).
     #[cfg(any(windows, test))]
     ElevatedStart,
@@ -254,6 +260,15 @@ fn classify_parts(
             "Mopper couldn't start checking space on disk.",
             "Close other busy apps and try again.",
         ),
+        IoContext::InspectFolder => classify_inspect_folder(kind, raw_os),
+        IoContext::StartInspectThread => UserError::with_next_step(
+            "Mopper couldn't start measuring that folder.",
+            "Close other busy apps and try again.",
+        ),
+        IoContext::StartLargestFilesThread => UserError::with_next_step(
+            "Mopper couldn't start scanning this drive for largest files.",
+            "Close other busy apps and try again.",
+        ),
         #[cfg(any(windows, test))]
         IoContext::ElevatedStart => classify_elevated_start(kind, raw_os),
         #[cfg(any(windows, test))]
@@ -289,6 +304,56 @@ fn classify_drive_read(kind: ErrorKind, raw_os: Option<i32>) -> UserError {
         _ => UserError::with_next_step(
             "Mopper couldn't read this drive.",
             "Check that it's connected and ready, then try scanning again.",
+        ),
+    }
+}
+
+fn classify_inspect_folder(kind: ErrorKind, raw_os: Option<i32>) -> UserError {
+    #[cfg(windows)]
+    if let Some(code) = raw_os {
+        if code == 5 {
+            return UserError::with_next_step(
+                "Windows didn't let Mopper open that folder (access denied).",
+                "Check your permissions or open it in File Explorer, then try again.",
+            );
+        }
+        // ERROR_NOT_READY (21), ERROR_BAD_NETPATH (53), ERROR_DEV_NOT_EXIST (55).
+        if matches!(code, 21 | 53 | 55) {
+            return UserError::with_next_step(
+                "Mopper couldn't open that folder because its drive isn't ready or was disconnected.",
+                "Reconnect the drive and try again.",
+            );
+        }
+        if matches!(code, 2 | 3) {
+            return UserError::with_next_step(
+                "That folder wasn't found.",
+                "It may have been moved or deleted. Check the path and try again.",
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = raw_os;
+    match kind {
+        ErrorKind::PermissionDenied => UserError::with_next_step(
+            "Windows didn't let Mopper open that folder (access denied).",
+            "Check your permissions or open it in File Explorer, then try again.",
+        ),
+        ErrorKind::NotFound => UserError::with_next_step(
+            "That folder wasn't found.",
+            "It may have been moved or deleted. Check the path and try again.",
+        ),
+        ErrorKind::NotConnected
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::HostUnreachable
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::TimedOut => UserError::with_next_step(
+            "Mopper couldn't open that folder because its drive isn't reachable.",
+            "Check the drive or network connection and try again.",
+        ),
+        _ => UserError::with_next_step(
+            "Mopper couldn't open that folder.",
+            "Check that it's still available and try again.",
         ),
     }
 }
@@ -501,6 +566,9 @@ mod tests {
                 app: "ExampleApp".into(),
             },
             IoContext::StartDiskSpaceThread,
+            IoContext::InspectFolder,
+            IoContext::StartInspectThread,
+            IoContext::StartLargestFilesThread,
             IoContext::ElevatedStart,
             IoContext::ElevatedPipe,
             IoContext::LaunchTool {
@@ -606,5 +674,63 @@ mod tests {
         assert!(broken_pipe.message().contains("Sizes marked ≥"));
         assert!(!broken_pipe.message().contains("109"));
         assert_eq!(broken_pipe.technical(), Some("pipe ended (os error 109)"));
+    }
+
+    #[test]
+    fn classify_inspect_folder_and_thread_spawn_errors_keep_raw_text_in_technical() {
+        let denied = classify_io_error(
+            &io::Error::new(ErrorKind::PermissionDenied, "os error 5: Access is denied"),
+            IoContext::InspectFolder,
+        );
+        assert!(denied.message().contains("access denied"));
+        assert!(denied.next_step.is_some());
+        assert!(!denied.message().contains("os error 5"));
+        assert_eq!(denied.technical(), Some("os error 5: Access is denied"));
+
+        let missing = classify_io_error(
+            &io::Error::new(ErrorKind::NotFound, "os error 3: path not found"),
+            IoContext::InspectFolder,
+        );
+        assert!(missing.message().contains("wasn't found"));
+        assert!(missing.next_step.is_some());
+        assert!(!missing.message().contains("os error 3"));
+        assert_eq!(missing.technical(), Some("os error 3: path not found"));
+
+        let unreachable = classify_io_error(
+            &io::Error::new(ErrorKind::NotConnected, "os error 53: bad netpath"),
+            IoContext::InspectFolder,
+        );
+        assert!(unreachable.message().contains("drive"));
+        assert!(unreachable.next_step.is_some());
+        assert!(!unreachable.message().contains("os error 53"));
+        assert_eq!(unreachable.technical(), Some("os error 53: bad netpath"));
+
+        let inspect_thread = classify_io_error(
+            &io::Error::other("os error 8: not enough memory"),
+            IoContext::StartInspectThread,
+        );
+        assert!(inspect_thread
+            .message()
+            .contains("couldn't start measuring that folder"));
+        assert!(inspect_thread.next_step.is_some());
+        assert!(!inspect_thread.message().contains("os error 8"));
+        assert_eq!(
+            inspect_thread.technical(),
+            Some("os error 8: not enough memory")
+        );
+
+        let largest_thread = classify_io_error(
+            &io::Error::other("os error 1455: paging file too small"),
+            IoContext::StartLargestFilesThread,
+        );
+        assert!(largest_thread
+            .message()
+            .contains("couldn't start scanning this drive"));
+        assert!(largest_thread.next_step.is_some());
+        assert!(!largest_thread.message().contains("1455"));
+        assert_eq!(
+            largest_thread.technical(),
+            Some("os error 1455: paging file too small")
+        );
     }
 }
