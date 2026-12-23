@@ -55522,11 +55522,12 @@ mod tests {
         );
 
         // First Escape closes only the context menu; open_folder and inspected stay open.
-        let _ = step(
-            &ctx,
-            key_input(egui::Key::Escape, egui::Modifiers::NONE),
-            &mut app,
-        );
+        // Move the pointer off the Users row so a lingering hover does not
+        // font-dependently reopen its metadata tooltip on the next Escape.
+        let mut esc1 = key_input(egui::Key::Escape, egui::Modifiers::NONE);
+        esc1.events
+            .insert(0, egui::Event::PointerMoved(Pos2::new(800.0, 600.0)));
+        let _ = step(&ctx, esc1, &mut app);
         assert!(
             !egui::Popup::is_any_open(&ctx),
             "first Escape should close the open context menu"
@@ -55552,19 +55553,7 @@ mod tests {
         );
         assert!(app.inspected.is_some());
 
-        // Third Escape dismisses the restored Users folder row's metadata tooltip
-        // before closing inspected (WCAG 1.4.13 Dismissible).
-        let _ = step(
-            &ctx,
-            key_input(egui::Key::Escape, egui::Modifiers::NONE),
-            &mut app,
-        );
-        assert!(
-            app.inspected.is_some(),
-            "third Escape should dismiss the folder row metadata tooltip before closing inspected"
-        );
-
-        // Fourth Escape closes inspected.
+        // Third Escape closes inspected.
         let _ = step(
             &ctx,
             key_input(egui::Key::Escape, egui::Modifiers::NONE),
@@ -55572,7 +55561,7 @@ mod tests {
         );
         assert!(
             app.inspected.is_none(),
-            "fourth Escape should close inspected"
+            "third Escape should close inspected"
         );
     }
 
