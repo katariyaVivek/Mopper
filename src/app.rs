@@ -10105,6 +10105,9 @@ impl MopperApp {
     /// Inline two-step confirmation prompt for *Forget history*.
     fn forget_confirm_panel(&self, ui: &mut Ui, c: &mut Clicks, indent: f32) {
         let prompt = self.forget_confirm_text();
+        // The panel stays on screen while it folds away, so after Cancel its
+        // button must no longer delete anything.
+        let asking = self.history.confirm_forget.is_some();
         Frame::new()
             .fill(ABYSS)
             .stroke(Stroke::new(1.0, SHORE))
@@ -10123,7 +10126,7 @@ impl MopperApp {
                 a11y::live_status(&prompt_r, &prompt);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if button(ui, "Delete history", ButtonTone::Destructive, true) {
+                    if button(ui, "Delete history", ButtonTone::Destructive, true) && asking {
                         c.history_forget = true;
                     }
                     ui.add_space(12.0);
@@ -55367,5 +55370,37 @@ mod tests {
                 Duration::MAX
             );
         }
+    }
+
+    #[test]
+    fn folding_forget_panel_no_longer_deletes_history() {
+        let clicked = |confirm: Option<ForgetConfirm>| {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.history.confirm_forget = confirm;
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let size = Vec2::new(600.0, 300.0);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| app.forget_confirm_panel(ui, &mut Clicks::default(), 0.0),
+            );
+            out.textures_delta.clear();
+            let pos = text_rect_in_shapes(&flatten_shapes(&out), "Delete history")
+                .expect("the panel should paint Delete history")
+                .center();
+            let mut c = Clicks::default();
+            click_in_ui(&ctx, size, pos, egui::PointerButton::Primary, |ui| {
+                app.forget_confirm_panel(ui, &mut c, 0.0)
+            });
+            c.history_forget
+        };
+        assert!(clicked(Some(ForgetConfirm::HistoryBlock)));
+        assert!(
+            !clicked(None),
+            "after Cancel the folding panel must not delete history"
+        );
     }
 }
