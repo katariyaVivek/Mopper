@@ -2487,9 +2487,10 @@ mod win {
         crate::errors::io_error_from_hresult(hr.0 as u32, &hr.message())
     }
 
-    pub fn show_in_explorer(path: &Path) -> Result<(), Box<LaunchError>> {
+    pub fn show_in_explorer(target: &ExplorerTarget) -> Result<(), Box<LaunchError>> {
         use std::os::windows::process::CommandExt;
-        let fallback = path.display().to_string();
+        let path = target.path();
+        let fallback = target.fallback_folder();
         let explorer = resolve_system_binary(SystemRoot::Windows, "explorer.exe").map_err(|e| {
             let err = crate::errors::classify_message(
                 e,
@@ -2939,9 +2940,14 @@ pub fn memory_used() -> u64 {
 }
 
 #[cfg(not(windows))]
-pub fn show_in_explorer(path: &Path) -> Result<(), Box<LaunchError>> {
+pub fn show_in_explorer(target: &ExplorerTarget) -> Result<(), Box<LaunchError>> {
+    let path = target.path();
+    let open_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path);
     std::process::Command::new("xdg-open")
-        .arg(path.parent().unwrap_or(path))
+        .arg(open_dir)
         .spawn()
         .map(|_| ())
         .map_err(|e| {
@@ -2951,7 +2957,7 @@ pub fn show_in_explorer(path: &Path) -> Result<(), Box<LaunchError>> {
                     tool: "File Explorer".into(),
                 },
             );
-            Box::new(LaunchError::explorer(err, path.display().to_string()))
+            Box::new(LaunchError::explorer(err, target.fallback_folder()))
         })
 }
 
@@ -3094,6 +3100,39 @@ pub fn ancestor_paths(path: &Path) -> Vec<(String, PathBuf)> {
         out.push((part, cur.clone()));
     }
     out
+}
+
+/// Target for opening or revealing an item in File Explorer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExplorerTarget {
+    /// A folder to reveal in File Explorer (error recovery copies this folder path).
+    Folder(PathBuf),
+    /// A file or link to reveal in File Explorer (error recovery copies its parent folder).
+    File(PathBuf),
+}
+
+impl ExplorerTarget {
+    pub fn path(&self) -> &Path {
+        match self {
+            ExplorerTarget::Folder(p) | ExplorerTarget::File(p) => p,
+        }
+    }
+
+    /// Folder path copied by error recovery ("Copy folder path") without filesystem I/O.
+    /// Returns the normalized folder path for `Folder`, and the parent folder for `File`.
+    pub fn fallback_folder(&self) -> String {
+        match self {
+            ExplorerTarget::Folder(path) => normalize_inspect_path(path).display().to_string(),
+            ExplorerTarget::File(path) => {
+                let crumbs = ancestor_paths(path);
+                if crumbs.len() >= 2 {
+                    crumbs[crumbs.len() - 2].1.display().to_string()
+                } else {
+                    normalize_inspect_path(path).display().to_string()
+                }
+            }
+        }
+    }
 }
 
 /// Windows tools Mopper may open when you click them (decision 18). Opening a
@@ -4746,6 +4785,82 @@ mod tests {
             );
             assert_eq!(err.error.technical(), Some("raw spawn failure 0x80070002"));
         }
+    }
+
+    #[test]
+    fn explorer_target_fallback_folder_resolves_parent_for_files_and_keeps_folders() {
+        // Nested Windows file -> parent folder
+        assert_eq!(
+            ExplorerTarget::File(PathBuf::from(r"C:\Users\Demo\Downloads\ubuntu.iso"))
+                .fallback_folder(),
+            r"C:\Users\Demo\Downloads"
+        );
+        // Root-level Windows file -> drive root (not empty string)
+        assert_eq!(
+            ExplorerTarget::File(PathBuf::from(r"C:\pagefile.sys")).fallback_folder(),
+            r"C:\"
+        );
+        // Extended \\?\ Windows files
+        assert_eq!(
+            ExplorerTarget::File(PathBuf::from(r"\\?\C:\Users\Demo\archive.zip")).fallback_folder(),
+            r"C:\Users\Demo"
+        );
+        assert_eq!(
+            ExplorerTarget::File(PathBuf::from(r"\\?\C:\pagefile.sys")).fallback_folder(),
+            r"C:\"
+        );
+        // UNC files (root-level, nested, and extended \\?\UNC\)
+        assert_eq!(
+            ExplorerTarget::File(PathBuf::from(r"\\server\share\file.bin")).fallback_folder(),
+            r"\\server\share"
+        );
+        assert_eq!(
+            ExplorerTarget::File(PathBuf::from(r"\\server\share\dir\file.bin")).fallback_folder(),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            ExplorerTarget::File(PathBuf::from(r"\\?\UNC\server\share\file.bin")).fallback_folder(),
+            r"\\server\share"
+        );
+        // Unix files (nested and root-level)
+        assert_eq!(
+            ExplorerTarget::File(PathBuf::from("/tmp/demo/file.txt")).fallback_folder(),
+            "/tmp/demo"
+        );
+        assert_eq!(
+            ExplorerTarget::File(PathBuf::from("/file.txt")).fallback_folder(),
+            "/"
+        );
+        // Bare relative filename falls back to normalized path rather than empty string
+        assert_eq!(
+            ExplorerTarget::File(PathBuf::from("notes.txt")).fallback_folder(),
+            "notes.txt"
+        );
+        // Folder targets preserve the folder path (normalized)
+        assert_eq!(
+            ExplorerTarget::Folder(PathBuf::from(r"C:\Users\Demo\Downloads")).fallback_folder(),
+            r"C:\Users\Demo\Downloads"
+        );
+        assert_eq!(
+            ExplorerTarget::Folder(PathBuf::from(r"C:\Users\Demo\Downloads\")).fallback_folder(),
+            r"C:\Users\Demo\Downloads"
+        );
+        assert_eq!(
+            ExplorerTarget::Folder(PathBuf::from(r"C:\")).fallback_folder(),
+            r"C:\"
+        );
+        assert_eq!(
+            ExplorerTarget::Folder(PathBuf::from(r"\\?\C:\Users\Demo\Cache")).fallback_folder(),
+            r"C:\Users\Demo\Cache"
+        );
+        assert_eq!(
+            ExplorerTarget::Folder(PathBuf::from(r"\\server\share\")).fallback_folder(),
+            r"\\server\share"
+        );
+        assert_eq!(
+            ExplorerTarget::Folder(PathBuf::from("/tmp/demo/")).fallback_folder(),
+            "/tmp/demo"
+        );
     }
 
     #[test]
