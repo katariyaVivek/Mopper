@@ -3300,6 +3300,18 @@ pub fn rel_comps(child: &Path, parent: &Path) -> Vec<String> {
 
 // ------------------------------------------ on-demand allocated disk space --
 
+/// Reason why an on-demand *Check space on disk* run could not measure the
+/// requested root path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskSpaceRootIssue {
+    /// The root path is a symbolic link or junction (never followed).
+    Link,
+    /// The root path no longer exists or was moved.
+    NotFound,
+    /// The root path could not be queried or read.
+    Unreadable,
+}
+
 /// Result of an on-demand *Check space on disk* measurement for one folder.
 ///
 /// Read-only: skips junctions/symlinks and cloud-only placeholders (never
@@ -3327,6 +3339,8 @@ pub struct DiskSpaceSample {
     pub cloud_files_skipped: u64,
     /// Files or subfolders that could not be queried.
     pub unreadable: u64,
+    /// Set when the root path itself is a link, missing, or unreadable.
+    pub root_issue: Option<DiskSpaceRootIssue>,
     /// True if the check was cancelled before finishing.
     pub cancelled: bool,
 }
@@ -3521,8 +3535,20 @@ pub fn sample_disk_space(
     if cancel.load(Ordering::Relaxed) {
         return tracker.finish(true);
     }
-    if matches!(inspect_path_kind(root), PathKind::Link) {
-        return tracker.finish(false);
+    match inspect_path_kind(root) {
+        PathKind::Link => {
+            tracker.sample.root_issue = Some(DiskSpaceRootIssue::Link);
+            return tracker.finish(false);
+        }
+        PathKind::NotFound => {
+            tracker.sample.root_issue = Some(DiskSpaceRootIssue::NotFound);
+            return tracker.finish(false);
+        }
+        PathKind::Unreadable(_) => {
+            tracker.sample.root_issue = Some(DiskSpaceRootIssue::Unreadable);
+            return tracker.finish(false);
+        }
+        PathKind::Dir | PathKind::File(_) => {}
     }
     let mut stack = vec![root.to_path_buf()];
     let mut wide_buf: Vec<u16> = Vec::with_capacity(268);
@@ -5260,6 +5286,79 @@ mod tests {
         assert!(cancelled.cancelled);
         assert_eq!(cancelled.files_measured, 0);
         assert_eq!(progress2.load(Ordering::Relaxed), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_disk_space_reports_missing_link_and_unreadable_roots() {
+        let dir = std::env::temp_dir().join(format!(
+            "mopper-disk-space-root-issues-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real_dir = dir.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(real_dir.join("data.bin"), vec![b'z'; 4096]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let progress = std::sync::atomic::AtomicU64::new(0);
+
+        // Missing root reports DiskSpaceRootIssue::NotFound.
+        let missing = dir.join("does-not-exist");
+        let missing_sample = sample_disk_space(&missing, &cancel, &progress);
+        assert!(!missing_sample.cancelled);
+        assert_eq!(
+            missing_sample.root_issue,
+            Some(DiskSpaceRootIssue::NotFound)
+        );
+        assert_eq!(missing_sample.files_measured, 0);
+
+        // Symlink root reports DiskSpaceRootIssue::Link without traversing target.
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("link_root");
+            std::os::unix::fs::symlink(&real_dir, &link_path).unwrap();
+            let link_sample = sample_disk_space(&link_path, &cancel, &progress);
+            assert!(!link_sample.cancelled);
+            assert_eq!(link_sample.root_issue, Some(DiskSpaceRootIssue::Link));
+            assert_eq!(link_sample.files_measured, 0);
+            assert_eq!(link_sample.allocated_bytes, 0);
+        }
+
+        // Unreadable directory and unreadable root metadata (skip if running as root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.join("locked");
+            let child = locked.join("nested");
+            std::fs::create_dir_all(&child).unwrap();
+            std::fs::write(child.join("secret.bin"), b"secret").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            // Only assert permission-denied behavior when the current user is
+            // actually denied access (e.g. non-root).
+            if std::fs::read_dir(&locked).is_err() {
+                let locked_sample = sample_disk_space(&locked, &cancel, &progress);
+                assert!(!locked_sample.cancelled);
+                assert_eq!(locked_sample.files_measured, 0);
+                assert!(
+                    locked_sample.root_issue == Some(DiskSpaceRootIssue::Unreadable)
+                        || locked_sample.unreadable > 0,
+                    "expected unreadable directory to record root_issue or unreadable count: {locked_sample:?}"
+                );
+
+                let nested_sample = sample_disk_space(&child, &cancel, &progress);
+                assert!(!nested_sample.cancelled);
+                assert_eq!(
+                    nested_sample.root_issue,
+                    Some(DiskSpaceRootIssue::Unreadable)
+                );
+                assert_eq!(nested_sample.files_measured, 0);
+            }
+
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
