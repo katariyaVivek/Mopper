@@ -14,7 +14,9 @@ use crate::history;
 use crate::knowledge;
 use crate::model::*;
 use crate::motion::{self, Motion};
-use crate::platform::{self, is_within, AppSource, InstalledApp, KnownDirs, WinTool};
+use crate::platform::{
+    self, is_within, AppSource, ExplorerTarget, InstalledApp, KnownDirs, WinTool,
+};
 use crate::scanner::{Command, Scan};
 use crate::uninstall;
 use crate::walk;
@@ -295,7 +297,7 @@ struct Clicks {
     directions: Option<&'static str>,
     dismiss_directions: bool,
     tool: Option<WinTool>,
-    explorer: Option<PathBuf>,
+    explorer: Option<ExplorerTarget>,
     folder: Option<Vec<String>>,
     largest_all: bool,
     drive_query: Option<String>,
@@ -1600,8 +1602,8 @@ pub struct MopperApp {
     open_tech_details: std::collections::HashSet<String>,
     /// How to open a Windows Settings tool: `platform::open_tool`; tests swap it.
     open_tool_fn: fn(WinTool) -> Result<(), Box<platform::LaunchError>>,
-    /// How to open a folder in File Explorer: `platform::show_in_explorer`; tests swap it.
-    show_in_explorer_fn: fn(&Path) -> Result<(), Box<platform::LaunchError>>,
+    /// How to open a folder or file in File Explorer: `platform::show_in_explorer`; tests swap it.
+    show_in_explorer_fn: fn(&ExplorerTarget) -> Result<(), Box<platform::LaunchError>>,
     history: HistoryState,
     /// The time now and a time's calendar date on this PC; tests fix both.
     clock: fn() -> u64,
@@ -2611,8 +2613,8 @@ impl MopperApp {
         }
     }
 
-    fn launch_explorer(&mut self, path: &Path) {
-        match (self.show_in_explorer_fn)(path) {
+    fn launch_explorer(&mut self, target: &ExplorerTarget) {
+        match (self.show_in_explorer_fn)(target) {
             Ok(()) => {
                 self.launch_notice = None;
                 self.open_tech_details.remove("launch-notice");
@@ -5995,8 +5997,8 @@ impl MopperApp {
         if let Some(t) = c.tool {
             self.launch_tool(t);
         }
-        if let Some(p) = c.explorer {
-            self.launch_explorer(&p);
+        if let Some(target) = c.explorer {
+            self.launch_explorer(&target);
         }
         if let Some(p) = c.folder {
             // Clicking the open folder closes it; clicking another opens that one.
@@ -6151,7 +6153,7 @@ impl MopperApp {
         }
         if c.history_open_folder {
             if let Some(dir) = self.history.dir.clone() {
-                self.launch_explorer(&dir);
+                self.launch_explorer(&ExplorerTarget::Folder(dir));
             }
         }
         if c.history_retry {
@@ -8183,7 +8185,8 @@ impl MopperApp {
                                                     &format!("Show in Explorer: {fname}"),
                                                     11.5,
                                                 ) {
-                                                    c.explorer = Some(f.path.clone());
+                                                    c.explorer =
+                                                        Some(ExplorerTarget::File(f.path.clone()));
                                                 }
                                                 if let Some(parent) = f.path.parent() {
                                                     let resp = link_color_labeled_response(
@@ -8706,7 +8709,7 @@ impl MopperApp {
                     &format!("Show in Explorer: {folder_name}"),
                     12.0,
                 ) {
-                    c.explorer = Some(full.clone());
+                    c.explorer = Some(ExplorerTarget::Folder(full.clone()));
                 }
                 let path_text = full.display().to_string();
                 let copy_key = format!("folder-path:{path_text}");
@@ -9724,7 +9727,8 @@ impl MopperApp {
                                         );
                                         let file_path = current_path.join(fname);
                                         if resp.clicked() {
-                                            c.explorer = Some(file_path.clone());
+                                            c.explorer =
+                                                Some(ExplorerTarget::File(file_path.clone()));
                                         }
                                         file_context_menu(&resp, &file_path, c);
                                     }
@@ -9846,7 +9850,15 @@ impl MopperApp {
                             &format!("Show in Explorer: {title}"),
                             13.0,
                         ) {
-                            c.explorer = Some(current_path.clone());
+                            let target = if matches!(
+                                insp.stage,
+                                InspectStage::File { .. } | InspectStage::Link
+                            ) {
+                                ExplorerTarget::File(current_path.clone())
+                            } else {
+                                ExplorerTarget::Folder(current_path.clone())
+                            };
+                            c.explorer = Some(target);
                         }
                         let can_check_space = matches!(insp.stage, InspectStage::Ready { .. })
                             && insp.current_node(&self.drives).is_some_and(|n| !n.denied);
@@ -11553,7 +11565,7 @@ impl MopperApp {
                     &format!("Show in Explorer: {dir_label}"),
                     13.0,
                 ) {
-                    c.explorer = Some(dir.to_path_buf());
+                    c.explorer = Some(ExplorerTarget::Folder(dir.to_path_buf()));
                 }
             });
         }
@@ -12609,7 +12621,8 @@ impl MopperApp {
                                     |ui| {
                                         if link_labeled(ui, "Show in Explorer", &explorer_a11y, 13.0)
                                         {
-                                            c.explorer = Some(f.paths[0].clone());
+                                            c.explorer =
+                                                Some(ExplorerTarget::Folder(f.paths[0].clone()));
                                         }
                                     },
                                 );
@@ -12641,7 +12654,7 @@ impl MopperApp {
                             ui.horizontal(|ui| {
                                 ui.set_min_height(MIN_TARGET);
                                 if link_labeled(ui, "Show in Explorer", &explorer_a11y, 13.0) {
-                                    c.explorer = Some(f.paths[0].clone());
+                                    c.explorer = Some(ExplorerTarget::Folder(f.paths[0].clone()));
                                 }
                             });
                         }
@@ -12652,7 +12665,8 @@ impl MopperApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if link_labeled(ui, "Show in Explorer", &explorer_a11y, 13.0) {
-                                        c.explorer = Some(f.paths[0].clone());
+                                        c.explorer =
+                                            Some(ExplorerTarget::Folder(f.paths[0].clone()));
                                     }
                                 },
                             );
@@ -12803,7 +12817,8 @@ impl MopperApp {
                                                 &format!("Show: {} in Explorer", pd.label),
                                                 12.0,
                                             ) {
-                                                c.explorer = Some(pd.path.clone());
+                                                c.explorer =
+                                                    Some(ExplorerTarget::Folder(pd.path.clone()));
                                             }
                                         });
                                     } else {
@@ -12836,7 +12851,8 @@ impl MopperApp {
                                                 &format!("Show: {} in Explorer", pd.label),
                                                 12.0,
                                             ) {
-                                                c.explorer = Some(pd.path.clone());
+                                                c.explorer =
+                                                    Some(ExplorerTarget::Folder(pd.path.clone()));
                                             }
                                         });
                                     }
@@ -15243,7 +15259,7 @@ fn folder_context_menu(
             ui.close();
         }
         if ui.button("Show in Explorer").clicked() {
-            c.explorer = Some(path.to_path_buf());
+            c.explorer = Some(ExplorerTarget::Folder(path.to_path_buf()));
             ui.close();
         }
         if ui.button("Copy path").clicked() {
@@ -15258,7 +15274,7 @@ fn folder_context_menu(
 fn file_context_menu(resp: &egui::Response, path: &Path, c: &mut Clicks) {
     resp.container_context_menu(|ui| {
         if ui.button("Show in Explorer").clicked() {
-            c.explorer = Some(path.to_path_buf());
+            c.explorer = Some(ExplorerTarget::File(path.to_path_buf()));
             ui.close();
         }
         if ui.button("Copy path").clicked() {
@@ -42604,7 +42620,7 @@ mod tests {
 
     #[test]
     fn launch_failures_show_inline_notice_copy_fallback_and_live_status() {
-        fn fail_explorer(path: &Path) -> Result<(), Box<platform::LaunchError>> {
+        fn fail_explorer(target: &ExplorerTarget) -> Result<(), Box<platform::LaunchError>> {
             Err(Box::new(platform::LaunchError::explorer(
                 crate::errors::classify_io_error(
                     &std::io::Error::new(
@@ -42615,7 +42631,7 @@ mod tests {
                         tool: "File Explorer".into(),
                     },
                 ),
-                path.display().to_string(),
+                target.fallback_folder(),
             )))
         }
         fn fail_tool(tool: WinTool) -> Result<(), Box<platform::LaunchError>> {
@@ -42637,10 +42653,10 @@ mod tests {
         app.show_in_explorer_fn = fail_explorer;
         app.open_tool_fn = fail_tool;
 
-        // 1. Explorer launch failure via c.explorer
+        // 1. Folder Explorer launch failure via c.explorer copies the folder path.
         let folder = PathBuf::from(r"C:\Users\Demo\AppData\Local\Temp");
         app.apply(Clicks {
-            explorer: Some(folder.clone()),
+            explorer: Some(ExplorerTarget::Folder(folder.clone())),
             ..Default::default()
         });
         assert!(app.launch_notice.is_some());
@@ -42666,6 +42682,23 @@ mod tests {
             Some((
                 "launch-fallback:File Explorer".into(),
                 folder.display().to_string()
+            ))
+        );
+
+        // 1b. File Explorer launch failure via c.explorer copies the parent folder path, not the file.
+        let file = PathBuf::from(r"C:\Users\Demo\Downloads\installer.exe");
+        app.apply(Clicks {
+            explorer: Some(ExplorerTarget::File(file)),
+            ..Default::default()
+        });
+        let file_copy_clicks = click_text(760.0, "Copy folder path", |ui, c| {
+            app.launch_notice_card(ui, c);
+        });
+        assert_eq!(
+            file_copy_clicks.copy,
+            Some((
+                "launch-fallback:File Explorer".into(),
+                r"C:\Users\Demo\Downloads".into()
             ))
         );
 
@@ -42753,6 +42786,68 @@ mod tests {
         assert_eq!(
             app.launch_notice.as_ref().map(|n| n.tool.as_str()),
             Some("Installed apps")
+        );
+    }
+
+    #[test]
+    fn inspected_show_in_explorer_tags_file_link_and_folder_targets() {
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+
+        let file_path = PathBuf::from(r"C:\Users\Demo\Downloads\archive.zip");
+        app.inspected = Some(InspectedFolder {
+            root_path: file_path.clone(),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::File { size: 42 << 20 },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let file_clicks = click_text(760.0, "Show in Explorer", |ui, c| {
+            app.inspected_block(ui, c);
+        });
+        assert_eq!(
+            file_clicks.explorer,
+            Some(ExplorerTarget::File(file_path.clone()))
+        );
+
+        let link_path = PathBuf::from(r"C:\Users\Demo\shortcut.lnk");
+        app.inspected = Some(InspectedFolder {
+            root_path: link_path.clone(),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Link,
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let link_clicks = click_text(760.0, "Show in Explorer", |ui, c| {
+            app.inspected_block(ui, c);
+        });
+        assert_eq!(link_clicks.explorer, Some(ExplorerTarget::File(link_path)));
+
+        let folder_path = PathBuf::from(r"C:\Users\Demo\Downloads");
+        app.inspected = Some(InspectedFolder {
+            root_path: folder_path.clone(),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node: node("Downloads", 128 << 20),
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let folder_clicks = click_text(760.0, "Show in Explorer", |ui, c| {
+            app.inspected_block(ui, c);
+        });
+        assert_eq!(
+            folder_clicks.explorer,
+            Some(ExplorerTarget::Folder(folder_path))
         );
     }
 
@@ -54899,7 +54994,9 @@ mod tests {
         );
         assert_eq!(
             clicks.explorer,
-            Some(root_path.join("ubuntu-24.04-desktop.iso"))
+            Some(ExplorerTarget::File(
+                root_path.join("ubuntu-24.04-desktop.iso")
+            ))
         );
 
         // Clicking "Files and small folders" remains non-interactive.
@@ -55118,7 +55215,9 @@ mod tests {
         );
         assert_eq!(
             file_clicks.explorer,
-            Some(root_path.join("ubuntu-24.04-desktop.iso"))
+            Some(ExplorerTarget::File(
+                root_path.join("ubuntu-24.04-desktop.iso")
+            ))
         );
 
         // Right-click child folder in inspected_block -> Inspect triggers inspect_child.
