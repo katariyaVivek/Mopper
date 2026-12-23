@@ -1980,7 +1980,19 @@ impl MopperApp {
         match std::thread::Builder::new()
             .name("mopper-disk-space".into())
             .spawn(move || {
-                let sample = sample_fn(&path, &c_flag, &c_prog);
+                crate::pace::init_thread();
+                let _pace_guard = crate::pace::enter_active();
+                let threads = crate::scanner::Tuning::from_env().threads;
+                let run = || sample_fn(&path, &c_flag, &c_prog);
+                let sample = match rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name(|i| format!("mopper-disk-space-{i}"))
+                    .start_handler(|_| crate::pace::init_thread())
+                    .build()
+                {
+                    Ok(pool) => pool.install(run),
+                    Err(_) => run(),
+                };
                 repaint();
                 (generation, sample)
             }) {

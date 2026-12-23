@@ -29,7 +29,19 @@ pub struct Entry<'a> {
     pub cloud: bool,
 }
 
-impl Entry<'_> {
+impl<'a> Entry<'a> {
+    /// Returns the raw UTF-16 filename slice without decoding or allocating.
+    #[cfg(windows)]
+    pub fn raw_name_wide(&self) -> &'a [u16] {
+        self.raw_name
+    }
+
+    /// Returns the raw filename `OsStr` without allocating.
+    #[cfg(not(windows))]
+    pub fn raw_name_os(&self) -> &'a std::ffi::OsStr {
+        self.raw_name
+    }
+
     /// Decodes the entry name to an owned `String` (lossy for invalid sequences).
     #[cfg(windows)]
     pub fn name_to_string(&self) -> String {
