@@ -149,6 +149,12 @@ pub enum IoContext {
     ElevatedPipe,
     /// Resolving or launching File Explorer or a Windows Settings tool.
     LaunchTool { tool: String },
+    /// Reading the opt-in history file or checking its folder.
+    HistoryRead,
+    /// Writing or replacing the opt-in history file.
+    HistorySave,
+    /// Deleting the opt-in history file during *Forget history*.
+    HistoryDelete,
 }
 
 /// Known shell copy-engine `HRESULT` values that map cleanly to Win32 meanings
@@ -275,6 +281,9 @@ fn classify_parts(
         #[cfg(any(windows, test))]
         IoContext::ElevatedPipe => classify_elevated_pipe(kind, raw_os),
         IoContext::LaunchTool { tool } => classify_launch_tool(&tool, kind, raw_os),
+        IoContext::HistoryRead => classify_history_read(kind, raw_os),
+        IoContext::HistorySave => classify_history_save(kind, raw_os),
+        IoContext::HistoryDelete => classify_history_delete(kind, raw_os),
     };
     base.with_technical(raw_detail)
 }
@@ -511,9 +520,115 @@ fn classify_launch_tool(tool: &str, kind: ErrorKind, raw_os: Option<i32>) -> Use
     }
 }
 
+fn classify_history_read(kind: ErrorKind, raw_os: Option<i32>) -> UserError {
+    #[cfg(windows)]
+    if let Some(code) = raw_os {
+        if code == 5 {
+            return UserError::plain("Windows refused access to the history file.");
+        }
+        if matches!(code, 32 | 33) {
+            return UserError::plain("another program is using the history file.");
+        }
+        if matches!(code, 21 | 53 | 55) {
+            return UserError::plain("the drive holding the history file isn't available.");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = raw_os;
+    match kind {
+        ErrorKind::PermissionDenied => {
+            UserError::plain("Windows refused access to the history file.")
+        }
+        ErrorKind::WouldBlock => UserError::plain("another program is using the history file."),
+        _ => UserError::plain("Windows couldn't read the history file."),
+    }
+}
+
+fn classify_history_save(kind: ErrorKind, raw_os: Option<i32>) -> UserError {
+    #[cfg(windows)]
+    if let Some(code) = raw_os {
+        if code == 5 {
+            return UserError::plain("Windows refused access to the history folder.");
+        }
+        if matches!(code, 32 | 33) {
+            return UserError::plain("another program is using the history file.");
+        }
+        // ERROR_HANDLE_DISK_FULL (39), ERROR_DISK_FULL (112).
+        if matches!(code, 39 | 112) {
+            return UserError::plain("there isn't enough free space on the drive.");
+        }
+        if matches!(code, 21 | 53 | 55) {
+            return UserError::plain("the drive holding the history folder isn't available.");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = raw_os;
+    match kind {
+        ErrorKind::PermissionDenied => {
+            UserError::plain("Windows refused access to the history folder.")
+        }
+        ErrorKind::WouldBlock => UserError::plain("another program is using the history file."),
+        ErrorKind::StorageFull => UserError::plain("there isn't enough free space on the drive."),
+        ErrorKind::ReadOnlyFilesystem => UserError::plain("the drive is read-only."),
+        _ => UserError::plain("Windows couldn't write the history file."),
+    }
+}
+
+fn classify_history_delete(kind: ErrorKind, raw_os: Option<i32>) -> UserError {
+    #[cfg(windows)]
+    if let Some(code) = raw_os {
+        if code == 5 {
+            return UserError::plain("Windows refused access to the history file.");
+        }
+        if matches!(code, 32 | 33) {
+            return UserError::plain("another program is using the history file.");
+        }
+        if matches!(code, 21 | 53 | 55) {
+            return UserError::plain("the drive holding the history file isn't available.");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = raw_os;
+    match kind {
+        ErrorKind::PermissionDenied => {
+            UserError::plain("Windows refused access to the history file.")
+        }
+        ErrorKind::WouldBlock => UserError::plain("another program is using the history file."),
+        ErrorKind::ReadOnlyFilesystem => UserError::plain("the drive is read-only."),
+        _ => UserError::plain("Windows couldn't delete the history file."),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_io_error_maps_history_contexts_without_raw_leaks() {
+        let denied = classify_io_error(
+            &io::Error::new(ErrorKind::PermissionDenied, "os error 5: access denied"),
+            IoContext::HistoryRead,
+        );
+        assert!(denied.message().contains("refused access"));
+        assert!(!denied.message().contains("os error 5"));
+        assert_eq!(denied.technical(), Some("os error 5: access denied"));
+
+        let full = classify_io_error(
+            &io::Error::new(ErrorKind::StorageFull, "os error 112: disk full"),
+            IoContext::HistorySave,
+        );
+        assert!(full.message().contains("free space"));
+        assert!(!full.message().contains("112"));
+        assert_eq!(full.technical(), Some("os error 112: disk full"));
+
+        let busy = classify_io_error(
+            &io::Error::new(ErrorKind::WouldBlock, "os error 32: sharing violation"),
+            IoContext::HistoryDelete,
+        );
+        assert!(busy.message().contains("another program"));
+        assert!(!busy.message().contains("32"));
+        assert_eq!(busy.technical(), Some("os error 32: sharing violation"));
+    }
 
     #[test]
     fn user_error_message_never_includes_technical_details() {
@@ -567,6 +682,9 @@ mod tests {
             IoContext::LaunchTool {
                 tool: "File Explorer".into(),
             },
+            IoContext::HistoryRead,
+            IoContext::HistorySave,
+            IoContext::HistoryDelete,
         ];
 
         for ctx in contexts {

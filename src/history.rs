@@ -14,6 +14,7 @@
 //! *Forget history* deletes it. This module is the only code that writes it,
 //! and it writes nothing else (CLAUDE.md).
 
+use crate::errors::{classify_io_error, IoContext, UserError};
 use crate::model::{DirNode, Finding};
 use crate::platform::{
     self, check_chain, is_reparse, is_within, pin, rel_comps, ChainError, Held, KnownDirs, PinError,
@@ -86,7 +87,7 @@ pub enum Loaded {
     /// A file Mopper can't read (damaged, too big, a link, or written by a
     /// newer Mopper), with why. Left exactly as it is; *Forget history*
     /// deletes it.
-    Unreadable(String),
+    Unreadable(UserError),
 }
 
 /// A size this scan measured, with what the window calls it.
@@ -170,40 +171,51 @@ pub fn load(dir: &Path) -> Loaded {
     match folder_state(dir) {
         Ok(true) => {}
         Ok(false) => return Loaded::Off,
-        Err(e) => return Loaded::Unreadable(e.to_string()),
+        Err(e) => return Loaded::Unreadable(e.into_user_error(IoContext::HistoryRead)),
     }
     let _pin = match pin_dir(dir) {
         Ok(Some(h)) => h,
         Ok(None) => return Loaded::Off,
-        Err(e) => return Loaded::Unreadable(e.to_string()),
+        Err(e) => return Loaded::Unreadable(e.into_user_error(IoContext::HistoryRead)),
     };
     let file = match open_read_plain_file(dir, FILE) {
         Ok(Some(f)) => f,
         Ok(None) => return Loaded::Off,
-        Err(msg) => return Loaded::Unreadable(msg),
+        Err(e) => return Loaded::Unreadable(e.into_user_error(IoContext::HistoryRead)),
     };
     let mut bytes = Vec::new();
     if let Err(e) = file.take(MAX_FILE + 1).read_to_end(&mut bytes) {
-        return Loaded::Unreadable(format!("Windows didn't let Mopper read it ({e})"));
+        return Loaded::Unreadable(classify_io_error(&e, IoContext::HistoryRead));
     }
     if bytes.len() as u64 > MAX_FILE {
-        return Loaded::Unreadable("it's far bigger than Mopper ever makes it".into());
+        return Loaded::Unreadable(UserError::plain(
+            "it's far bigger than Mopper ever makes it",
+        ));
     }
     let text = match String::from_utf8(bytes) {
         Ok(s) => s,
-        Err(e) => return Loaded::Unreadable(format!("Windows didn't let Mopper read it ({e})")),
+        Err(e) => {
+            return Loaded::Unreadable(
+                UserError::plain("the file isn't valid text, so it may be damaged")
+                    .with_technical(e.to_string()),
+            )
+        }
     };
-    parse(&text).map_or_else(Loaded::Unreadable, Loaded::On)
+    parse(&text).map_or_else(|why| Loaded::Unreadable(UserError::plain(why)), Loaded::On)
 }
 
 /// Writes the history: a new file next to the old one, then renamed over it.
 /// Creates Mopper's folder if it isn't there; never writes through a link.
-pub fn save(dir: &Path, h: &History) -> io::Result<()> {
+pub fn save(dir: &Path, h: &History) -> Result<(), UserError> {
+    save_inner(dir, h).map_err(|e| e.into_user_error(IoContext::HistorySave))
+}
+
+fn save_inner(dir: &Path, h: &History) -> Result<(), HistoryIoError> {
     if !folder_state(dir)? {
         match std::fs::create_dir(dir) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
     let _pin = pin_dir(dir)?.ok_or_else(|| moved_error(dir))?;
@@ -220,13 +232,13 @@ pub fn save(dir: &Path, h: &History) -> io::Result<()> {
     })();
     if let Err(e) = write_res {
         let _ = remove_plain_file_if_there(dir, TEMP);
-        return Err(e);
+        return Err(e.into());
     }
     if let Err(e) = verify_plain_file_if_there(dir, FILE) {
         let _ = remove_plain_file_if_there(dir, TEMP);
         return Err(e);
     }
-    std::fs::rename(&tmp, dir.join(FILE))
+    std::fs::rename(&tmp, dir.join(FILE)).map_err(HistoryIoError::from)
 }
 
 /// Serialized disk job sent to [`HistoryWorker`].
@@ -253,7 +265,7 @@ pub enum HistoryJob {
 pub enum HistoryResult {
     Saved {
         op_gen: u64,
-        result: Result<(), String>,
+        result: Result<(), UserError>,
         /// What is now on disk, when the save worked. Lets the UI show
         /// history as on when a newer, merged save of the same "Turn on"
         /// later fails after this one already created the file.
@@ -261,7 +273,7 @@ pub enum HistoryResult {
     },
     Forgotten {
         op_gen: u64,
-        result: Result<(), (String, Loaded)>,
+        result: Result<(), (UserError, Loaded)>,
     },
     Loaded {
         op_gen: u64,
@@ -269,7 +281,7 @@ pub enum HistoryResult {
     },
     RetryUnreadable {
         op_gen: u64,
-        why: String,
+        why: UserError,
     },
 }
 
@@ -482,7 +494,7 @@ fn execute_job(job: HistoryJob, shared: &WorkerShared) -> HistoryResult {
         } => {
             #[cfg(test)]
             shared.save_count.fetch_add(1, Ordering::SeqCst);
-            let result = save(&dir, &history).map_err(|e| e.to_string());
+            let result = save(&dir, &history);
             HistoryResult::Saved {
                 op_gen,
                 saved: result.is_ok().then_some(history),
@@ -492,7 +504,7 @@ fn execute_job(job: HistoryJob, shared: &WorkerShared) -> HistoryResult {
         HistoryJob::Forget { op_gen, dir } => {
             let result = match forget(&dir) {
                 Ok(()) => Ok(()),
-                Err(e) => Err((e.to_string(), load(&dir))),
+                Err(e) => Err((e, load(&dir))),
             };
             HistoryResult::Forgotten { op_gen, result }
         }
@@ -508,7 +520,7 @@ fn execute_job(job: HistoryJob, shared: &WorkerShared) -> HistoryResult {
                 } else {
                     #[cfg(test)]
                     shared.save_count.fetch_add(1, Ordering::SeqCst);
-                    let result = save(&dir, &history).map_err(|e| e.to_string());
+                    let result = save(&dir, &history);
                     HistoryResult::Saved {
                         op_gen,
                         saved: result.is_ok().then_some(history),
@@ -524,7 +536,11 @@ fn execute_job(job: HistoryJob, shared: &WorkerShared) -> HistoryResult {
 
 /// *Forget history*: deletes the file (and Mopper's folder, if nothing else
 /// is in it). History is off afterwards.
-pub fn forget(dir: &Path) -> io::Result<()> {
+pub fn forget(dir: &Path) -> Result<(), UserError> {
+    forget_inner(dir).map_err(|e| e.into_user_error(IoContext::HistoryDelete))
+}
+
+fn forget_inner(dir: &Path) -> Result<(), HistoryIoError> {
     if !folder_state(dir)? {
         return Ok(());
     }
@@ -542,21 +558,45 @@ pub fn forget(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn linked_error(dir: &Path) -> io::Error {
-    io::Error::other(format!(
+/// Internal history I/O error distinguishing plain-English safety-guard
+/// refusals (which must not duplicate their message into `technical`) from
+/// raw OS errors (which are classified into plain-English copy + `technical`).
+#[derive(Debug)]
+enum HistoryIoError {
+    Guard(String),
+    Io(io::Error),
+}
+
+impl From<io::Error> for HistoryIoError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl HistoryIoError {
+    fn into_user_error(self, ctx: IoContext) -> UserError {
+        match self {
+            Self::Guard(msg) => UserError::plain(msg),
+            Self::Io(e) => classify_io_error(&e, ctx),
+        }
+    }
+}
+
+fn linked_error(dir: &Path) -> HistoryIoError {
+    HistoryIoError::Guard(format!(
         "{} is reached through a link (a junction or symbolic link), so Mopper doesn't read or write history there. This can be a deliberate setup, such as AppData moved to another drive",
         dir.display()
     ))
 }
 
-fn moved_error(dir: &Path) -> io::Error {
-    io::Error::other(format!(
+fn moved_error(dir: &Path) -> HistoryIoError {
+    HistoryIoError::Guard(format!(
         "{} changed or moved while Mopper was checking it",
         dir.display()
     ))
 }
 
-fn linked_or_moved(dir: &Path) -> io::Error {
+fn linked_or_moved(dir: &Path) -> HistoryIoError {
     match check_chain(dir) {
         Err(ChainError::Linked) => linked_error(dir),
         _ => moved_error(dir),
@@ -566,12 +606,12 @@ fn linked_or_moved(dir: &Path) -> io::Error {
 /// Whether Mopper's folder is there. Validates every ancestor component from
 /// the drive/root down: an error if anything other than plain folders is in
 /// the way, since Mopper never reads or writes through a link.
-fn folder_state(dir: &Path) -> io::Result<bool> {
+fn folder_state(dir: &Path) -> Result<bool, HistoryIoError> {
     if dir
         .components()
         .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
     {
-        return Err(io::Error::other(format!(
+        return Err(HistoryIoError::Guard(format!(
             "{} isn't a plain folder path",
             dir.display()
         )));
@@ -582,39 +622,39 @@ fn folder_state(dir: &Path) -> io::Result<bool> {
             Err(ChainError::Linked) => return Err(linked_error(dir)),
             Err(ChainError::NotFound) => return Ok(false),
             Err(ChainError::NotDir) => {
-                return Err(io::Error::other(format!(
+                return Err(HistoryIoError::Guard(format!(
                     "{} isn't a folder",
                     parent.display()
                 )))
             }
             Err(ChainError::Invalid) => {
-                return Err(io::Error::other(format!(
+                return Err(HistoryIoError::Guard(format!(
                     "{} isn't a plain folder path",
                     dir.display()
                 )))
             }
-            Err(ChainError::Io(e)) => return Err(e),
+            Err(ChainError::Io(e)) => return Err(HistoryIoError::Io(e)),
         }
     }
     match std::fs::symlink_metadata(dir) {
         Ok(m) if is_reparse(&m) => Err(linked_error(dir)),
         Ok(m) if m.file_type().is_dir() => Ok(true),
-        Ok(_) => Err(io::Error::other(format!(
+        Ok(_) => Err(HistoryIoError::Guard(format!(
             "{} isn't a folder",
             dir.display()
         ))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+        Err(e) => Err(HistoryIoError::Io(e)),
     }
 }
 
 /// Pins `dir` and re-checks its ancestor chain while held. Returns `Ok(None)`
 /// if `dir` disappeared before it could be pinned.
-fn pin_dir(dir: &Path) -> io::Result<Option<Held>> {
+fn pin_dir(dir: &Path) -> Result<Option<Held>, HistoryIoError> {
     let held = match pin(dir) {
         Ok(h) => h,
         Err(PinError::Open(e)) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(PinError::Open(e)) => return Err(e),
+        Err(PinError::Open(e)) => return Err(HistoryIoError::Io(e)),
         Err(PinError::Moved) => return Err(linked_or_moved(dir)),
     };
     match check_chain(dir) {
@@ -627,7 +667,7 @@ fn pin_dir(dir: &Path) -> io::Result<Option<Held>> {
 /// Opens `dir/name` for reading without following links and verifies through
 /// the open handle that it is a plain file directly in `dir` within `MAX_FILE`.
 #[cfg(windows)]
-fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>, String> {
+fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>, HistoryIoError> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -643,29 +683,33 @@ fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>,
     {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("Windows didn't let Mopper read it ({e})")),
+        Err(e) => return Err(HistoryIoError::Io(e)),
     };
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Windows didn't let Mopper read it ({e})"))?;
+    let meta = file.metadata()?;
     if !meta.is_file()
         || meta.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
     {
-        return Err("it isn't a plain file".into());
+        return Err(HistoryIoError::Guard("it isn't a plain file".into()));
     }
     match platform::final_path(file.as_raw_handle()) {
         Some(real)
             if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => {}
-        _ => return Err("it moved while Mopper was checking it".into()),
+        _ => {
+            return Err(HistoryIoError::Guard(
+                "it moved while Mopper was checking it".into(),
+            ))
+        }
     }
     if meta.len() > MAX_FILE {
-        return Err("it's far bigger than Mopper ever makes it".into());
+        return Err(HistoryIoError::Guard(
+            "it's far bigger than Mopper ever makes it".into(),
+        ));
     }
     Ok(Some(file))
 }
 
 #[cfg(not(windows))]
-fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>, String> {
+fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>, HistoryIoError> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = dir.join(name);
     let file = match std::fs::OpenOptions::new()
@@ -676,18 +720,18 @@ fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>,
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            return Err("it isn't a plain file".into())
+            return Err(HistoryIoError::Guard("it isn't a plain file".into()))
         }
-        Err(e) => return Err(format!("Windows didn't let Mopper read it ({e})")),
+        Err(e) => return Err(HistoryIoError::Io(e)),
     };
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Windows didn't let Mopper read it ({e})"))?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err("it isn't a plain file".into());
+        return Err(HistoryIoError::Guard("it isn't a plain file".into()));
     }
     if meta.len() > MAX_FILE {
-        return Err("it's far bigger than Mopper ever makes it".into());
+        return Err(HistoryIoError::Guard(
+            "it's far bigger than Mopper ever makes it".into(),
+        ));
     }
     Ok(Some(file))
 }
@@ -716,7 +760,7 @@ fn create_new_plain_file(path: &Path) -> io::Result<std::fs::File> {
 /// Verifies that `dir/name`, if present, is a plain file (not a link,
 /// reparse point, or directory) and resolves directly inside `dir`.
 #[cfg(windows)]
-fn verify_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
+fn verify_plain_file_if_there(dir: &Path, name: &str) -> Result<(), HistoryIoError> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -733,21 +777,21 @@ fn verify_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
     {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+        Err(e) => return Err(HistoryIoError::Io(e)),
     };
     let h = file.as_raw_handle();
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(h as _, &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(HistoryIoError::Io(io::Error::last_os_error()));
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other(format!(
+        return Err(HistoryIoError::Guard(format!(
             "{} is a link, and Mopper doesn't read or write through links",
             path.display()
         )));
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        return Err(io::Error::other(format!(
+        return Err(HistoryIoError::Guard(format!(
             "{} isn't a plain file",
             path.display()
         )));
@@ -758,25 +802,27 @@ fn verify_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
         {
             Ok(())
         }
-        _ => Err(io::Error::other("it moved while Mopper was checking it")),
+        _ => Err(HistoryIoError::Guard(
+            "it moved while Mopper was checking it".into(),
+        )),
     }
 }
 
 #[cfg(not(windows))]
-fn verify_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
+fn verify_plain_file_if_there(dir: &Path, name: &str) -> Result<(), HistoryIoError> {
     let path = dir.join(name);
     match std::fs::symlink_metadata(&path) {
-        Ok(m) if is_reparse(&m) => Err(io::Error::other(format!(
+        Ok(m) if is_reparse(&m) => Err(HistoryIoError::Guard(format!(
             "{} is a link, and Mopper doesn't read or write through links",
             path.display()
         ))),
-        Ok(m) if !m.file_type().is_file() => Err(io::Error::other(format!(
+        Ok(m) if !m.file_type().is_file() => Err(HistoryIoError::Guard(format!(
             "{} isn't a plain file",
             path.display()
         ))),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Err(e) => Err(HistoryIoError::Io(e)),
     }
 }
 
@@ -784,7 +830,7 @@ fn verify_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
 /// without following reparse points, checks handle attributes and final path,
 /// and deletes through that handle (matching `clean::remove_checked`).
 #[cfg(windows)]
-fn remove_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
+fn remove_plain_file_if_there(dir: &Path, name: &str) -> Result<(), HistoryIoError> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -804,21 +850,21 @@ fn remove_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
     {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+        Err(e) => return Err(HistoryIoError::Io(e)),
     };
     let h = file.as_raw_handle();
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(h as _, &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(HistoryIoError::Io(io::Error::last_os_error()));
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other(format!(
+        return Err(HistoryIoError::Guard(format!(
             "{} is a link, and Mopper doesn't touch links",
             path.display()
         )));
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        return Err(io::Error::other(format!(
+        return Err(HistoryIoError::Guard(format!(
             "{} isn't a plain file",
             path.display()
         )));
@@ -826,7 +872,11 @@ fn remove_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
     match platform::final_path(h) {
         Some(real)
             if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => {}
-        _ => return Err(io::Error::other("it moved while Mopper was checking it")),
+        _ => {
+            return Err(HistoryIoError::Guard(
+                "it moved while Mopper was checking it".into(),
+            ))
+        }
     }
     let ex = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
@@ -842,7 +892,7 @@ fn remove_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
     if ok == 0 {
         let err = io::Error::last_os_error();
         if !matches!(err.raw_os_error(), Some(1 | 50 | 87)) {
-            return Err(err);
+            return Err(HistoryIoError::Io(err));
         }
         let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         if unsafe {
@@ -854,7 +904,7 @@ fn remove_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
             )
         } == 0
         {
-            return Err(io::Error::last_os_error());
+            return Err(HistoryIoError::Io(io::Error::last_os_error()));
         }
     }
     drop(file);
@@ -862,10 +912,10 @@ fn remove_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn remove_plain_file_if_there(dir: &Path, name: &str) -> io::Result<()> {
+fn remove_plain_file_if_there(dir: &Path, name: &str) -> Result<(), HistoryIoError> {
     verify_plain_file_if_there(dir, name)?;
     match std::fs::remove_file(dir.join(name)) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(HistoryIoError::Io(e)),
         _ => Ok(()),
     }
 }
@@ -1996,6 +2046,140 @@ mod tests {
             }
             other => panic!("expected Loaded::On after Drop flush, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_wraps_invalid_utf8_and_keeps_guards_without_technical_duplication() {
+        let base = test_temp_dir("utf8-and-guards");
+        let dir = base.join("Mopper");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Invalid UTF-8 bytes: plain-English summary, raw FromUtf8Error only in technical.
+        std::fs::write(dir.join(FILE), [0xFF, 0xFE, 0x00, 0x80]).unwrap();
+        match load(&dir) {
+            Loaded::Unreadable(why) => {
+                let msg = why.message();
+                assert!(
+                    msg.contains("valid text") || msg.contains("damaged"),
+                    "unexpected UTF-8 summary: {msg}"
+                );
+                assert!(
+                    !msg.contains("invalid utf-8"),
+                    "raw FromUtf8Error leaked into summary: {msg}"
+                );
+                let tech = why
+                    .technical()
+                    .expect("FromUtf8Error should be in technical");
+                assert!(
+                    tech.to_lowercase().contains("utf-8"),
+                    "unexpected technical details: {tech}"
+                );
+            }
+            other => panic!("expected Loaded::Unreadable for invalid UTF-8, got {other:?}"),
+        }
+
+        // Newer header guard: plain-English summary with no duplicate technical detail.
+        std::fs::write(dir.join(FILE), "mopper-history 2\n").unwrap();
+        match load(&dir) {
+            Loaded::Unreadable(why) => {
+                assert!(why.contains("newer Mopper"));
+                assert_eq!(why.technical(), None);
+            }
+            other => panic!("expected Loaded::Unreadable for newer header, got {other:?}"),
+        }
+
+        // Oversized file guard: plain-English summary with no duplicate technical detail.
+        std::fs::write(dir.join(FILE), vec![b'x'; (MAX_FILE + 1) as usize]).unwrap();
+        match load(&dir) {
+            Loaded::Unreadable(why) => {
+                assert!(why.contains("bigger"));
+                assert_eq!(why.technical(), None);
+            }
+            other => panic!("expected Loaded::Unreadable for oversized file, got {other:?}"),
+        }
+
+        // Symlink guard on load, save, and forget keeps plain-English explanation without technical.
+        #[cfg(unix)]
+        {
+            let elsewhere = base.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            let linked = base.join("LinkedMopper");
+            std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+            let h = History::new(NOW);
+
+            match load(&linked) {
+                Loaded::Unreadable(why) => {
+                    assert!(why.contains("link"));
+                    assert_eq!(why.technical(), None);
+                }
+                other => panic!("expected Loaded::Unreadable for linked dir, got {other:?}"),
+            }
+            let save_err = save(&linked, &h).unwrap_err();
+            assert!(save_err.contains("link"));
+            assert_eq!(save_err.technical(), None);
+            let forget_err = forget(&linked).unwrap_err();
+            assert!(forget_err.contains("link"));
+            assert_eq!(forget_err.technical(), None);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn io_permission_errors_classify_into_plain_english_with_technical_details() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let base = test_temp_dir("io-perms");
+        let dir = base.join("Mopper");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(FILE);
+        let h = History::new(NOW);
+        save(&dir, &h).unwrap();
+
+        // Unreadable history.txt -> plain-English access-refused message + raw OS error in technical.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        match load(&dir) {
+            Loaded::Unreadable(why) => {
+                let msg = why.message();
+                assert!(msg.contains("refused access"), "unexpected message: {msg}");
+                assert!(
+                    !msg.contains("os error"),
+                    "raw os error leaked into message: {msg}"
+                );
+                assert!(
+                    why.technical().is_some(),
+                    "raw IO error should be stored in technical"
+                );
+            }
+            other => panic!("expected Loaded::Unreadable on chmod 000, got {other:?}"),
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Read-only directory -> save and forget fail with raw OS error only in technical.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let save_err = save(&dir, &h).unwrap_err();
+        assert!(
+            save_err.message().contains("refused access"),
+            "unexpected save error: {}",
+            save_err.message()
+        );
+        assert!(!save_err.message().contains("os error"));
+        assert!(save_err.technical().is_some());
+
+        let forget_err = forget(&dir).unwrap_err();
+        assert!(
+            forget_err.message().contains("refused access"),
+            "unexpected forget error: {}",
+            forget_err.message()
+        );
+        assert!(!forget_err.message().contains("os error"));
+        assert!(forget_err.technical().is_some());
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

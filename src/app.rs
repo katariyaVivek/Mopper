@@ -9,6 +9,7 @@
 use crate::a11y;
 use crate::clean::{self, Receipt};
 use crate::elevated;
+use crate::errors::UserError;
 use crate::export;
 use crate::history;
 use crate::knowledge;
@@ -1518,8 +1519,23 @@ enum PendingOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HistoryError {
-    Save(String),
-    Delete(String),
+    Save(UserError),
+    Delete(UserError),
+}
+
+fn wrap_history_error(prefix: &str, suffix: &str, cause: UserError) -> UserError {
+    let reason = cause.message();
+    let reason = reason.trim_end_matches('.');
+    let summary = if suffix.is_empty() {
+        format!("{prefix}: {reason}.")
+    } else {
+        format!("{prefix}: {reason}. {suffix}")
+    };
+    UserError {
+        summary,
+        next_step: None,
+        technical: cause.technical,
+    }
 }
 
 /// Which surface opened the inline two-step confirmation for *Forget history*.
@@ -1584,9 +1600,9 @@ impl HistoryState {
         self.forget_in_flight() || self.has_delete_error()
     }
 
-    fn error_message(&self) -> Option<&str> {
+    fn error_message(&self) -> Option<&UserError> {
         match &self.error {
-            Some(HistoryError::Save(msg) | HistoryError::Delete(msg)) => Some(msg.as_str()),
+            Some(HistoryError::Save(err) | HistoryError::Delete(err)) => Some(err),
             None => None,
         }
     }
@@ -4561,25 +4577,33 @@ impl MopperApp {
                             self.history.skipped.clear();
                             self.history.unsaved_cleaned.clear();
                             self.history.confirm_forget = None;
-                            self.history.error = Some(HistoryError::Save(format!(
-                                "Mopper couldn't turn history on: {e}. History stays off."
+                            self.history.error = Some(HistoryError::Save(wrap_history_error(
+                                "Mopper couldn't turn history on",
+                                "History stays off.",
+                                e,
                             )));
                         } else {
                             // Keep live history identical to disk; stage failed
                             // cleanup records separately so Try again persists them.
                             self.history.unsaved_cleaned.extend(p.cleaned);
-                            let msg = match p.kind {
-                                SaveKind::Cleaned => format!(
-                                    "Mopper couldn't save this cleaning to its history: {e}."
+                            let err = match p.kind {
+                                SaveKind::Cleaned => wrap_history_error(
+                                    "Mopper couldn't save this cleaning to its history",
+                                    "",
+                                    e,
                                 ),
-                                SaveKind::TurnOn => format!(
-                                    "Mopper couldn't turn history on: {e}. History stays off."
+                                SaveKind::TurnOn => wrap_history_error(
+                                    "Mopper couldn't turn history on",
+                                    "History stays off.",
+                                    e,
                                 ),
-                                SaveKind::Scan | SaveKind::Retry => {
-                                    format!("Mopper couldn't save this scan to its history: {e}.")
-                                }
+                                SaveKind::Scan | SaveKind::Retry => wrap_history_error(
+                                    "Mopper couldn't save this scan to its history",
+                                    "",
+                                    e,
+                                ),
                             };
-                            self.history.error = Some(HistoryError::Save(msg));
+                            self.history.error = Some(HistoryError::Save(err));
                         }
                     }
                 },
@@ -4640,8 +4664,10 @@ impl MopperApp {
                         }
                         Err((e, reloaded)) => {
                             self.history.state = reloaded;
-                            self.history.error = Some(HistoryError::Delete(format!(
-                                "Mopper couldn't delete its history file: {e}."
+                            self.history.error = Some(HistoryError::Delete(wrap_history_error(
+                                "Mopper couldn't delete its history file",
+                                "",
+                                e,
                             )));
                             self.history.note = None;
                         }
@@ -10475,53 +10501,63 @@ impl MopperApp {
         }
         let state = &self.history.state;
         let error = &self.history.error;
-        let (title, body, third_action, secondary_err, alert_phase) = match (state, error) {
-            (history::Loaded::On(_), Some(HistoryError::Delete(err))) => (
-                "History · couldn't be forgotten",
-                format!("{err} Recording is paused until you try again or keep history."),
-                ThirdAction::KeepHistory,
-                None,
-                4,
-            ),
-            (
-                history::Loaded::Off | history::Loaded::Unreadable(_),
-                Some(HistoryError::Delete(err)),
-            ) => (
-                "History · couldn't be forgotten",
-                err.clone(),
-                ThirdAction::Dismiss,
-                None,
-                4,
-            ),
-            (history::Loaded::Unreadable(why), err) => {
-                let body = format!(
-                    "Mopper found a history file it can't use: {why}. The file was left as it is."
-                );
-                let secondary = match err {
-                    Some(HistoryError::Save(e)) => Some(e.as_str()),
-                    _ => None,
-                };
+        let (title, body, body_tech, third_action, secondary_err, alert_phase) =
+            match (state, error) {
+                (history::Loaded::On(_), Some(HistoryError::Delete(err))) => (
+                    "History · couldn't be forgotten",
+                    format!(
+                        "{} Recording is paused until you try again or keep history.",
+                        err.message()
+                    ),
+                    err.technical(),
+                    ThirdAction::KeepHistory,
+                    None,
+                    4,
+                ),
                 (
-                    "History · can't be read",
-                    body,
-                    ThirdAction::Forget,
-                    secondary,
-                    if secondary.is_some() { 2 } else { 1 },
-                )
-            }
-            (_, Some(HistoryError::Save(err))) => (
-                "History · couldn't be saved",
-                err.clone(),
-                if matches!(self.history.state, history::Loaded::On(_)) {
-                    ThirdAction::Forget
-                } else {
-                    ThirdAction::None
-                },
-                None,
-                3,
-            ),
-            _ => return,
-        };
+                    history::Loaded::Off | history::Loaded::Unreadable(_),
+                    Some(HistoryError::Delete(err)),
+                ) => (
+                    "History · couldn't be forgotten",
+                    err.message(),
+                    err.technical(),
+                    ThirdAction::Dismiss,
+                    None,
+                    4,
+                ),
+                (history::Loaded::Unreadable(why), err) => {
+                    let reason = why.message();
+                    let body = format!(
+                        "Mopper found a history file it can't use: {}. The file was left as it is.",
+                        reason.trim_end_matches('.')
+                    );
+                    let secondary = match err {
+                        Some(HistoryError::Save(e)) => Some(e),
+                        _ => None,
+                    };
+                    (
+                        "History · can't be read",
+                        body,
+                        why.technical(),
+                        ThirdAction::Forget,
+                        secondary,
+                        if secondary.is_some() { 2 } else { 1 },
+                    )
+                }
+                (_, Some(HistoryError::Save(err))) => (
+                    "History · couldn't be saved",
+                    err.message(),
+                    err.technical(),
+                    if matches!(self.history.state, history::Loaded::On(_)) {
+                        ThirdAction::Forget
+                    } else {
+                        ThirdAction::None
+                    },
+                    None,
+                    3,
+                ),
+                _ => return,
+            };
         let mut text_rect = Rect::NOTHING;
         let resp = Frame::new()
             .fill(ABYSS)
@@ -10541,11 +10577,35 @@ impl MopperApp {
                 let body_r =
                     ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
                 text_rect = title_r.rect.union(body_r.rect);
+                if let Some(tech) = body_tech {
+                    ui.add_space(4.0);
+                    technical_details_disclosure(
+                        ui,
+                        "history-warning",
+                        tech,
+                        &self.open_tech_details,
+                        self.copied_key(),
+                        c,
+                    );
+                }
                 if let Some(err) = secondary_err {
                     ui.add_space(4.0);
-                    let err_r =
-                        ui.add(egui::Label::new(RichText::new(err).size(12.0).color(MIST)).wrap());
+                    let err_msg = err.message();
+                    let err_r = ui.add(
+                        egui::Label::new(RichText::new(&err_msg).size(12.0).color(MIST)).wrap(),
+                    );
                     text_rect = text_rect.union(err_r.rect);
+                    if let Some(tech) = err.technical() {
+                        ui.add_space(4.0);
+                        technical_details_disclosure(
+                            ui,
+                            "history-warning-secondary",
+                            tech,
+                            &self.open_tech_details,
+                            self.copied_key(),
+                            c,
+                        );
+                    }
                 }
                 ui.add_space(10.0);
                 let confirming_forget = matches!(third_action, ThirdAction::Forget)
@@ -10601,13 +10661,16 @@ impl MopperApp {
                 );
             });
         let mut alert_text = format!("{title}. {body}");
-        if let Some(err) = secondary_err.filter(|s| !s.is_empty()) {
+        if let Some(err_msg) = secondary_err
+            .map(UserError::message)
+            .filter(|s| !s.is_empty())
+        {
             if alert_text.ends_with('.') {
                 alert_text.push(' ');
             } else {
                 alert_text.push_str(". ");
             }
-            alert_text.push_str(err);
+            alert_text.push_str(&err_msg);
         }
         let alert_resp = ui.interact(
             text_rect,
@@ -12064,7 +12127,32 @@ impl MopperApp {
             }
             (Some(_), history::Loaded::Unreadable(why)) => {
                 title(ui, "History · can't be read");
-                small_wrapped(ui, &format!("Mopper found a history file it can't use: {why}. The file was left as it is."), indent);
+                let reason = why.message();
+                small_wrapped(
+                    ui,
+                    &format!(
+                        "Mopper found a history file it can't use: {}. The file was left as it is.",
+                        reason.trim_end_matches('.')
+                    ),
+                    indent,
+                );
+                if let Some(tech) = why.technical() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent);
+                        ui.vertical(|ui| {
+                            ui.set_width(ui.available_width().max(0.0));
+                            technical_details_disclosure(
+                                ui,
+                                "history-block-unreadable",
+                                tech,
+                                &self.open_tech_details,
+                                self.copied_key(),
+                                c,
+                            );
+                        });
+                    });
+                }
                 ui.add_space(4.0);
                 let confirming_forget = !self.history.has_delete_error()
                     && !self.history.forget_in_flight()
@@ -12103,7 +12191,25 @@ impl MopperApp {
         }
         if let Some(err) = self.history.error_message() {
             ui.add_space(4.0);
-            small_wrapped(ui, err, indent);
+            let err_msg = err.message();
+            small_wrapped(ui, &err_msg, indent);
+            if let Some(tech) = err.technical() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(indent);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width().max(0.0));
+                        technical_details_disclosure(
+                            ui,
+                            "history-block-error",
+                            tech,
+                            &self.open_tech_details,
+                            self.copied_key(),
+                            c,
+                        );
+                    });
+                });
+            }
         }
         if let Some(n) = &self.history.note {
             ui.add_space(4.0);
@@ -23507,7 +23613,7 @@ mod tests {
         assert!(app.history.kept_keys.is_empty());
         assert!(matches!(
             &app.history.error,
-            Some(HistoryError::Save(e)) if e.starts_with("Mopper couldn't turn history on:")
+            Some(HistoryError::Save(e)) if e.message().starts_with("Mopper couldn't turn history on:")
         ));
 
         // Remove the blocker and click Try again.
@@ -23683,7 +23789,7 @@ mod tests {
         assert!(matches!(
             &app.history.error,
             Some(HistoryError::Delete(e))
-                if e.starts_with("Mopper couldn't delete its history file:")
+                if e.message().starts_with("Mopper couldn't delete its history file:")
         ));
 
         // remember() must be blocked while a delete error is active.
@@ -38140,6 +38246,158 @@ mod tests {
                 && label5.contains("Recording is paused"),
             "unexpected delete-error alert label: {label5:?}"
         );
+    }
+
+    #[test]
+    fn history_errors_hide_technical_details_until_expanded_with_distinct_keys_and_plain_alerts() {
+        use egui::accesskit::Role;
+
+        let (mut app, _tx) = bare_app(KnownDirs {
+            local_appdata: Some(PathBuf::from(r"C:\Users\Demo\AppData\Local")),
+            ..Default::default()
+        });
+        let raw_read = "invalid utf-8 sequence of 1 bytes from index 0";
+        let raw_save = "os error 112: There is not enough space on the disk.";
+        app.history.state = history::Loaded::Unreadable(
+            UserError::plain("the file isn't valid text, so it may be damaged")
+                .with_technical(raw_read),
+        );
+        app.history.error = Some(HistoryError::Save(wrap_history_error(
+            "Mopper couldn't save this scan to its history",
+            "",
+            crate::errors::classify_io_error(
+                &std::io::Error::new(std::io::ErrorKind::StorageFull, raw_save),
+                crate::errors::IoContext::HistorySave,
+            ),
+        )));
+
+        // Collapsed by default: warning card and footer show plain English and hide raw diagnostics.
+        let card_collapsed =
+            painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            card_collapsed.contains("the file isn't valid text"),
+            "{card_collapsed}"
+        );
+        assert!(
+            card_collapsed.contains("enough free space"),
+            "{card_collapsed}"
+        );
+        assert!(
+            card_collapsed.contains("Technical details"),
+            "{card_collapsed}"
+        );
+        assert!(!card_collapsed.contains(raw_read), "{card_collapsed}");
+        assert!(!card_collapsed.contains(raw_save), "{card_collapsed}");
+
+        let block_collapsed =
+            painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            block_collapsed.contains("the file isn't valid text"),
+            "{block_collapsed}"
+        );
+        assert!(
+            block_collapsed.contains("enough free space"),
+            "{block_collapsed}"
+        );
+        assert!(
+            block_collapsed.contains("Technical details"),
+            "{block_collapsed}"
+        );
+        assert!(!block_collapsed.contains(raw_read), "{block_collapsed}");
+        assert!(!block_collapsed.contains(raw_save), "{block_collapsed}");
+
+        // Live alert stays strictly plain English (never leaks raw technical text).
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let update = run_a11y_panel(&ctx, Vec2::new(720.0, 260.0), 0.0, |ui| {
+            app.history_warning_card(ui, &mut Clicks::default());
+        });
+        let alert_label = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Alert)
+            .and_then(|(_, n)| n.label())
+            .expect("expected assertive alert for history warning card");
+        assert!(!alert_label.contains(raw_read), "{alert_label}");
+        assert!(!alert_label.contains(raw_save), "{alert_label}");
+
+        // Toggling primary warning disclosure expands only raw_read in the warning card,
+        // leaving secondary warning and footer disclosures collapsed.
+        app.apply(Clicks {
+            toggle_tech_details: Some("history-warning".into()),
+            ..Default::default()
+        });
+        let card_primary_open =
+            painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(card_primary_open.contains(raw_read), "{card_primary_open}");
+        assert!(
+            card_primary_open.contains("Copy details"),
+            "{card_primary_open}"
+        );
+        assert!(!card_primary_open.contains(raw_save), "{card_primary_open}");
+
+        let block_still_collapsed =
+            painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !block_still_collapsed.contains(raw_read),
+            "{block_still_collapsed}"
+        );
+        assert!(
+            !block_still_collapsed.contains(raw_save),
+            "{block_still_collapsed}"
+        );
+
+        // Toggling secondary warning disclosure reveals raw_save only in the warning card.
+        app.apply(Clicks {
+            toggle_tech_details: Some("history-warning-secondary".into()),
+            ..Default::default()
+        });
+        let card_both_open =
+            painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(card_both_open.contains(raw_save), "{card_both_open}");
+        let block_still_collapsed_2 =
+            painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !block_still_collapsed_2.contains(raw_save),
+            "{block_still_collapsed_2}"
+        );
+
+        // Toggling footer disclosures independently reveals raw_read / raw_save in history_block.
+        app.apply(Clicks {
+            toggle_tech_details: Some("history-block-unreadable".into()),
+            ..Default::default()
+        });
+        let block_unreadable_open =
+            painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            block_unreadable_open.contains(raw_read),
+            "{block_unreadable_open}"
+        );
+        assert!(
+            !block_unreadable_open.contains(raw_save),
+            "{block_unreadable_open}"
+        );
+
+        app.apply(Clicks {
+            toggle_tech_details: Some("history-block-error".into()),
+            ..Default::default()
+        });
+        let block_both_open =
+            painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(block_both_open.contains(raw_read), "{block_both_open}");
+        assert!(block_both_open.contains(raw_save), "{block_both_open}");
+
+        // Plain-English guard errors (no technical details) do not show a Technical details toggle.
+        app.open_tech_details.clear();
+        app.history.state = history::Loaded::Unreadable(UserError::plain(
+            "it was written by a newer Mopper, or it's damaged",
+        ));
+        app.history.error = None;
+        let guard_card =
+            painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(!guard_card.contains("Technical details"), "{guard_card}");
+        let guard_block = painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(!guard_block.contains("Technical details"), "{guard_block}");
     }
 
     #[test]
