@@ -631,52 +631,6 @@ mod tests {
     }
 
     #[test]
-    fn copy_engine_sharing_and_denied_codes_keep_their_win32_numbers() {
-        // `clean.rs` counts raw OS error 32 as "in use" and 5 as "denied"; the
-        // shell's Recycle Bin reports the same things with its own codes.
-        for (hr, want) in [
-            (0x8027_0027, 32), // COPYENGINE_E_SHARING_VIOLATION_SRC
-            (0x8027_0028, 32), // COPYENGINE_E_SHARING_VIOLATION_DEST
-            (0x8027_0021, 5),  // COPYENGINE_E_ACCESS_DENIED_SRC
-            (0x8027_0002, 5),  // COPYENGINE_E_REQUIRES_ELEVATION
-            (0x8007_0020, 32), // HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)
-        ] {
-            assert_eq!(
-                io_error_from_hresult(hr, "").raw_os_error(),
-                Some(want),
-                "0x{hr:08X}"
-            );
-        }
-        // Codes that mean something else stay unclassified.
-        for hr in [0x8027_000A_u32, 0x8027_0008, 0x8027_0023] {
-            assert_eq!(
-                io_error_from_hresult(hr, "").raw_os_error(),
-                None,
-                "0x{hr:08X}"
-            );
-        }
-    }
-
-    #[test]
-    fn classify_io_error_maps_known_drive_and_pipe_kinds() {
-        let not_found = classify_io_error(
-            &io::Error::new(ErrorKind::NotFound, "missing root"),
-            IoContext::DriveRead,
-        );
-        assert!(not_found.message().contains("connected") || not_found.message().contains("found"));
-        assert!(!not_found.message().contains("missing root"));
-        assert_eq!(not_found.technical(), Some("missing root"));
-
-        let broken_pipe = classify_io_error(
-            &io::Error::new(ErrorKind::BrokenPipe, "pipe ended (os error 109)"),
-            IoContext::ElevatedPipe,
-        );
-        assert!(broken_pipe.message().contains("Sizes marked ≥"));
-        assert!(!broken_pipe.message().contains("109"));
-        assert_eq!(broken_pipe.technical(), Some("pipe ended (os error 109)"));
-    }
-
-    #[test]
     fn classify_inspect_folder_and_thread_spawn_errors_keep_raw_text_in_technical() {
         let denied = classify_io_error(
             &io::Error::new(ErrorKind::PermissionDenied, "os error 5: Access is denied"),
@@ -732,5 +686,51 @@ mod tests {
             largest_thread.technical(),
             Some("os error 1455: paging file too small")
         );
+    }
+
+    #[test]
+    fn copy_engine_sharing_and_denied_codes_keep_their_win32_numbers() {
+        // `clean.rs` counts raw OS error 32 as "in use" and 5 as "denied"; the
+        // shell's Recycle Bin reports the same things with its own codes.
+        for (hr, want) in [
+            (0x8027_0027, 32), // COPYENGINE_E_SHARING_VIOLATION_SRC
+            (0x8027_0028, 32), // COPYENGINE_E_SHARING_VIOLATION_DEST
+            (0x8027_0021, 5),  // COPYENGINE_E_ACCESS_DENIED_SRC
+            (0x8027_0002, 5),  // COPYENGINE_E_REQUIRES_ELEVATION
+            (0x8007_0020, 32), // HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)
+        ] {
+            assert_eq!(
+                io_error_from_hresult(hr, "").raw_os_error(),
+                Some(want),
+                "0x{hr:08X}"
+            );
+        }
+        // Codes that mean something else stay unclassified.
+        for hr in [0x8027_000A_u32, 0x8027_0008, 0x8027_0023] {
+            assert_eq!(
+                io_error_from_hresult(hr, "").raw_os_error(),
+                None,
+                "0x{hr:08X}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_io_error_maps_known_drive_and_pipe_kinds() {
+        let not_found = classify_io_error(
+            &io::Error::new(ErrorKind::NotFound, "missing root"),
+            IoContext::DriveRead,
+        );
+        assert!(not_found.message().contains("connected") || not_found.message().contains("found"));
+        assert!(!not_found.message().contains("missing root"));
+        assert_eq!(not_found.technical(), Some("missing root"));
+
+        let broken_pipe = classify_io_error(
+            &io::Error::new(ErrorKind::BrokenPipe, "pipe ended (os error 109)"),
+            IoContext::ElevatedPipe,
+        );
+        assert!(broken_pipe.message().contains("Sizes marked ≥"));
+        assert!(!broken_pipe.message().contains("109"));
+        assert_eq!(broken_pipe.technical(), Some("pipe ended (os error 109)"));
     }
 }
