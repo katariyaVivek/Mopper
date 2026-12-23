@@ -10,7 +10,10 @@ use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
 
 pub struct Entry<'a> {
     #[cfg(windows)]
@@ -963,9 +966,73 @@ impl LargestFilesCollector {
     }
 }
 
+/// Per-worker `LargestFilesCollector` pool reused across a full
+/// `walk_largest_dir` traversal so collector creation and merging scale with
+/// Rayon worker threads rather than branching directories.
+struct WorkerCollectors {
+    min_file_bytes: u64,
+    max_files: usize,
+    slots: Vec<Mutex<Option<LargestFilesCollector>>>,
+    fallback: Mutex<Option<LargestFilesCollector>>,
+    #[cfg(test)]
+    created: AtomicUsize,
+}
+
+impl WorkerCollectors {
+    fn new(min_file_bytes: u64, max_files: usize) -> Self {
+        let slots = (0..rayon::current_num_threads())
+            .map(|_| Mutex::new(None))
+            .collect();
+        Self {
+            min_file_bytes,
+            max_files,
+            slots,
+            fallback: Mutex::new(None),
+            #[cfg(test)]
+            created: AtomicUsize::new(0),
+        }
+    }
+
+    /// Runs `f` with the current Rayon worker's collector (lazily initialized),
+    /// or `fallback` when called outside a Rayon worker thread.
+    /// Callers must not recurse or schedule Rayon work inside `f`.
+    fn with_local<R>(&self, f: impl FnOnce(&mut LargestFilesCollector) -> R) -> R {
+        let slot = rayon::current_thread_index()
+            .and_then(|idx| self.slots.get(idx))
+            .unwrap_or(&self.fallback);
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let collector = guard.get_or_insert_with(|| {
+            #[cfg(test)]
+            self.created.fetch_add(1, Relaxed);
+            LargestFilesCollector::new(self.min_file_bytes, self.max_files)
+        });
+        f(collector)
+    }
+
+    fn into_merged(self) -> LargestFilesCollector {
+        let mut iter = self
+            .slots
+            .into_iter()
+            .chain(std::iter::once(self.fallback))
+            .filter_map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()));
+        let Some(mut acc) = iter.next() else {
+            return LargestFilesCollector::new(self.min_file_bytes, self.max_files);
+        };
+        for collector in iter {
+            acc.merge(collector);
+        }
+        acc
+    }
+
+    #[cfg(test)]
+    fn created_count(&self) -> usize {
+        self.created.load(Relaxed)
+    }
+}
+
 fn walk_largest_dir(
     dir: &Path,
-    collector: &mut LargestFilesCollector,
+    collectors: &WorkerCollectors,
     cancel: &AtomicBool,
     counters: &Counters,
 ) {
@@ -975,22 +1042,29 @@ fn walk_largest_dir(
     let mut subdirs: Vec<PathBuf> = Vec::new();
     let mut dir_files = 0u64;
     let mut dir_bytes = 0u64;
-    let res = list_dir(dir, &mut |e| {
-        if e.is_link {
-            return;
+    let unreadable = collectors.with_local(|collector| {
+        let res = list_dir(dir, &mut |e| {
+            if e.is_link {
+                return;
+            }
+            if e.is_dir {
+                subdirs.push(e.join_to(dir));
+                return;
+            }
+            if !e.cloud {
+                dir_files += 1;
+                dir_bytes += e.size;
+            }
+            collector.consider_entry(dir, &e);
+        });
+        if res.is_err() {
+            collector.unreadable_dirs += 1;
+            true
+        } else {
+            false
         }
-        if e.is_dir {
-            subdirs.push(e.join_to(dir));
-            return;
-        }
-        if !e.cloud {
-            dir_files += 1;
-            dir_bytes += e.size;
-        }
-        collector.consider_entry(dir, &e);
     });
-    if res.is_err() {
-        collector.unreadable_dirs += 1;
+    if unreadable {
         counters.denied.fetch_add(1, Relaxed);
     }
     counters.files.fetch_add(dir_files, Relaxed);
@@ -1003,29 +1077,13 @@ fn walk_largest_dir(
     if subdirs.len() == 1 {
         let sub = subdirs.pop().unwrap();
         drop(subdirs);
-        walk_largest_dir(&sub, collector, cancel, counters);
+        walk_largest_dir(&sub, collectors, cancel, counters);
         return;
     }
 
-    let min_file_bytes = collector.min_file_bytes;
-    let max_files = collector.max_files;
-    let merged = subdirs
+    subdirs
         .into_par_iter()
-        .fold(
-            || LargestFilesCollector::new(min_file_bytes, max_files),
-            |mut acc, sub| {
-                walk_largest_dir(&sub, &mut acc, cancel, counters);
-                acc
-            },
-        )
-        .reduce(
-            || LargestFilesCollector::new(min_file_bytes, max_files),
-            |mut a, b| {
-                a.merge(b);
-                a
-            },
-        );
-    collector.merge(merged);
+        .for_each(|sub| walk_largest_dir(&sub, collectors, cancel, counters));
 }
 
 /// Walks `root` on demand using `list_dir` (obeying `pace::obey()` and
@@ -1039,9 +1097,9 @@ pub fn scan_largest_files_and_types(
     cancel: &AtomicBool,
     counters: &Counters,
 ) -> LargestFilesScan {
-    let mut collector = LargestFilesCollector::new(min_file_bytes, max_files);
-    walk_largest_dir(root, &mut collector, cancel, counters);
-    collector.into_result(cancel.load(Relaxed))
+    let collectors = WorkerCollectors::new(min_file_bytes, max_files);
+    walk_largest_dir(root, &collectors, cancel, counters);
+    collectors.into_merged().into_result(cancel.load(Relaxed))
 }
 
 #[cfg(test)]
@@ -2290,6 +2348,108 @@ mod tests {
         assert!(res.cancelled);
         assert_eq!(res.total_files, 0);
         assert_eq!(counters.dirs.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn largest_files_reuses_worker_collectors_and_handles_non_rayon_caller() {
+        let dir = std::env::temp_dir().join(format!(
+            "mopper-largest-worker-reuse-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Build a branching tree with 3^4 = 81 leaf directories (121 total dirs,
+        // 40 internal branching directories — far more than the 4 worker threads).
+        fn populate(base: &Path, depth: usize, seed: usize) {
+            fs::create_dir_all(base).unwrap();
+            let size = 100 + ((seed * 37) % 1_500);
+            let ext = match seed % 4 {
+                0 => "mp4",
+                1 => "bin",
+                2 => "txt",
+                _ => "log",
+            };
+            fs::write(base.join(format!("f_{seed}.{ext}")), vec![0u8; size]).unwrap();
+            if depth == 0 {
+                return;
+            }
+            for i in 0..3 {
+                populate(&base.join(format!("d{i}")), depth - 1, seed * 3 + i + 1);
+            }
+        }
+        populate(&dir, 4, 0);
+
+        // Serial reference walk using LargestFilesCollector directly.
+        let mut serial_collector = LargestFilesCollector::new(500, 10);
+        let mut stack = vec![dir.clone()];
+        while let Some(cur) = stack.pop() {
+            let res = list_dir(&cur, &mut |e| {
+                if e.is_link {
+                    return;
+                }
+                if e.is_dir {
+                    stack.push(e.join_to(&cur));
+                    return;
+                }
+                serial_collector.consider_entry(&cur, &e);
+            });
+            if res.is_err() {
+                serial_collector.unreadable_dirs += 1;
+            }
+        }
+        let serial = serial_collector.into_result(false);
+
+        // 1. Inside a 4-thread Rayon pool: collector creations stay bounded by
+        // worker thread count (<= 4), not branching directory count (40).
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let counters = Counters::default();
+        let (created_in_pool, pooled_walk_res) = pool.install(|| {
+            let collectors = WorkerCollectors::new(500, 10);
+            walk_largest_dir(&dir, &collectors, &cancel, &counters);
+            let created = collectors.created_count();
+            (created, collectors.into_merged().into_result(false))
+        });
+        assert!(
+            (1..=4).contains(&created_in_pool),
+            "expected 1..=4 collectors for 4-thread pool, got {created_in_pool}"
+        );
+        assert_eq!(pooled_walk_res, serial);
+
+        // 2. Public entry point inside pool.install matches serial reference.
+        let counters_pool = Counters::default();
+        let res_in_pool =
+            pool.install(|| scan_largest_files_and_types(&dir, 500, 10, &cancel, &counters_pool));
+        assert_eq!(res_in_pool, serial);
+        assert_eq!(counters_pool.files.load(Relaxed), serial.total_files);
+        assert_eq!(counters_pool.bytes.load(Relaxed), serial.total_bytes);
+
+        // 3. Public entry point from a non-Rayon thread (uses fallback slot for
+        // root and global pool slots for parallel branches) also matches serial.
+        let counters_non_rayon = Counters::default();
+        let res_non_rayon =
+            scan_largest_files_and_types(&dir, 500, 10, &cancel, &counters_non_rayon);
+        assert_eq!(res_non_rayon, serial);
+        assert_eq!(counters_non_rayon.files.load(Relaxed), serial.total_files);
+        assert_eq!(counters_non_rayon.bytes.load(Relaxed), serial.total_bytes);
+
+        // 4. Immediate cancellation creates zero worker collectors.
+        let cancel_now = AtomicBool::new(true);
+        let counters_cancel = Counters::default();
+        let (created_cancelled, res_cancelled) = pool.install(|| {
+            let collectors = WorkerCollectors::new(500, 10);
+            walk_largest_dir(&dir, &collectors, &cancel_now, &counters_cancel);
+            let created = collectors.created_count();
+            (created, collectors.into_merged().into_result(true))
+        });
+        assert_eq!(created_cancelled, 0);
+        assert!(res_cancelled.cancelled);
+        assert_eq!(res_cancelled.total_files, 0);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
