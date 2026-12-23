@@ -1452,48 +1452,28 @@ struct FileDetails {
 /// its file info and final path, and closes the handle before returning.
 #[cfg(windows)]
 fn inspect_file_no_follow(path: &Path) -> std::io::Result<FileDetails> {
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
-    let file = fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
+    let file = platform::open_no_follow(
+        path,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        true,
+    )?;
     let h = file.as_raw_handle();
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(h as _, &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let attr = info.dwFileAttributes;
-    let is_dir = attr & FILE_ATTRIBUTE_DIRECTORY != 0;
-    let is_reparse = attr & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    let is_cloud = attr
-        & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-            | FILE_ATTRIBUTE_RECALL_ON_OPEN
-            | FILE_ATTRIBUTE_OFFLINE)
-        != 0;
-    let size = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
-    let unix = |t: windows_sys::Win32::Foundation::FILETIME| {
-        crate::walk::filetime_to_unix(((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64)
-    };
-    let (mtime, ctime) = (unix(info.ftLastWriteTime), unix(info.ftCreationTime));
+    let info = platform::file_info_by_handle(h)?;
     let real = final_path(h);
     drop(file);
     Ok(FileDetails {
-        is_dir,
-        is_reparse,
-        is_cloud,
-        size,
-        mtime,
-        ctime,
-        links: info.nNumberOfLinks,
+        is_dir: info.is_dir,
+        is_reparse: info.is_reparse,
+        is_cloud: info.is_cloud,
+        size: info.size,
+        mtime: info.mtime,
+        ctime: info.ctime,
+        links: info.links,
         final_path: real,
     })
 }
@@ -1679,88 +1659,43 @@ enum Removal {
 /// deleted, at the size checked.
 #[cfg(windows)]
 fn remove_checked(dir: &Path, name: &str, limits: Limits) -> Removal {
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle,
-        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, SYNCHRONIZE,
+        DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, SYNCHRONIZE,
     };
     let path = dir.join(name);
-    let file = match fs::OpenOptions::new()
-        .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path)
-    {
+    let file = match platform::open_no_follow(
+        &path,
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ,
+        false,
+    ) {
         Ok(f) => f,
         Err(e) => return Removal::Failed(e),
     };
     let h = file.as_raw_handle();
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(h as _, &mut info) } == 0 {
-        return Removal::Failed(std::io::Error::last_os_error());
-    }
-    let size = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
-    let unix = |t: windows_sys::Win32::Foundation::FILETIME| {
-        crate::walk::filetime_to_unix(((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64)
+    let info = match platform::file_info_by_handle(h) {
+        Ok(info) => info,
+        Err(e) => return Removal::Failed(e),
     };
-    let (mtime, ctime) = (unix(info.ftLastWriteTime), unix(info.ftCreationTime));
     // Cloud-only (OneDrive) files are reparse points too, so this leaves them.
-    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        || !limits.allow(name, size, mtime, ctime)
-    {
-        return Removal::Changed(size);
+    if info.is_dir || info.is_reparse || !limits.allow(name, info.size, info.mtime, info.ctime) {
+        return Removal::Changed(info.size);
     }
-    if info.nNumberOfLinks > 1 {
+    if info.links > 1 {
         return Removal::Linked;
     }
-    match final_path(h) {
-        Some(real) if norm(&real) == norm(&long_path(dir).join(name)) => {}
-        _ => {
-            return Removal::Failed(std::io::Error::other(
-                "it moved while Mopper was checking it",
-            ))
-        }
+    if !platform::matches_final_path(h, dir, name) {
+        return Removal::Failed(std::io::Error::other(
+            "it moved while Mopper was checking it",
+        ));
     }
     hook("opened", dir, name);
-    // POSIX-style delete: the name goes as soon as this handle closes. Not
-    // forced: a read-only file is refused (access denied) and left.
-    let ex = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    };
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            h as _,
-            FileDispositionInfoEx,
-            &ex as *const _ as *const _,
-            std::mem::size_of_val(&ex) as u32,
-        )
-    };
-    if ok == 0 {
-        let err = std::io::Error::last_os_error();
-        // File systems or Windows versions without it (invalid function, not
-        // supported, invalid parameter): the classic call, on the same handle.
-        if !matches!(err.raw_os_error(), Some(1 | 50 | 87)) {
-            return Removal::Failed(err);
-        }
-        let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        if unsafe {
-            SetFileInformationByHandle(
-                h as _,
-                FileDispositionInfo,
-                &old as *const _ as *const _,
-                std::mem::size_of_val(&old) as u32,
-            )
-        } == 0
-        {
-            return Removal::Failed(std::io::Error::last_os_error());
-        }
+    if let Err(e) = platform::delete_by_handle(h) {
+        return Removal::Failed(e);
     }
     drop(file);
-    Removal::Deleted(size)
+    Removal::Deleted(info.size)
 }
 
 /// Development fallback (Linux): the same checks, but by path, so it does not
