@@ -709,9 +709,6 @@ impl Run<'_> {
 
     /// Sorts a refusal from Windows into the receipt.
     fn failed(&mut self, name: String, n: u64, files: u64, err: std::io::Error) {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            return;
-        }
         if in_use(&err) {
             self.r.in_use.add_many(name, n, files);
         } else if denied(&err) {
@@ -833,6 +830,11 @@ impl Run<'_> {
             Removal::Linked => self.r.problems.push(crate::errors::UserError::plain(format!(
                 "{shown} was left: it also has another name elsewhere on the drive (a hard link), so deleting it here wouldn't free space."
             ))),
+            // Something else removed it first: nothing was left, and Mopper
+            // didn't delete it. "Not found" alone isn't enough, so look.
+            Removal::Failed(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && fs::symlink_metadata(dir.join(name)).is_err() => {}
             // (9) Never retried or forced.
             Removal::Failed(err) => self.failed(shown, listed, 1, err),
         }
@@ -1261,8 +1263,11 @@ impl Run<'_> {
                 )));
                 self.deleted(shown, bytes, files);
             }
+            // A file something else removed first. Not for a folder: "not
+            // found" can be about one file inside it, so what became of the
+            // rest is unknown and is said below.
             platform::Recycled::Failed(ref err)
-                if !still_there && err.kind() == std::io::ErrorKind::NotFound => {}
+                if !still_there && !is_dir && err.kind() == std::io::ErrorKind::NotFound => {}
             _ if !still_there => {
                 self.r.problems.push(crate::errors::UserError::plain(format!(
                     "Windows reported a problem with {shown}, but it's gone; Mopper can't tell whether it's in the Recycle Bin, so it's counted as deleted."
@@ -7461,6 +7466,66 @@ pub(crate) mod tests {
             assert_eq!(r.deleted.bytes, 0);
             assert!(r.problems.is_empty(), "{:?}", r.problems);
             assert!(!lo.join("target.bin").exists());
+            assert!(lo.join("Saves").join("slot.sav").exists());
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[cfg(not(windows))]
+        #[test]
+        fn an_item_windows_reports_not_found_but_still_there_is_reported() {
+            let (base, dirs, roaming) = leftover_setup("nf-there");
+            let lo = roaming.join("QzxvNfThere");
+            let name = format!("{}.bin", platform::TEST_NOT_FOUND);
+            write(&lo.join(&name), 50);
+            // Kept data makes the folder go item by item, not whole.
+            write(&lo.join("Saves").join("slot.sav"), 10);
+            settle();
+            let saves = crate::model::PersonalData {
+                label: "Saved progress".into(),
+                path: lo.join("Saves"),
+                bytes: 10,
+            };
+            let f = leftover(&lo, vec![saves]);
+            settle();
+            let r = clean(&f, &dirs, &base).unwrap();
+
+            assert!(lo.join(&name).exists());
+            assert_eq!((r.recycled.files, r.deleted.files), (0, 0));
+            assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+            assert!(r.problems[0].contains(&name), "{:?}", r.problems);
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[cfg(not(windows))]
+        #[test]
+        fn a_folder_gone_after_a_not_found_report_is_not_dropped_from_the_receipt() {
+            let (base, dirs, roaming) = leftover_setup("nf-dir");
+            let lo = roaming.join("QzxvNfDir");
+            write(&lo.join("sub").join("x.bin"), 50);
+            write(&lo.join("Saves").join("slot.sav"), 10);
+            settle();
+            let saves = crate::model::PersonalData {
+                label: "Saved progress".into(),
+                path: lo.join("Saves"),
+                bytes: 10,
+            };
+            let f = leftover(&lo, vec![saves]);
+            settle();
+            set_hook(|stage, parent, shown| {
+                if stage == "before recycle" && shown == "sub" {
+                    fs::remove_dir_all(parent.join("sub")).unwrap();
+                }
+            });
+            let r = clean(&f, &dirs, &base).unwrap();
+            clear_faults();
+
+            assert_eq!(r.deleted.bytes, 50);
+            assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+            assert!(
+                r.problems[0].contains("can't tell whether it's in the Recycle Bin"),
+                "{:?}",
+                r.problems
+            );
             assert!(lo.join("Saves").join("slot.sav").exists());
             fs::remove_dir_all(&base).unwrap();
         }

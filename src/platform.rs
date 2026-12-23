@@ -2840,6 +2840,10 @@ pub fn running_processes() -> std::io::Result<Vec<Proc>> {
 pub(crate) const TEST_BIN: &str = "zz-test-bin";
 #[cfg(all(test, not(windows)))]
 pub(crate) const TEST_NO_BIN: &str = "zzq-too-big-for-the-bin";
+/// Tests only: Windows says it can't find an item with this in its name, and
+/// leaves it where it is.
+#[cfg(all(test, not(windows)))]
+pub(crate) const TEST_NOT_FOUND: &str = "zzq-windows-cannot-find-this";
 
 /// Linux has no Recycle Bin Mopper uses. Tests move items into a folder
 /// instead, by rename, as Windows does on the same drive.
@@ -2863,6 +2867,9 @@ impl Recycler {
             static N: AtomicU64 = AtomicU64::new(0);
             if path.to_string_lossy().contains(TEST_NO_BIN) {
                 return Recycled::NoBin;
+            }
+            if path.to_string_lossy().contains(TEST_NOT_FOUND) {
+                return Recycled::Failed(std::io::ErrorKind::NotFound.into());
             }
             match check(path) {
                 RecycleCheck::Allow => {}
