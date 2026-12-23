@@ -131,6 +131,14 @@ pub enum IoContext {
     StartRetryThread,
     /// Starting the background uninstaller thread.
     StartUninstallThread { app: String },
+    /// Starting the background leftover-lookup thread after an uninstall.
+    StartLeftoverLookupThread { app: String },
+    /// Reading an app's uninstall entry from the Windows registry.
+    #[cfg(any(windows, test))]
+    ReadUninstallEntry,
+    /// Starting an app's uninstaller (`ShellExecuteExW`).
+    #[cfg(any(windows, test))]
+    StartUninstaller,
     /// Starting the background disk-space check thread.
     StartDiskSpaceThread,
     /// Checking or opening a folder to inspect it.
@@ -147,6 +155,12 @@ pub enum IoContext {
     ElevatedPipe,
     /// Resolving or launching File Explorer or a Windows Settings tool.
     LaunchTool { tool: String },
+    /// Reading the opt-in history file or checking its folder.
+    HistoryRead,
+    /// Writing or replacing the opt-in history file.
+    HistorySave,
+    /// Deleting the opt-in history file during *Forget history*.
+    HistoryDelete,
 }
 
 /// Known shell copy-engine `HRESULT` values that map cleanly to Win32 meanings
@@ -256,6 +270,14 @@ fn classify_parts(
             format!("Mopper couldn't start the uninstaller for {app}. Nothing changed."),
             "Try again, or open Installed apps in Windows Settings.",
         ),
+        IoContext::StartLeftoverLookupThread { app } => UserError::with_next_step(
+            format!("Windows no longer lists {app}. Mopper couldn't look for what it left."),
+            "Scan again looks again.",
+        ),
+        #[cfg(any(windows, test))]
+        IoContext::ReadUninstallEntry => classify_read_uninstall_entry(kind, raw_os),
+        #[cfg(any(windows, test))]
+        IoContext::StartUninstaller => classify_start_uninstaller(kind, raw_os),
         IoContext::StartDiskSpaceThread => UserError::with_next_step(
             "Mopper couldn't start checking space on disk.",
             "Close other busy apps and try again.",
@@ -274,6 +296,9 @@ fn classify_parts(
         #[cfg(any(windows, test))]
         IoContext::ElevatedPipe => classify_elevated_pipe(kind, raw_os),
         IoContext::LaunchTool { tool } => classify_launch_tool(&tool, kind, raw_os),
+        IoContext::HistoryRead => classify_history_read(kind, raw_os),
+        IoContext::HistorySave => classify_history_save(kind, raw_os),
+        IoContext::HistoryDelete => classify_history_delete(kind, raw_os),
     };
     base.with_technical(raw_detail)
 }
@@ -470,6 +495,46 @@ fn classify_start_recycle_bin(kind: ErrorKind, raw_os: Option<i32>) -> UserError
 }
 
 #[cfg(any(windows, test))]
+fn classify_read_uninstall_entry(kind: ErrorKind, raw_os: Option<i32>) -> UserError {
+    #[cfg(windows)]
+    let is_denied = raw_os == Some(5) || kind == ErrorKind::PermissionDenied;
+    #[cfg(not(windows))]
+    let is_denied = {
+        let _ = raw_os;
+        kind == ErrorKind::PermissionDenied
+    };
+    if is_denied {
+        UserError::plain("Windows didn't let Mopper read its uninstall entry (access denied).")
+    } else {
+        UserError::plain("Windows didn't let Mopper read its uninstall entry.")
+    }
+}
+
+#[cfg(any(windows, test))]
+fn classify_start_uninstaller(kind: ErrorKind, raw_os: Option<i32>) -> UserError {
+    #[cfg(windows)]
+    let is_not_found = matches!(raw_os, Some(2 | 3)) || kind == ErrorKind::NotFound;
+    #[cfg(not(windows))]
+    let is_not_found = kind == ErrorKind::NotFound;
+
+    #[cfg(windows)]
+    let is_denied = raw_os == Some(5) || kind == ErrorKind::PermissionDenied;
+    #[cfg(not(windows))]
+    let is_denied = {
+        let _ = raw_os;
+        kind == ErrorKind::PermissionDenied
+    };
+
+    if is_not_found {
+        UserError::plain("The uninstaller Windows lists isn't there any more.")
+    } else if is_denied {
+        UserError::plain("Windows didn't allow starting its uninstaller (access denied).")
+    } else {
+        UserError::plain("Windows couldn't start its uninstaller.")
+    }
+}
+
+#[cfg(any(windows, test))]
 fn classify_elevated_start(kind: ErrorKind, raw_os: Option<i32>) -> UserError {
     #[cfg(windows)]
     if raw_os == Some(5) || kind == ErrorKind::PermissionDenied {
@@ -520,9 +585,115 @@ fn classify_launch_tool(tool: &str, kind: ErrorKind, raw_os: Option<i32>) -> Use
     }
 }
 
+fn classify_history_read(kind: ErrorKind, raw_os: Option<i32>) -> UserError {
+    #[cfg(windows)]
+    if let Some(code) = raw_os {
+        if code == 5 {
+            return UserError::plain("Windows refused access to the history file.");
+        }
+        if matches!(code, 32 | 33) {
+            return UserError::plain("another program is using the history file.");
+        }
+        if matches!(code, 21 | 53 | 55) {
+            return UserError::plain("the drive holding the history file isn't available.");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = raw_os;
+    match kind {
+        ErrorKind::PermissionDenied => {
+            UserError::plain("Windows refused access to the history file.")
+        }
+        ErrorKind::WouldBlock => UserError::plain("another program is using the history file."),
+        _ => UserError::plain("Windows couldn't read the history file."),
+    }
+}
+
+fn classify_history_save(kind: ErrorKind, raw_os: Option<i32>) -> UserError {
+    #[cfg(windows)]
+    if let Some(code) = raw_os {
+        if code == 5 {
+            return UserError::plain("Windows refused access to the history folder.");
+        }
+        if matches!(code, 32 | 33) {
+            return UserError::plain("another program is using the history file.");
+        }
+        // ERROR_HANDLE_DISK_FULL (39), ERROR_DISK_FULL (112).
+        if matches!(code, 39 | 112) {
+            return UserError::plain("there isn't enough free space on the drive.");
+        }
+        if matches!(code, 21 | 53 | 55) {
+            return UserError::plain("the drive holding the history folder isn't available.");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = raw_os;
+    match kind {
+        ErrorKind::PermissionDenied => {
+            UserError::plain("Windows refused access to the history folder.")
+        }
+        ErrorKind::WouldBlock => UserError::plain("another program is using the history file."),
+        ErrorKind::StorageFull => UserError::plain("there isn't enough free space on the drive."),
+        ErrorKind::ReadOnlyFilesystem => UserError::plain("the drive is read-only."),
+        _ => UserError::plain("Windows couldn't write the history file."),
+    }
+}
+
+fn classify_history_delete(kind: ErrorKind, raw_os: Option<i32>) -> UserError {
+    #[cfg(windows)]
+    if let Some(code) = raw_os {
+        if code == 5 {
+            return UserError::plain("Windows refused access to the history file.");
+        }
+        if matches!(code, 32 | 33) {
+            return UserError::plain("another program is using the history file.");
+        }
+        if matches!(code, 21 | 53 | 55) {
+            return UserError::plain("the drive holding the history file isn't available.");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = raw_os;
+    match kind {
+        ErrorKind::PermissionDenied => {
+            UserError::plain("Windows refused access to the history file.")
+        }
+        ErrorKind::WouldBlock => UserError::plain("another program is using the history file."),
+        ErrorKind::ReadOnlyFilesystem => UserError::plain("the drive is read-only."),
+        _ => UserError::plain("Windows couldn't delete the history file."),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_io_error_maps_history_contexts_without_raw_leaks() {
+        let denied = classify_io_error(
+            &io::Error::new(ErrorKind::PermissionDenied, "os error 5: access denied"),
+            IoContext::HistoryRead,
+        );
+        assert!(denied.message().contains("refused access"));
+        assert!(!denied.message().contains("os error 5"));
+        assert_eq!(denied.technical(), Some("os error 5: access denied"));
+
+        let full = classify_io_error(
+            &io::Error::new(ErrorKind::StorageFull, "os error 112: disk full"),
+            IoContext::HistorySave,
+        );
+        assert!(full.message().contains("free space"));
+        assert!(!full.message().contains("112"));
+        assert_eq!(full.technical(), Some("os error 112: disk full"));
+
+        let busy = classify_io_error(
+            &io::Error::new(ErrorKind::WouldBlock, "os error 32: sharing violation"),
+            IoContext::HistoryDelete,
+        );
+        assert!(busy.message().contains("another program"));
+        assert!(!busy.message().contains("32"));
+        assert_eq!(busy.technical(), Some("os error 32: sharing violation"));
+    }
 
     #[test]
     fn user_error_message_never_includes_technical_details() {
@@ -565,6 +736,11 @@ mod tests {
             IoContext::StartUninstallThread {
                 app: "ExampleApp".into(),
             },
+            IoContext::StartLeftoverLookupThread {
+                app: "ExampleApp".into(),
+            },
+            IoContext::ReadUninstallEntry,
+            IoContext::StartUninstaller,
             IoContext::StartDiskSpaceThread,
             IoContext::InspectFolder,
             IoContext::StartInspectThread,
@@ -574,6 +750,9 @@ mod tests {
             IoContext::LaunchTool {
                 tool: "File Explorer".into(),
             },
+            IoContext::HistoryRead,
+            IoContext::HistorySave,
+            IoContext::HistoryDelete,
         ];
 
         for ctx in contexts {
@@ -732,5 +911,88 @@ mod tests {
         assert!(broken_pipe.message().contains("Sizes marked ≥"));
         assert!(!broken_pipe.message().contains("109"));
         assert_eq!(broken_pipe.technical(), Some("pipe ended (os error 109)"));
+    }
+
+    #[test]
+    fn classify_uninstaller_contexts_hide_raw_os_errors_and_preserve_technical() {
+        let missing = classify_io_error(
+            &io::Error::new(
+                ErrorKind::NotFound,
+                "The system cannot find the file specified. (os error 2)",
+            ),
+            IoContext::StartUninstaller,
+        );
+        assert_eq!(
+            missing.message(),
+            "The uninstaller Windows lists isn't there any more."
+        );
+        assert!(!missing.message().contains("os error 2"));
+        assert_eq!(
+            missing.technical(),
+            Some("The system cannot find the file specified. (os error 2)")
+        );
+
+        let denied = classify_io_error(
+            &io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Access is denied. (os error 5)",
+            ),
+            IoContext::StartUninstaller,
+        );
+        assert_eq!(
+            denied.message(),
+            "Windows didn't allow starting its uninstaller (access denied)."
+        );
+        assert!(!denied.message().contains("os error 5"));
+        assert_eq!(denied.technical(), Some("Access is denied. (os error 5)"));
+
+        let reg_denied = classify_io_error(
+            &io::Error::new(
+                ErrorKind::PermissionDenied,
+                "RegOpenKeyExW failed (os error 5)",
+            ),
+            IoContext::ReadUninstallEntry,
+        );
+        assert_eq!(
+            reg_denied.message(),
+            "Windows didn't let Mopper read its uninstall entry (access denied)."
+        );
+        assert!(!reg_denied.message().contains("RegOpenKeyExW"));
+        assert_eq!(
+            reg_denied.technical(),
+            Some("RegOpenKeyExW failed (os error 5)")
+        );
+
+        let reg_other = classify_io_error(
+            &io::Error::other("corrupt registry hive (os error 1016)"),
+            IoContext::ReadUninstallEntry,
+        );
+        assert_eq!(
+            reg_other.message(),
+            "Windows didn't let Mopper read its uninstall entry."
+        );
+        assert!(!reg_other.message().contains("1016"));
+        assert_eq!(
+            reg_other.technical(),
+            Some("corrupt registry hive (os error 1016)")
+        );
+
+        let leftover_thread = classify_io_error(
+            &io::Error::other("failed to spawn thread: resource temporarily unavailable"),
+            IoContext::StartLeftoverLookupThread {
+                app: "ZzqPaint".into(),
+            },
+        );
+        assert_eq!(
+            leftover_thread.message(),
+            "Windows no longer lists ZzqPaint. Mopper couldn't look for what it left. Scan again looks again."
+        );
+        assert!(!leftover_thread
+            .message()
+            .contains("resource temporarily unavailable"));
+        assert_eq!(
+            leftover_thread.technical(),
+            Some("failed to spawn thread: resource temporarily unavailable")
+        );
     }
 }

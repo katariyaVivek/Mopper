@@ -9,6 +9,7 @@
 use crate::a11y;
 use crate::clean::{self, Receipt};
 use crate::elevated;
+use crate::errors::UserError;
 use crate::export;
 use crate::history;
 use crate::knowledge;
@@ -1360,9 +1361,45 @@ enum Stage {
     },
     /// It ended without anything to ask, in words, with an optional recovery action.
     Note {
-        text: String,
+        error: crate::errors::UserError,
         action: Option<RecoveryAction>,
     },
+}
+
+fn format_uninstall_failed(name: &str, err: crate::errors::UserError) -> crate::errors::UserError {
+    let summary = err.summary.trim();
+    let reason = if summary.is_empty() {
+        String::new()
+    } else if summary.ends_with(['.', '!', '?']) {
+        format!(" {summary}")
+    } else {
+        format!(" {summary}.")
+    };
+    let next_step = match err
+        .next_step
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(next) => format!("Nothing changed. {next}"),
+        None => "Nothing changed.".to_string(),
+    };
+    let mut out = crate::errors::UserError::with_next_step(
+        format!("{name} wasn't uninstalled.{reason}"),
+        next_step,
+    );
+    out.technical = err.technical;
+    out
+}
+
+fn start_looking_spawn_error(name: String, err: &std::io::Error) -> Stage {
+    Stage::Note {
+        error: crate::errors::classify_io_error(
+            err,
+            crate::errors::IoContext::StartLeftoverLookupThread { app: name },
+        ),
+        action: Some(RecoveryAction::ScanAgain),
+    }
 }
 
 struct FoundView<'a> {
@@ -1522,8 +1559,23 @@ enum PendingOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HistoryError {
-    Save(String),
-    Delete(String),
+    Save(UserError),
+    Delete(UserError),
+}
+
+fn wrap_history_error(prefix: &str, suffix: &str, cause: UserError) -> UserError {
+    let reason = cause.message();
+    let reason = reason.trim_end_matches('.');
+    let summary = if suffix.is_empty() {
+        format!("{prefix}: {reason}.")
+    } else {
+        format!("{prefix}: {reason}. {suffix}")
+    };
+    UserError {
+        summary,
+        next_step: None,
+        technical: cause.technical,
+    }
 }
 
 /// Which surface opened the inline two-step confirmation for *Forget history*.
@@ -1588,9 +1640,9 @@ impl HistoryState {
         self.forget_in_flight() || self.has_delete_error()
     }
 
-    fn error_message(&self) -> Option<&str> {
+    fn error_message(&self) -> Option<&UserError> {
         match &self.error {
-            Some(HistoryError::Save(msg) | HistoryError::Delete(msg)) => Some(msg.as_str()),
+            Some(HistoryError::Save(err) | HistoryError::Delete(err)) => Some(err),
             None => None,
         }
     }
@@ -3149,6 +3201,7 @@ impl MopperApp {
         self.apps_sizes_updated = false;
         self.visible_apps_cache = None;
         self.uninstall = None;
+        self.open_tech_details.remove("uninstall-note");
         self.scans_running = 1;
         self.scan_stopped = false;
         self.stopping_scan = false;
@@ -4572,25 +4625,33 @@ impl MopperApp {
                             self.history.skipped.clear();
                             self.history.unsaved_cleaned.clear();
                             self.history.confirm_forget = None;
-                            self.history.error = Some(HistoryError::Save(format!(
-                                "Mopper couldn't turn history on: {e}. History stays off."
+                            self.history.error = Some(HistoryError::Save(wrap_history_error(
+                                "Mopper couldn't turn history on",
+                                "History stays off.",
+                                e,
                             )));
                         } else {
                             // Keep live history identical to disk; stage failed
                             // cleanup records separately so Try again persists them.
                             self.history.unsaved_cleaned.extend(p.cleaned);
-                            let msg = match p.kind {
-                                SaveKind::Cleaned => format!(
-                                    "Mopper couldn't save this cleaning to its history: {e}."
+                            let err = match p.kind {
+                                SaveKind::Cleaned => wrap_history_error(
+                                    "Mopper couldn't save this cleaning to its history",
+                                    "",
+                                    e,
                                 ),
-                                SaveKind::TurnOn => format!(
-                                    "Mopper couldn't turn history on: {e}. History stays off."
+                                SaveKind::TurnOn => wrap_history_error(
+                                    "Mopper couldn't turn history on",
+                                    "History stays off.",
+                                    e,
                                 ),
-                                SaveKind::Scan | SaveKind::Retry => {
-                                    format!("Mopper couldn't save this scan to its history: {e}.")
-                                }
+                                SaveKind::Scan | SaveKind::Retry => wrap_history_error(
+                                    "Mopper couldn't save this scan to its history",
+                                    "",
+                                    e,
+                                ),
                             };
-                            self.history.error = Some(HistoryError::Save(msg));
+                            self.history.error = Some(HistoryError::Save(err));
                         }
                     }
                 },
@@ -4651,8 +4712,10 @@ impl MopperApp {
                         }
                         Err((e, reloaded)) => {
                             self.history.state = reloaded;
-                            self.history.error = Some(HistoryError::Delete(format!(
-                                "Mopper couldn't delete its history file: {e}."
+                            self.history.error = Some(HistoryError::Delete(wrap_history_error(
+                                "Mopper couldn't delete its history file",
+                                "",
+                                e,
                             )));
                             self.history.note = None;
                         }
@@ -4792,6 +4855,7 @@ impl MopperApp {
             self.launch_tool(WinTool::InstalledApps);
             return;
         }
+        self.open_tech_details.remove("uninstall-note");
         self.uninstall = Some(UninstallJob {
             app: r.app.clone(),
             stage: Stage::Ask,
@@ -4811,6 +4875,7 @@ impl MopperApp {
         else {
             return;
         };
+        self.open_tech_details.remove("uninstall-note");
         let (app, start, ctx) = (job.app.clone(), self.os.start, crate::UI_CTX.get().cloned());
         job.stage = match std::thread::Builder::new()
             .name("mopper-uninstall".into())
@@ -4823,13 +4888,12 @@ impl MopperApp {
             }) {
             Ok(h) => Stage::Starting(h),
             Err(e) => Stage::Note {
-                text: crate::errors::classify_io_error(
+                error: crate::errors::classify_io_error(
                     &e,
                     crate::errors::IoContext::StartUninstallThread {
                         app: job.app.name.clone(),
                     },
-                )
-                .message(),
+                ),
                 action: Some(RecoveryAction::Tool(WinTool::InstalledApps)),
             },
         };
@@ -4848,7 +4912,9 @@ impl MopperApp {
                     Stage::Waiting { checked: now, gone: None, process, started: now, exited: None }
                 }
                 Ok(Err(platform::NotStarted::Declined)) => Stage::Note {
-                    text: format!("You said no to Windows' prompt, so {name} wasn't uninstalled. Nothing changed."),
+                    error: crate::errors::UserError::plain(format!(
+                        "You said no to Windows' prompt, so {name} wasn't uninstalled. Nothing changed."
+                    )),
                     action: None,
                 },
                 Ok(Err(platform::NotStarted::AlreadyRemoved)) => {
@@ -4866,12 +4932,14 @@ impl MopperApp {
                     again = Some(Duration::from_millis(250));
                     self.start_looking(&job.app)
                 }
-                Ok(Err(platform::NotStarted::Failed(why))) => Stage::Note {
-                    text: format!("Windows didn't start the uninstaller for {name}: {why}. Nothing changed."),
+                Ok(Err(platform::NotStarted::Failed(err))) => Stage::Note {
+                    error: format_uninstall_failed(&name, err),
                     action: Some(RecoveryAction::Tool(WinTool::InstalledApps)),
                 },
                 Err(_) => Stage::Note {
-                    text: format!("Mopper couldn't tell whether the uninstaller for {name} started. If it did, Scan again finds what it left once it's done."),
+                    error: crate::errors::UserError::plain(format!(
+                        "Mopper couldn't tell whether the uninstaller for {name} started. If it did, Scan again finds what it left once it's done."
+                    )),
                     action: Some(RecoveryAction::ScanAgain),
                 },
             },
@@ -4921,14 +4989,18 @@ impl MopperApp {
                         self.visible_apps_cache = None;
                     }
                     Stage::Note {
-                        text: format!("Windows no longer lists {name}. Stopped looking for what it left. Scan again looks again."),
+                        error: crate::errors::UserError::plain(format!(
+                            "Windows no longer lists {name}. Stopped looking for what it left. Scan again looks again."
+                        )),
                         action: Some(RecoveryAction::ScanAgain),
                     }
                 } else {
                     match handle.join() {
                         Ok(left) => self.found(&job.app, left),
                         Err(_) => Stage::Note {
-                            text: format!("Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again."),
+                            error: crate::errors::UserError::plain(format!(
+                                "Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again."
+                            )),
                             action: Some(RecoveryAction::ScanAgain),
                         },
                     }
@@ -5007,23 +5079,22 @@ impl MopperApp {
             crate::UI_CTX.get().cloned(),
         );
         let name = app.name.clone();
-        match std::thread::Builder::new().name("mopper-left".into()).spawn(move || {
-            let now = apps_now(&dirs);
-            let left = uninstall::left_behind(&app, now, &dirs, &listed, &cancel_worker);
-            if let Some(c) = ctx {
-                c.request_repaint();
-            }
-            left
-        }) {
+        match std::thread::Builder::new()
+            .name("mopper-left".into())
+            .spawn(move || {
+                let now = apps_now(&dirs);
+                let left = uninstall::left_behind(&app, now, &dirs, &listed, &cancel_worker);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+                left
+            }) {
             Ok(handle) => Stage::Looking {
                 handle,
                 cancel,
                 stopping: false,
             },
-            Err(e) => Stage::Note {
-                text: format!("Windows no longer lists {name}. Mopper couldn't look for what it left ({e}); Scan again looks again."),
-                action: Some(RecoveryAction::ScanAgain),
-            },
+            Err(e) => start_looking_spawn_error(name, &e),
         }
     }
 
@@ -6339,7 +6410,10 @@ impl MopperApp {
                 match &mut job.stage {
                     Stage::Waiting { .. } => {
                         job.stage = Stage::Note {
-                            text: format!("Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.", job.app.name),
+                            error: crate::errors::UserError::plain(format!(
+                                "Stopped waiting while Windows still lists {}. If you uninstall it later, Scan again finds what it left.",
+                                job.app.name
+                            )),
                             action: Some(RecoveryAction::ScanAgain),
                         };
                     }
@@ -6359,6 +6433,7 @@ impl MopperApp {
         if c.uninstall_close && !self.uninstall_busy() && self.uninstall.is_some() {
             let target = self.uninstall_return_focus();
             self.uninstall = None;
+            self.open_tech_details.remove("uninstall-note");
             if let Some(target) = target {
                 self.request_focus(target);
             }
@@ -10512,53 +10587,63 @@ impl MopperApp {
         }
         let state = &self.history.state;
         let error = &self.history.error;
-        let (title, body, third_action, secondary_err, alert_phase) = match (state, error) {
-            (history::Loaded::On(_), Some(HistoryError::Delete(err))) => (
-                "History · couldn't be forgotten",
-                format!("{err} Recording is paused until you try again or keep history."),
-                ThirdAction::KeepHistory,
-                None,
-                4,
-            ),
-            (
-                history::Loaded::Off | history::Loaded::Unreadable(_),
-                Some(HistoryError::Delete(err)),
-            ) => (
-                "History · couldn't be forgotten",
-                err.clone(),
-                ThirdAction::Dismiss,
-                None,
-                4,
-            ),
-            (history::Loaded::Unreadable(why), err) => {
-                let body = format!(
-                    "Mopper found a history file it can't use: {why}. The file was left as it is."
-                );
-                let secondary = match err {
-                    Some(HistoryError::Save(e)) => Some(e.as_str()),
-                    _ => None,
-                };
+        let (title, body, body_tech, third_action, secondary_err, alert_phase) =
+            match (state, error) {
+                (history::Loaded::On(_), Some(HistoryError::Delete(err))) => (
+                    "History · couldn't be forgotten",
+                    format!(
+                        "{} Recording is paused until you try again or keep history.",
+                        err.message()
+                    ),
+                    err.technical(),
+                    ThirdAction::KeepHistory,
+                    None,
+                    4,
+                ),
                 (
-                    "History · can't be read",
-                    body,
-                    ThirdAction::Forget,
-                    secondary,
-                    if secondary.is_some() { 2 } else { 1 },
-                )
-            }
-            (_, Some(HistoryError::Save(err))) => (
-                "History · couldn't be saved",
-                err.clone(),
-                if matches!(self.history.state, history::Loaded::On(_)) {
-                    ThirdAction::Forget
-                } else {
-                    ThirdAction::None
-                },
-                None,
-                3,
-            ),
-            _ => return,
-        };
+                    history::Loaded::Off | history::Loaded::Unreadable(_),
+                    Some(HistoryError::Delete(err)),
+                ) => (
+                    "History · couldn't be forgotten",
+                    err.message(),
+                    err.technical(),
+                    ThirdAction::Dismiss,
+                    None,
+                    4,
+                ),
+                (history::Loaded::Unreadable(why), err) => {
+                    let reason = why.message();
+                    let body = format!(
+                        "Mopper found a history file it can't use: {}. The file was left as it is.",
+                        reason.trim_end_matches('.')
+                    );
+                    let secondary = match err {
+                        Some(HistoryError::Save(e)) => Some(e),
+                        _ => None,
+                    };
+                    (
+                        "History · can't be read",
+                        body,
+                        why.technical(),
+                        ThirdAction::Forget,
+                        secondary,
+                        if secondary.is_some() { 2 } else { 1 },
+                    )
+                }
+                (_, Some(HistoryError::Save(err))) => (
+                    "History · couldn't be saved",
+                    err.message(),
+                    err.technical(),
+                    if matches!(self.history.state, history::Loaded::On(_)) {
+                        ThirdAction::Forget
+                    } else {
+                        ThirdAction::None
+                    },
+                    None,
+                    3,
+                ),
+                _ => return,
+            };
         let mut text_rect = Rect::NOTHING;
         let resp = Frame::new()
             .fill(ABYSS)
@@ -10578,11 +10663,35 @@ impl MopperApp {
                 let body_r =
                     ui.add(egui::Label::new(RichText::new(&body).size(13.0).color(MIST)).wrap());
                 text_rect = title_r.rect.union(body_r.rect);
+                if let Some(tech) = body_tech {
+                    ui.add_space(4.0);
+                    technical_details_disclosure(
+                        ui,
+                        "history-warning",
+                        tech,
+                        &self.open_tech_details,
+                        self.copied_key(),
+                        c,
+                    );
+                }
                 if let Some(err) = secondary_err {
                     ui.add_space(4.0);
-                    let err_r =
-                        ui.add(egui::Label::new(RichText::new(err).size(12.0).color(MIST)).wrap());
+                    let err_msg = err.message();
+                    let err_r = ui.add(
+                        egui::Label::new(RichText::new(&err_msg).size(12.0).color(MIST)).wrap(),
+                    );
                     text_rect = text_rect.union(err_r.rect);
+                    if let Some(tech) = err.technical() {
+                        ui.add_space(4.0);
+                        technical_details_disclosure(
+                            ui,
+                            "history-warning-secondary",
+                            tech,
+                            &self.open_tech_details,
+                            self.copied_key(),
+                            c,
+                        );
+                    }
                 }
                 ui.add_space(10.0);
                 let confirming_forget = matches!(third_action, ThirdAction::Forget)
@@ -10638,13 +10747,16 @@ impl MopperApp {
                 );
             });
         let mut alert_text = format!("{title}. {body}");
-        if let Some(err) = secondary_err.filter(|s| !s.is_empty()) {
+        if let Some(err_msg) = secondary_err
+            .map(UserError::message)
+            .filter(|s| !s.is_empty())
+        {
             if alert_text.ends_with('.') {
                 alert_text.push(' ');
             } else {
                 alert_text.push_str(". ");
             }
-            alert_text.push_str(err);
+            alert_text.push_str(&err_msg);
         }
         let alert_resp = ui.interact(
             text_rect,
@@ -11598,8 +11710,19 @@ impl MopperApp {
                     },
                     c,
                 ),
-                Stage::Note { text, action } => {
-                    say(ui, text);
+                Stage::Note { error, action } => {
+                    say(ui, &error.message());
+                    if let Some(tech) = error.technical() {
+                        ui.add_space(4.0);
+                        technical_details_disclosure(
+                            ui,
+                            "uninstall-note",
+                            tech,
+                            &self.open_tech_details,
+                            self.copied_key(),
+                            c,
+                        );
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         if let Some(act) = *action {
@@ -12090,7 +12213,32 @@ impl MopperApp {
             }
             (Some(_), history::Loaded::Unreadable(why)) => {
                 title(ui, "History · can't be read");
-                small_wrapped(ui, &format!("Mopper found a history file it can't use: {why}. The file was left as it is."), indent);
+                let reason = why.message();
+                small_wrapped(
+                    ui,
+                    &format!(
+                        "Mopper found a history file it can't use: {}. The file was left as it is.",
+                        reason.trim_end_matches('.')
+                    ),
+                    indent,
+                );
+                if let Some(tech) = why.technical() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent);
+                        ui.vertical(|ui| {
+                            ui.set_width(ui.available_width().max(0.0));
+                            technical_details_disclosure(
+                                ui,
+                                "history-block-unreadable",
+                                tech,
+                                &self.open_tech_details,
+                                self.copied_key(),
+                                c,
+                            );
+                        });
+                    });
+                }
                 ui.add_space(4.0);
                 let confirming_forget = !self.history.has_delete_error()
                     && !self.history.forget_in_flight()
@@ -12129,7 +12277,25 @@ impl MopperApp {
         }
         if let Some(err) = self.history.error_message() {
             ui.add_space(4.0);
-            small_wrapped(ui, err, indent);
+            let err_msg = err.message();
+            small_wrapped(ui, &err_msg, indent);
+            if let Some(tech) = err.technical() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(indent);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width().max(0.0));
+                        technical_details_disclosure(
+                            ui,
+                            "history-block-error",
+                            tech,
+                            &self.open_tech_details,
+                            self.copied_key(),
+                            c,
+                        );
+                    });
+                });
+            }
         }
         if let Some(n) = &self.history.note {
             ui.add_space(4.0);
@@ -13540,22 +13706,22 @@ fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Click
     if !r.kept.is_empty() {
         receipt_line(ui, "Kept", &amount(r.kept.bytes), false);
     }
-    // After a stop, what was left is unknown, so no "left" line is shown.
-    if !r.stopped {
+    // For stopped runs, only show left tallies recorded before the stop.
+    if !r.stopped || !r.in_use.is_empty() {
         receipt_line(
             ui,
             &format!("Left, in use · {}", r.in_use.count),
             &amount(r.in_use.bytes),
             false,
         );
-        for (label, t) in [
-            ("Left, Windows refused · ", &r.denied),
-            ("Left, changed since the scan · ", &r.changed),
-            ("Left, the Bin can't take it · ", &r.no_bin),
-        ] {
-            if !t.is_empty() {
-                receipt_line(ui, &format!("{label}{}", t.count), &amount(t.bytes), false);
-            }
+    }
+    for (label, t) in [
+        ("Left, Windows refused · ", &r.denied),
+        ("Left, changed since the scan · ", &r.changed),
+        ("Left, the Bin can't take it · ", &r.no_bin),
+    ] {
+        if !t.is_empty() {
+            receipt_line(ui, &format!("{label}{}", t.count), &amount(t.bytes), false);
         }
     }
     receipt_rule(ui);
@@ -19953,10 +20119,10 @@ mod tests {
             uninstall_stop: true,
             ..Default::default()
         });
-        let Some(Stage::Note { text: t, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else {
+        let Some(Stage::Note { error: t, .. }) = app.uninstall.as_ref().map(|j| &j.stage) else {
             panic!("no note")
         };
-        assert_eq!(t, "Stopped waiting while Windows still lists Zzq. If you uninstall it later, Scan again finds what it left.");
+        assert_eq!(*t, "Stopped waiting while Windows still lists Zzq. If you uninstall it later, Scan again finds what it left.");
         assert!(!app.uninstall_busy());
     }
 
@@ -23533,7 +23699,7 @@ mod tests {
         assert!(app.history.kept_keys.is_empty());
         assert!(matches!(
             &app.history.error,
-            Some(HistoryError::Save(e)) if e.starts_with("Mopper couldn't turn history on:")
+            Some(HistoryError::Save(e)) if e.message().starts_with("Mopper couldn't turn history on:")
         ));
 
         // Remove the blocker and click Try again.
@@ -23709,7 +23875,7 @@ mod tests {
         assert!(matches!(
             &app.history.error,
             Some(HistoryError::Delete(e))
-                if e.starts_with("Mopper couldn't delete its history file:")
+                if e.message().starts_with("Mopper couldn't delete its history file:")
         ));
 
         // remember() must be blocked while a delete error is active.
@@ -28230,7 +28396,7 @@ mod tests {
         app.uninstall = Some(UninstallJob {
             app: beta.clone(),
             stage: Stage::Note {
-                text: "Nothing changed.".into(),
+                error: "Nothing changed.".into(),
                 action: None,
             },
         });
@@ -28248,7 +28414,7 @@ mod tests {
         app.uninstall = Some(UninstallJob {
             app: alpha.clone(),
             stage: Stage::Note {
-                text: "Already removed.".into(),
+                error: "Already removed.".into(),
                 action: None,
             },
         });
@@ -31871,6 +32037,94 @@ mod tests {
     }
 
     #[test]
+    fn what_happened_stopped_receipt_renders_only_non_empty_left_tallies() {
+        // Stopped receipt with no left tallies omits all "Left, ..." lines.
+        let empty_stopped = Ok(Receipt {
+            measured: 1_000,
+            stopped: true,
+            ..Default::default()
+        });
+        let empty_texts = painted(|ui| {
+            ui.set_width(280.0);
+            what_happened(
+                ui,
+                0,
+                &empty_stopped,
+                "C:",
+                true,
+                true,
+                &mut Clicks::default(),
+            );
+        });
+        assert!(
+            empty_texts.iter().any(|t| t == "Cleaning stopped partway"),
+            "{empty_texts:?}"
+        );
+        assert!(
+            !empty_texts.iter().any(|t| t.starts_with("Left, ")),
+            "{empty_texts:?}"
+        );
+
+        // Stopped receipt with pre-stop left tallies renders each non-empty line.
+        let mut diag_stopped = Receipt {
+            measured: 4_000,
+            stopped: true,
+            ..Default::default()
+        };
+        diag_stopped.in_use.add("lock.dat".into(), 100);
+        diag_stopped.denied.add("perm.dat".into(), 200);
+        diag_stopped.changed.add("grew.dat".into(), 300);
+        diag_stopped.no_bin.add("huge.dat".into(), 400);
+        let diag_outcome: Result<Receipt, CleanError> = Ok(diag_stopped);
+        let diag_texts = painted(|ui| {
+            ui.set_width(280.0);
+            what_happened(
+                ui,
+                0,
+                &diag_outcome,
+                "C:",
+                true,
+                true,
+                &mut Clicks::default(),
+            );
+        });
+        assert!(
+            diag_texts.iter().any(|t| t == "Left, in use · 1"),
+            "{diag_texts:?}"
+        );
+        assert!(
+            diag_texts.iter().any(|t| t == "Left, Windows refused · 1"),
+            "{diag_texts:?}"
+        );
+        assert!(
+            diag_texts
+                .iter()
+                .any(|t| t == "Left, changed since the scan · 1"),
+            "{diag_texts:?}"
+        );
+        assert!(
+            diag_texts
+                .iter()
+                .any(|t| t == "Left, the Bin can't take it · 1"),
+            "{diag_texts:?}"
+        );
+
+        // Non-stopped receipt still shows "Left, in use · 0" even when empty.
+        let completed = Ok(Receipt {
+            measured: 500,
+            ..Default::default()
+        });
+        let completed_texts = painted(|ui| {
+            ui.set_width(280.0);
+            what_happened(ui, 0, &completed, "C:", true, true, &mut Clicks::default());
+        });
+        assert!(
+            completed_texts.iter().any(|t| t == "Left, in use · 0"),
+            "{completed_texts:?}"
+        );
+    }
+
+    #[test]
     fn receipt_renders_inline_retry_as_administrator_link_with_busy_guard() {
         let mut f = crate::clean::tests::finding_for(
             vec![PathBuf::from(r"C:\Windows\Temp")],
@@ -33929,7 +34183,13 @@ mod tests {
 
         // Uninstaller start failure -> Open Installed apps.
         app.os = uninstall::Os {
-            start: |_| Err(platform::NotStarted::Failed("file not found".into())),
+            start: |_| {
+                Err(platform::NotStarted::Failed(
+                    crate::errors::UserError::plain(
+                        "The uninstaller Windows lists isn't there any more.",
+                    ),
+                ))
+            },
             listed: |_| true,
             apps: |_| vec![],
         };
@@ -34001,6 +34261,159 @@ mod tests {
             unreachable!()
         };
         assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+    }
+
+    #[test]
+    fn uninstall_note_hides_raw_os_error_behind_collapsed_disclosure_without_stuttering() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        app.auto_done = true;
+        app.scans_running = 0;
+        let app_info = InstalledApp {
+            name: "ZzqBroken".into(),
+            removable: true,
+            ..Default::default()
+        };
+        app.apps = vec![app_info.clone()];
+        app.apps_view = app.app_rows();
+
+        // 1. NotStarted::Failed(UserError) -> single-clause consequence-first banner,
+        // no duplicate "Windows didn't start", raw OS error hidden until expanded.
+        app.os = uninstall::Os {
+            start: |_| {
+                let raw = std::io::Error::other("ShellExecuteExW failed (os error 193)");
+                Err(platform::NotStarted::Failed(
+                    crate::errors::classify_io_error(
+                        &raw,
+                        crate::errors::IoContext::StartUninstaller,
+                    ),
+                ))
+            },
+            listed: |_| true,
+            apps: |_| vec![],
+        };
+        app.uninstall = Some(UninstallJob {
+            app: app_info.clone(),
+            stage: Stage::Ask,
+        });
+        app.apply(Clicks {
+            uninstall_go: true,
+            ..Default::default()
+        });
+        poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
+        let Some(Stage::Note { error, action }) = app.uninstall.as_ref().map(|j| &j.stage) else {
+            unreachable!()
+        };
+        assert_eq!(*action, Some(RecoveryAction::Tool(WinTool::InstalledApps)));
+        let msg = error.message();
+        assert_eq!(
+            msg,
+            "ZzqBroken wasn't uninstalled. Windows couldn't start its uninstaller. Nothing changed."
+        );
+        assert!(
+            !msg.contains("Windows didn't start"),
+            "must not stutter with duplicate Windows didn't start prefix: {msg}"
+        );
+        assert!(
+            !msg.contains("ShellExecuteExW") && !msg.contains("193"),
+            "raw OS error leaked into banner message: {msg}"
+        );
+        assert_eq!(
+            error.technical(),
+            Some("ShellExecuteExW failed (os error 193)")
+        );
+
+        let collapsed = painted(|ui| app.uninstall_panel(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            collapsed.contains("ZzqBroken wasn't uninstalled."),
+            "{collapsed}"
+        );
+        assert!(collapsed.contains("Technical details"), "{collapsed}");
+        assert!(
+            !collapsed.contains("ShellExecuteExW") && !collapsed.contains("193"),
+            "raw OS detail must stay collapsed by default: {collapsed}"
+        );
+
+        // Expanding reveals the raw OS diagnostic.
+        let toggle_clicks =
+            click_text_in(Vec2::new(600.0, 240.0), "▸ Technical details", |ui, c| {
+                app.uninstall_panel(ui, c)
+            });
+        assert_eq!(
+            toggle_clicks.toggle_tech_details.as_deref(),
+            Some("uninstall-note")
+        );
+        app.apply(toggle_clicks);
+        assert!(app.open_tech_details.contains("uninstall-note"));
+        let expanded = painted(|ui| app.uninstall_panel(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            expanded.contains("ShellExecuteExW failed (os error 193)"),
+            "expanded disclosure must show raw OS detail: {expanded}"
+        );
+
+        // Closing the uninstall note clears the expanded disclosure key.
+        app.apply(Clicks {
+            uninstall_close: true,
+            ..Default::default()
+        });
+        assert!(app.uninstall.is_none());
+        assert!(
+            !app.open_tech_details.contains("uninstall-note"),
+            "closing uninstall must clear uninstall-note disclosure state"
+        );
+
+        // 2. Non-error note (Declined) has no technical details and omits the disclosure toggle.
+        app.os = uninstall::Os {
+            start: |_| Err(platform::NotStarted::Declined),
+            listed: |_| true,
+            apps: |_| vec![],
+        };
+        app.open_tech_details.insert("uninstall-note".into());
+        app.ask_uninstall(0);
+        assert!(
+            !app.open_tech_details.contains("uninstall-note"),
+            "starting a new uninstall must clear stale uninstall-note disclosure state"
+        );
+        app.apply(Clicks {
+            uninstall_go: true,
+            ..Default::default()
+        });
+        poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
+        let declined = painted(|ui| app.uninstall_panel(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            declined.contains("You said no to Windows' prompt"),
+            "{declined}"
+        );
+        assert!(
+            !declined.contains("Technical details"),
+            "non-error note must not show Technical details toggle: {declined}"
+        );
+
+        // 3. start_looking thread-spawn error hides raw OS error behind collapsed disclosure.
+        let spawn_err = std::io::Error::other("pthread_create failed (os error 11)");
+        app.uninstall = Some(UninstallJob {
+            app: app_info,
+            stage: start_looking_spawn_error("ZzqBroken".into(), &spawn_err),
+        });
+        let look_collapsed =
+            painted(|ui| app.uninstall_panel(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            look_collapsed.contains("Windows no longer lists ZzqBroken. Mopper couldn't look for what it left. Scan again looks again."),
+            "{look_collapsed}"
+        );
+        assert!(
+            look_collapsed.contains("Technical details"),
+            "{look_collapsed}"
+        );
+        assert!(
+            !look_collapsed.contains("pthread_create") && !look_collapsed.contains("os error 11"),
+            "raw thread-spawn error leaked into default banner: {look_collapsed}"
+        );
+        app.open_tech_details.insert("uninstall-note".into());
+        let look_expanded = painted(|ui| app.uninstall_panel(ui, &mut Clicks::default())).join(" ");
+        assert!(
+            look_expanded.contains("pthread_create failed (os error 11)"),
+            "expanded disclosure must show thread-spawn error: {look_expanded}"
+        );
     }
 
     #[test]
@@ -37922,6 +38335,158 @@ mod tests {
     }
 
     #[test]
+    fn history_errors_hide_technical_details_until_expanded_with_distinct_keys_and_plain_alerts() {
+        use egui::accesskit::Role;
+
+        let (mut app, _tx) = bare_app(KnownDirs {
+            local_appdata: Some(PathBuf::from(r"C:\Users\Demo\AppData\Local")),
+            ..Default::default()
+        });
+        let raw_read = "invalid utf-8 sequence of 1 bytes from index 0";
+        let raw_save = "os error 112: There is not enough space on the disk.";
+        app.history.state = history::Loaded::Unreadable(
+            UserError::plain("the file isn't valid text, so it may be damaged")
+                .with_technical(raw_read),
+        );
+        app.history.error = Some(HistoryError::Save(wrap_history_error(
+            "Mopper couldn't save this scan to its history",
+            "",
+            crate::errors::classify_io_error(
+                &std::io::Error::new(std::io::ErrorKind::StorageFull, raw_save),
+                crate::errors::IoContext::HistorySave,
+            ),
+        )));
+
+        // Collapsed by default: warning card and footer show plain English and hide raw diagnostics.
+        let card_collapsed =
+            painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            card_collapsed.contains("the file isn't valid text"),
+            "{card_collapsed}"
+        );
+        assert!(
+            card_collapsed.contains("enough free space"),
+            "{card_collapsed}"
+        );
+        assert!(
+            card_collapsed.contains("Technical details"),
+            "{card_collapsed}"
+        );
+        assert!(!card_collapsed.contains(raw_read), "{card_collapsed}");
+        assert!(!card_collapsed.contains(raw_save), "{card_collapsed}");
+
+        let block_collapsed =
+            painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            block_collapsed.contains("the file isn't valid text"),
+            "{block_collapsed}"
+        );
+        assert!(
+            block_collapsed.contains("enough free space"),
+            "{block_collapsed}"
+        );
+        assert!(
+            block_collapsed.contains("Technical details"),
+            "{block_collapsed}"
+        );
+        assert!(!block_collapsed.contains(raw_read), "{block_collapsed}");
+        assert!(!block_collapsed.contains(raw_save), "{block_collapsed}");
+
+        // Live alert stays strictly plain English (never leaks raw technical text).
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let update = run_a11y_panel(&ctx, Vec2::new(720.0, 260.0), 0.0, |ui| {
+            app.history_warning_card(ui, &mut Clicks::default());
+        });
+        let alert_label = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Alert)
+            .and_then(|(_, n)| n.label())
+            .expect("expected assertive alert for history warning card");
+        assert!(!alert_label.contains(raw_read), "{alert_label}");
+        assert!(!alert_label.contains(raw_save), "{alert_label}");
+
+        // Toggling primary warning disclosure expands only raw_read in the warning card,
+        // leaving secondary warning and footer disclosures collapsed.
+        app.apply(Clicks {
+            toggle_tech_details: Some("history-warning".into()),
+            ..Default::default()
+        });
+        let card_primary_open =
+            painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(card_primary_open.contains(raw_read), "{card_primary_open}");
+        assert!(
+            card_primary_open.contains("Copy details"),
+            "{card_primary_open}"
+        );
+        assert!(!card_primary_open.contains(raw_save), "{card_primary_open}");
+
+        let block_still_collapsed =
+            painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !block_still_collapsed.contains(raw_read),
+            "{block_still_collapsed}"
+        );
+        assert!(
+            !block_still_collapsed.contains(raw_save),
+            "{block_still_collapsed}"
+        );
+
+        // Toggling secondary warning disclosure reveals raw_save only in the warning card.
+        app.apply(Clicks {
+            toggle_tech_details: Some("history-warning-secondary".into()),
+            ..Default::default()
+        });
+        let card_both_open =
+            painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(card_both_open.contains(raw_save), "{card_both_open}");
+        let block_still_collapsed_2 =
+            painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !block_still_collapsed_2.contains(raw_save),
+            "{block_still_collapsed_2}"
+        );
+
+        // Toggling footer disclosures independently reveals raw_read / raw_save in history_block.
+        app.apply(Clicks {
+            toggle_tech_details: Some("history-block-unreadable".into()),
+            ..Default::default()
+        });
+        let block_unreadable_open =
+            painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            block_unreadable_open.contains(raw_read),
+            "{block_unreadable_open}"
+        );
+        assert!(
+            !block_unreadable_open.contains(raw_save),
+            "{block_unreadable_open}"
+        );
+
+        app.apply(Clicks {
+            toggle_tech_details: Some("history-block-error".into()),
+            ..Default::default()
+        });
+        let block_both_open =
+            painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(block_both_open.contains(raw_read), "{block_both_open}");
+        assert!(block_both_open.contains(raw_save), "{block_both_open}");
+
+        // Plain-English guard errors (no technical details) do not show a Technical details toggle.
+        app.open_tech_details.clear();
+        app.history.state = history::Loaded::Unreadable(UserError::plain(
+            "it was written by a newer Mopper, or it's damaged",
+        ));
+        app.history.error = None;
+        let guard_card =
+            painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+        assert!(!guard_card.contains("Technical details"), "{guard_card}");
+        let guard_block = painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+        assert!(!guard_block.contains("Technical details"), "{guard_block}");
+    }
+
+    #[test]
     fn drive_prompt_card_emits_assertive_alert_only_for_failed_drives_across_layouts() {
         use egui::accesskit::{Live, Role};
 
@@ -40452,10 +41017,10 @@ mod tests {
         let rev_before = app.apps_view_rev;
         tx.send(()).unwrap();
         poll_until(&mut app, |s| matches!(s, Stage::Note { .. }));
-        let Some(Stage::Note { text, action }) = app.uninstall.as_ref().map(|j| &j.stage) else {
+        let Some(Stage::Note { error, action }) = app.uninstall.as_ref().map(|j| &j.stage) else {
             unreachable!()
         };
-        assert!(text.contains("Stopped looking"), "{text}");
+        assert!(error.contains("Stopped looking"), "{error}");
         assert_ne!(
             app.apps_view_rev, rev_before,
             "marking the app gone must invalidate the cached apps header summary"
@@ -51367,7 +51932,7 @@ mod tests {
         app.uninstall = Some(UninstallJob {
             app: solo,
             stage: Stage::Note {
-                text: "Windows no longer lists Solo App. Stopped looking for what it left. Scan again looks again.".into(),
+                error: "Windows no longer lists Solo App. Stopped looking for what it left. Scan again looks again.".into(),
                 action: Some(RecoveryAction::ScanAgain),
             },
         });
@@ -51449,7 +52014,7 @@ mod tests {
                 stopped: false,
             },
             Stage::Note {
-                text: "Stopped waiting while Windows still lists Sample Editor.".into(),
+                error: "Stopped waiting while Windows still lists Sample Editor.".into(),
                 action: None,
             },
         ] {

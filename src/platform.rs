@@ -43,8 +43,8 @@ pub enum NotStarted {
     Declined,
     /// Windows no longer lists the app as installed.
     AlreadyRemoved,
-    /// Anything else, in words.
-    Failed(String),
+    /// Anything else, in plain English with optional collapsed diagnostics.
+    Failed(crate::errors::UserError),
 }
 
 /// `%VAR%` replaced by the variable's value, as Windows expands a registry
@@ -212,23 +212,28 @@ fn resolve_uninstaller_exe_with(
     system_dir: Option<&str>,
     windows_dir: Option<&str>,
     is_file: impl Fn(&str) -> bool,
-) -> Result<String, String> {
+) -> Result<String, crate::errors::UserError> {
     let file = file.trim();
     if file.is_empty() {
-        return Err("Windows has no uninstaller for it".into());
+        return Err(crate::errors::UserError::plain(
+            "Windows has no uninstaller for it.",
+        ));
     }
     if is_absolute_windows_path(file) {
         return Ok(file.to_string());
     }
     if !is_bare_filename(file) {
-        return Err(format!(
-            "the uninstaller Windows lists for it isn't an absolute path ({file})"
-        ));
+        return Err(crate::errors::UserError::plain(
+            "The uninstaller Windows lists isn't an absolute path.",
+        )
+        .with_technical(file));
     }
     let sys = system_dir.filter(|s| !s.is_empty());
     let win = windows_dir.filter(|s| !s.is_empty());
     if sys.is_none() && win.is_none() {
-        return Err("Windows didn't say where its system folders are".into());
+        return Err(crate::errors::UserError::plain(
+            "Windows didn't say where its system folders are.",
+        ));
     }
     let has_ext = Path::new(file).extension().is_some();
     for dir in [sys, win].into_iter().flatten() {
@@ -243,9 +248,10 @@ fn resolve_uninstaller_exe_with(
             }
         }
     }
-    Err(format!(
-        "the uninstaller Windows lists for it isn't in Windows' system folders ({file})"
-    ))
+    Err(crate::errors::UserError::plain(
+        "The uninstaller Windows lists isn't in Windows' system folders.",
+    )
+    .with_technical(file))
 }
 
 /// A Windows Installer product code, `{8-4-4-4-12}` hex digits.
@@ -1820,28 +1826,29 @@ mod win {
                 return Err(NotStarted::AlreadyRemoved);
             }
             Err(err) => {
-                return Err(NotStarted::Failed(format!(
-                    "Windows didn't let Mopper read its entry ({err})"
+                return Err(NotStarted::Failed(crate::errors::classify_io_error(
+                    &err,
+                    crate::errors::IoContext::ReadUninstallEntry,
                 )));
             }
         };
         if k.get_value::<u32, _>("NoRemove").unwrap_or(0) == 1 {
-            return Err(NotStarted::Failed(
-                "Windows marks it as one that can't be removed".into(),
-            ));
+            return Err(NotStarted::Failed(crate::errors::UserError::plain(
+                "Windows marks it as one that can't be removed.",
+            )));
         }
         let code = e.key.rsplit('\\').next().unwrap_or("");
         if k.get_value::<u32, _>("WindowsInstaller").unwrap_or(0) == 1 && is_product_code(code) {
             let msiexec = resolve_system_binary(SystemRoot::System32, "msiexec.exe")
-                .map_err(NotStarted::Failed)?;
+                .map_err(|e| NotStarted::Failed(crate::errors::UserError::plain(e)))?;
             return Ok(format!("\"{}\" /x {code}", msiexec.display()));
         }
         let s: String = k.get_value("UninstallString").unwrap_or_default();
         let s = expand_vars(s.trim());
         if s.is_empty() {
-            return Err(NotStarted::Failed(
-                "Windows has no uninstaller for it".into(),
-            ));
+            return Err(NotStarted::Failed(crate::errors::UserError::plain(
+                "Windows has no uninstaller for it.",
+            )));
         }
         Ok(s)
     }
@@ -1908,7 +1915,12 @@ mod win {
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         let (raw_file, params) = split_command(cmd);
         if raw_file.is_empty() {
-            return Err(NotStarted::Failed("The uninstall command is empty or ambiguous. Use Windows Settings to uninstall this app.".into()));
+            return Err(NotStarted::Failed(
+                crate::errors::UserError::with_next_step(
+                    "The uninstall command is empty or ambiguous.",
+                    "Use Windows Settings to uninstall this app.",
+                ),
+            ));
         }
         let file = resolve_uninstaller_exe_with(
             &raw_file,
@@ -1945,12 +1957,16 @@ mod win {
                 Err(NotStarted::Declined)
             } else {
                 let e = std::io::Error::last_os_error();
-                Err(NotStarted::Failed(match e.raw_os_error() {
-                    Some(2) | Some(3) => format!(
-                        "the uninstaller Windows lists for it isn't there any more ({file})"
-                    ),
-                    _ => format!("Windows didn't start it ({e})"),
-                }))
+                let mut err = crate::errors::classify_io_error(
+                    &e,
+                    crate::errors::IoContext::StartUninstaller,
+                );
+                if matches!(e.raw_os_error(), Some(2 | 3))
+                    || e.kind() == std::io::ErrorKind::NotFound
+                {
+                    err = err.with_technical(format!("{file} ({e})"));
+                }
+                Err(NotStarted::Failed(err))
             }
         }
     }
@@ -2849,6 +2865,10 @@ pub fn running_processes() -> std::io::Result<Vec<Proc>> {
 pub(crate) const TEST_BIN: &str = "zz-test-bin";
 #[cfg(all(test, not(windows)))]
 pub(crate) const TEST_NO_BIN: &str = "zzq-too-big-for-the-bin";
+/// Tests only: Windows says it can't find an item with this in its name, and
+/// leaves it where it is.
+#[cfg(all(test, not(windows)))]
+pub(crate) const TEST_NOT_FOUND: &str = "zzq-windows-cannot-find-this";
 
 /// Linux has no Recycle Bin Mopper uses. Tests move items into a folder
 /// instead, by rename, as Windows does on the same drive.
@@ -2872,6 +2892,9 @@ impl Recycler {
             static N: AtomicU64 = AtomicU64::new(0);
             if path.to_string_lossy().contains(TEST_NO_BIN) {
                 return Recycled::NoBin;
+            }
+            if path.to_string_lossy().contains(TEST_NOT_FOUND) {
+                return Recycled::Failed(std::io::ErrorKind::NotFound.into());
             }
             match check(path) {
                 RecycleCheck::Allow => {}
@@ -4306,9 +4329,9 @@ mod tests {
         );
         assert_eq!(
             uninstall_command(&kept),
-            Err(NotStarted::Failed(
-                "Windows marks it as one that can't be removed".to_string()
-            ))
+            Err(NotStarted::Failed(crate::errors::UserError::plain(
+                "Windows marks it as one that can't be removed."
+            )))
         );
         assert!(!installed_apps()
             .into_iter()
@@ -4342,12 +4365,46 @@ mod tests {
             &[],
         );
         match start_uninstaller(&uninstall_command(&missing).unwrap()) {
-            Err(NotStarted::Failed(why)) => assert!(
-                why.starts_with("the uninstaller Windows lists for it isn't there any more"),
-                "{why}"
-            ),
+            Err(NotStarted::Failed(why)) => {
+                assert_eq!(
+                    why.message(),
+                    "The uninstaller Windows lists isn't there any more."
+                );
+                assert!(
+                    !why.message().contains("unins000.exe"),
+                    "missing path leaked into default message: {}",
+                    why.message()
+                );
+                assert!(
+                    why.technical().is_some_and(|t| t.contains("unins000.exe")),
+                    "missing path should be preserved in technical details: {why:?}"
+                );
+            }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_uninstaller_exe_keeps_path_details_in_technical() {
+        let rel_err = resolve_uninstaller_exe_with(
+            r"relative\unins000.exe",
+            Some(r"C:\Windows\System32"),
+            Some(r"C:\Windows"),
+            |_| false,
+        )
+        .unwrap_err();
+        assert!(!rel_err.message().contains("unins000.exe"));
+        assert_eq!(rel_err.technical(), Some(r"relative\unins000.exe"));
+
+        let missing_bare = resolve_uninstaller_exe_with(
+            "custom_unins.exe",
+            Some(r"C:\Windows\System32"),
+            Some(r"C:\Windows"),
+            |_| false,
+        )
+        .unwrap_err();
+        assert!(!missing_bare.message().contains("custom_unins.exe"));
+        assert_eq!(missing_bare.technical(), Some("custom_unins.exe"));
     }
 
     /// `start_uninstaller` returns a process handle whose `has_exited()`
