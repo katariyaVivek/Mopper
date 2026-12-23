@@ -13614,12 +13614,17 @@ impl MopperApp {
     /// Inline read-only scoped file preview shown inside an expanded row or
     /// post-uninstall leftover item.
     fn preview_panel(&self, ui: &mut Ui, i: usize, max_w: f32) {
-        let Some(state) = self.preview.as_ref().filter(|p| p.finding == i) else {
-            return;
-        };
-        let Some(f) = self.findings.get(i) else {
-            return;
-        };
+        let _ = self.preview_panel_inner(ui, i, max_w);
+    }
+
+    fn preview_panel_inner(
+        &self,
+        ui: &mut Ui,
+        i: usize,
+        max_w: f32,
+    ) -> Option<(Option<egui::Id>, f32)> {
+        let state = self.preview.as_ref().filter(|p| p.finding == i)?;
+        let f = self.findings.get(i)?;
         let (action_text, action_color) = match f.action {
             Action::DeleteNow => ("Delete now", CAUTION),
             Action::Recycle => ("Recycle Bin", MIST),
@@ -13639,6 +13644,7 @@ impl MopperApp {
                             egui::Label::new(RichText::new(msg).size(12.0).color(MIST)).wrap(),
                         );
                         a11y::live_status(&resp, msg);
+                        None
                     }
                     PreviewStage::Error(err) => {
                         let msg = err.message();
@@ -13646,6 +13652,7 @@ impl MopperApp {
                             egui::Label::new(RichText::new(&msg).size(12.0).color(CAUTION)).wrap(),
                         );
                         a11y::live_alert(&resp, &msg);
+                        None
                     }
                     PreviewStage::Ready(res) => {
                         let summary = if res.total_matched == 0 {
@@ -13695,80 +13702,165 @@ impl MopperApp {
 
                         if !res.items.is_empty() {
                             ui.add_space(2.0);
-                            egui::ScrollArea::vertical()
+                            let focus_id = ui.make_persistent_id(("preview-list-focus", i));
+                            let scroll_out = egui::ScrollArea::vertical()
                                 .id_salt(("preview-list", i))
                                 .max_height(200.0)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    for item in &res.items {
+
+                                    let mut scroll_home = false;
+                                    let mut scroll_end = false;
+                                    if ui.ctx().memory(|m| m.has_focus(focus_id)) {
+                                        let row_step = 20.0_f32;
+                                        let page_step =
+                                            (ui.clip_rect().height() - row_step).max(row_step);
+                                        let mut delta_y = 0.0_f32;
+                                        ui.input_mut(|inp| {
+                                            if inp.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::ArrowDown,
+                                            ) {
+                                                delta_y -= row_step;
+                                            }
+                                            if inp.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::ArrowUp,
+                                            ) {
+                                                delta_y += row_step;
+                                            }
+                                            if inp.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::PageDown,
+                                            ) {
+                                                delta_y -= page_step;
+                                            }
+                                            if inp.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::PageUp,
+                                            ) {
+                                                delta_y += page_step;
+                                            }
+                                            if inp
+                                                .consume_key(egui::Modifiers::NONE, egui::Key::Home)
+                                            {
+                                                scroll_home = true;
+                                            }
+                                            if inp
+                                                .consume_key(egui::Modifiers::NONE, egui::Key::End)
+                                            {
+                                                scroll_end = true;
+                                            }
+                                        });
+                                        if delta_y != 0.0 {
+                                            ui.scroll_with_delta(Vec2::new(0.0, delta_y));
+                                        }
+                                    }
+
+                                    let last_idx = res.items.len().saturating_sub(1);
+                                    for (idx, item) in res.items.iter().enumerate() {
                                         let size_str = amount(item.bytes);
                                         let age_str = if item.mtime > 0 {
                                             fmt_age(item.mtime)
                                         } else {
                                             "from scan".to_string()
                                         };
-                                        ui.horizontal_top(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 8.0;
-                                            let meta_text = format!("{size_str} · {age_str}");
-                                            let meta_w = ui
-                                                .painter()
-                                                .layout_no_wrap(
-                                                    meta_text.clone(),
-                                                    FontId::proportional(12.0),
-                                                    MIST,
-                                                )
-                                                .size()
-                                                .x;
-                                            let act_w = ui
-                                                .painter()
-                                                .layout_no_wrap(
-                                                    action_text.into(),
-                                                    FontId::proportional(12.0),
-                                                    action_color,
-                                                )
-                                                .size()
-                                                .x;
-                                            let right_w = meta_w + act_w + 16.0;
-                                            let path_w = (ui.available_width() - right_w).max(80.0);
-                                            ui.allocate_ui_with_layout(
-                                                Vec2::new(path_w, 0.0),
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.set_width(path_w);
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&item.rel_path)
+                                        let row_resp = ui
+                                            .horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                let meta_text = format!("{size_str} · {age_str}");
+                                                let meta_w = ui
+                                                    .painter()
+                                                    .layout_no_wrap(
+                                                        meta_text.clone(),
+                                                        FontId::proportional(12.0),
+                                                        MIST,
+                                                    )
+                                                    .size()
+                                                    .x;
+                                                let act_w = ui
+                                                    .painter()
+                                                    .layout_no_wrap(
+                                                        action_text.into(),
+                                                        FontId::proportional(12.0),
+                                                        action_color,
+                                                    )
+                                                    .size()
+                                                    .x;
+                                                let right_w = meta_w + act_w + 16.0;
+                                                let path_w =
+                                                    (ui.available_width() - right_w).max(80.0);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(path_w, 0.0),
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.set_width(path_w);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&item.rel_path)
+                                                                    .size(12.0)
+                                                                    .color(FOAM),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    },
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(action_text)
                                                                 .size(12.0)
-                                                                .color(FOAM),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                },
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Min),
-                                                |ui| {
-                                                    ui.label(
-                                                        RichText::new(action_text)
-                                                            .size(12.0)
-                                                            .color(action_color),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(meta_text)
-                                                            .size(12.0)
-                                                            .color(MIST),
-                                                    );
-                                                },
-                                            );
-                                        });
+                                                                .color(action_color),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(meta_text)
+                                                                .size(12.0)
+                                                                .color(MIST),
+                                                        );
+                                                    },
+                                                );
+                                            })
+                                            .response;
+                                        if scroll_home && idx == 0 {
+                                            row_resp.scroll_to_me(Some(egui::Align::TOP));
+                                        } else if scroll_end && idx == last_idx {
+                                            row_resp.scroll_to_me(Some(egui::Align::BOTTOM));
+                                        }
                                     }
                                 });
+                            let overflows =
+                                scroll_out.content_size.y > scroll_out.inner_rect.height() + 1.0;
+                            let registered_focus = if overflows {
+                                let region_resp = ui.interact(
+                                    scroll_out.inner_rect,
+                                    focus_id,
+                                    Sense::focusable_noninteractive(),
+                                );
+                                paint_focus_ring(ui, scroll_out.inner_rect, 4.0, &region_resp);
+                                a11y::landmark(
+                                    &region_resp,
+                                    a11y::Role::Region,
+                                    "Matched files preview",
+                                );
+                                a11y::describe(
+                                    &region_resp,
+                                    "Use Up, Down, Page Up, Page Down, Home, or End to scroll",
+                                );
+                                Some(focus_id)
+                            } else {
+                                None
+                            };
+                            Some((registered_focus, scroll_out.state.clamped_offset().y))
+                        } else {
+                            None
                         }
                     }
                 }
-            });
+            })
+            .inner
     }
 }
 
@@ -58366,6 +58458,185 @@ mod tests {
         assert!(
             text_rect_in_shapes(&shapes, "Delete now").is_some(),
             "preview should label permanent deletion targets as Delete now"
+        );
+    }
+
+    fn preview_test_app_with_items(count: usize) -> MopperApp {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let mut f = test_finding(
+            "Thumbnails",
+            "Windows rebuilds thumbnail caches as you browse.",
+            Some("thumbnails"),
+            (count as u64) << 20,
+            r"C:\Nonexistent\Explorer",
+        );
+        f.action = Action::DeleteNow;
+        f.scope = Scope {
+            min_age_days: 0,
+            only_files: &["thumbcache_"],
+        };
+        f.seen = (0..count)
+            .map(|idx| (format!("thumbcache_{idx:03}.db"), 1 << 20))
+            .collect();
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+        app.apply(Clicks {
+            toggle_preview: Some((PreviewSlot::Row(0), 0)),
+            ..Default::default()
+        });
+        app
+    }
+
+    #[test]
+    fn preview_list_overflow_supports_keyboard_scrolling_without_focus_trap() {
+        let app = preview_test_app_with_items(40);
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.global_style_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+        let size = Vec2::new(720.0, 480.0);
+        let mut time = 0.0_f64;
+
+        let mut run = |events: Vec<egui::Event>| -> (Option<egui::Id>, f32) {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut result = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                update_keyboard_focus_mode(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| {
+                    result = app.preview_panel_inner(ui, 0, 620.0);
+                });
+            });
+            out.textures_delta.clear();
+            result.expect("preview panel should render items")
+        };
+
+        let key_event = |key: egui::Key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+
+        // Initial render registers the single focusable scroll region at offset 0.
+        let (focus_id, offset_initial) = run(vec![]);
+        let focus_id = focus_id.expect("overflowing preview list must register a focus region");
+        assert_eq!(offset_initial, 0.0);
+
+        // Focus the preview scroll region and settle.
+        ctx.memory_mut(|m| m.request_focus(focus_id));
+        let (_, _) = run(vec![]);
+        assert!(ctx.memory(|m| m.has_focus(focus_id)));
+
+        // ArrowDown scrolls down by one row step and keeps focus on the region.
+        let (_, _) = run(key_event(egui::Key::ArrowDown));
+        let (_, offset_after_down) = run(vec![]);
+        assert!(
+            offset_after_down > offset_initial,
+            "ArrowDown should scroll down (was {offset_initial}, now {offset_after_down})"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(focus_id)),
+            "ArrowDown must stay consumed by the preview list"
+        );
+
+        // PageDown scrolls further down by a viewport-sized step.
+        let (_, _) = run(key_event(egui::Key::PageDown));
+        let (_, offset_after_page_down) = run(vec![]);
+        assert!(
+            offset_after_page_down > offset_after_down + 50.0,
+            "PageDown should advance by a viewport-sized step (was {offset_after_down}, now {offset_after_page_down})"
+        );
+
+        // ArrowUp scrolls back up by one row step.
+        let (_, _) = run(key_event(egui::Key::ArrowUp));
+        let (_, offset_after_up) = run(vec![]);
+        assert!(
+            offset_after_up < offset_after_page_down,
+            "ArrowUp should scroll up (was {offset_after_page_down}, now {offset_after_up})"
+        );
+
+        // End jumps to the bottom of the list.
+        let (_, _) = run(key_event(egui::Key::End));
+        let (_, offset_after_end) = run(vec![]);
+        assert!(
+            offset_after_end > offset_after_page_down,
+            "End should scroll to the bottom (was {offset_after_page_down}, now {offset_after_end})"
+        );
+
+        // PageUp scrolls up from the bottom.
+        let (_, _) = run(key_event(egui::Key::PageUp));
+        let (_, offset_after_page_up) = run(vec![]);
+        assert!(
+            offset_after_page_up < offset_after_end - 50.0,
+            "PageUp should scroll up by a viewport-sized step (was {offset_after_end}, now {offset_after_page_up})"
+        );
+
+        // Home jumps back to the top of the list.
+        let (_, _) = run(key_event(egui::Key::Home));
+        let (_, offset_after_home) = run(vec![]);
+        assert!(
+            offset_after_home <= 1.0,
+            "Home should return to the top (got {offset_after_home})"
+        );
+
+        // Tab is not consumed, avoiding a keyboard trap (WCAG 2.2 SC 2.1.2).
+        let (_, _) = run(key_event(egui::Key::Tab));
+        assert!(
+            !ctx.memory(|m| m.has_focus(focus_id)),
+            "Tab must be allowed to exit the preview scroll region"
+        );
+    }
+
+    #[test]
+    fn preview_list_exposes_a11y_region_only_when_overflowing() {
+        let overflowing = preview_test_app_with_items(40);
+        let tree_overflow = a11y_tree(|ui| {
+            overflowing.preview_panel(ui, 0, 620.0);
+        });
+        let region = find_a11y(&tree_overflow, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Matched files preview")
+        });
+        assert_eq!(
+            region.description(),
+            Some("Use Up, Down, Page Up, Page Down, Home, or End to scroll")
+        );
+
+        let short = preview_test_app_with_items(2);
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut short_focus = Some(egui::Id::NULL);
+        let tree_short = a11y_tree_at(&ctx, 0.0, |ui| {
+            let (focus_id, _) = short
+                .preview_panel_inner(ui, 0, 620.0)
+                .expect("short preview panel should render items");
+            short_focus = focus_id;
+        });
+        assert!(
+            short_focus.is_none(),
+            "non-overflowing preview list must not register a focusable scroll region"
+        );
+        assert!(
+            !tree_short
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == a11y::Role::Region
+                    && n.label() == Some("Matched files preview")),
+            "non-overflowing preview list must not emit a scroll region landmark"
         );
     }
 
