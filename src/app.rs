@@ -7295,7 +7295,12 @@ impl MopperApp {
         size: Vec2,
         style: TankStyle,
     ) -> Rect {
-        let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+        let sense = if style.show_tooltip {
+            Sense::focusable_noninteractive()
+        } else {
+            Sense::hover()
+        };
+        let (rect, resp) = ui.allocate_exact_size(size, sense);
         let p = ui.painter();
         let inner = rect.shrink(2.0);
         let used_frac = if d.info.total == 0 {
@@ -7358,6 +7363,9 @@ impl MopperApp {
         paint_tank_core(p, rect, style, water_frac, proj_frac, proj_alpha, sweep);
 
         if style.show_tooltip {
+            let label = format!("{} drive usage", d.letter());
+            a11y::static_text(&resp, &label);
+            paint_focus_ring(ui, rect, style.outer_radius, &resp);
             let tip = tank_tooltip_text(d, now);
             accessible_tooltip(&resp, &tip);
         }
@@ -32056,8 +32064,10 @@ mod tests {
 
         let ctx = egui::Context::default();
         setup_style(&ctx);
-        // Wide enough for the two-column layout, short enough to force scrolling.
-        let size = Vec2::new(1280.0, 420.0);
+        // Wide enough for the two-column layout, at the app's minimum window
+        // height (560 px) so the 320 px focusable hero tank fits in the scroll
+        // viewport while both scroll areas still force scrolling.
+        let size = Vec2::new(1280.0, 560.0);
         let _ = run_frame(&ctx, idle_input(size), |ui| app.draw(ui));
 
         let mut saw_ring = 0usize;
@@ -40464,6 +40474,321 @@ mod tests {
             Some("Custom button description")
         );
         assert_eq!(find("Full status text").description(), None);
+    }
+
+    #[test]
+    fn drive_tank_hero_and_narrow_support_tab_focus_ring_escape_and_accesskit() {
+        let cases = [
+            ("hero", Vec2::new(88.0, 320.0), TankStyle::HERO),
+            ("narrow", Vec2::new(44.0, 68.0), TankStyle::NARROW),
+        ];
+
+        for (name, size, style) in cases {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.scans_running = 0;
+            app.scan.progress.drive.store(usize::MAX, Relaxed);
+            app.reduced_motion = true;
+            app.drives
+                .push(drive_with_occupancy("C", 100 << 30, 25 << 30));
+            let now = 10 << 30;
+            let expected_label = "C: drive usage";
+            let expected_tip = tank_tooltip_text(&app.drives[0], now);
+
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            setup_style(&ctx);
+
+            let run = |events: Vec<egui::Event>| -> (Vec<egui::Shape>, Option<egui::accesskit::TreeUpdate>, bool) {
+                let mut escape_leaked = false;
+                let mut draw = |ui: &mut Ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    let _ = app.render_tank(ui, &app.drives[0], now, size, style);
+                    escape_leaked |= ui.input(|i| i.key_pressed(egui::Key::Escape));
+                };
+                let mut out = ctx.run_ui(tooltip_raw_input(events), &mut draw);
+                out.textures_delta.clear();
+                for _ in 0..3 {
+                    if !out
+                        .viewport_output
+                        .values()
+                        .any(|v| v.repaint_delay.is_zero())
+                    {
+                        break;
+                    }
+                    out = ctx.run_ui(tooltip_raw_input(vec![]), &mut draw);
+                    out.textures_delta.clear();
+                }
+                let shapes = flatten_shapes(&out);
+                (shapes, out.platform_output.accesskit_update, escape_leaked)
+            };
+
+            // Frame 1: unfocused, no focus ring or tooltip, AccessKit node populated.
+            let (shapes, update, _) = run(vec![]);
+            assert!(
+                !shapes_have_focus_ring(&shapes),
+                "{name}: unfocused tank must not paint a focus ring"
+            );
+            assert!(
+                !shapes_contain_text(&shapes, &expected_tip),
+                "{name}: unfocused tank must not open tooltip"
+            );
+            let update = update.expect("AccessKit update expected");
+            let tank_node = update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(expected_label)).then_some(n))
+                .unwrap_or_else(|| panic!("{name}: missing AccessKit node {expected_label:?}"));
+            assert_eq!(tank_node.role(), a11y::Role::Label);
+            assert_eq!(tank_node.description(), Some(expected_tip.as_str()));
+
+            // Frame 2: Tab focuses the tank -> focus ring with matching outer_radius + tooltip open.
+            let (shapes, _, _) = run(vec![tooltip_key_event(
+                egui::Key::Tab,
+                egui::Modifiers::NONE,
+            )]);
+            let focused_id = ctx
+                .memory(|m| m.focused())
+                .unwrap_or_else(|| panic!("{name}: Tab must focus the drive tank"));
+            let expected_radius = egui::CornerRadius::same(style.outer_radius as u8);
+            assert!(
+                shapes.iter().any(|s| match s {
+                    egui::Shape::Rect(r) => {
+                        r.stroke.color == SHALLOWS
+                            && (r.stroke.width - 2.0).abs() < 0.01
+                            && r.corner_radius == expected_radius
+                    }
+                    _ => false,
+                }),
+                "{name}: focused tank must paint a 2 px SHALLOWS focus ring with radius {expected_radius:?}"
+            );
+            assert!(
+                shapes_contain_text(&shapes, &expected_tip),
+                "{name}: focused tank must open tooltip; got texts={:?}",
+                shape_texts(&shapes),
+            );
+
+            // Frame 3: Escape dismisses tooltip while keeping focus on tank and consuming Escape.
+            let (shapes, _, escape_leaked) = run(vec![tooltip_key_event(
+                egui::Key::Escape,
+                egui::Modifiers::NONE,
+            )]);
+            assert!(
+                !shapes_contain_text(&shapes, &expected_tip),
+                "{name}: Escape must dismiss tank tooltip"
+            );
+            assert!(
+                ctx.memory(|m| m.has_focus(focused_id)),
+                "{name}: Escape must keep focus on tank"
+            );
+            assert!(
+                !escape_leaked,
+                "{name}: Escape must be consumed by tank tooltip dismissal"
+            );
+
+            // Frame 4: Still focused -> stays dismissed and focus ring remains visible.
+            let (shapes, _, _) = run(vec![]);
+            assert!(ctx.memory(|m| m.has_focus(focused_id)));
+            assert!(shapes_have_focus_ring(&shapes));
+            assert!(!shapes_contain_text(&shapes, &expected_tip));
+        }
+    }
+
+    #[test]
+    fn drive_tank_focus_ring_fits_wide_and_narrow_layout_margins() {
+        for (name, wide) in [("wide", true), ("narrow", false)] {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.scans_running = 0;
+            app.scan.progress.drive.store(usize::MAX, Relaxed);
+            app.reduced_motion = true;
+            app.drives
+                .push(drive_with_occupancy("C", 100 << 30, 25 << 30));
+            let sel = Sel {
+                can_now: 10 << 30,
+                ..Sel::default()
+            };
+            let expected_tip = tank_tooltip_text(&app.drives[0], sel.can_now);
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            setup_style(&ctx);
+
+            let run = |events: Vec<egui::Event>| -> Vec<egui::Shape> {
+                run_ui_settled(&ctx, events, |ui| {
+                    Frame::new()
+                        .fill(ABYSS)
+                        .inner_margin(Margin {
+                            left: 16,
+                            right: 6,
+                            top: 12,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
+                            let mut clicks = Clicks::default();
+                            if wide {
+                                ui.set_width(300.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("left")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        app.left_column_with(ui, &mut clicks, sel);
+                                    });
+                            } else {
+                                ui.set_width(640.0);
+                                app.narrow_strip_with(ui, &mut clicks, sel);
+                            }
+                        });
+                })
+            };
+
+            let _ = run(vec![]);
+            let shapes = run(vec![tooltip_key_event(
+                egui::Key::Tab,
+                egui::Modifiers::NONE,
+            )]);
+            assert!(
+                shapes_contain_text(&shapes, &expected_tip),
+                "{name}: Tab must reach the drive tank and open its tooltip"
+            );
+            let ring_rect = shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::Rect(r)
+                        if r.stroke.color == SHALLOWS && (r.stroke.width - 2.0).abs() < 0.01 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name}: expected focus ring rect around drive tank"));
+            let outer_ring = ring_rect.expand(2.0);
+            assert!(
+                screen.contains_rect(outer_ring),
+                "{name}: 2 px outside focus ring {outer_ring:?} must fit inside screen {screen:?}"
+            );
+            assert!(
+                outer_ring.min.x >= 12.0 && outer_ring.min.y >= 8.0,
+                "{name}: focus ring {outer_ring:?} must sit clear of container margins"
+            );
+        }
+    }
+
+    #[test]
+    fn drive_tank_without_tooltip_stays_non_focusable() {
+        let (mut app, _tx) = bare_app(KnownDirs::default());
+        app.scans_running = 0;
+        app.scan.progress.drive.store(usize::MAX, Relaxed);
+        app.reduced_motion = true;
+        app.drives
+            .push(drive_with_occupancy("C", 100 << 30, 25 << 30));
+        let expected_tip = tank_tooltip_text(&app.drives[0], 10 << 30);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let run =
+            |events: Vec<egui::Event>| -> (Vec<egui::Shape>, Option<egui::accesskit::TreeUpdate>) {
+                let mut draw = |ui: &mut Ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    let _ = app.render_tank(
+                        ui,
+                        &app.drives[0],
+                        10 << 30,
+                        Vec2::new(18.0, 26.0),
+                        TankStyle::THUMBNAIL,
+                    );
+                };
+                let mut out = ctx.run_ui(tooltip_raw_input(events), &mut draw);
+                out.textures_delta.clear();
+                (flatten_shapes(&out), out.platform_output.accesskit_update)
+            };
+
+        let _ = run(vec![]);
+        let (shapes, update) = run(vec![tooltip_key_event(
+            egui::Key::Tab,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "thumbnail tank with show_tooltip: false must stay non-focusable"
+        );
+        assert!(
+            !shapes_have_focus_ring(&shapes),
+            "thumbnail tank must not paint a focus ring"
+        );
+        assert!(
+            !shapes_contain_text(&shapes, &expected_tip),
+            "thumbnail tank must not open a tooltip"
+        );
+        if let Some(update) = update {
+            assert!(
+                !update
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some("C: drive usage")),
+                "thumbnail tank must not emit a drive usage AccessKit node"
+            );
+        }
+    }
+
+    #[test]
+    fn drive_tank_zero_capacity_states_preserve_distinct_accesskit_label_and_description() {
+        let states = [
+            ("not_scanned", DriveStatus::NotScanned),
+            ("queued", DriveStatus::Queued),
+            ("scanning", DriveStatus::Scanning(Instant::now())),
+            ("failed", DriveStatus::Failed("Access denied".into())),
+        ];
+
+        for (name, status) in states {
+            let mut d = drive_with_occupancy("C", 0, 0);
+            d.status = status;
+            let expected_tip = tank_tooltip_text(&d, 0);
+
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.scans_running = 0;
+            app.scan.progress.drive.store(usize::MAX, Relaxed);
+            app.reduced_motion = true;
+            app.drives.push(d);
+
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            setup_style(&ctx);
+
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = app.render_tank(
+                    ui,
+                    &app.drives[0],
+                    0,
+                    Vec2::new(88.0, 320.0),
+                    TankStyle::HERO,
+                );
+            });
+            out.textures_delta.clear();
+
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit update expected");
+            let tank_node = update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some("C: drive usage")).then_some(n))
+                .unwrap_or_else(|| {
+                    panic!("{name}: missing AccessKit node for zero-capacity drive")
+                });
+            assert_eq!(tank_node.role(), a11y::Role::Label);
+            assert_eq!(
+                tank_node.description(),
+                Some(expected_tip.as_str()),
+                "{name}: zero-capacity drive must preserve status description in AccessKit"
+            );
+        }
     }
 
     #[test]
