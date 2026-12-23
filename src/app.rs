@@ -15783,9 +15783,12 @@ fn folder_row_with_id(
         (sg, ng)
     };
     let cut = ng.elided;
+    let share = parent_bytes.map(|pb| share_ratio(bytes, pb));
+    let meta_text = folder_meta_text(share, files, newest);
+    let has_tooltip = cut || !meta_text.is_empty();
     let sense = if can_open {
         Sense::click()
-    } else if cut {
+    } else if has_tooltip {
         Sense::focusable_noninteractive()
     } else {
         Sense::hover()
@@ -15809,7 +15812,6 @@ fn folder_row_with_id(
         state,
     );
     let p = ui.painter();
-    let share = parent_bytes.map(|pb| share_ratio(bytes, pb));
     if let Some(ratio) = share {
         if ratio > 0.0 {
             let bar_left = rect.min.x + name_x_off;
@@ -15841,22 +15843,16 @@ fn folder_row_with_id(
     let size_rect =
         Align2::RIGHT_CENTER.anchor_size(Pos2::new(rect.max.x - 6.0, rect.center().y), sg.size());
     p.galley(size_rect.min, sg, MIST);
-    if !can_open && cut {
+    if !can_open && has_tooltip {
         paint_focus_ring(ui, rect, 6.0, &resp);
     }
-    let meta_text = folder_meta_text(share, files, newest);
-    let tip = if meta_text.is_empty() {
-        name.to_string()
-    } else {
-        format!("{name}\n{meta_text}")
-    };
-    if cut {
+    if has_tooltip {
+        let tip = if meta_text.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}\n{meta_text}")
+        };
         accessible_tooltip(&resp, &tip);
-    } else if !meta_text.is_empty() {
-        // Hover only: a tooltip opened by focus takes the next Escape, so
-        // moving to a row would make closing a panel need two presses.
-        a11y::describe(&resp, &tip);
-        resp.clone().on_hover_text(&tip);
     }
     if can_open {
         a11y::disclosure(&resp, &format!("{name}, {size}"), open);
@@ -16048,6 +16044,13 @@ fn accessible_tooltip(resp: &egui::Response, text: &str) {
 
     let prev_rect = ctx.data(|d| d.get_temp::<Rect>(rect_key));
     let was_open = prev_rect.is_some();
+
+    if resp.context_menu_opened() {
+        if was_open {
+            ctx.data_mut(|d| d.remove::<Rect>(rect_key));
+        }
+        return;
+    }
 
     let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
     let over_trigger =
@@ -28333,6 +28336,11 @@ mod tests {
         );
 
         // 4. inspected_block -> Escape and Close restore focus to choose_folder_id() fallback.
+        // Clear residual focus on the root folder row from step 3 so its metadata
+        // tooltip does not consume the Escape intended to close inspected_block.
+        if let Some(focused) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
         let make_inspected = || InspectedFolder {
             root_path: PathBuf::from("/c/Users"),
             rel_path: vec![],
@@ -31196,6 +31204,300 @@ mod tests {
         assert!(
             !shapes_contain_text(&shapes, tip_text),
             "tooltip should close after leaving both rects"
+        );
+    }
+
+    /// Non-elided folder rows with metadata (including non-openable depth-3 leaf
+    /// folders, large root files, and summary rows) are reachable via Tab, paint
+    /// a focus ring, open their metadata tooltip on focus, populate AccessKit
+    /// descriptions, dismiss on Escape without moving focus, and never activate
+    /// when `can_open` is false. Non-openable rows with no truncation and no
+    /// metadata still skip Tab.
+    #[test]
+    fn folder_row_metadata_tooltip_keyboard_focus_escape_and_a11y() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+
+        let recent = crate::model::now_unix().saturating_sub(2 * 86_400);
+        let leaf_meta = folder_meta_text(Some(0.5), Some(42), Some(recent));
+        let leaf_tip = format!("LeafFolder\n{leaf_meta}");
+        let openable_tip = "Projects\n25% · 12 files".to_string();
+
+        let plain_id = egui::Id::unique("plain-non-openable-row");
+        let leaf_id = egui::Id::unique("leaf-meta-row");
+        let openable_id = egui::Id::unique("openable-meta-row");
+
+        let run = |events: Vec<egui::Event>| -> (
+            Vec<egui::Shape>,
+            bool,
+            Option<egui::accesskit::TreeUpdate>,
+        ) {
+                let mut escape_leaked = false;
+                let mut last_tree = None;
+                let mut shapes = Vec::new();
+                for step in 0..3 {
+                    let frame_events = if step == 0 {
+                        events.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0))),
+                        focused: true,
+                        events: frame_events,
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        update_keyboard_focus_mode(ui.ctx());
+                        ui.allocate_ui(Vec2::new(260.0, 140.0), |ui| {
+                            let _ = folder_row_with_id(
+                                ui,
+                                Some(plain_id),
+                                FolderRow {
+                                    name: "Plain",
+                                    bytes: 1024,
+                                    can_open: false,
+                                    depth: 3,
+                                    ..Default::default()
+                                },
+                            );
+                            let _ = folder_row_with_id(
+                                ui,
+                                Some(leaf_id),
+                                FolderRow {
+                                    name: "LeafFolder",
+                                    bytes: 500,
+                                    parent_bytes: Some(1_000),
+                                    files: Some(42),
+                                    newest: Some(recent),
+                                    can_open: false,
+                                    depth: 3,
+                                    ..Default::default()
+                                },
+                            );
+                            let _ = folder_row_with_id(
+                                ui,
+                                Some(openable_id),
+                                FolderRow {
+                                    name: "Projects",
+                                    bytes: 250,
+                                    parent_bytes: Some(1_000),
+                                    files: Some(12),
+                                    newest: Some(0),
+                                    can_open: true,
+                                    depth: 0,
+                                    ..Default::default()
+                                },
+                            );
+                        });
+                        escape_leaked |= ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    });
+                    out.textures_delta.clear();
+                    last_tree = out.platform_output.accesskit_update.take();
+                    shapes = out.shapes.into_iter().map(|c| c.shape).collect();
+                }
+                (shapes, escape_leaked, last_tree)
+            };
+
+        // Prime layout: nothing focused, no tooltips open.
+        let (shapes, _, tree) = run(vec![]);
+        assert!(!shapes_contain_text(&shapes, &leaf_meta));
+        assert!(!shapes_have_focus_ring(&shapes));
+        let tree = tree.expect("accesskit update");
+        let leaf_node = tree
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == leaf_id.accesskit_id())
+            .map(|(_, n)| n)
+            .expect("AccessKit node for LeafFolder");
+        assert_eq!(
+            leaf_node.description(),
+            Some(leaf_tip.as_str()),
+            "accessible_tooltip must populate AccessKit description for metadata rows"
+        );
+
+        // Tab skips Plain (no truncation, no metadata) and focuses LeafFolder.
+        let (shapes, _, _) = run(vec![tooltip_key_event(
+            egui::Key::Tab,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(!ctx.memory(|m| m.has_focus(plain_id)));
+        assert!(
+            ctx.memory(|m| m.has_focus(leaf_id)),
+            "non-openable folder row with metadata must receive Tab focus"
+        );
+        assert!(
+            shapes_have_focus_ring(&shapes),
+            "focused non-openable metadata row must paint a focus ring"
+        );
+        assert!(
+            shapes_contain_text(&shapes, &leaf_meta),
+            "focused metadata row must open its tooltip; got {:?}",
+            shape_texts(&shapes)
+        );
+
+        // Escape dismisses tooltip, keeps focus on LeafFolder, and consumes Escape.
+        let (shapes, escape_leaked, _) = run(vec![tooltip_key_event(
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(
+            !shapes_contain_text(&shapes, &leaf_meta),
+            "Escape must dismiss focused metadata tooltip"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(leaf_id)),
+            "Escape must keep focus on LeafFolder"
+        );
+        assert!(
+            !escape_leaked,
+            "Escape must be consumed by folder row metadata tooltip"
+        );
+
+        // Tab moves to openable Projects row -> opens its metadata tooltip and
+        // Escape dismisses it without moving focus or leaking Escape.
+        let (shapes, _, _) = run(vec![tooltip_key_event(
+            egui::Key::Tab,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(ctx.memory(|m| m.has_focus(openable_id)));
+        assert!(
+            shapes_contain_text(&shapes, "25% · 12 files"),
+            "focused openable metadata row must open its tooltip; got {:?}",
+            shape_texts(&shapes)
+        );
+        let (shapes, escape_leaked, tree) = run(vec![tooltip_key_event(
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(!shapes_contain_text(&shapes, "25% · 12 files"));
+        assert!(ctx.memory(|m| m.has_focus(openable_id)));
+        assert!(!escape_leaked);
+        let tree = tree.expect("accesskit update");
+        let openable_node = tree
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == openable_id.accesskit_id())
+            .map(|(_, n)| n)
+            .expect("AccessKit node for Projects");
+        assert_eq!(openable_node.description(), Some(openable_tip.as_str()));
+
+        // Enter and Space on a focused non-openable metadata folder_row must never activate.
+        {
+            let act_ctx = egui::Context::default();
+            setup_style(&act_ctx);
+            let run_leaf = |events: Vec<egui::Event>| {
+                let mut activated = false;
+                let _ = run_ui_settled(&act_ctx, events, |ui| {
+                    ui.allocate_ui(Vec2::new(260.0, 60.0), |ui| {
+                        activated |= folder_row(
+                            ui,
+                            FolderRow {
+                                name: "LeafFolder",
+                                bytes: 500,
+                                parent_bytes: Some(1_000),
+                                files: Some(42),
+                                newest: Some(recent),
+                                can_open: false,
+                                depth: 3,
+                                ..Default::default()
+                            },
+                        );
+                    });
+                });
+                activated
+            };
+            let _ = run_leaf(vec![]);
+            let _ = run_leaf(vec![tooltip_key_event(
+                egui::Key::Tab,
+                egui::Modifiers::NONE,
+            )]);
+            for key in [egui::Key::Enter, egui::Key::Space] {
+                assert!(
+                    !run_leaf(vec![tooltip_key_event(key, egui::Modifiers::NONE)]),
+                    "non-openable metadata row must never activate on {key:?}"
+                );
+            }
+        }
+    }
+
+    /// Hovering a non-elided folder row with metadata opens its tooltip and
+    /// moving the pointer across the 5 px gap onto the tooltip popup keeps it
+    /// open (WCAG 1.4.13 / F95).
+    #[test]
+    fn folder_row_metadata_tooltip_hover_bridge_persists() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let row_id = egui::Id::unique("hover-bridge-meta-row");
+        let expected_meta = "50% · 18 files";
+
+        let run = |pos: Pos2| -> (Vec<egui::Shape>, Rect) {
+            let mut row_rect = Rect::NOTHING;
+            let shapes = run_ui_settled(&ctx, vec![egui::Event::PointerMoved(pos)], |ui| {
+                ui.allocate_ui(Vec2::new(260.0, 60.0), |ui| {
+                    if let Some(resp) = folder_row_with_id(
+                        ui,
+                        Some(row_id),
+                        FolderRow {
+                            name: "Summary",
+                            bytes: 500,
+                            parent_bytes: Some(1_000),
+                            files: Some(18),
+                            newest: Some(0),
+                            can_open: false,
+                            depth: 2,
+                            ..Default::default()
+                        },
+                    ) {
+                        row_rect = resp.rect;
+                    }
+                });
+            });
+            (shapes, row_rect)
+        };
+
+        // Prime layout with pointer away.
+        let (_, row_rect) = run(Pos2::new(800.0, 600.0));
+
+        // Hover row -> tooltip opens and records its popup rect.
+        let (shapes, _) = run(row_rect.center());
+        assert!(
+            shapes_contain_text(&shapes, expected_meta),
+            "hovering metadata folder row should open tooltip; got {:?}",
+            shape_texts(&shapes)
+        );
+        let tooltip_rect = ctx
+            .data(|d| d.get_temp::<Rect>(row_id.with("accessible_tooltip_rect")))
+            .expect("open folder metadata tooltip should store its popup rect");
+
+        // Move pointer into the gap between row and tooltip -> stays open.
+        let gap_point = Pos2::new(
+            row_rect
+                .center()
+                .x
+                .clamp(tooltip_rect.min.x, tooltip_rect.max.x),
+            (row_rect.max.y + tooltip_rect.min.y) * 0.5,
+        );
+        let (shapes, _) = run(gap_point);
+        assert!(
+            shapes_contain_text(&shapes, expected_meta),
+            "folder metadata tooltip must stay open across the hover bridge"
+        );
+
+        // Move pointer onto the tooltip popup itself -> stays open.
+        let (shapes, _) = run(tooltip_rect.center());
+        assert!(
+            shapes_contain_text(&shapes, expected_meta),
+            "folder metadata tooltip must stay open while hovering popup"
+        );
+
+        // Move pointer away -> closes.
+        let (shapes, _) = run(Pos2::new(900.0, 700.0));
+        assert!(
+            !shapes_contain_text(&shapes, expected_meta),
+            "folder metadata tooltip should close after leaving both rects"
         );
     }
 
@@ -35790,7 +36092,7 @@ mod tests {
 
         // Walk Tab through the whole window and collect focused node labels + roles.
         let mut visited: Vec<(egui::accesskit::Role, String)> = Vec::new();
-        for _ in 0..20 {
+        for _ in 0..30 {
             let out = step(
                 &ctx,
                 key_input(egui::Key::Tab, egui::Modifiers::NONE),
@@ -55835,11 +56137,12 @@ mod tests {
         );
 
         // First Escape closes only the context menu; open_folder and inspected stay open.
-        let _ = step(
-            &ctx,
-            key_input(egui::Key::Escape, egui::Modifiers::NONE),
-            &mut app,
-        );
+        // Move the pointer off the Users row so a lingering hover does not
+        // font-dependently reopen its metadata tooltip on the next Escape.
+        let mut esc1 = key_input(egui::Key::Escape, egui::Modifiers::NONE);
+        esc1.events
+            .insert(0, egui::Event::PointerMoved(Pos2::new(800.0, 600.0)));
+        let _ = step(&ctx, esc1, &mut app);
         assert!(
             !egui::Popup::is_any_open(&ctx),
             "first Escape should close the open context menu"
