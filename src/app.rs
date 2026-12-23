@@ -459,6 +459,7 @@ impl Drop for BigFilesRefresh {
 /// A running `mopper-disk-space` thread for on-demand *Check space on disk*.
 /// Dropping it sets the cancellation flag immediately.
 struct DiskSpaceRun {
+    generation: u64,
     handle: Option<std::thread::JoinHandle<(u64, platform::DiskSpaceSample)>>,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
@@ -474,6 +475,7 @@ enum DiskSpaceState {
     Idle,
     Measuring(DiskSpaceRun),
     Ready(platform::DiskSpaceSample),
+    Error(crate::errors::UserError),
 }
 
 /// Lightweight reference to a cached `DriveState.tree` node used as an
@@ -734,6 +736,43 @@ fn cloud_only_summary(cloud_files: u64, cloud_bytes: u64) -> String {
 
 /// Plain-English lines summarizing an on-demand *Check space on disk* result.
 fn disk_space_lines(sample: &platform::DiskSpaceSample) -> Vec<String> {
+    if let Some(issue) = sample.root_issue {
+        let msg = match issue {
+            platform::DiskSpaceRootIssue::Link => {
+                "Space on disk: not checked because this item is a symbolic link or junction. Mopper does not follow links so nothing is counted twice."
+            }
+            platform::DiskSpaceRootIssue::NotFound => {
+                "Space on disk: couldn't be checked because this folder no longer exists or was moved."
+            }
+            platform::DiskSpaceRootIssue::Unreadable => {
+                "Space on disk: couldn't be checked because Windows didn't let Mopper read this folder."
+            }
+        };
+        return vec![msg.to_string()];
+    }
+    if sample.files_measured == 0 && sample.unreadable > 0 {
+        let mut lines = Vec::new();
+        if sample.cloud_files_skipped > 0 {
+            lines.push(format!(
+                "Space on disk: couldn't be fully checked because {} couldn't be read.",
+                plural(sample.unreadable, "item", "items")
+            ));
+            lines.push(format!(
+                "Skipped {} without downloading (0 B on this PC).",
+                plural(
+                    sample.cloud_files_skipped,
+                    "cloud-only placeholder",
+                    "cloud-only placeholders"
+                )
+            ));
+        } else {
+            lines.push(format!(
+                "Space on disk: couldn't be checked because {} couldn't be read.",
+                plural(sample.unreadable, "item", "items")
+            ));
+        }
+        return lines;
+    }
     let mut lines = Vec::new();
     let alloc = amount(sample.allocated_bytes);
     let logical = amount(sample.logical_bytes);
@@ -1850,7 +1889,9 @@ impl MopperApp {
 
     fn start_inspect_disk_space(&mut self) {
         let Some(path) = self.inspected.as_ref().and_then(|insp| {
-            matches!(insp.stage, InspectStage::Ready { .. }).then(|| insp.current_path())
+            let ready = matches!(insp.stage, InspectStage::Ready { .. });
+            let readable = insp.current_node(&self.drives).is_some_and(|n| !n.denied);
+            (ready && readable).then(|| insp.current_path())
         }) else {
             return;
         };
@@ -1862,19 +1903,27 @@ impl MopperApp {
         let c_prog = progress.clone();
         let sample_fn = self.disk_space_fn;
         let repaint = repaint_window();
-        if let Ok(handle) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("mopper-disk-space".into())
             .spawn(move || {
                 let sample = sample_fn(&path, &c_flag, &c_prog);
                 repaint();
                 (generation, sample)
-            })
-        {
-            self.inspect_disk_space = DiskSpaceState::Measuring(DiskSpaceRun {
-                handle: Some(handle),
-                cancel,
-                progress,
-            });
+            }) {
+            Ok(handle) => {
+                self.inspect_disk_space = DiskSpaceState::Measuring(DiskSpaceRun {
+                    generation,
+                    handle: Some(handle),
+                    cancel,
+                    progress,
+                });
+            }
+            Err(e) => {
+                self.inspect_disk_space = DiskSpaceState::Error(crate::errors::classify_io_error(
+                    &e,
+                    crate::errors::IoContext::StartDiskSpaceThread,
+                ));
+            }
         }
     }
 
@@ -2199,10 +2248,23 @@ impl MopperApp {
         if disk_space_finished {
             let old = std::mem::replace(&mut self.inspect_disk_space, DiskSpaceState::Idle);
             if let DiskSpaceState::Measuring(mut run) = old {
-                if let Some(Ok((res_gen, sample))) = run.handle.take().map(|h| h.join()) {
-                    if res_gen == self.inspect_disk_space_gen && !sample.cancelled {
+                match run.handle.take().map(|h| h.join()) {
+                    Some(Ok((res_gen, sample)))
+                        if res_gen == self.inspect_disk_space_gen && !sample.cancelled =>
+                    {
                         self.inspect_disk_space = DiskSpaceState::Ready(sample);
                     }
+                    Some(Err(_))
+                        if run.generation == self.inspect_disk_space_gen
+                            && !run.cancel.load(Relaxed) =>
+                    {
+                        self.inspect_disk_space =
+                            DiskSpaceState::Error(crate::errors::UserError::with_next_step(
+                                "Mopper couldn't finish checking space on disk.",
+                                "Try checking space on disk again.",
+                            ));
+                    }
+                    Some(Ok(_) | Err(_)) | None => {}
                 }
             }
         }
@@ -9305,10 +9367,10 @@ impl MopperApp {
                                             });
                                         }
                                         DiskSpaceState::Ready(sample) => {
+                                            let lines = disk_space_lines(sample);
+                                            let announcement = lines.join(" ");
                                             ui.push_id("inspect_disk_space_status", |ui| {
-                                                for (i, line) in
-                                                    disk_space_lines(sample).iter().enumerate()
-                                                {
+                                                for (i, line) in lines.iter().enumerate() {
                                                     let resp = ui.add(
                                                         egui::Label::new(
                                                             RichText::new(line)
@@ -9317,13 +9379,45 @@ impl MopperApp {
                                                         )
                                                         .wrap(),
                                                     );
-                                                    // The result itself is announced; the notes
-                                                    // under it are read in order.
+                                                    // Announce the full multi-line result
+                                                    // including any lower-bound or shared-link
+                                                    // caveats.
                                                     if i == 0 {
                                                         a11y::live_status_throttled(
-                                                            &resp, 2, line, 2.0,
+                                                            &resp,
+                                                            2,
+                                                            &announcement,
+                                                            2.0,
                                                         );
                                                     }
+                                                }
+                                            });
+                                        }
+                                        DiskSpaceState::Error(err) => {
+                                            let msg = err.message();
+                                            ui.push_id("inspect_disk_space_status", |ui| {
+                                                let resp = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&msg)
+                                                            .size(12.0)
+                                                            .color(CAUTION),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                a11y::live_alert(&resp, &msg);
+                                                if let Some(tech) = err.technical() {
+                                                    let key = format!(
+                                                        "inspect-disk-space:{}",
+                                                        current_path.display()
+                                                    );
+                                                    technical_details_disclosure(
+                                                        ui,
+                                                        &key,
+                                                        tech,
+                                                        &self.open_tech_details,
+                                                        self.copied_key(),
+                                                        c,
+                                                    );
                                                 }
                                             });
                                         }
@@ -9746,7 +9840,9 @@ impl MopperApp {
                         ) {
                             c.explorer = Some(current_path.clone());
                         }
-                        if matches!(insp.stage, InspectStage::Ready { .. }) {
+                        let can_check_space = matches!(insp.stage, InspectStage::Ready { .. })
+                            && insp.current_node(&self.drives).is_some_and(|n| !n.denied);
+                        if can_check_space {
                             ui.label(RichText::new("·").size(13.0).color(MIST));
                             match &self.inspect_disk_space {
                                 DiskSpaceState::Measuring(_) => {
@@ -9764,6 +9860,16 @@ impl MopperApp {
                                         ui,
                                         "Check space on disk again",
                                         &format!("Check space on disk again: {title}"),
+                                        13.0,
+                                    ) {
+                                        c.inspect_disk_space = true;
+                                    }
+                                }
+                                DiskSpaceState::Error(_) => {
+                                    if link_labeled(
+                                        ui,
+                                        "Try checking space on disk again",
+                                        &format!("Try checking space on disk again: {title}"),
                                         13.0,
                                     ) {
                                         c.inspect_disk_space = true;
@@ -53968,6 +54074,7 @@ mod tests {
                 external_hard_link_bytes: 2_500_000_000,
                 cloud_files_skipped: 0,
                 unreadable: 0,
+                root_issue: None,
                 cancelled: false,
             }
         };
@@ -54041,6 +54148,235 @@ mod tests {
         assert!(
             CANCEL_OBSERVED.load(Relaxed),
             "closing inspected folder must cancel running disk-space thread"
+        );
+    }
+
+    #[test]
+    fn disk_space_lines_handles_root_issues_unreadable_and_empty_folders() {
+        // Genuinely empty readable folder preserves exact output.
+        let empty = disk_space_lines(&platform::DiskSpaceSample::default());
+        assert_eq!(
+            empty,
+            vec![format!(
+                "Space on disk: {} allocated (matches logical size).",
+                amount(0)
+            )]
+        );
+
+        // Link root never claims 0 B allocated.
+        let link = disk_space_lines(&platform::DiskSpaceSample {
+            root_issue: Some(platform::DiskSpaceRootIssue::Link),
+            ..Default::default()
+        });
+        assert_eq!(link.len(), 1);
+        assert!(link[0].contains("symbolic link or junction"));
+        assert!(!link[0].contains("allocated"));
+
+        // Missing root never claims 0 B allocated.
+        let missing = disk_space_lines(&platform::DiskSpaceSample {
+            root_issue: Some(platform::DiskSpaceRootIssue::NotFound),
+            ..Default::default()
+        });
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("no longer exists"));
+        assert!(!missing[0].contains("allocated"));
+
+        // Unreadable root never claims 0 B allocated.
+        let unreadable_root = disk_space_lines(&platform::DiskSpaceSample {
+            root_issue: Some(platform::DiskSpaceRootIssue::Unreadable),
+            ..Default::default()
+        });
+        assert_eq!(unreadable_root.len(), 1);
+        assert!(unreadable_root[0].contains("couldn't be checked"));
+        assert!(!unreadable_root[0].contains("allocated"));
+
+        // Fully unreadable directory (files_measured == 0, unreadable > 0) never claims 0 B allocated.
+        let unreadable_dir = disk_space_lines(&platform::DiskSpaceSample {
+            unreadable: 2,
+            ..Default::default()
+        });
+        assert_eq!(unreadable_dir.len(), 1);
+        assert!(unreadable_dir[0].contains("couldn't be checked"));
+        assert!(unreadable_dir[0].contains("2 items"));
+        assert!(!unreadable_dir[0].contains("allocated"));
+
+        // Mixed cloud-only + unreadable (files_measured == 0) reports both without 0 B allocated.
+        let mixed = disk_space_lines(&platform::DiskSpaceSample {
+            cloud_files_skipped: 3,
+            unreadable: 1,
+            ..Default::default()
+        });
+        assert_eq!(mixed.len(), 2);
+        assert!(mixed[0].contains("couldn't be fully checked"));
+        assert!(mixed[0].contains("1 item"));
+        assert!(!mixed[0].contains("allocated"));
+        assert!(mixed[1].contains("3 cloud-only placeholders"));
+    }
+
+    #[test]
+    fn inspected_block_announces_all_disk_space_lines_gates_denied_and_recovers_from_panic() {
+        let (mut app, _events_tx) = bare_app(KnownDirs::default());
+
+        // 1. Access-denied folder hides the space check link and ignores dispatch.
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\System Volume Information"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "System Volume Information".into(),
+                    denied: true,
+                    unreadable: 1,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        let denied_ui = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            !denied_ui.contains("Check space on disk"),
+            "denied folder must hide Check space on disk link: {denied_ui}"
+        );
+        app.apply(Clicks {
+            inspect_disk_space: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(app.inspect_disk_space, DiskSpaceState::Idle),
+            "denied folder must not start a disk-space check"
+        );
+
+        // 2. Multi-line Ready result announces all caveats together in one live status.
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from(r"C:\Windows\WinSxS"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "WinSxS".into(),
+                    bytes: 4_000_000,
+                    files: 10,
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+        app.inspect_disk_space = DiskSpaceState::Ready(platform::DiskSpaceSample {
+            logical_bytes: 4_000_000,
+            allocated_bytes: 3_000_000,
+            files_measured: 10,
+            external_hard_link_files: 2,
+            external_hard_link_bytes: 500_000,
+            unreadable: 3,
+            ..Default::default()
+        });
+        let tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let status = find_a11y(&tree, |n| {
+            n.role() == a11y::Role::Status
+                && n.label().is_some_and(|l| l.starts_with("Space on disk:"))
+        });
+        let label = status.label().unwrap();
+        assert!(
+            label.contains("hard links outside this folder"),
+            "live status must include external hard-link caveat: {label}"
+        );
+        assert!(
+            label.contains("3 items couldn't be checked, so allocated space is a lower bound."),
+            "live status must include unreadable lower-bound caveat: {label}"
+        );
+
+        // 3. Worker panic transitions to DiskSpaceState::Error, announces alert, offers retry, and recovers.
+        app.disk_space_fn = |_path, _cancel, _progress| {
+            panic!("simulated disk-space worker panic");
+        };
+        app.apply(Clicks {
+            inspect_disk_space: true,
+            ..Default::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.poll_inspect().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "panicking disk space check timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(app.inspect_disk_space, DiskSpaceState::Error(_)),
+            "worker panic must transition to DiskSpaceState::Error"
+        );
+        let err_ui = painted(|ui| app.inspected_block(ui, &mut Clicks::default())).join("\n");
+        assert!(
+            err_ui.contains("Mopper couldn't finish checking space on disk."),
+            "expected plain-English error copy: {err_ui}"
+        );
+        assert!(
+            err_ui.contains("Try checking space on disk again"),
+            "expected retry link on error: {err_ui}"
+        );
+        let err_tree = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let alert = find_a11y(&err_tree, |n| {
+            n.role() == a11y::Role::Alert
+                && n.label()
+                    .is_some_and(|l| l.contains("Mopper couldn't finish checking space on disk."))
+        });
+        assert_eq!(alert.live(), Some(a11y::Live::Assertive));
+
+        // Retry with a succeeding sampler recovers back to Ready.
+        app.disk_space_fn = |_path, _cancel, progress| {
+            progress.store(1, Relaxed);
+            platform::DiskSpaceSample {
+                logical_bytes: 4096,
+                allocated_bytes: 4096,
+                files_measured: 1,
+                ..Default::default()
+            }
+        };
+        app.apply(Clicks {
+            inspect_disk_space: true,
+            ..Default::default()
+        });
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while app.poll_inspect().is_some() {
+            assert!(
+                Instant::now() < deadline2,
+                "retry disk space check timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(app.inspect_disk_space, DiskSpaceState::Ready(_)),
+            "retry after error must transition to DiskSpaceState::Ready"
+        );
+
+        // 4. Stale-generation panic is ignored (never flashes a late error).
+        app.disk_space_fn = |_path, _cancel, _progress| {
+            panic!("stale disk-space worker panic");
+        };
+        app.apply(Clicks {
+            inspect_disk_space: true,
+            ..Default::default()
+        });
+        app.inspect_disk_space_gen = app.inspect_disk_space_gen.wrapping_add(1);
+        let deadline3 = Instant::now() + Duration::from_secs(5);
+        while app.poll_inspect().is_some() {
+            assert!(
+                Instant::now() < deadline3,
+                "stale panicking check timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(app.inspect_disk_space, DiskSpaceState::Idle),
+            "stale-generation worker panic must be ignored and remain Idle"
         );
     }
 
