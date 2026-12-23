@@ -542,6 +542,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn classify_io_error_maps_history_contexts_without_raw_leaks() {
+        let denied = classify_io_error(
+            &io::Error::new(ErrorKind::PermissionDenied, "os error 5: access denied"),
+            IoContext::HistoryRead,
+        );
+        assert!(denied.message().contains("refused access"));
+        assert!(!denied.message().contains("os error 5"));
+        assert_eq!(denied.technical(), Some("os error 5: access denied"));
+
+        let full = classify_io_error(
+            &io::Error::new(ErrorKind::StorageFull, "os error 112: disk full"),
+            IoContext::HistorySave,
+        );
+        assert!(full.message().contains("free space"));
+        assert!(!full.message().contains("112"));
+        assert_eq!(full.technical(), Some("os error 112: disk full"));
+
+        let busy = classify_io_error(
+            &io::Error::new(ErrorKind::WouldBlock, "os error 32: sharing violation"),
+            IoContext::HistoryDelete,
+        );
+        assert!(busy.message().contains("another program"));
+        assert!(!busy.message().contains("32"));
+        assert_eq!(busy.technical(), Some("os error 32: sharing violation"));
+    }
+
+    #[test]
     fn user_error_message_never_includes_technical_details() {
         let err = UserError::with_next_step(
             "Mopper couldn't read this drive.",
@@ -690,32 +717,5 @@ mod tests {
         assert!(broken_pipe.message().contains("Sizes marked ≥"));
         assert!(!broken_pipe.message().contains("109"));
         assert_eq!(broken_pipe.technical(), Some("pipe ended (os error 109)"));
-    }
-
-    #[test]
-    fn classify_io_error_maps_history_contexts_without_raw_leaks() {
-        let denied = classify_io_error(
-            &io::Error::new(ErrorKind::PermissionDenied, "os error 5: access denied"),
-            IoContext::HistoryRead,
-        );
-        assert!(denied.message().contains("refused access"));
-        assert!(!denied.message().contains("os error 5"));
-        assert_eq!(denied.technical(), Some("os error 5: access denied"));
-
-        let full = classify_io_error(
-            &io::Error::new(ErrorKind::StorageFull, "os error 112: disk full"),
-            IoContext::HistorySave,
-        );
-        assert!(full.message().contains("free space"));
-        assert!(!full.message().contains("112"));
-        assert_eq!(full.technical(), Some("os error 112: disk full"));
-
-        let busy = classify_io_error(
-            &io::Error::new(ErrorKind::WouldBlock, "os error 32: sharing violation"),
-            IoContext::HistoryDelete,
-        );
-        assert!(busy.message().contains("another program"));
-        assert!(!busy.message().contains("32"));
-        assert_eq!(busy.technical(), Some("os error 32: sharing violation"));
     }
 }
