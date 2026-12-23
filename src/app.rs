@@ -378,7 +378,7 @@ enum InspectOutcome {
         size: u64,
         free_space: Option<u64>,
     },
-    Error(String),
+    Error(crate::errors::UserError),
 }
 
 /// A running `mopper-inspect` thread. Dropping it cancels the walk.
@@ -417,7 +417,7 @@ enum LargestFilesStage {
     },
     Scanning(LargestFilesWalk),
     Ready(walk::LargestFilesScan),
-    Error(String),
+    Error(crate::errors::UserError),
 }
 
 struct LargestFilesState {
@@ -613,7 +613,10 @@ fn drop_inspected_off_ui(inspected: Option<InspectedFolder>) {
     let Some(mut insp) = inspected else {
         return;
     };
-    let stage = std::mem::replace(&mut insp.stage, InspectStage::Error(String::new()));
+    let stage = std::mem::replace(
+        &mut insp.stage,
+        InspectStage::Error(crate::errors::UserError::plain("")),
+    );
     // Drop `insp` synchronously so any running `BigFilesRefresh` cancels immediately.
     drop(insp);
     // `InspectStage::Measuring` drops synchronously here so `InspectWalk` cancels immediately.
@@ -644,7 +647,44 @@ enum InspectStage {
     /// Target itself is a symbolic link or junction: never followed.
     Link,
     /// Path missing or inaccessible.
-    Error(String),
+    Error(crate::errors::UserError),
+}
+
+fn is_valid_inspect_path(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn can_show_explorer_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        is_valid_inspect_path(path)
+    }
+    #[cfg(not(windows))]
+    {
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        let raw = path.to_string_lossy();
+        if raw.split(['\\', '/']).any(|seg| seg == "..") {
+            return false;
+        }
+        if path.is_absolute() {
+            return true;
+        }
+        let b = raw.as_bytes();
+        let is_win_drive = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/');
+        let is_win_unc = raw.starts_with(r"\\");
+        is_win_drive || is_win_unc
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1991,7 +2031,7 @@ impl MopperApp {
         };
         if !matches!(
             insp.stage,
-            InspectStage::Ready { .. } | InspectStage::File { .. }
+            InspectStage::Ready { .. } | InspectStage::File { .. } | InspectStage::Error(_)
         ) {
             return;
         }
@@ -2091,15 +2131,11 @@ impl MopperApp {
                 return;
             }
         }
-        let stage = if !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            InspectStage::Error(
-                "Couldn't open that folder: Choose an absolute path without parent traversal."
-                    .into(),
-            )
+        let stage = if !is_valid_inspect_path(&path) {
+            InspectStage::Error(crate::errors::UserError::with_next_step(
+                "Mopper couldn't open that folder.",
+                "Choose an absolute path without parent traversal.",
+            ))
         } else {
             let preview = use_preview.then(|| self.cached_preview(&path)).flatten();
             let owning_drive_root = self
@@ -2126,7 +2162,7 @@ impl MopperApp {
                     for entry in walk_path.ancestors().collect::<Vec<_>>().into_iter().rev() {
                         if c_flag.load(Relaxed) {
                             repaint();
-                            return InspectOutcome::Error(String::new());
+                            return InspectOutcome::Error(crate::errors::UserError::plain(""));
                         }
                         kind = platform::inspect_path_kind(entry);
                         if !matches!(kind, platform::PathKind::Dir) {
@@ -2141,14 +2177,15 @@ impl MopperApp {
                             InspectOutcome::File { size, free_space }
                         }
                         platform::PathKind::NotFound => {
-                            InspectOutcome::Error("That folder wasn't found.".into())
+                            InspectOutcome::Error(crate::errors::UserError::with_next_step(
+                                "That folder wasn't found.",
+                                "It may have been moved or deleted. Check the path and try again.",
+                            ))
                         }
-                        platform::PathKind::Unreadable(e) => {
-                            InspectOutcome::Error(format!("Couldn't open that folder: {e}"))
-                        }
+                        platform::PathKind::Unreadable(err) => InspectOutcome::Error(err),
                         platform::PathKind::Dir => {
                             if c_flag.load(Relaxed) {
-                                InspectOutcome::Error(String::new())
+                                InspectOutcome::Error(crate::errors::UserError::plain(""))
                             } else {
                                 let w = walk::Walker {
                                     cancel: &c_flag,
@@ -2192,7 +2229,10 @@ impl MopperApp {
                         counters,
                     },
                 },
-                Err(e) => InspectStage::Error(format!("Couldn't start measuring that folder: {e}")),
+                Err(e) => InspectStage::Error(crate::errors::classify_io_error(
+                    &e,
+                    crate::errors::IoContext::StartInspectThread,
+                )),
             }
         };
         self.inspected = Some(InspectedFolder {
@@ -2291,7 +2331,10 @@ impl MopperApp {
             let mut updated_free: Option<(PathBuf, u64)> = None;
             let mut updated_cloud_files: Option<Vec<(String, u64)>> = None;
             if let Some(insp) = self.inspected.as_mut() {
-                let old = std::mem::replace(&mut insp.stage, InspectStage::Error(String::new()));
+                let old = std::mem::replace(
+                    &mut insp.stage,
+                    InspectStage::Error(crate::errors::UserError::plain("")),
+                );
                 if let InspectStage::Measuring { mut walk, .. } = old {
                     insp.stage = match walk.handle.take().map(|h| h.join()) {
                         Some(Ok(InspectOutcome::Ready {
@@ -2325,15 +2368,16 @@ impl MopperApp {
                             }
                             InspectStage::File { size }
                         }
-                        Some(Ok(InspectOutcome::Error(msg))) => {
+                        Some(Ok(InspectOutcome::Error(err))) => {
                             insp.rel_path.clear();
-                            InspectStage::Error(msg)
+                            InspectStage::Error(err)
                         }
                         _ => {
                             insp.rel_path.clear();
-                            InspectStage::Error(
-                                "Measuring that folder stopped unexpectedly.".into(),
-                            )
+                            InspectStage::Error(crate::errors::UserError::with_next_step(
+                                "Measuring that folder stopped unexpectedly.",
+                                "Try again.",
+                            ))
                         }
                     };
                     insp.cache = None;
@@ -2509,7 +2553,10 @@ impl MopperApp {
             }
             Err(e) => {
                 self.largest_files.stage =
-                    LargestFilesStage::Error(format!("Couldn't start scanning this drive: {e}"));
+                    LargestFilesStage::Error(crate::errors::classify_io_error(
+                        &e,
+                        crate::errors::IoContext::StartLargestFilesThread,
+                    ));
             }
         }
     }
@@ -2541,9 +2588,10 @@ impl MopperApp {
                 self.largest_files.stage = match walk.handle.take().map(|h| h.join()) {
                     Some(Ok(res)) if res.cancelled => LargestFilesStage::Idle,
                     Some(Ok(res)) => LargestFilesStage::Ready(res),
-                    _ => LargestFilesStage::Error(
-                        "Scanning largest files stopped unexpectedly.".into(),
-                    ),
+                    _ => LargestFilesStage::Error(crate::errors::UserError::with_next_step(
+                        "Scanning largest files stopped unexpectedly.",
+                        "Try scanning again.",
+                    )),
                 };
             }
         }
@@ -5439,7 +5487,7 @@ impl MopperApp {
         let can_refresh_inspect = self.inspected.as_ref().is_some_and(|insp| {
             matches!(
                 insp.stage,
-                InspectStage::Ready { .. } | InspectStage::File { .. }
+                InspectStage::Ready { .. } | InspectStage::File { .. } | InspectStage::Error(_)
             )
         });
         if !modal_open
@@ -8230,14 +8278,28 @@ impl MopperApp {
                                         c.largest_files_cancel = true;
                                     }
                                 }
-                                LargestFilesStage::Error(msg) => {
+                                LargestFilesStage::Error(err) => {
+                                    let msg = err.message();
                                     let resp = ui.add(
                                         egui::Label::new(
-                                            RichText::new(msg).size(12.0).color(CAUTION),
+                                            RichText::new(&msg).size(12.0).color(CAUTION),
                                         )
                                         .wrap(),
                                     );
-                                    a11y::live_alert(&resp, msg);
+                                    a11y::live_alert(&resp, &msg);
+                                    if let Some(tech) = err.technical() {
+                                        ui.add_space(4.0);
+                                        let key =
+                                            format!("largest-files-error:{}", d.info.root.display());
+                                        technical_details_disclosure(
+                                            ui,
+                                            &key,
+                                            tech,
+                                            &self.open_tech_details,
+                                            self.copied_key(),
+                                            c,
+                                        );
+                                    }
                                     if link_with_blocker(
                                         ui,
                                         ui.scope_id().with("largest-files-retry"),
@@ -9504,11 +9566,24 @@ impl MopperApp {
                             .wrap(),
                         );
                     }
-                    InspectStage::Error(msg) => {
+                    InspectStage::Error(err) => {
+                        let msg = err.message();
                         let resp = ui.add(
-                            egui::Label::new(RichText::new(msg).size(13.0).color(CAUTION)).wrap(),
+                            egui::Label::new(RichText::new(&msg).size(13.0).color(CAUTION)).wrap(),
                         );
-                        a11y::live_alert(&resp, msg);
+                        a11y::live_alert(&resp, &msg);
+                        if let Some(tech) = err.technical() {
+                            ui.add_space(4.0);
+                            let key = format!("inspect-error:{}", current_path.display());
+                            technical_details_disclosure(
+                                ui,
+                                &key,
+                                tech,
+                                &self.open_tech_details,
+                                self.copied_key(),
+                                c,
+                            );
+                        }
                     }
                     InspectStage::File { .. } | InspectStage::Measuring { .. } | InspectStage::Ready { .. } => {
                         // Consequence first (decision 8)
@@ -10003,72 +10078,77 @@ impl MopperApp {
                     }
                 }
 
-                // Bottom action row: Show in Explorer (+ Inspect parent folder for dropped files)
-                // and read-only clipboard copy links when folder/file data is ready.
-                if !matches!(insp.stage, InspectStage::Error(_)) {
-                    let export_content = match &insp.stage {
-                        InspectStage::Ready { big_files, .. } => {
-                            insp.current_node(&self.drives).map(|node| export::InspectedContent::Folder {
-                                node,
-                                big_files,
-                            })
-                        }
-                        InspectStage::Measuring {
-                            preview: Some(_), ..
-                        } => insp.current_node(&self.drives).map(|node| export::InspectedContent::Folder {
+                // Bottom action row: retry/refresh, Show in Explorer (+ Inspect parent folder for
+                // dropped files), and read-only clipboard copy links when folder/file data is ready.
+                let export_content = match &insp.stage {
+                    InspectStage::Ready { big_files, .. } => insp
+                        .current_node(&self.drives)
+                        .map(|node| export::InspectedContent::Folder { node, big_files }),
+                    InspectStage::Measuring {
+                        preview: Some(_), ..
+                    } => insp
+                        .current_node(&self.drives)
+                        .map(|node| export::InspectedContent::Folder {
                             node,
                             big_files: &[],
                         }),
-                        InspectStage::File { size } => {
-                            Some(export::InspectedContent::File { size: *size })
-                        }
-                        InspectStage::NeedConsent { .. }
-                        | InspectStage::Link
-                        | InspectStage::Error(_)
-                        | InspectStage::Measuring { preview: None, .. } => None,
-                    };
-                    let can_refresh = matches!(
-                        insp.stage,
-                        InspectStage::Ready { .. } | InspectStage::File { .. }
-                    );
-                    if matches!(insp.stage, InspectStage::Ready { .. }) {
-                        let owning_drive_idx = match insp.cache.as_ref() {
-                            Some(cache)
-                                if cache.path == current_path
-                                    && cache.drive_tree_rev == self.drive_tree_rev =>
-                            {
-                                cache.owning_drive_idx
-                            }
-                            _ => self.owning_drive_index(&current_path),
-                        };
-                        if let Some(letter) = owning_drive_idx
-                            .and_then(|idx| self.drives.get(idx))
-                            .map(DriveState::letter)
-                        {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "Drive overview updates when you rescan {letter}."
-                                    ))
-                                    .size(12.0)
-                                    .color(MIST),
-                                )
-                                .wrap(),
-                            );
-                        }
+                    InspectStage::File { size } => {
+                        Some(export::InspectedContent::File { size: *size })
                     }
-                    ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if can_refresh {
-                            if link_labeled(
-                                ui,
-                                "Refresh (Ctrl+F5)",
-                                &format!("Refresh: {title}"),
-                                13.0,
-                            ) {
-                                c.inspect_refresh = true;
-                            }
+                    InspectStage::NeedConsent { .. }
+                    | InspectStage::Link
+                    | InspectStage::Error(_)
+                    | InspectStage::Measuring { preview: None, .. } => None,
+                };
+                let is_error = matches!(insp.stage, InspectStage::Error(_));
+                let can_refresh = matches!(
+                    insp.stage,
+                    InspectStage::Ready { .. } | InspectStage::File { .. } | InspectStage::Error(_)
+                );
+                let can_show_explorer = can_show_explorer_path(&current_path);
+                if matches!(insp.stage, InspectStage::Ready { .. }) {
+                    let owning_drive_idx = match insp.cache.as_ref() {
+                        Some(cache)
+                            if cache.path == current_path
+                                && cache.drive_tree_rev == self.drive_tree_rev =>
+                        {
+                            cache.owning_drive_idx
+                        }
+                        _ => self.owning_drive_index(&current_path),
+                    };
+                    if let Some(letter) = owning_drive_idx
+                        .and_then(|idx| self.drives.get(idx))
+                        .map(DriveState::letter)
+                    {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Drive overview updates when you rescan {letter}."
+                                ))
+                                .size(12.0)
+                                .color(MIST),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let mut need_sep = false;
+                    if can_refresh {
+                        let (refresh_label, refresh_a11y) = if is_error {
+                            ("Try again (Ctrl+F5)", format!("Try again: {title}"))
+                        } else {
+                            ("Refresh (Ctrl+F5)", format!("Refresh: {title}"))
+                        };
+                        if link_labeled(ui, refresh_label, &refresh_a11y, 13.0) {
+                            c.inspect_refresh = true;
+                        }
+                        need_sep = true;
+                    }
+                    if can_show_explorer {
+                        if need_sep {
                             ui.label(RichText::new("·").size(13.0).color(MIST));
                         }
                         if link_labeled(
@@ -10087,113 +10167,119 @@ impl MopperApp {
                             };
                             c.explorer = Some(target);
                         }
-                        let can_check_space = matches!(insp.stage, InspectStage::Ready { .. })
-                            && insp.current_node(&self.drives).is_some_and(|n| !n.denied);
-                        if can_check_space {
+                        need_sep = true;
+                    }
+                    let can_check_space = matches!(insp.stage, InspectStage::Ready { .. })
+                        && insp.current_node(&self.drives).is_some_and(|n| !n.denied);
+                    if can_check_space {
+                        if need_sep {
                             ui.label(RichText::new("·").size(13.0).color(MIST));
-                            match &self.inspect_disk_space {
-                                DiskSpaceState::Measuring(_) => {
-                                    if link_labeled(
-                                        ui,
-                                        "Cancel space check",
-                                        &format!("Cancel space check: {title}"),
-                                        13.0,
-                                    ) {
-                                        c.inspect_disk_space_cancel = true;
-                                    }
+                        }
+                        match &self.inspect_disk_space {
+                            DiskSpaceState::Measuring(_) => {
+                                if link_labeled(
+                                    ui,
+                                    "Cancel space check",
+                                    &format!("Cancel space check: {title}"),
+                                    13.0,
+                                ) {
+                                    c.inspect_disk_space_cancel = true;
                                 }
-                                DiskSpaceState::Ready(_) => {
-                                    if link_labeled(
-                                        ui,
-                                        "Check space on disk again",
-                                        &format!("Check space on disk again: {title}"),
-                                        13.0,
-                                    ) {
-                                        c.inspect_disk_space = true;
-                                    }
+                            }
+                            DiskSpaceState::Ready(_) => {
+                                if link_labeled(
+                                    ui,
+                                    "Check space on disk again",
+                                    &format!("Check space on disk again: {title}"),
+                                    13.0,
+                                ) {
+                                    c.inspect_disk_space = true;
                                 }
-                                DiskSpaceState::Error(_) => {
-                                    if link_labeled(
-                                        ui,
-                                        "Try checking space on disk again",
-                                        &format!("Try checking space on disk again: {title}"),
-                                        13.0,
-                                    ) {
-                                        c.inspect_disk_space = true;
-                                    }
+                            }
+                            DiskSpaceState::Error(_) => {
+                                if link_labeled(
+                                    ui,
+                                    "Try checking space on disk again",
+                                    &format!("Try checking space on disk again: {title}"),
+                                    13.0,
+                                ) {
+                                    c.inspect_disk_space = true;
                                 }
-                                DiskSpaceState::Idle => {
-                                    if link_labeled(
-                                        ui,
-                                        "Check space on disk",
-                                        &format!("Check space on disk: {title}"),
-                                        13.0,
-                                    ) {
-                                        c.inspect_disk_space = true;
-                                    }
+                            }
+                            DiskSpaceState::Idle => {
+                                if link_labeled(
+                                    ui,
+                                    "Check space on disk",
+                                    &format!("Check space on disk: {title}"),
+                                    13.0,
+                                ) {
+                                    c.inspect_disk_space = true;
                                 }
                             }
                         }
-                        let path_key = current_path.display().to_string();
-                        let copy_path_key = format!("inspect-path:{path_key}");
+                        need_sep = true;
+                    }
+                    let path_key = current_path.display().to_string();
+                    let copy_path_key = format!("inspect-path:{path_key}");
+                    if need_sep {
                         ui.label(RichText::new("·").size(13.0).color(MIST));
-                        if copy_action_link(
+                    }
+                    if copy_action_link(
+                        ui,
+                        &copy_path_key,
+                        "Copy path",
+                        &format!("Copy path: {title}"),
+                        13.0,
+                        self.is_copied(&copy_path_key),
+                    ) {
+                        c.copy = Some((copy_path_key, path_key.clone()));
+                    }
+                    if is_file {
+                        if let Some(parent) = current_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                            ui.label(RichText::new("·").size(13.0).color(MIST));
+                            if link(ui, "Inspect parent folder", 13.0) {
+                                c.inspect = Some(parent.to_path_buf());
+                            }
+                        }
+                    }
+                    if let Some(content) = export_content {
+                        let summary_key = format!("inspect-summary:{path_key}");
+                        let csv_key = format!("inspect-csv:{path_key}");
+                        let summary_copied = self.is_copied(&summary_key);
+                        let csv_copied = self.is_copied(&csv_key);
+                        ui.label(RichText::new("·").size(13.0).color(MIST));
+                        let summary_clicked = copy_action_link(
                             ui,
-                            &copy_path_key,
-                            "Copy path",
-                            &format!("Copy path: {title}"),
+                            &summary_key,
+                            "Copy summary",
+                            &format!("Copy summary: {title}"),
                             13.0,
-                            self.is_copied(&copy_path_key),
-                        ) {
-                            c.copy = Some((copy_path_key, path_key.clone()));
-                        }
-                        if is_file {
-                            if let Some(parent) = current_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                                ui.label(RichText::new("·").size(13.0).color(MIST));
-                                if link(ui, "Inspect parent folder", 13.0) {
-                                    c.inspect = Some(parent.to_path_buf());
-                                }
+                            summary_copied,
+                        );
+                        ui.label(RichText::new("·").size(13.0).color(MIST));
+                        let csv_clicked = copy_action_link(
+                            ui,
+                            &csv_key,
+                            "Copy CSV",
+                            &format!("Copy CSV: {title}"),
+                            13.0,
+                            csv_copied,
+                        );
+                        if summary_clicked || csv_clicked {
+                            let exp = export::InspectedExport {
+                                path: &current_path,
+                                verdict: &ex.badge,
+                                consequence: &ex.consequence,
+                                content,
+                            };
+                            if summary_clicked {
+                                c.copy = Some((summary_key, export::inspected_summary(&exp)));
+                            } else {
+                                c.copy = Some((csv_key, export::inspected_csv(&exp)));
                             }
                         }
-                        if let Some(content) = export_content {
-                            let summary_key = format!("inspect-summary:{path_key}");
-                            let csv_key = format!("inspect-csv:{path_key}");
-                            let summary_copied = self.is_copied(&summary_key);
-                            let csv_copied = self.is_copied(&csv_key);
-                            ui.label(RichText::new("·").size(13.0).color(MIST));
-                            let summary_clicked = copy_action_link(
-                                ui,
-                                &summary_key,
-                                "Copy summary",
-                                &format!("Copy summary: {title}"),
-                                13.0,
-                                summary_copied,
-                            );
-                            ui.label(RichText::new("·").size(13.0).color(MIST));
-                            let csv_clicked = copy_action_link(
-                                ui,
-                                &csv_key,
-                                "Copy CSV",
-                                &format!("Copy CSV: {title}"),
-                                13.0,
-                                csv_copied,
-                            );
-                            if summary_clicked || csv_clicked {
-                                let exp = export::InspectedExport {
-                                    path: &current_path,
-                                    verdict: &ex.badge,
-                                    consequence: &ex.consequence,
-                                    content,
-                                };
-                                if summary_clicked {
-                                    c.copy = Some((summary_key, export::inspected_summary(&exp)));
-                                } else {
-                                    c.copy = Some((csv_key, export::inspected_csv(&exp)));
-                                }
-                            }
-                        }
-                    });
-                }
+                    }
+                });
             });
         if self.scroll_to_inspect {
             card.response.scroll_to_me(Some(egui::Align::TOP));
@@ -51019,6 +51105,197 @@ mod tests {
         assert!(alerts2[0].1.is_live_atomic());
         assert_eq!(alerts2[0].1.label(), Some(msg));
         assert!(ctx.memory(|m| m.focused()).is_none());
+    }
+
+    #[test]
+    fn inspected_block_and_largest_files_error_render_technical_details_independently_and_recover()
+    {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        let base = std::env::temp_dir().join(format!(
+            "mopper-inspect-error-recovery-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("Recoverable");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("data.bin"), vec![0u8; 4096]).unwrap();
+
+        tx.send(ScanEvent::Drives(vec![test_drive(&base)])).unwrap();
+        tx.send(ScanEvent::Done).unwrap();
+        app.drain_events();
+
+        let inspect_raw = "os error 5: Access is denied (inspect)";
+        let inspect_err = crate::errors::classify_io_error(
+            &std::io::Error::new(std::io::ErrorKind::PermissionDenied, inspect_raw),
+            crate::errors::IoContext::InspectFolder,
+        );
+        let inspect_msg = inspect_err.message();
+        app.inspected = Some(InspectedFolder {
+            root_path: target.clone(),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Error(inspect_err),
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let largest_raw = "os error 1455: paging file too small (largest)";
+        let largest_err = crate::errors::classify_io_error(
+            &std::io::Error::other(largest_raw),
+            crate::errors::IoContext::StartLargestFilesThread,
+        );
+        let largest_msg = largest_err.message();
+        app.largest_files.open = true;
+        app.largest_files.drive_root = Some(base.clone());
+        app.largest_files.stage = LargestFilesStage::Error(largest_err);
+
+        // 1. Default view hides raw OS strings, shows collapsed Technical details, and exposes
+        //    recovery actions (Try again, Show in Explorer, Copy path) without export/space actions.
+        let insp_texts = painted(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        assert!(
+            insp_texts.iter().any(|t| t == &inspect_msg),
+            "missing plain inspect error message: {insp_texts:?}"
+        );
+        assert!(
+            !insp_texts.iter().any(|t| t.contains(inspect_raw)),
+            "raw OS error must be hidden until expanded: {insp_texts:?}"
+        );
+        assert!(
+            insp_texts.iter().any(|t| t == "▸ Technical details"),
+            "missing collapsed Technical details in inspected_block: {insp_texts:?}"
+        );
+        assert!(
+            insp_texts.iter().any(|t| t == "Try again (Ctrl+F5)"),
+            "missing Try again (Ctrl+F5): {insp_texts:?}"
+        );
+        assert!(
+            insp_texts.iter().any(|t| t == "Show in Explorer"),
+            "missing Show in Explorer on valid error path: {insp_texts:?}"
+        );
+        assert!(
+            insp_texts.iter().any(|t| t == "Copy path"),
+            "missing Copy path on error card: {insp_texts:?}"
+        );
+        assert!(
+            !insp_texts
+                .iter()
+                .any(|t| t == "Copy summary" || t == "Copy CSV" || t == "Check space on disk"),
+            "export and disk-space actions must remain hidden on error: {insp_texts:?}"
+        );
+
+        let largest_texts = painted(|ui| {
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(
+            largest_texts.iter().any(|t| t == &largest_msg),
+            "missing plain largest-files error message: {largest_texts:?}"
+        );
+        assert!(
+            !largest_texts.iter().any(|t| t.contains(largest_raw)),
+            "raw largest-files OS error must be hidden until expanded: {largest_texts:?}"
+        );
+        assert!(
+            largest_texts.iter().any(|t| t == "▸ Technical details"),
+            "missing collapsed Technical details in largest_files_card: {largest_texts:?}"
+        );
+        assert!(
+            largest_texts
+                .iter()
+                .any(|t| t == "Scan largest files & types"),
+            "missing retry link in largest_files_card: {largest_texts:?}"
+        );
+
+        // Screen-reader live alerts announce only plain-English guidance, never raw OS text.
+        let insp_a11y = a11y_tree(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        let insp_alert = find_a11y(&insp_a11y, |n| n.role() == a11y::Role::Alert);
+        assert_eq!(insp_alert.label(), Some(inspect_msg.as_str()));
+
+        let largest_a11y = a11y_tree(|ui| {
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        let largest_alert = find_a11y(&largest_a11y, |n| n.role() == a11y::Role::Alert);
+        assert_eq!(largest_alert.label(), Some(largest_msg.as_str()));
+
+        // 2. Expanding inspected_block Technical details does not toggle largest_files_card.
+        let insp_key = format!("inspect-error:{}", target.display());
+        app.open_tech_details.insert(insp_key);
+        let insp_open = painted(|ui| app.inspected_block(ui, &mut Clicks::default()));
+        assert!(
+            insp_open.iter().any(|t| t == inspect_raw),
+            "expanded inspect disclosure should reveal raw detail: {insp_open:?}"
+        );
+        let largest_still_closed = painted(|ui| {
+            app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+        });
+        assert!(
+            !largest_still_closed.iter().any(|t| t == largest_raw),
+            "expanding inspect details must not open largest-files details: {largest_still_closed:?}"
+        );
+
+        // 3. Ctrl+F5 retries inspection in place from InspectStage::Error.
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let ctrl_f5 = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0))),
+            events: vec![egui::Event::Key {
+                key: egui::Key::F5,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(ctrl_f5, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Measuring { .. } | InspectStage::Ready { .. })
+            ),
+            "Ctrl+F5 on InspectStage::Error should start re-measuring in place"
+        );
+
+        // Wait for background inspection to settle into Ready.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            app.poll_inspect();
+            if matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Ready { .. })
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Ready { .. })
+            ),
+            "retrying valid folder from InspectStage::Error should reach Ready"
+        );
+
+        // 4. Invalid path (relative or ParentDir) hides Show in Explorer on InspectStage::Error.
+        for bad_path in [PathBuf::from("relative/folder"), base.join("../escape")] {
+            app.start_inspect(bad_path, true, false);
+            assert!(matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Error(_))
+            ));
+            let texts = painted(|ui| app.inspected_block(ui, &mut Clicks::default()));
+            assert!(
+                !texts.iter().any(|t| t == "Show in Explorer"),
+                "Show in Explorer must be hidden for invalid path: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == "Copy path"),
+                "Copy path should still be shown for invalid path: {texts:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
