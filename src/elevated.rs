@@ -1399,7 +1399,17 @@ mod win {
             });
 
             let cancel = RetryCancel::new();
-            let self_proc = unsafe { GetCurrentProcess() };
+            // A real handle: `WaitForMultipleObjects` refuses the
+            // `GetCurrentProcess` pseudo-handle.
+            let self_handle = Owned(unsafe {
+                windows_sys::Win32::System::Threading::OpenProcess(
+                    windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            });
+            assert!(!self_handle.0.is_null());
+            let self_proc = self_handle.0;
             let connected_pid = server.accept(self_proc, &cancel, 5_000).unwrap();
             assert_eq!(connected_pid, pid);
 
