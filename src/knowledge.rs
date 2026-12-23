@@ -238,7 +238,7 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
                 "winsxs" => ex(Verdict::Keep, "Part of Windows",
                     "This is the Windows component store. Deleting files here can stop Windows from updating or starting. Windows can trim it safely: Disk Cleanup › Clean up system files › Windows Update Cleanup.",
                     &["WinSxS inside the Windows folder is the component store.",
-                      "Many files here are hard links shared with System32, so the real space it uses is smaller than the size shown."]),
+                      "Many files here are hard links shared with System32, so the real space on disk is smaller than the logical size shown. Use Check space on disk to measure allocated space and shared links."]),
                 "installer" => ex(Verdict::Keep, "Part of Windows",
                     "Windows Installer keeps a copy of every installed app's setup here. Without it, those apps can't be updated, repaired or uninstalled.",
                     &["C:\\Windows\\Installer is the Windows Installer cache."]),
@@ -428,7 +428,8 @@ pub fn explain(path: &Path, is_file: bool, cx: &Context) -> Explanation {
                         &["Downloads is the default save location for web browsers."]),
                     n if n.starts_with("onedrive") => return ex(Verdict::Personal, "Synced with OneDrive",
                         "These files sync with OneDrive. Deleting them here deletes them from OneDrive and your other devices too. To save space without deleting, choose Free up space on a folder in File Explorer.",
-                        &["The folder name and location match OneDrive's sync folder."]),
+                        &["The folder name and location match OneDrive's sync folder.",
+                          "Cloud-only placeholders take 0 B on this PC and are counted separately from local files."]),
                     ".vscode" => return ex(Verdict::AppData, "VS Code extensions & settings",
                         "Extensions and local settings for Visual Studio Code. Removing it deletes installed extensions; VS Code recreates the folder when it runs.",
                         &[".vscode in your user profile is where Visual Studio Code stores extensions and local data."]),
@@ -968,5 +969,36 @@ mod tests {
             );
             assert_eq!(res.badge, "Not identified", "{path}: {res:?}");
         }
+    }
+
+    #[test]
+    fn winsxs_and_onedrive_explanations_complement_live_readouts() {
+        let dirs = sample_dirs();
+        let cx = Context {
+            dirs: &dirs,
+            apps: &[],
+            apps_loaded: true,
+        };
+        let winsxs = explain(Path::new(r"C:\Windows\WinSxS"), false, &cx);
+        assert_eq!(winsxs.verdict, Verdict::Keep);
+        assert!(
+            winsxs
+                .evidence
+                .iter()
+                .any(|e| e.contains("Check space on disk")),
+            "WinSxS evidence should mention Check space on disk: {:?}",
+            winsxs.evidence
+        );
+
+        let onedrive = explain(Path::new(r"C:\Users\a\OneDrive"), false, &cx);
+        assert_eq!(onedrive.verdict, Verdict::Personal);
+        assert!(
+            onedrive
+                .evidence
+                .iter()
+                .any(|e| e.contains("Cloud-only placeholders")),
+            "OneDrive evidence should mention cloud-only placeholders: {:?}",
+            onedrive.evidence
+        );
     }
 }

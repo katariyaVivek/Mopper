@@ -692,10 +692,12 @@ mod tests {
                         other_bytes: 0,
                         denied: false,
                         unreadable: 0,
+                        ..Default::default()
                     }],
                     other_bytes: 4 << 30,
                     denied: false,
                     unreadable: 0,
+                    ..Default::default()
                 },
                 DirNode {
                     name: "Windows".into(),
@@ -706,11 +708,13 @@ mod tests {
                     other_bytes: 0,
                     denied: false,
                     unreadable: 3,
+                    ..Default::default()
                 },
             ],
             other_bytes: 0,
             denied: false,
             unreadable: 3,
+            ..Default::default()
         };
         let root_files = vec![
             ("hiberfil.sys".into(), 12 << 30),
@@ -822,6 +826,7 @@ mod tests {
                     other_bytes: 0,
                     denied: false,
                     unreadable: 2,
+                    ..Default::default()
                 },
                 DirNode {
                     name: "Packages".into(),
@@ -832,11 +837,13 @@ mod tests {
                     other_bytes: 0,
                     denied: false,
                     unreadable: 0,
+                    ..Default::default()
                 },
             ],
             other_bytes: 6 << 30,
             denied: false,
             unreadable: 2,
+            ..Default::default()
         };
         let big_files = vec![("dump.bin".into(), 2 << 30)];
         let path = PathBuf::from(r"C:\Users\alex\AppData\Local");
@@ -1133,10 +1140,12 @@ mod tests {
                 other_bytes: 0,
                 denied: false,
                 unreadable: 1,
+                ..Default::default()
             }],
             other_bytes: 2 << 20,
             denied: false,
             unreadable: 1,
+            ..Default::default()
         };
         let big_files = vec![("big.log".into(), 2 << 20)];
         let folder_exp = InspectedExport {
@@ -1202,6 +1211,7 @@ mod tests {
                         other_bytes: 0,
                         denied: false,
                         unreadable: if j % 17 == 0 { 1 } else { 0 },
+                        ..Default::default()
                     })
                     .collect();
                 DirNode {
@@ -1213,6 +1223,7 @@ mod tests {
                     other_bytes: 0,
                     denied: false,
                     unreadable: 0,
+                    ..Default::default()
                 }
             })
             .collect();
@@ -1225,6 +1236,7 @@ mod tests {
             other_bytes: 0,
             denied: false,
             unreadable: 0,
+            ..Default::default()
         };
         let root_files = vec![("pagefile.sys".into(), 4 << 30), ("small.txt".into(), 128)];
         let exp = DriveExport {

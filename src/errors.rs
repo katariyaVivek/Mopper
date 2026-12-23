@@ -131,6 +131,8 @@ pub enum IoContext {
     StartRetryThread,
     /// Starting the background uninstaller thread.
     StartUninstallThread { app: String },
+    /// Starting the background disk-space check thread.
+    StartDiskSpaceThread,
     /// Starting the elevated measuring helper (`ShellExecuteExW` / process spawn).
     #[cfg(any(windows, test))]
     ElevatedStart,
@@ -247,6 +249,10 @@ fn classify_parts(
         IoContext::StartUninstallThread { app } => UserError::with_next_step(
             format!("Mopper couldn't start the uninstaller for {app}. Nothing changed."),
             "Try again, or open Installed apps in Windows Settings.",
+        ),
+        IoContext::StartDiskSpaceThread => UserError::with_next_step(
+            "Mopper couldn't start checking space on disk.",
+            "Close other busy apps and try again.",
         ),
         #[cfg(any(windows, test))]
         IoContext::ElevatedStart => classify_elevated_start(kind, raw_os),
@@ -494,6 +500,7 @@ mod tests {
             IoContext::StartUninstallThread {
                 app: "ExampleApp".into(),
             },
+            IoContext::StartDiskSpaceThread,
             IoContext::ElevatedStart,
             IoContext::ElevatedPipe,
             IoContext::LaunchTool {

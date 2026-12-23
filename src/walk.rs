@@ -29,7 +29,19 @@ pub struct Entry<'a> {
     pub cloud: bool,
 }
 
-impl Entry<'_> {
+impl<'a> Entry<'a> {
+    /// Returns the raw UTF-16 filename slice without decoding or allocating.
+    #[cfg(windows)]
+    pub fn raw_name_wide(&self) -> &'a [u16] {
+        self.raw_name
+    }
+
+    /// Returns the raw filename `OsStr` without allocating.
+    #[cfg(not(windows))]
+    pub fn raw_name_os(&self) -> &'a std::ffi::OsStr {
+        self.raw_name
+    }
+
     /// Decodes the entry name to an owned `String` (lossy for invalid sequences).
     #[cfg(windows)]
     pub fn name_to_string(&self) -> String {
@@ -180,6 +192,16 @@ impl TopFiles {
         self.push_if_top(e.size, || e.name_to_string());
     }
 
+    /// Considers a directory entry, recording `(name, online_size)` if it is a
+    /// cloud-only placeholder file (not a directory or link) and ranks within
+    /// the top `limit` largest cloud-only files seen so far.
+    pub fn consider_cloud(&mut self, e: &Entry<'_>) {
+        if self.limit == 0 || e.is_dir || e.is_link || !e.cloud {
+            return;
+        }
+        self.push_if_top(e.size, || e.name_to_string());
+    }
+
     /// Records a pre-filtered file size if it enters the top `limit`, invoking
     /// `name` lazily only when the entry is accepted.
     #[inline]
@@ -206,30 +228,65 @@ impl TopFiles {
     }
 }
 
+/// Bounded top direct local and cloud-only files captured in a single directory pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectTopFiles {
+    pub local: Vec<(String, u64)>,
+    pub cloud: Vec<(String, u64)>,
+}
+
 impl Walker<'_> {
     pub fn walk(&self, path: &Path, name: String) -> DirNode {
         let empty = HashSet::new();
-        self.walk_at(path, name, 0, None, &empty)
+        self.walk_at(path, name, 0, None, None, &empty)
     }
 
     /// Walks `path` while skipping any directory whose normalized path
     /// ([`crate::platform::norm`]) appears in `skip`.
     pub fn walk_excluding(&self, path: &Path, name: String, skip: &HashSet<String>) -> DirNode {
-        self.walk_at(path, name, 0, None, skip)
+        self.walk_at(path, name, 0, None, None, skip)
     }
 
     /// Walks `path` while capturing up to `limit` largest direct local files
     /// in the same depth-0 listing pass.
+    #[cfg(test)]
     pub fn walk_with_top_files(
         &self,
         path: &Path,
         name: String,
         limit: usize,
     ) -> (DirNode, Vec<(String, u64)>) {
-        let mut top = TopFiles::new(limit);
+        let (node, top) = self.walk_with_top_direct_files(path, name, limit);
+        (node, top.local)
+    }
+
+    /// Walks `path` while capturing up to `limit` largest direct local files
+    /// and up to `limit` largest direct cloud-only placeholder files in the
+    /// same depth-0 listing pass.
+    pub fn walk_with_top_direct_files(
+        &self,
+        path: &Path,
+        name: String,
+        limit: usize,
+    ) -> (DirNode, DirectTopFiles) {
+        let mut top_local = TopFiles::new(limit);
+        let mut top_cloud = TopFiles::new(limit);
         let empty = HashSet::new();
-        let node = self.walk_at(path, name, 0, Some(&mut top), &empty);
-        (node, top.into_vec())
+        let node = self.walk_at(
+            path,
+            name,
+            0,
+            Some(&mut top_local),
+            Some(&mut top_cloud),
+            &empty,
+        );
+        (
+            node,
+            DirectTopFiles {
+                local: top_local.into_vec(),
+                cloud: top_cloud.into_vec(),
+            },
+        )
     }
 
     fn walk_at(
@@ -238,6 +295,7 @@ impl Walker<'_> {
         name: String,
         depth: usize,
         mut top_files: Option<&mut TopFiles>,
+        mut top_cloud_files: Option<&mut TopFiles>,
         skip: &HashSet<String>,
     ) -> DirNode {
         let mut node = DirNode {
@@ -282,6 +340,11 @@ impl Walker<'_> {
             files += 1;
             node.newest = node.newest.max(e.mtime);
             if e.cloud {
+                node.cloud_files += 1;
+                node.cloud_bytes += e.size;
+                if let Some(top_cloud) = top_cloud_files.as_deref_mut() {
+                    top_cloud.push_if_top(e.size, || e.name_to_string());
+                }
                 return;
             }
             node.bytes += e.size;
@@ -315,34 +378,50 @@ impl Walker<'_> {
         let children: Vec<DirNode> = if subdirs.len() > 1 {
             subdirs
                 .into_par_iter()
-                .map(|(p, n)| self.walk_at(&p, n, next_depth, None, skip))
+                .map(|(p, n)| self.walk_at(&p, n, next_depth, None, None, skip))
                 .collect()
         } else {
             subdirs
                 .into_iter()
-                .map(|(p, n)| self.walk_at(&p, n, next_depth, None, skip))
+                .map(|(p, n)| self.walk_at(&p, n, next_depth, None, None, skip))
                 .collect()
         };
         for c in children {
-            node.bytes += c.bytes;
-            node.files += c.files;
-            node.newest = node.newest.max(c.newest);
-            // Kept even when the child is folded away, so totals can say "at least".
-            node.unreadable += c.unreadable;
-            let keep = depth < self.max_depth
-                && c.bytes >= self.keep_min
-                && (depth == 0 || c.bytes > 0 || c.unreadable > 0);
-            if keep {
-                node.children.push(c);
-            } else {
-                node.other_bytes += c.bytes;
-            }
+            rollup_child(&mut node, c, depth, self.max_depth, self.keep_min);
         }
         if node.children.len() > 1 {
             node.children
                 .sort_unstable_by_key(|a| std::cmp::Reverse(a.bytes));
         }
         node
+    }
+}
+
+/// Rolls a child `DirNode`'s totals (including `cloud_files` and `cloud_bytes`)
+/// up into `parent`, folding small children into `other_bytes` while preserving
+/// cloud-only totals and unreadable counts.
+#[inline]
+fn rollup_child(
+    parent: &mut DirNode,
+    child: DirNode,
+    depth: usize,
+    max_depth: usize,
+    keep_min: u64,
+) {
+    parent.bytes += child.bytes;
+    parent.files += child.files;
+    parent.cloud_files += child.cloud_files;
+    parent.cloud_bytes += child.cloud_bytes;
+    parent.newest = parent.newest.max(child.newest);
+    // Kept even when the child is folded away, so totals can say "at least".
+    parent.unreadable += child.unreadable;
+    let keep = depth < max_depth
+        && child.bytes >= keep_min
+        && (depth == 0 || child.bytes > 0 || child.unreadable > 0 || child.cloud_files > 0);
+    if keep {
+        parent.children.push(child);
+    } else {
+        parent.other_bytes += child.bytes;
     }
 }
 
@@ -2211,5 +2290,164 @@ mod tests {
         assert!(res.cancelled);
         assert_eq!(res.total_files, 0);
         assert_eq!(counters.dirs.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn top_files_consider_cloud_tracks_only_cloud_files() {
+        let mut local = TopFiles::new(2);
+        let mut cloud = TopFiles::new(2);
+        #[cfg(not(windows))]
+        {
+            use std::ffi::OsStr;
+            let entries = [
+                Entry {
+                    raw_name: OsStr::new("local.bin"),
+                    is_dir: false,
+                    is_link: false,
+                    size: 5_000,
+                    mtime: 0,
+                    ctime: 0,
+                    cloud: false,
+                },
+                Entry {
+                    raw_name: OsStr::new("cloud_small.zip"),
+                    is_dir: false,
+                    is_link: false,
+                    size: 1_000,
+                    mtime: 0,
+                    ctime: 0,
+                    cloud: true,
+                },
+                Entry {
+                    raw_name: OsStr::new("cloud_big.zip"),
+                    is_dir: false,
+                    is_link: false,
+                    size: 9_000,
+                    mtime: 0,
+                    ctime: 0,
+                    cloud: true,
+                },
+                Entry {
+                    raw_name: OsStr::new("cloud_mid.zip"),
+                    is_dir: false,
+                    is_link: false,
+                    size: 4_000,
+                    mtime: 0,
+                    ctime: 0,
+                    cloud: true,
+                },
+                Entry {
+                    raw_name: OsStr::new("cloud_dir"),
+                    is_dir: true,
+                    is_link: false,
+                    size: 99_000,
+                    mtime: 0,
+                    ctime: 0,
+                    cloud: true,
+                },
+            ];
+            for e in &entries {
+                local.consider(e);
+                cloud.consider_cloud(e);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let names: Vec<Vec<u16>> = [
+                "local.bin",
+                "cloud_small.zip",
+                "cloud_big.zip",
+                "cloud_mid.zip",
+                "cloud_dir",
+            ]
+            .iter()
+            .map(|s| s.encode_utf16().collect())
+            .collect();
+            let specs = [
+                (0usize, false, false, 5_000u64, false),
+                (1, false, false, 1_000, true),
+                (2, false, false, 9_000, true),
+                (3, false, false, 4_000, true),
+                (4, true, false, 99_000, true),
+            ];
+            for (idx, is_dir, is_link, size, is_cloud) in specs {
+                let e = Entry {
+                    raw_name: &names[idx],
+                    is_dir,
+                    is_link,
+                    size,
+                    mtime: 0,
+                    ctime: 0,
+                    cloud: is_cloud,
+                };
+                local.consider(&e);
+                cloud.consider_cloud(&e);
+            }
+        }
+        assert_eq!(local.into_vec(), vec![("local.bin".into(), 5_000)]);
+        assert_eq!(
+            cloud.into_vec(),
+            vec![
+                ("cloud_big.zip".into(), 9_000),
+                ("cloud_mid.zip".into(), 4_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn rollup_child_preserves_cloud_totals_across_folded_and_retained_subfolders() {
+        // Drive-scan threshold (keep_min = 1 MiB): cloud-only child has 0 local bytes,
+        // so it folds into parent while rolling up cloud_files and cloud_bytes.
+        let mut drive_parent = DirNode {
+            name: "OneDrive".into(),
+            bytes: 2_000_000,
+            files: 2,
+            ..Default::default()
+        };
+        let folded_cloud_child = DirNode {
+            name: "Archive".into(),
+            bytes: 0,
+            files: 12,
+            cloud_files: 12,
+            cloud_bytes: 5_000_000_000,
+            ..Default::default()
+        };
+        let folded_mixed_child = DirNode {
+            name: "Notes".into(),
+            bytes: 100_000,
+            files: 4,
+            cloud_files: 3,
+            cloud_bytes: 750_000_000,
+            ..Default::default()
+        };
+        rollup_child(&mut drive_parent, folded_cloud_child, 0, 3, 1 << 20);
+        rollup_child(&mut drive_parent, folded_mixed_child, 0, 3, 1 << 20);
+
+        assert!(drive_parent.children.is_empty());
+        assert_eq!(drive_parent.bytes, 2_100_000);
+        assert_eq!(drive_parent.other_bytes, 100_000);
+        assert_eq!(drive_parent.files, 18);
+        assert_eq!(drive_parent.cloud_files, 15);
+        assert_eq!(drive_parent.cloud_bytes, 5_750_000_000);
+
+        // Inspect mode (keep_min = 0, depth = 1): cloud-only subfolder is retained.
+        let mut inspect_parent = DirNode {
+            name: "OneDrive".into(),
+            ..Default::default()
+        };
+        let deep_cloud_child = DirNode {
+            name: "Photos".into(),
+            bytes: 0,
+            files: 5,
+            cloud_files: 5,
+            cloud_bytes: 1_200_000_000,
+            ..Default::default()
+        };
+        rollup_child(&mut inspect_parent, deep_cloud_child, 1, usize::MAX, 0);
+        assert_eq!(inspect_parent.children.len(), 1);
+        assert_eq!(inspect_parent.children[0].name, "Photos");
+        assert_eq!(inspect_parent.bytes, 0);
+        assert_eq!(inspect_parent.cloud_files, 5);
+        assert_eq!(inspect_parent.cloud_bytes, 1_200_000_000);
     }
 }
