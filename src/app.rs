@@ -473,11 +473,27 @@ impl Drop for DiskSpaceRun {
     }
 }
 
+struct DiskSpaceReady {
+    lines: Vec<String>,
+    announcement: String,
+}
+
 enum DiskSpaceState {
     Idle,
     Measuring(DiskSpaceRun),
-    Ready(platform::DiskSpaceSample),
+    Ready(DiskSpaceReady),
     Error(crate::errors::UserError),
+}
+
+impl DiskSpaceState {
+    fn ready(sample: &platform::DiskSpaceSample) -> Self {
+        let lines = disk_space_lines(sample);
+        let announcement = lines.join(" ");
+        Self::Ready(DiskSpaceReady {
+            lines,
+            announcement,
+        })
+    }
 }
 
 /// Lightweight reference to a cached `DriveState.tree` node used as an
@@ -630,12 +646,27 @@ enum InspectStage {
     Error(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InspectedChildOrderKey {
+    sort: FolderSort,
+    children_ptr: usize,
+    children_len: usize,
+    node_bytes: u64,
+}
+
 struct InspectedCache {
     path: PathBuf,
     is_file: bool,
     apps_loaded: bool,
     explanation: knowledge::Explanation,
     crumbs: Vec<(String, PathBuf)>,
+    child_order_key: Option<InspectedChildOrderKey>,
+    /// Cached sorted indices into `node.children`. `None` when
+    /// `FolderSort::Largest` already matches `node.children` (identity order),
+    /// avoiding allocating a `Vec<usize>`.
+    child_order: Option<Vec<usize>>,
+    drive_tree_rev: u64,
+    owning_drive_idx: Option<usize>,
 }
 
 struct InspectedFolder {
@@ -949,6 +980,47 @@ fn sorted_child_indices(children: &[DirNode], sort: FolderSort) -> Vec<usize> {
         }
     }
     indices
+}
+
+fn inspected_child_order_key(node: &DirNode, sort: FolderSort) -> InspectedChildOrderKey {
+    InspectedChildOrderKey {
+        sort,
+        children_ptr: node.children.as_ptr() as usize,
+        children_len: node.children.len(),
+        node_bytes: node.bytes,
+    }
+}
+
+fn children_sorted_by_largest(children: &[DirNode]) -> bool {
+    children.windows(2).all(|w| w[0].bytes >= w[1].bytes)
+}
+
+/// Computes the cached child index permutation for `children` under `sort`.
+/// Returns `None` when `sort == FolderSort::Largest` and `children` is already
+/// non-increasing by `bytes` (identity order `0..children.len()`), skipping
+/// the `Vec<usize>` allocation.
+fn compute_cached_child_order(children: &[DirNode], sort: FolderSort) -> Option<Vec<usize>> {
+    if sort == FolderSort::Largest && children_sorted_by_largest(children) {
+        None
+    } else {
+        Some(sorted_child_indices(children, sort))
+    }
+}
+
+enum ChildOrder<'a> {
+    Identity,
+    Borrowed(&'a [usize]),
+    Owned(Vec<usize>),
+}
+
+impl ChildOrder<'_> {
+    fn get(&self, idx: usize) -> usize {
+        match self {
+            ChildOrder::Identity => idx,
+            ChildOrder::Borrowed(slice) => slice[idx],
+            ChildOrder::Owned(vec) => vec[idx],
+        }
+    }
 }
 
 /// Share ratio of `bytes` within `parent_bytes`, clamped to `0.0..=1.0`.
@@ -2254,7 +2326,7 @@ impl MopperApp {
                     Some(Ok((res_gen, sample)))
                         if res_gen == self.inspect_disk_space_gen && !sample.cancelled =>
                     {
-                        self.inspect_disk_space = DiskSpaceState::Ready(sample);
+                        self.inspect_disk_space = DiskSpaceState::ready(&sample);
                     }
                     Some(Err(_))
                         if run.generation == self.inspect_disk_space_gen
@@ -8319,37 +8391,83 @@ impl MopperApp {
         }
     }
 
-    /// Populates or refreshes the cached explanation and breadcrumb paths for
-    /// `self.inspected` when the current path, file stage, or `apps_loaded`
-    /// changes.
+    /// Populates or refreshes the cached explanation, breadcrumb paths,
+    /// owning drive index, and sorted child indices for `self.inspected` when
+    /// their respective inputs change.
     fn sync_inspected_cache(&mut self) {
-        let Some(insp) = self.inspected.as_mut() else {
+        let Some(insp) = self.inspected.as_ref() else {
             return;
         };
         let path = insp.current_path();
         let is_file = matches!(insp.stage, InspectStage::File { .. });
         let apps_loaded = self.apps_loaded;
-        if insp
-            .cache
-            .as_ref()
-            .is_some_and(|c| c.path == path && c.is_file == is_file && c.apps_loaded == apps_loaded)
-        {
+        let drive_tree_rev = self.drive_tree_rev;
+        let node = insp.current_node(&self.drives);
+        let desired_child_order_key = node.map(|n| inspected_child_order_key(n, insp.sort));
+
+        let (base_valid, drive_valid, order_valid) = match insp.cache.as_ref() {
+            Some(c) => (
+                c.path == path && c.is_file == is_file && c.apps_loaded == apps_loaded,
+                c.path == path && c.drive_tree_rev == drive_tree_rev,
+                c.child_order_key == desired_child_order_key,
+            ),
+            None => (false, false, false),
+        };
+        if base_valid && drive_valid && order_valid {
             return;
         }
-        let cx = knowledge::Context {
-            dirs: &self.dirs,
-            apps: &self.apps,
-            apps_loaded,
-        };
-        let explanation = knowledge::explain(&path, is_file, &cx);
-        let crumbs = platform::ancestor_paths(&path);
-        insp.cache = Some(InspectedCache {
-            path,
-            is_file,
-            apps_loaded,
-            explanation,
-            crumbs,
+
+        let new_base = (!base_valid).then(|| {
+            let cx = knowledge::Context {
+                dirs: &self.dirs,
+                apps: &self.apps,
+                apps_loaded,
+            };
+            (
+                knowledge::explain(&path, is_file, &cx),
+                platform::ancestor_paths(&path),
+            )
         });
+        let new_owning_drive_idx = (!drive_valid).then(|| self.owning_drive_index(&path));
+        let new_child_order = (!order_valid)
+            .then(|| node.and_then(|n| compute_cached_child_order(&n.children, insp.sort)));
+
+        let Some(insp) = self.inspected.as_mut() else {
+            return;
+        };
+        if let Some(cache) = insp.cache.as_mut() {
+            if let Some((explanation, crumbs)) = new_base {
+                cache.path = path;
+                cache.is_file = is_file;
+                cache.apps_loaded = apps_loaded;
+                cache.explanation = explanation;
+                cache.crumbs = crumbs;
+            }
+            if let Some(owning_drive_idx) = new_owning_drive_idx {
+                cache.drive_tree_rev = drive_tree_rev;
+                cache.owning_drive_idx = owning_drive_idx;
+            }
+            if let Some(child_order) = new_child_order {
+                cache.child_order_key = desired_child_order_key;
+                cache.child_order = child_order;
+            }
+        } else {
+            let (explanation, crumbs) = new_base.expect("new_base computed when cache is None");
+            let owning_drive_idx =
+                new_owning_drive_idx.expect("owning_drive_idx computed when cache is None");
+            let child_order = new_child_order.expect("child_order computed when cache is None");
+            insp.cache = Some(InspectedCache {
+                path,
+                is_file,
+                apps_loaded,
+                explanation,
+                crumbs,
+                child_order_key: desired_child_order_key,
+                child_order,
+                drive_tree_rev,
+                owning_drive_idx,
+            });
+        }
     }
 
     fn drive_search_key(&self, d: &DriveState) -> DriveSearchKey {
@@ -9377,11 +9495,9 @@ impl MopperApp {
                                                 a11y::live_status_throttled(&resp, 1, &status, 2.0);
                                             });
                                         }
-                                        DiskSpaceState::Ready(sample) => {
-                                            let lines = disk_space_lines(sample);
-                                            let announcement = lines.join(" ");
+                                        DiskSpaceState::Ready(ready) => {
                                             ui.push_id("inspect_disk_space_status", |ui| {
-                                                for (i, line) in lines.iter().enumerate() {
+                                                for (i, line) in ready.lines.iter().enumerate() {
                                                     let resp = ui.add(
                                                         egui::Label::new(
                                                             RichText::new(line)
@@ -9397,7 +9513,7 @@ impl MopperApp {
                                                         a11y::live_status_throttled(
                                                             &resp,
                                                             2,
-                                                            &announcement,
+                                                            &ready.announcement,
                                                             2.0,
                                                         );
                                                     }
@@ -9641,8 +9757,24 @@ impl MopperApp {
                                         });
                                     }
                                     ui.add_space(2.0);
-                                    let child_order =
-                                        sorted_child_indices(&node.children, insp.sort);
+                                    let order_key = inspected_child_order_key(node, insp.sort);
+                                    let child_order = match insp.cache.as_ref() {
+                                        Some(cache)
+                                            if cache.child_order_key == Some(order_key) =>
+                                        {
+                                            match cache.child_order.as_deref() {
+                                                Some(indices) => ChildOrder::Borrowed(indices),
+                                                None => ChildOrder::Identity,
+                                            }
+                                        }
+                                        _ => match compute_cached_child_order(
+                                            &node.children,
+                                            insp.sort,
+                                        ) {
+                                            Some(indices) => ChildOrder::Owned(indices),
+                                            None => ChildOrder::Identity,
+                                        },
+                                    };
                                     let stride = 1.0 + 34.0 + 2.0 * ui.spacing().item_spacing.y;
                                     // Keep later auto ids (Show all, file rows, the
                                     // checklist below) independent of how many rows
@@ -9655,7 +9787,7 @@ impl MopperApp {
                                             fid == inspect_child_row_id(list_scope, child_idx)
                                         },
                                         |ui, child_idx| {
-                                            let child = &node.children[child_order[child_idx]];
+                                            let child = &node.children[child_order.get(child_idx)];
                                             ui.push_id(child_idx, |ui| {
                                                 let id = ui.scope_id().with("inspect_item");
                                                 hline(ui);
@@ -9813,8 +9945,16 @@ impl MopperApp {
                         InspectStage::Ready { .. } | InspectStage::File { .. }
                     );
                     if matches!(insp.stage, InspectStage::Ready { .. }) {
-                        if let Some(letter) = self
-                            .owning_drive_index(&current_path)
+                        let owning_drive_idx = match insp.cache.as_ref() {
+                            Some(cache)
+                                if cache.path == current_path
+                                    && cache.drive_tree_rev == self.drive_tree_rev =>
+                            {
+                                cache.owning_drive_idx
+                            }
+                            _ => self.owning_drive_index(&current_path),
+                        };
+                        if let Some(letter) = owning_drive_idx
                             .and_then(|idx| self.drives.get(idx))
                             .map(DriveState::letter)
                         {
@@ -23955,6 +24095,10 @@ mod tests {
                 apps_loaded: app.apps_loaded,
                 explanation: knowledge::explain(&base, false, &cx),
                 crumbs: vec![],
+                child_order_key: None,
+                child_order: None,
+                drive_tree_rev: app.drive_tree_rev,
+                owning_drive_idx: None,
             }),
             big_files_gen: 0,
             big_files_refresh: None,
@@ -52939,6 +53083,278 @@ mod tests {
     }
 
     #[test]
+    fn inspected_cache_reuses_and_invalidates_child_order_and_owning_drive() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mopper-inspected-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root_dir = tmp.join("SortRoot");
+        let sub_zulu = root_dir.join("Zulu");
+        std::fs::create_dir_all(&sub_zulu).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(&tmp)])).unwrap();
+        app.drain_events();
+
+        let root_node = DirNode {
+            name: "SortRoot".into(),
+            bytes: 900,
+            files: 75,
+            newest: 5_000,
+            children: vec![
+                DirNode {
+                    name: "Zulu".into(),
+                    bytes: 500,
+                    files: 5,
+                    newest: 1_000,
+                    children: vec![
+                        DirNode {
+                            name: "Beta".into(),
+                            bytes: 300,
+                            ..Default::default()
+                        },
+                        DirNode {
+                            name: "Alpha".into(),
+                            bytes: 200,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "Alpha".into(),
+                    bytes: 300,
+                    files: 50,
+                    newest: 2_000,
+                    ..Default::default()
+                },
+                DirNode {
+                    name: "Middle".into(),
+                    bytes: 100,
+                    files: 20,
+                    newest: 5_000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        app.inspected = Some(InspectedFolder {
+            root_path: root_dir.clone(),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::Largest,
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        // Initial sync: Largest on pre-sorted children skips Vec<usize> allocation (None).
+        app.sync_inspected_cache();
+        let crumbs_ptr = {
+            let cache = app.inspected.as_ref().unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.path, root_dir);
+            assert!(cache.child_order_key.is_some());
+            assert!(
+                cache.child_order.is_none(),
+                "pre-sorted Largest must use identity order without allocating"
+            );
+            assert_eq!(cache.drive_tree_rev, app.drive_tree_rev);
+            assert_eq!(cache.owning_drive_idx, Some(0));
+            cache.crumbs.as_ptr()
+        };
+
+        // Changing sort via Clicks updates only child_order without rebuilding crumbs/explanation.
+        app.apply(Clicks {
+            inspect_sort: Some(FolderSort::NameAsc),
+            ..Default::default()
+        });
+        app.sync_inspected_cache();
+        let order_ptr = {
+            let cache = app.inspected.as_ref().unwrap().cache.as_ref().unwrap();
+            assert_eq!(
+                cache.crumbs.as_ptr(),
+                crumbs_ptr,
+                "sort change must not rebuild crumbs/explanation"
+            );
+            assert_eq!(cache.child_order.as_deref(), Some(&[1, 2, 0][..]));
+            cache.child_order.as_ref().unwrap().as_ptr()
+        };
+
+        // Steady-state frame reuses the exact same cached Vec allocation.
+        app.sync_inspected_cache();
+        {
+            let cache = app.inspected.as_ref().unwrap().cache.as_ref().unwrap();
+            assert_eq!(
+                cache.child_order.as_ref().unwrap().as_ptr(),
+                order_ptr,
+                "steady-state sync must reuse cached child_order allocation"
+            );
+        }
+
+        // ScanEvent::Drives increments drive_tree_rev and updates owning_drive_idx in place.
+        let other_root = tmp.join("unrelated-drive");
+        tx.send(ScanEvent::Drives(vec![
+            test_drive(&other_root),
+            test_drive(&tmp),
+        ]))
+        .unwrap();
+        app.drain_events();
+        app.sync_inspected_cache();
+        {
+            let cache = app.inspected.as_ref().unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.drive_tree_rev, app.drive_tree_rev);
+            assert_eq!(cache.owning_drive_idx, Some(1));
+            assert_eq!(
+                cache.crumbs.as_ptr(),
+                crumbs_ptr,
+                "drive update must not rebuild crumbs/explanation"
+            );
+            assert_eq!(
+                cache.child_order.as_ref().unwrap().as_ptr(),
+                order_ptr,
+                "drive update must not rebuild child_order for Ready stage"
+            );
+        }
+
+        // Switching back to Largest releases the cached permutation back to None.
+        app.apply(Clicks {
+            inspect_sort: Some(FolderSort::Largest),
+            ..Default::default()
+        });
+        app.sync_inspected_cache();
+        assert!(app
+            .inspected
+            .as_ref()
+            .unwrap()
+            .cache
+            .as_ref()
+            .unwrap()
+            .child_order
+            .is_none());
+
+        // Navigating into a child invalidates cache and refreshes child_order_key for the child.
+        app.apply(Clicks {
+            inspect_child: Some("Zulu".into()),
+            ..Default::default()
+        });
+        assert!(app.inspected.as_ref().unwrap().cache.is_none());
+        app.sync_inspected_cache();
+        {
+            let cache = app.inspected.as_ref().unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.path, sub_zulu);
+            assert_eq!(cache.child_order_key.map(|k| k.children_len), Some(2));
+            assert!(cache.child_order.is_none());
+        }
+
+        // refresh_inspect clears the cache cleanly.
+        app.refresh_inspect();
+        assert!(app.inspected.as_ref().unwrap().cache.is_none());
+
+        app.inspected = None;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspected_cache_sorts_unsorted_synthetic_children_under_largest() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+            .unwrap();
+        app.drain_events();
+
+        app.inspected = Some(InspectedFolder {
+            root_path: PathBuf::from("/c/Unsorted"),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::Largest,
+            stage: InspectStage::Ready {
+                root_node: DirNode {
+                    name: "Unsorted".into(),
+                    bytes: 1_000,
+                    children: vec![
+                        DirNode {
+                            name: "Small".into(),
+                            bytes: 100,
+                            ..Default::default()
+                        },
+                        DirNode {
+                            name: "Big".into(),
+                            bytes: 500,
+                            ..Default::default()
+                        },
+                        DirNode {
+                            name: "TieA".into(),
+                            bytes: 200,
+                            ..Default::default()
+                        },
+                        DirNode {
+                            name: "TieB".into(),
+                            bytes: 200,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                big_files: vec![],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let rendered_names = |app: &MopperApp| -> Vec<String> {
+            painted(|ui| app.inspected_block(ui, &mut Clicks::default()))
+                .into_iter()
+                .filter(|t| matches!(t.as_str(), "Small" | "Big" | "TieA" | "TieB"))
+                .collect()
+        };
+
+        // Direct render with cache: None must still sort accurately.
+        assert_eq!(rendered_names(&app), vec!["Big", "TieA", "TieB", "Small"]);
+
+        // sync_inspected_cache must detect unsorted children and cache the permutation.
+        app.sync_inspected_cache();
+        assert_eq!(
+            app.inspected
+                .as_ref()
+                .unwrap()
+                .cache
+                .as_ref()
+                .unwrap()
+                .child_order
+                .as_deref(),
+            Some(&[1, 2, 3, 0][..])
+        );
+        assert_eq!(rendered_names(&app), vec!["Big", "TieA", "TieB", "Small"]);
+    }
+
+    #[test]
+    fn disk_space_ready_caches_formatted_lines_and_announcement() {
+        let sample = platform::DiskSpaceSample {
+            logical_bytes: 4_000_000,
+            allocated_bytes: 3_000_000,
+            files_measured: 10,
+            external_hard_link_files: 2,
+            external_hard_link_bytes: 500_000,
+            unreadable: 3,
+            ..Default::default()
+        };
+        let expected_lines = disk_space_lines(&sample);
+        let expected_announcement = expected_lines.join(" ");
+
+        let state = DiskSpaceState::ready(&sample);
+        let DiskSpaceState::Ready(ready) = &state else {
+            panic!("expected DiskSpaceState::Ready");
+        };
+        assert_eq!(ready.lines, expected_lines);
+        assert_eq!(ready.announcement, expected_announcement);
+    }
+
+    #[test]
     fn switching_drives_eases_water_and_projection_with_cubic_out_and_snaps_when_reduced() {
         for &narrow in &[false, true] {
             let (mut app, _tx) = bare_app(KnownDirs::default());
@@ -54689,7 +55105,7 @@ mod tests {
             big_files_gen: 0,
             big_files_refresh: None,
         });
-        app.inspect_disk_space = DiskSpaceState::Ready(platform::DiskSpaceSample {
+        app.inspect_disk_space = DiskSpaceState::ready(&platform::DiskSpaceSample {
             logical_bytes: 4_000_000,
             allocated_bytes: 3_000_000,
             files_measured: 10,
