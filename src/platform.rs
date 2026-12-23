@@ -3491,12 +3491,12 @@ fn write_windows_extended_dir_prefix(wide_units: impl Iterator<Item = u16>, buf:
 /// Queries allocated disk space and hard-link identity for a NUL-terminated
 /// UTF-16 Windows path (`wide_path`).
 ///
-/// Ordinary files (neither compressed, sparse, nor reparse points) use the
-/// size from `GetFileInformationByHandle` directly in a single open.
-/// Compressed or sparse non-reparse files query `FileCompressionInfo` on the
-/// already-open handle before closing, falling back to `GetCompressedFileSizeW`
-/// on error. Non-cloud reparse points (such as WOF/CompactOS) call
-/// `GetCompressedFileSizeW` so backing sizes stay exact.
+/// Every file's size on disk comes from `FileCompressionInfo` on the handle
+/// that is already open, falling back to `GetCompressedFileSizeW` on error.
+/// Never trust the attributes to say a file is stored at its full size:
+/// Windows doesn't mark CompactOS (WOF) files as compressed, sparse or a
+/// reparse point. Visible non-cloud reparse points use
+/// `GetCompressedFileSizeW`.
 #[cfg(windows)]
 unsafe fn query_file_allocation_wide(wide_path: *const u16) -> FileAllocation {
     use windows_sys::Win32::Foundation::{
@@ -3504,11 +3504,11 @@ unsafe fn query_file_allocation_wide(wide_path: *const u16) -> FileAllocation {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileCompressionInfo, GetCompressedFileSizeW, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_COMPRESSED,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
-        FILE_COMPRESSION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_SIZE, OPEN_EXISTING,
+        GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_COMPRESSION_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, INVALID_FILE_SIZE, OPEN_EXISTING,
     };
 
     // Open with FILE_READ_ATTRIBUTES + FILE_FLAG_OPEN_REPARSE_POINT so we
@@ -3553,7 +3553,7 @@ unsafe fn query_file_allocation_wide(wide_path: *const u16) -> FileAllocation {
             return FileAllocation::Unreadable;
         }
         ((high as u64) << 32) | low as u64
-    } else if attr & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+    } else {
         let mut comp: FILE_COMPRESSION_INFO = std::mem::zeroed();
         let comp_ok = GetFileInformationByHandleEx(
             h,
@@ -3572,9 +3572,6 @@ unsafe fn query_file_allocation_wide(wide_path: *const u16) -> FileAllocation {
             }
             ((high as u64) << 32) | low as u64
         }
-    } else {
-        CloseHandle(h);
-        ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64
     };
 
     let vol = info.dwVolumeSerialNumber as u64;
