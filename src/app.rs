@@ -13714,6 +13714,17 @@ impl MopperApp {
                                     let mut scroll_home = false;
                                     let mut scroll_end = false;
                                     if ui.ctx().memory(|m| m.has_focus(focus_id)) {
+                                        // egui moves focus on arrow keys before widgets see
+                                        // them, so claim Up/Down or the list loses focus.
+                                        ui.memory_mut(|m| {
+                                            m.set_focus_lock_filter(
+                                                focus_id,
+                                                egui::EventFilter {
+                                                    vertical_arrows: true,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                        });
                                         let row_step = 20.0_f32;
                                         let page_step =
                                             (ui.clip_rect().height() - row_step).max(row_step);
@@ -58515,7 +58526,11 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| {
                 update_keyboard_focus_mode(ui.ctx());
                 egui::CentralPanel::default().show(ui, |ui| {
+                    // Focusable neighbours, as in the real window: arrow keys must
+                    // scroll the list, not move focus to one of these.
+                    let _ = ui.button("Above");
                     result = app.preview_panel_inner(ui, 0, 620.0);
+                    let _ = ui.button("Below");
                 });
             });
             out.textures_delta.clear();
@@ -58568,6 +58583,10 @@ mod tests {
         assert!(
             offset_after_up < offset_after_page_down,
             "ArrowUp should scroll up (was {offset_after_page_down}, now {offset_after_up})"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(focus_id)),
+            "ArrowUp must stay consumed by the preview list"
         );
 
         // End jumps to the bottom of the list.
