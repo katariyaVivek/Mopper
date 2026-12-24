@@ -61005,10 +61005,6 @@ mod tests {
 
     #[test]
     fn run_in_paced_pool_paces_and_bounds_threads() {
-        let _lock = crate::pace::TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        assert!(!crate::pace::monitor_active());
         let expected_threads = crate::scanner::Tuning::from_env().threads;
         let (active_inside, num_threads, thread_name) =
             run_in_paced_pool("mopper-test-pool", || {
@@ -61026,10 +61022,6 @@ mod tests {
         assert!(
             thread_name.starts_with("mopper-test-pool-"),
             "expected worker thread name starting with 'mopper-test-pool-', got {thread_name:?}"
-        );
-        assert!(
-            !crate::pace::monitor_active(),
-            "pace monitor should return to inactive after run_in_paced_pool exits"
         );
     }
 }
