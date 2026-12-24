@@ -1439,6 +1439,25 @@ fn start_looking_spawn_error(name: String, err: &std::io::Error) -> Stage {
     }
 }
 
+/// Runs a parallel on-demand walk inside a scoped, bounded Rayon thread pool
+/// sized to `Tuning::from_env().threads` with low memory priority and the pace
+/// monitor awake for the full call. Falls back to running `f` on the caller
+/// thread if pool creation fails.
+fn run_in_paced_pool<R: Send>(name_prefix: &'static str, f: impl FnOnce() -> R + Send) -> R {
+    crate::pace::init_thread();
+    let _pace_guard = crate::pace::enter_active();
+    let threads = crate::scanner::Tuning::from_env().threads;
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |i| format!("{name_prefix}-{i}"))
+        .start_handler(|_| crate::pace::init_thread())
+        .build()
+    {
+        Ok(pool) => pool.install(f),
+        Err(_) => f(),
+    }
+}
+
 struct FoundView<'a> {
     name: &'a str,
     rows: &'a [usize],
@@ -2115,19 +2134,8 @@ impl MopperApp {
         match std::thread::Builder::new()
             .name("mopper-disk-space".into())
             .spawn(move || {
-                crate::pace::init_thread();
-                let _pace_guard = crate::pace::enter_active();
-                let threads = crate::scanner::Tuning::from_env().threads;
-                let run = || sample_fn(&path, &c_flag, &c_prog);
-                let sample = match rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .thread_name(|i| format!("mopper-disk-space-{i}"))
-                    .start_handler(|_| crate::pace::init_thread())
-                    .build()
-                {
-                    Ok(pool) => pool.install(run),
-                    Err(_) => run(),
-                };
+                let sample =
+                    run_in_paced_pool("mopper-disk-space", || sample_fn(&path, &c_flag, &c_prog));
                 repaint();
                 (generation, sample)
             }) {
@@ -2238,8 +2246,9 @@ impl MopperApp {
                                     older_than: 0,
                                     denied: None,
                                 };
-                                let (mut node, top) =
-                                    w.walk_with_top_direct_files(&walk_path, name, 5);
+                                let (mut node, top) = run_in_paced_pool("mopper-inspect", || {
+                                    w.walk_with_top_direct_files(&walk_path, name, 5)
+                                });
                                 let (big_files, cloud_files, free_space) = if c_flag.load(Relaxed) {
                                     (Vec::new(), Vec::new(), None)
                                 } else {
@@ -2563,10 +2572,7 @@ impl MopperApp {
         match std::thread::Builder::new()
             .name("mopper-largest-files".into())
             .spawn(move || {
-                crate::pace::init_thread();
-                let _pace_guard = crate::pace::enter_active();
-                let threads = crate::scanner::Tuning::from_env().threads;
-                let run = || {
+                let res = run_in_paced_pool("mopper-largest", || {
                     walk::scan_largest_files_and_types(
                         &walk_root,
                         walk::LARGEST_FILES_MIN_BYTES,
@@ -2574,16 +2580,7 @@ impl MopperApp {
                         &c_flag,
                         &c_cnt,
                     )
-                };
-                let res = match rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .thread_name(|i| format!("mopper-largest-{i}"))
-                    .start_handler(|_| crate::pace::init_thread())
-                    .build()
-                {
-                    Ok(pool) => pool.install(run),
-                    Err(_) => run(),
-                };
+                });
                 repaint();
                 res
             }) {
@@ -2703,21 +2700,9 @@ impl MopperApp {
         let stage = match std::thread::Builder::new()
             .name("mopper-preview".into())
             .spawn(move || {
-                crate::pace::init_thread();
-                let _pace_guard = crate::pace::enter_active();
-                let threads = crate::scanner::Tuning::from_env().threads;
-                let run = || {
+                let res = run_in_paced_pool("mopper-preview", || {
                     preview::preview_finding(&snapshot, &kept_personal, now_unix, &cancel_worker)
-                };
-                let res = match rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .thread_name(|i| format!("mopper-preview-{i}"))
-                    .start_handler(|_| crate::pace::init_thread())
-                    .build()
-                {
-                    Ok(pool) => pool.install(run),
-                    Err(_) => run(),
-                };
+                });
                 repaint();
                 res
             }) {
@@ -5286,8 +5271,10 @@ impl MopperApp {
         match std::thread::Builder::new()
             .name("mopper-left".into())
             .spawn(move || {
-                let now = apps_now(&dirs);
-                let left = uninstall::left_behind(&app, now, &dirs, &listed, &cancel_worker);
+                let left = run_in_paced_pool("mopper-left", || {
+                    let now = apps_now(&dirs);
+                    uninstall::left_behind(&app, now, &dirs, &listed, &cancel_worker)
+                });
                 if let Some(c) = ctx {
                     c.request_repaint();
                 }
@@ -61042,6 +61029,28 @@ mod tests {
                 "stale finding index should cancel and stay closed"
             );
         }
+    }
+
+    #[test]
+    fn run_in_paced_pool_paces_and_bounds_threads() {
+        let expected_threads = crate::scanner::Tuning::from_env().threads;
+        let (active_inside, num_threads, thread_name) =
+            run_in_paced_pool("mopper-test-pool", || {
+                (
+                    crate::pace::monitor_active(),
+                    rayon::current_num_threads(),
+                    std::thread::current().name().unwrap_or("").to_owned(),
+                )
+            });
+        assert!(
+            active_inside,
+            "pace monitor should be active inside run_in_paced_pool"
+        );
+        assert_eq!(num_threads, expected_threads);
+        assert!(
+            thread_name.starts_with("mopper-test-pool-"),
+            "expected worker thread name starting with 'mopper-test-pool-', got {thread_name:?}"
+        );
     }
 
     #[test]
