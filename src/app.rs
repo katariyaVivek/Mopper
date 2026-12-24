@@ -2699,8 +2699,21 @@ impl MopperApp {
         let stage = match std::thread::Builder::new()
             .name("mopper-preview".into())
             .spawn(move || {
-                let res =
-                    preview::preview_finding(&snapshot, &kept_personal, now_unix, &cancel_worker);
+                crate::pace::init_thread();
+                let _pace_guard = crate::pace::enter_active();
+                let threads = crate::scanner::Tuning::from_env().threads;
+                let run = || {
+                    preview::preview_finding(&snapshot, &kept_personal, now_unix, &cancel_worker)
+                };
+                let res = match rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name(|i| format!("mopper-preview-{i}"))
+                    .start_handler(|_| crate::pace::init_thread())
+                    .build()
+                {
+                    Ok(pool) => pool.install(run),
+                    Err(_) => run(),
+                };
                 repaint();
                 res
             }) {
