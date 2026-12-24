@@ -5797,6 +5797,19 @@ impl MopperApp {
                             });
                     });
                 a11y::landmark(&dock_resp.response, a11y::Role::Region, "Clean actions");
+                let copy_status_resp = ui.interact(
+                    Rect::from_min_size(full.min, Vec2::ZERO),
+                    clipboard_status_id(),
+                    Sense::hover(),
+                );
+                a11y::live_status(
+                    &copy_status_resp,
+                    if self.copied_key().is_some() {
+                        "Copied"
+                    } else {
+                        ""
+                    },
+                );
             });
         let drop_alpha = motion::animate_bool(
             ui.ctx(),
@@ -6511,6 +6524,7 @@ impl MopperApp {
         if let Some((key, text)) = c.copy {
             if let Some(ctx) = ctx {
                 ctx.copy_text(text);
+                ctx.request_repaint();
                 ctx.request_repaint_after(COPIED_FOR);
             }
             self.copied = Some((key, Instant::now()));
@@ -8150,7 +8164,6 @@ impl MopperApp {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let summary_clicked = copy_action_link(
                     ui,
-                    &summary_key,
                     "Copy summary",
                     &format!("Copy summary: {letter}"),
                     12.0,
@@ -8159,7 +8172,6 @@ impl MopperApp {
                 ui.label(RichText::new("·").size(12.0).color(MIST));
                 let csv_clicked = copy_action_link(
                     ui,
-                    &csv_key,
                     "Copy CSV",
                     &format!("Copy CSV: {letter}"),
                     12.0,
@@ -9188,7 +9200,6 @@ impl MopperApp {
                 ui.label(RichText::new("·").size(12.0).color(MIST));
                 if copy_action_link(
                     ui,
-                    &copy_key,
                     "Copy path",
                     &format!("Copy path: {folder_name}"),
                     12.0,
@@ -10433,7 +10444,6 @@ impl MopperApp {
                     }
                     if copy_action_link(
                         ui,
-                        &copy_path_key,
                         "Copy path",
                         &format!("Copy path: {title}"),
                         13.0,
@@ -10457,7 +10467,6 @@ impl MopperApp {
                         ui.label(RichText::new("·").size(13.0).color(MIST));
                         let summary_clicked = copy_action_link(
                             ui,
-                            &summary_key,
                             "Copy summary",
                             &format!("Copy summary: {title}"),
                             13.0,
@@ -10466,7 +10475,6 @@ impl MopperApp {
                         ui.label(RichText::new("·").size(13.0).color(MIST));
                         let csv_clicked = copy_action_link(
                             ui,
-                            &csv_key,
                             "Copy CSV",
                             &format!("Copy CSV: {title}"),
                             13.0,
@@ -14294,14 +14302,7 @@ fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Click
         if !actions.is_empty() {
             ui.label(RichText::new("·").size(12.0).color(MIST));
         }
-        if copy_action_link(
-            ui,
-            &receipt_key,
-            "Copy receipt",
-            &a11y_label,
-            12.0,
-            p.copied,
-        ) {
+        if copy_action_link(ui, "Copy receipt", &a11y_label, 12.0, p.copied) {
             let payload = export::receipt_summary(&export::ReceiptExport {
                 title: p.title,
                 letter,
@@ -17709,9 +17710,21 @@ fn bullet(ui: &mut Ui, text: &str) {
     });
 }
 
+fn clipboard_status_id() -> egui::Id {
+    egui::Id::unique("clipboard-copy-status")
+}
+
 #[cfg(test)]
 fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
-    path_action_row(ui, text, copied, false).0
+    let origin = ui.cursor().min;
+    let clicked = path_action_row(ui, text, copied, false).0;
+    let status_resp = ui.interact(
+        Rect::from_min_size(origin, Vec2::ZERO),
+        ui.scope_id().with(("path-copy-status", text)),
+        Sense::hover(),
+    );
+    a11y::live_status(&status_resp, if copied { "Copied" } else { "" });
+    clicked
 }
 
 fn path_action_row(ui: &mut Ui, text: &str, copied: bool, show_explorer: bool) -> (bool, bool) {
@@ -17719,7 +17732,7 @@ fn path_action_row(ui: &mut Ui, text: &str, copied: bool, show_explorer: bool) -
     let color = if copied { SAFE } else { SHALLOWS };
     let mut copy_clicked = false;
     let mut explorer_clicked = false;
-    let frame_resp = Frame::new()
+    Frame::new()
         .fill(ABYSS)
         .stroke(Stroke::new(1.0, SHORE))
         .corner_radius(4.0)
@@ -17778,20 +17791,14 @@ fn path_action_row(ui: &mut Ui, text: &str, copied: bool, show_explorer: bool) -
                 });
             });
         });
-    let status_resp = ui.interact(
-        Rect::from_min_size(frame_resp.response.rect.min, Vec2::ZERO),
-        ui.scope_id().with(("path-copy-status", text)),
-        Sense::hover(),
-    );
-    a11y::live_status(&status_resp, if copied { "Copied" } else { "" });
     (copy_clicked, explorer_clicked)
 }
 
-/// Inline copy action link that switches to `"Copied"` in `SAFE` and emits a
-/// polite AccessKit live status while active.
+/// Inline copy action link that switches to `"Copied"` in `SAFE` while active.
+/// Screen-reader confirmation is announced by the persistent app-level
+/// clipboard live status region in [`MopperApp::draw`].
 fn copy_action_link(
     ui: &mut Ui,
-    id_salt: &str,
     label: &str,
     accessible_label: &str,
     size: f32,
@@ -17804,16 +17811,7 @@ fn copy_action_link(
         accessible_label.to_string()
     };
     let color = if copied { SAFE } else { SHALLOWS };
-    let resp = link_color_labeled_response(ui, text, &a11y_label, size, color);
-    if copied {
-        let status_resp = ui.interact(
-            Rect::from_min_size(resp.rect.min, Vec2::ZERO),
-            ui.scope_id().with(("copy-action-status", id_salt)),
-            Sense::hover(),
-        );
-        a11y::live_status(&status_resp, "Copied");
-    }
-    resp.clicked()
+    link_color_labeled(ui, text, &a11y_label, size, color)
 }
 
 /// Returns the allocated hit-box size for a text link, enforcing at least
@@ -51195,6 +51193,418 @@ mod tests {
             }),
             "expected polite Role::Status Copied announcement for receipt"
         );
+    }
+
+    #[test]
+    fn centralized_clipboard_live_status_covers_tech_details_launch_notice_managed_and_path_row() {
+        use egui::accesskit::{Live, Role};
+
+        let status_ak_id = clipboard_status_id().accesskit_id();
+        let assert_clipboard_status = |update: &egui::accesskit::TreeUpdate,
+                                       expected_label: &str,
+                                       context: &str| {
+            let (_, node) = update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == status_ak_id)
+                .unwrap_or_else(|| panic!("persistent clipboard status node missing ({context})"));
+            assert_eq!(node.role(), Role::Status, "{context}");
+            assert_eq!(node.live(), Some(Live::Polite), "{context}");
+            assert!(node.is_live_atomic(), "{context}");
+            assert_eq!(
+                node.label().unwrap_or_default(),
+                expected_label,
+                "{context}"
+            );
+            let copied_status_count = update
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == Role::Status && n.label() == Some("Copied"))
+                .count();
+            let expected_count = usize::from(expected_label == "Copied");
+            assert_eq!(
+                copied_status_count, expected_count,
+                "expected {expected_count} active Copied Role::Status node(s) ({context})"
+            );
+        };
+
+        let path1 = PathBuf::from(r"C:\Users\Demo\AppData\Local\Temp\Thumbnails");
+        let mut f = crate::clean::tests::finding_for(vec![path1.clone()], "thumbnails");
+        f.bytes = 256 << 20;
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.drives[0]
+            .root_files
+            .push(("hiberfil.sys".into(), 12 << 30));
+        app.open_row = Some(0);
+        app.managed_open = true;
+        app.directions = Some(
+            "Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo.",
+        );
+        let fallback_folder = r"C:\Users\Demo\AppData\Local\Temp".to_string();
+        app.launch_notice = Some(platform::LaunchError::explorer(
+            crate::errors::classify_io_error(
+                &std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "os error 2: explorer.exe not found",
+                ),
+                crate::errors::IoContext::LaunchTool {
+                    tool: "File Explorer".into(),
+                },
+            ),
+            fallback_folder.clone(),
+        ));
+        app.open_tech_details.insert("launch-notice".into());
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1280.0, 1200.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // Initial uncopied frame: persistent node exists with empty label.
+        let mut init = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        init.textures_delta.clear();
+        assert_clipboard_status(
+            init.platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "",
+            "initial uncopied frame",
+        );
+
+        // 1. technical_details_disclosure -> Copy details.
+        let tech_pos = placed(&init)
+            .into_iter()
+            .find(|p| p.text == "Copy details")
+            .expect("expected Copy details link in expanded technical_details_disclosure")
+            .rect
+            .center();
+        let out = click_at(&ctx, size, tech_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t.contains("explorer.exe not found")
+            )),
+            "expected technical details CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO,
+            "c.copy must request an immediate repaint for the persistent live region"
+        );
+        let mut after_tech = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_tech.textures_delta.clear();
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "copying technical details must not move keyboard focus"
+        );
+        assert_clipboard_status(
+            after_tech
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "Copied",
+            "after technical_details_disclosure Copy details",
+        );
+
+        // Expire COPIED_FOR: same persistent NodeId returns to "".
+        if let Some((key, _)) = app.copied.take() {
+            app.copied = Some((key, Instant::now() - COPIED_FOR - Duration::from_millis(10)));
+        }
+        let mut expired = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        expired.textures_delta.clear();
+        assert!(app.copied.is_none(), "expired copied state must clear");
+        assert_clipboard_status(
+            expired
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "",
+            "after COPIED_FOR expiry",
+        );
+
+        // 2. launch_notice_card -> Copy folder path.
+        let notice_copy_pos = placed(&expired)
+            .into_iter()
+            .find(|p| p.text == "Copy folder path")
+            .expect("expected Copy folder path link in launch_notice_card")
+            .rect
+            .center();
+        let out = click_at(&ctx, size, notice_copy_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == &fallback_folder
+            )),
+            "expected launch notice fallback CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_notice = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_notice.textures_delta.clear();
+        assert_clipboard_status(
+            after_notice
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "Copied",
+            "after launch_notice_card Copy folder path",
+        );
+
+        // 3. managed_block -> Copy command.
+        app.copied = None;
+        let mut reset_managed = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        reset_managed.textures_delta.clear();
+        let cmd_pos = placed(&reset_managed)
+            .into_iter()
+            .find(|p| p.text == "Copy command")
+            .expect("expected Copy command link in managed_block")
+            .rect
+            .center();
+        let out = click_at(&ctx, size, cmd_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == "powercfg /h off"
+            )),
+            "expected managed_block CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_cmd = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_cmd.textures_delta.clear();
+        assert_clipboard_status(
+            after_cmd
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "Copied",
+            "after managed_block Copy command",
+        );
+
+        // 4. path_action_row inside full-app draw -> Copy emits exactly one Copied status node.
+        app.copied = None;
+        let mut reset_path = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        reset_path.textures_delta.clear();
+        let path_copy_pos = placed(&reset_path)
+            .into_iter()
+            .find(|p| p.text == "Copy")
+            .expect("expected Copy link in expanded path_action_row")
+            .rect
+            .center();
+        let out = click_at(&ctx, size, path_copy_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == &path1.display().to_string()
+            )),
+            "expected path_action_row CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_path = ctx.run_ui(input, |ui| app.draw(ui));
+        after_path.textures_delta.clear();
+        assert_clipboard_status(
+            after_path
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "Copied",
+            "after path_action_row Copy in full app",
+        );
+    }
+
+    #[test]
+    fn centralized_clipboard_live_status_covers_folder_and_file_context_menus() {
+        use egui::accesskit::{Live, Role};
+
+        let status_ak_id = clipboard_status_id().accesskit_id();
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Temp")], "thumbnails");
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.drives[0].status = DriveStatus::Done(2.0);
+        app.drives[0].tree = DirNode {
+            name: r"C:\".into(),
+            bytes: 200 << 30,
+            files: 50_000,
+            newest: 0,
+            children: vec![DirNode {
+                name: "Users".into(),
+                bytes: 150 << 30,
+                files: 40_000,
+                newest: 0,
+                children: vec![],
+                other_bytes: 0,
+                denied: false,
+                unreadable: 0,
+                ..Default::default()
+            }],
+            other_bytes: 0,
+            denied: false,
+            unreadable: 0,
+            ..Default::default()
+        };
+        app.drives[0].root_files = vec![("hiberfil.sys".into(), 12 << 30)];
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1280.0, 900.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        let mut init = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        init.textures_delta.clear();
+        let init_shapes = flatten_shapes(&init);
+        let folder_pos = text_rect_in_shapes(&init_shapes, "Users")
+            .expect("expected Users folder row in Largest on C:")
+            .center();
+        let file_pos = text_rect_in_shapes(&init_shapes, "hiberfil.sys")
+            .expect("expected hiberfil.sys root file row in Largest on C:")
+            .center();
+
+        // 1. folder_context_menu -> Copy path closes menu and updates persistent live status.
+        let folder_menu_shapes = click_in_ui(
+            &ctx,
+            size,
+            folder_pos,
+            egui::PointerButton::Secondary,
+            |ui| app.draw(ui),
+        );
+        let folder_copy_rect = last_text_rect_in_shapes(&folder_menu_shapes, "Copy path")
+            .expect("expected Copy path in folder_context_menu");
+        let out = click_at(&ctx, size, folder_copy_rect.center(), &mut |ui| {
+            app.draw(ui)
+        });
+        let expected_folder = Path::new(r"C:\").join("Users").display().to_string();
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == &expected_folder
+            )),
+            "expected folder_context_menu CopyText {expected_folder:?}, got {:?}",
+            out.platform_output.commands
+        );
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO,
+            "folder_context_menu copy must request immediate repaint"
+        );
+
+        let mut after_folder = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_folder.textures_delta.clear();
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "folder_context_menu must close after Copy path"
+        );
+        let folder_update = after_folder
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (_, folder_status) = folder_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == status_ak_id)
+            .expect("persistent clipboard status node must remain mounted");
+        assert_eq!(folder_status.role(), Role::Status);
+        assert_eq!(folder_status.live(), Some(Live::Polite));
+        assert!(folder_status.is_live_atomic());
+        assert_eq!(folder_status.label(), Some("Copied"));
+        assert_eq!(
+            folder_update
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == Role::Status && n.label() == Some("Copied"))
+                .count(),
+            1
+        );
+
+        // 2. file_context_menu -> Copy path closes menu and updates persistent live status.
+        app.copied = None;
+        let mut reset = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        reset.textures_delta.clear();
+        let file_menu_shapes =
+            click_in_ui(&ctx, size, file_pos, egui::PointerButton::Secondary, |ui| {
+                app.draw(ui)
+            });
+        let file_copy_rect = last_text_rect_in_shapes(&file_menu_shapes, "Copy path")
+            .expect("expected Copy path in file_context_menu");
+        let out = click_at(&ctx, size, file_copy_rect.center(), &mut |ui| app.draw(ui));
+        let expected_file = Path::new(r"C:\").join("hiberfil.sys").display().to_string();
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == &expected_file
+            )),
+            "expected file_context_menu CopyText {expected_file:?}, got {:?}",
+            out.platform_output.commands
+        );
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO,
+            "file_context_menu copy must request immediate repaint"
+        );
+
+        let mut after_file = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_file.textures_delta.clear();
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "file_context_menu must close after Copy path"
+        );
+        let file_update = after_file
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (_, file_status) = file_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == status_ak_id)
+            .expect("persistent clipboard status node must remain mounted");
+        assert_eq!(file_status.role(), Role::Status);
+        assert_eq!(file_status.live(), Some(Live::Polite));
+        assert!(file_status.is_live_atomic());
+        assert_eq!(file_status.label(), Some("Copied"));
+        assert_eq!(
+            file_update
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == Role::Status && n.label() == Some("Copied"))
+                .count(),
+            1
+        );
+
+        // Expiry clears the persistent node back to "" on the same NodeId.
+        if let Some((key, _)) = app.copied.take() {
+            app.copied = Some((key, Instant::now() - COPIED_FOR - Duration::from_millis(10)));
+        }
+        let mut expired = ctx.run_ui(input, |ui| app.draw(ui));
+        expired.textures_delta.clear();
+        let expired_update = expired
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (_, expired_status) = expired_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == status_ak_id)
+            .expect("persistent clipboard status node must remain mounted after expiry");
+        assert_eq!(expired_status.label().unwrap_or_default(), "");
     }
 
     #[test]
