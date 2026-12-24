@@ -345,6 +345,7 @@ struct Clicks {
     uninstall_clean: bool,
     found_toggle_check: Option<usize>,
     toggle_preview: Option<(PreviewSlot, usize)>,
+    retry_preview: Option<(PreviewSlot, usize)>,
     choose_folder: bool,
     inspect: Option<PathBuf>,
     inspect_trigger: Option<egui::Id>,
@@ -2652,12 +2653,15 @@ impl MopperApp {
 
     fn cancel_preview(&mut self) {
         // Dropping `PreviewWalk` sets its atomic cancel flag immediately.
-        self.preview = None;
+        if let Some(p) = self.preview.take() {
+            self.open_tech_details
+                .remove(&format!("preview-error:{}", p.finding));
+        }
     }
 
     fn cancel_preview_if(&mut self, pred: impl FnOnce(PreviewSlot) -> bool) {
         if self.preview.as_ref().is_some_and(|p| pred(p.slot)) {
-            self.preview = None;
+            self.cancel_preview();
         }
     }
 
@@ -2721,9 +2725,9 @@ impl MopperApp {
                 handle: Some(handle),
                 cancel,
             }),
-            Err(_) => PreviewStage::Error(UserError::with_next_step(
-                "Mopper couldn't start the file preview.",
-                "Close other busy apps, then open Preview files again.",
+            Err(e) => PreviewStage::Error(crate::errors::classify_io_error(
+                &e,
+                crate::errors::IoContext::StartPreviewThread,
             )),
         };
         self.preview = Some(FindingPreviewState {
@@ -2755,7 +2759,7 @@ impl MopperApp {
                         _ => {
                             state.stage = PreviewStage::Error(UserError::with_next_step(
                                 "Listing matching files stopped unexpectedly.",
-                                "Try opening Preview files again.",
+                                "Try again.",
                             ));
                             self.preview = Some(state);
                         }
@@ -6703,6 +6707,9 @@ impl MopperApp {
         }
         if let Some((slot, i)) = c.toggle_preview {
             self.toggle_preview(slot, i);
+        }
+        if let Some((slot, i)) = c.retry_preview {
+            self.start_preview(slot, i);
         }
         if c.choose_folder {
             self.inspect_return_focus = Some(choose_folder_id());
@@ -12224,7 +12231,7 @@ impl MopperApp {
                         });
                         if preview_open {
                             let panel_w = ui.available_width();
-                            self.preview_panel(ui, i, panel_w);
+                            self.preview_panel(ui, i, panel_w, c);
                         }
                     });
                 });
@@ -13359,7 +13366,7 @@ impl MopperApp {
                         }
                     });
                     if preview_open {
-                        self.preview_panel(ui, i, left_w);
+                        self.preview_panel(ui, i, left_w, c);
                         ui.add_space(4.0);
                     }
                     let explorer_a11y = format!("Show in Explorer: {}", f.title);
@@ -13691,8 +13698,8 @@ impl MopperApp {
 
     /// Inline read-only scoped file preview shown inside an expanded row or
     /// post-uninstall leftover item.
-    fn preview_panel(&self, ui: &mut Ui, i: usize, max_w: f32) {
-        let _ = self.preview_panel_inner(ui, i, max_w);
+    fn preview_panel(&self, ui: &mut Ui, i: usize, max_w: f32, c: &mut Clicks) {
+        let _ = self.preview_panel_inner(ui, i, max_w, c);
     }
 
     fn preview_panel_inner(
@@ -13700,6 +13707,7 @@ impl MopperApp {
         ui: &mut Ui,
         i: usize,
         max_w: f32,
+        c: &mut Clicks,
     ) -> Option<(Option<egui::Id>, f32)> {
         let state = self.preview.as_ref().filter(|p| p.finding == i)?;
         let f = self.findings.get(i)?;
@@ -13730,6 +13738,21 @@ impl MopperApp {
                             egui::Label::new(RichText::new(&msg).size(12.0).color(CAUTION)).wrap(),
                         );
                         a11y::live_alert(&resp, &msg);
+                        if let Some(tech) = err.technical() {
+                            ui.add_space(4.0);
+                            let key = format!("preview-error:{i}");
+                            technical_details_disclosure(
+                                ui,
+                                &key,
+                                tech,
+                                &self.open_tech_details,
+                                self.copied_key(),
+                                c,
+                            );
+                        }
+                        if link_labeled(ui, "Try again", &format!("Try again: {}", f.title), 12.0) {
+                            c.retry_preview = Some((state.slot, i));
+                        }
                         None
                     }
                     PreviewStage::Ready(res) => {
@@ -59903,7 +59926,7 @@ mod tests {
                     // Focusable neighbours, as in the real window: arrow keys must
                     // scroll the list, not move focus to one of these.
                     let _ = ui.button("Above");
-                    result = app.preview_panel_inner(ui, 0, 620.0);
+                    result = app.preview_panel_inner(ui, 0, 620.0, &mut Clicks::default());
                     let _ = ui.button("Below");
                 });
             });
@@ -59999,7 +60022,7 @@ mod tests {
     fn preview_list_exposes_a11y_region_only_when_overflowing() {
         let overflowing = preview_test_app_with_items(40);
         let tree_overflow = a11y_tree(|ui| {
-            overflowing.preview_panel(ui, 0, 620.0);
+            overflowing.preview_panel(ui, 0, 620.0, &mut Clicks::default());
         });
         let region = find_a11y(&tree_overflow, |n| {
             n.role() == a11y::Role::Region && n.label() == Some("Matched files preview")
@@ -60015,7 +60038,7 @@ mod tests {
         let mut short_focus = Some(egui::Id::NULL);
         let tree_short = a11y_tree_at(&ctx, 0.0, |ui| {
             let (focus_id, _) = short
-                .preview_panel_inner(ui, 0, 620.0)
+                .preview_panel_inner(ui, 0, 620.0, &mut Clicks::default())
                 .expect("short preview panel should render items");
             short_focus = focus_id;
         });
@@ -60808,5 +60831,188 @@ mod tests {
             c_recycle.uninstall_clean,
             "restored Recycle remaining button must be enabled and trigger uninstall_clean"
         );
+    }
+
+    #[test]
+    fn preview_error_renders_technical_details_and_inline_retry_for_row_and_leftover() {
+        let spawn_err = crate::errors::classify_io_error(
+            &std::io::Error::other("os error 1455: paging file too small"),
+            crate::errors::IoContext::StartPreviewThread,
+        );
+        let crash_err = crate::errors::UserError::with_next_step(
+            "Listing matching files stopped unexpectedly.",
+            "Try again.",
+        );
+
+        for slot in [PreviewSlot::Row(0), PreviewSlot::FoundLeftover(0)] {
+            let mut app = preview_test_app_with_items(2);
+            app.preview = Some(FindingPreviewState {
+                slot,
+                finding: 0,
+                stage: PreviewStage::Error(spawn_err.clone()),
+            });
+
+            // 1. Spawn error shows message, collapsed Technical details toggle, and Try again link.
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut clicks = Clicks::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut clicks);
+                },
+            );
+            out.textures_delta.clear();
+            let shapes = flatten_shapes(&out);
+            assert!(
+                text_rect_in_shapes(
+                    &shapes,
+                    "Mopper couldn't start the file preview. Close other busy apps and try again."
+                )
+                .is_some(),
+                "error message should render for {slot:?}"
+            );
+            let tech_toggle_rect = text_rect_in_shapes(&shapes, "▸ Technical details")
+                .expect("collapsed Technical details toggle should render when technical is Some");
+            assert!(
+                !shapes
+                    .iter()
+                    .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("1455"))),
+                "raw OS text must stay collapsed until expanded"
+            );
+            assert!(
+                text_rect_in_shapes(&shapes, "Try again").is_some(),
+                "inline Try again link should render"
+            );
+
+            // Verify accessible label for Try again and disclosure role for Technical details.
+            let tree = a11y_tree(|ui| {
+                app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+            });
+            assert!(
+                tree.nodes.iter().any(|(_, n)| n.role() == a11y::Role::Link
+                    && n.label() == Some("Try again: Thumbnails")),
+                "Try again link must expose contextual accessible label for {slot:?}"
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some("Technical details")
+                        && n.is_expanded() == Some(false)),
+                "Technical details disclosure must start collapsed for {slot:?}"
+            );
+
+            // 2. Clicking Technical details emits toggle_tech_details and expands raw OS text.
+            let mut toggle_clicks = Clicks::default();
+            let _ = click_at(
+                &ctx,
+                Vec2::new(720.0, 480.0),
+                tech_toggle_rect.center(),
+                &mut |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut toggle_clicks);
+                },
+            );
+            assert_eq!(
+                toggle_clicks.toggle_tech_details.as_deref(),
+                Some("preview-error:0")
+            );
+            app.apply(toggle_clicks);
+            assert!(app.open_tech_details.contains("preview-error:0"));
+
+            let mut expanded_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                    time: Some(1.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+                },
+            );
+            expanded_out.textures_delta.clear();
+            let expanded_shapes = flatten_shapes(&expanded_out);
+            assert!(
+                text_rect_in_shapes(&expanded_shapes, "os error 1455: paging file too small")
+                    .is_some(),
+                "expanded Technical details should show raw OS error text for {slot:?}"
+            );
+
+            let expanded_retry_rect = text_rect_in_shapes(&expanded_shapes, "Try again")
+                .expect("Try again link should remain visible when Technical details is expanded");
+
+            // 3. Clicking Try again emits Clicks::retry_preview and restarts preview in place.
+            let mut retry_clicks = Clicks::default();
+            let _ = click_at(
+                &ctx,
+                Vec2::new(720.0, 480.0),
+                expanded_retry_rect.center(),
+                &mut |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut retry_clicks);
+                },
+            );
+            assert_eq!(retry_clicks.retry_preview, Some((slot, 0)));
+            app.apply(retry_clicks);
+            assert!(
+                !app.open_tech_details.contains("preview-error:0"),
+                "restarting preview should clear open Technical details state for {slot:?}"
+            );
+            assert!(
+                app.preview_is_open(slot, 0),
+                "retry_preview must keep preview open in place for {slot:?}"
+            );
+            assert!(
+                matches!(
+                    app.preview.as_ref().map(|p| &p.stage),
+                    Some(PreviewStage::Ready(_))
+                ),
+                "retry_preview should restart preview via start_preview for {slot:?}"
+            );
+
+            // 4. Error without technical details (e.g. worker panic) omits Technical details
+            //    but still renders Try again.
+            app.preview = Some(FindingPreviewState {
+                slot,
+                finding: 0,
+                stage: PreviewStage::Error(crash_err.clone()),
+            });
+            let mut no_tech_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                    time: Some(2.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+                },
+            );
+            no_tech_out.textures_delta.clear();
+            let no_tech_shapes = flatten_shapes(&no_tech_out);
+            assert!(text_rect_in_shapes(
+                &no_tech_shapes,
+                "Listing matching files stopped unexpectedly. Try again."
+            )
+            .is_some());
+            assert!(
+                !no_tech_shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("Technical details"))),
+                "Technical details must be omitted when err.technical() is None"
+            );
+            assert!(
+                text_rect_in_shapes(&no_tech_shapes, "Try again").is_some(),
+                "Try again must still render when err.technical() is None"
+            );
+
+            // 5. Stale finding index on retry_preview exits safely without panicking.
+            app.apply(Clicks {
+                retry_preview: Some((slot, 999)),
+                ..Default::default()
+            });
+            assert!(
+                app.preview.is_none(),
+                "stale finding index should cancel and stay closed"
+            );
+        }
     }
 }
