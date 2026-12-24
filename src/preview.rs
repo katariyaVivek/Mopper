@@ -403,16 +403,15 @@ fn prune_exclusions<'a>(exclusions: &'a [&'a str], dir_norm: &str) -> ActiveExcl
 /// beyond 3 bytes) to `scratch` starting at `base_len`, matching `platform::norm`.
 fn append_norm_name(scratch: &mut String, base_len: usize, name: &str) {
     scratch.truncate(base_len);
-    for ch in name.chars() {
-        if ch == '/' {
-            scratch.push('\\');
-        } else if ch.is_ascii() {
-            scratch.push(ch.to_ascii_lowercase());
-        } else {
-            for lc in ch.to_lowercase() {
-                scratch.push(lc);
-            }
-        }
+    if name.is_ascii() {
+        scratch.extend(name.chars().map(|ch| match ch {
+            '/' => '\\',
+            _ => ch.to_ascii_lowercase(),
+        }));
+    } else {
+        // Whole-string lowercasing, as `norm` does: a final Greek sigma
+        // lowercases by its neighbours, so char by char would not match.
+        scratch.push_str(&name.to_lowercase().replace('/', "\\"));
     }
     while scratch.len() > 3 && scratch.ends_with('\\') {
         scratch.pop();
@@ -1033,6 +1032,23 @@ mod tests {
         assert_eq!(single.total_matched, 1);
         assert_eq!(single.items.len(), 1);
         assert!(single.items[0].rel_path.ends_with("/at_limit.bin"));
+    }
+
+    #[test]
+    fn append_norm_name_matches_norm_for_any_name() {
+        // "\u{3a3}" (capital sigma) lowercases differently at a word's end.
+        for name in [
+            "Plain.TXT",
+            "\u{39f}\u{394}\u{39f}\u{3a3}",
+            "\u{3a3}\u{391}\u{3a3}.Bak",
+            "\u{130}stanbul",
+            "\u{c9}T\u{c9}",
+        ] {
+            let mut scratch = String::from("c:\\users\\");
+            let base_len = scratch.len();
+            append_norm_name(&mut scratch, base_len, name);
+            assert_eq!(scratch, norm(Path::new(&format!("C:\\Users\\{name}"))));
+        }
     }
 
     #[test]
