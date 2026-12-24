@@ -375,12 +375,11 @@ pub fn unix_secs(t: std::io::Result<std::time::SystemTime>) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// "3 days ago", "14 months ago" etc. from Unix seconds.
-pub fn fmt_age(unix: u64) -> String {
+/// "3 days ago", "14 months ago" etc. from Unix seconds relative to `now`.
+pub fn fmt_age_at(unix: u64, now: u64) -> String {
     if unix == 0 {
         return "unknown".into();
     }
-    let now = now_unix();
     let d = now.saturating_sub(unix);
     let day = 86_400;
     match d {
@@ -392,6 +391,11 @@ pub fn fmt_age(unix: u64) -> String {
         x if x < 730 * day => format!("{} months ago", x / (30 * day)),
         x => format!("{} years ago", x / (365 * day)),
     }
+}
+
+/// "3 days ago", "14 months ago" etc. from Unix seconds.
+pub fn fmt_age(unix: u64) -> String {
+    fmt_age_at(unix, now_unix())
 }
 
 #[cfg(test)]
@@ -496,5 +500,25 @@ mod tests {
         if let Some(before) = UNIX_EPOCH.checked_sub(Duration::from_secs(10)) {
             assert_eq!(unix_secs(Ok(before)), 0);
         }
+    }
+
+    #[test]
+    fn fmt_age_at_formats_all_buckets_deterministically() {
+        let day = 86_400;
+        let now = 2_000_000_000u64;
+        assert_eq!(fmt_age_at(0, now), "unknown");
+        assert_eq!(fmt_age_at(now + 500, now), "within the last hour");
+        assert_eq!(fmt_age_at(now - 3599, now), "within the last hour");
+        assert_eq!(fmt_age_at(now - 3600, now), "an hour ago");
+        assert_eq!(fmt_age_at(now - 7199, now), "an hour ago");
+        assert_eq!(fmt_age_at(now - 7200, now), "2 hours ago");
+        assert_eq!(fmt_age_at(now - (day - 1), now), "23 hours ago");
+        assert_eq!(fmt_age_at(now - day, now), "yesterday");
+        assert_eq!(fmt_age_at(now - (2 * day - 1), now), "yesterday");
+        assert_eq!(fmt_age_at(now - 2 * day, now), "2 days ago");
+        assert_eq!(fmt_age_at(now - 59 * day, now), "59 days ago");
+        assert_eq!(fmt_age_at(now - 60 * day, now), "2 months ago");
+        assert_eq!(fmt_age_at(now - 729 * day, now), "24 months ago");
+        assert_eq!(fmt_age_at(now - 730 * day, now), "2 years ago");
     }
 }

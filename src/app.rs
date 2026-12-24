@@ -29,7 +29,7 @@ use eframe::egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Frame,
     Id, Margin, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, TextFormat, Ui, UiBuilder, Vec2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -457,10 +457,193 @@ enum PreviewSlot {
     FoundLeftover(usize),
 }
 
+/// Maximum number of completed `PreviewResult` entries kept in memory.
+const PREVIEW_CACHE_CAP: usize = 16;
+
+/// Cache key identifying a finding's preview inputs so cached results are only
+/// reused when the finding's scope, paths, exclusions, kept personal items, and
+/// scan timestamp still match.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PreviewCacheKey {
+    paths: Vec<PathBuf>,
+    rule: Option<&'static str>,
+    scope: Scope,
+    exclude: Vec<PathBuf>,
+    kept_personal: Vec<PathBuf>,
+    measured_at: u64,
+}
+
+impl PreviewCacheKey {
+    fn new(f: &Finding, mut kept_personal: Vec<PathBuf>) -> Self {
+        kept_personal.sort();
+        Self {
+            paths: f.paths.clone(),
+            rule: f.rule,
+            scope: f.scope,
+            exclude: f.exclude.clone(),
+            kept_personal,
+            measured_at: f.measured_at,
+        }
+    }
+
+    fn overlaps_any(&self, paths: &[PathBuf]) -> bool {
+        self.paths
+            .iter()
+            .any(|kp| paths.iter().any(|p| is_within(p, kp) || is_within(kp, p)))
+    }
+}
+
+/// Bounded in-memory LRU cache of completed `PreviewResult` walks.
+#[derive(Default)]
+struct PreviewCache {
+    entries: VecDeque<(PreviewCacheKey, preview::PreviewResult)>,
+}
+
+impl PreviewCache {
+    fn get(&mut self, key: &PreviewCacheKey) -> Option<preview::PreviewResult> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let result = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(result)
+    }
+
+    fn insert(&mut self, key: PreviewCacheKey, result: preview::PreviewResult) {
+        if result.cancelled || result.from_seen {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= PREVIEW_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, result));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn invalidate_paths(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        self.entries.retain(|(k, _)| !k.overlaps_any(paths));
+    }
+
+    fn invalidate_finding(&mut self, f: &Finding) {
+        if f.paths.is_empty() {
+            self.entries
+                .retain(|(k, _)| !(k.paths.is_empty() && k.rule == f.rule));
+        } else {
+            self.invalidate_paths(&f.paths);
+        }
+    }
+}
+
+fn preview_action_label(action: Action) -> (&'static str, Color32) {
+    match action {
+        Action::DeleteNow => ("Delete now", CAUTION),
+        Action::Recycle => ("Recycle Bin", MIST),
+    }
+}
+
+/// Precomputed display strings for a ready inline file preview, built once
+/// when the preview enters `Ready` so repaints allocate zero formatting strings
+/// and perform zero clock syscalls.
+struct ReadyPreview {
+    result: preview::PreviewResult,
+    summary: String,
+    exclusion_summary: Option<String>,
+    missing_note: Option<String>,
+    unreadable_note: Option<String>,
+    item_meta: Vec<String>,
+}
+
+impl ReadyPreview {
+    fn new(result: preview::PreviewResult, f: &Finding, now_unix: u64) -> Self {
+        let (action_text, _) = preview_action_label(f.action);
+        let all_missing = !f.paths.is_empty() && result.missing_roots as usize >= f.paths.len();
+        let summary = if all_missing && result.total_matched == 0 {
+            if f.paths.len() == 1 {
+                "This folder is no longer on disk. It may have already been removed or moved."
+                    .to_string()
+            } else {
+                "These folders are no longer on disk. They may have already been removed or moved."
+                    .to_string()
+            }
+        } else if result.total_matched == 0 {
+            format!("No matching files found · {action_text}")
+        } else if result.total_matched > result.items.len() as u64 {
+            format!(
+                "Showing largest {} of {} matched files ({}) · {action_text}",
+                fmt_count(result.items.len() as u64),
+                fmt_count(result.total_matched),
+                amount(result.total_bytes),
+            )
+        } else {
+            let noun = if result.total_matched == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            format!(
+                "{} matched {noun} ({}) · {action_text}",
+                fmt_count(result.total_matched),
+                amount(result.total_bytes),
+            )
+        };
+        let exclusion_summary = preview_exclusion_summary(&result, f.scope.min_age_days);
+        let missing_note =
+            if result.missing_roots > 0 && !(all_missing && result.total_matched == 0) {
+                if result.missing_roots == 1 {
+                    Some("1 folder is no longer on disk.".to_string())
+                } else {
+                    Some(format!(
+                        "{} are no longer on disk.",
+                        plural(result.missing_roots, "folder", "folders")
+                    ))
+                }
+            } else {
+                None
+            };
+        let unreadable_note = if result.unreadable_dirs > 0 {
+            Some(format!(
+                "{} couldn't be listed.",
+                plural(result.unreadable_dirs, "folder", "folders")
+            ))
+        } else {
+            None
+        };
+        let item_meta = result
+            .items
+            .iter()
+            .map(|item| {
+                let size_str = amount(item.bytes);
+                if item.mtime > 0 {
+                    format!("{size_str} · {}", fmt_age_at(item.mtime, now_unix))
+                } else {
+                    format!("{size_str} · from scan")
+                }
+            })
+            .collect();
+        Self {
+            result,
+            summary,
+            exclusion_summary,
+            missing_note,
+            unreadable_note,
+            item_meta,
+        }
+    }
+}
+
 /// A running `mopper-preview` background thread. Dropping it cancels the walk.
 struct PreviewWalk {
     handle: Option<std::thread::JoinHandle<preview::PreviewResult>>,
     cancel: Arc<AtomicBool>,
+    cache_key: PreviewCacheKey,
 }
 
 impl Drop for PreviewWalk {
@@ -471,7 +654,7 @@ impl Drop for PreviewWalk {
 
 enum PreviewStage {
     Loading(PreviewWalk),
-    Ready(preview::PreviewResult),
+    Ready(ReadyPreview),
     Error(crate::errors::UserError),
 }
 
@@ -1750,6 +1933,8 @@ pub struct MopperApp {
     include_personal: std::collections::HashSet<(usize, usize)>,
     /// Active inline scoped file preview (expanded row or post-uninstall leftover).
     preview: Option<FindingPreviewState>,
+    /// Bounded in-memory cache of completed `PreviewResult` walks.
+    preview_cache: PreviewCache,
     /// Post-uninstall leftover finding indices explicitly unchecked in `found_panel`.
     found_unchecked: std::collections::HashSet<usize>,
     open_folder: Vec<String>,
@@ -1921,6 +2106,7 @@ impl MopperApp {
             open_kept: false,
             include_personal: Default::default(),
             preview: None,
+            preview_cache: PreviewCache::default(),
             found_unchecked: Default::default(),
             open_folder: vec![],
             largest_all: false,
@@ -2675,13 +2861,15 @@ impl MopperApp {
         let Some(f) = self.findings.get(finding) else {
             return;
         };
+        let now_unix = (self.clock)();
         // Named-file rules (Scope::only_files) render Finding::seen immediately
         // with zero disk I/O.
         if !f.scope.only_files.is_empty() {
+            let ready = ReadyPreview::new(preview::from_seen(f), f, now_unix);
             self.preview = Some(FindingPreviewState {
                 slot,
                 finding,
-                stage: PreviewStage::Ready(preview::from_seen(f)),
+                stage: PreviewStage::Ready(ready),
             });
             return;
         }
@@ -2692,8 +2880,17 @@ impl MopperApp {
             .filter(|&(k, _)| !self.include_personal.contains(&(finding, k)))
             .map(|(_, p)| p.path.clone())
             .collect();
+        let cache_key = PreviewCacheKey::new(f, kept_personal.clone());
+        if let Some(cached) = self.preview_cache.get(&cache_key) {
+            let ready = ReadyPreview::new(cached, f, now_unix);
+            self.preview = Some(FindingPreviewState {
+                slot,
+                finding,
+                stage: PreviewStage::Ready(ready),
+            });
+            return;
+        }
         let snapshot = f.clone();
-        let now_unix = (self.clock)();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = cancel.clone();
         let repaint = repaint_window();
@@ -2709,6 +2906,7 @@ impl MopperApp {
             Ok(handle) => PreviewStage::Loading(PreviewWalk {
                 handle: Some(handle),
                 cancel,
+                cache_key,
             }),
             Err(e) => PreviewStage::Error(crate::errors::classify_io_error(
                 &e,
@@ -2733,13 +2931,18 @@ impl MopperApp {
         if finished {
             if let Some(mut state) = self.preview.take() {
                 if let PreviewStage::Loading(mut walk) = state.stage {
+                    let cache_key = std::mem::take(&mut walk.cache_key);
                     match walk.handle.take().map(|h| h.join()) {
                         Some(Ok(res)) if res.cancelled => {
-                            // Cancelled before completion: leave closed.
+                            // Cancelled before completion: leave closed and do not cache.
                         }
                         Some(Ok(res)) => {
-                            state.stage = PreviewStage::Ready(res);
-                            self.preview = Some(state);
+                            self.preview_cache.insert(cache_key, res.clone());
+                            if let Some(f) = self.findings.get(state.finding) {
+                                let ready = ReadyPreview::new(res, f, (self.clock)());
+                                state.stage = PreviewStage::Ready(ready);
+                                self.preview = Some(state);
+                            }
                         }
                         _ => {
                             state.stage = PreviewStage::Error(UserError::with_next_step(
@@ -3246,6 +3449,9 @@ impl MopperApp {
             if let Some(f) = self.findings.get_mut(i) {
                 f.denied.retain(|p| !done.contains(p.as_path()));
             }
+            if let Some(f) = self.findings.get(i) {
+                self.preview_cache.invalidate_finding(f);
+            }
         }
         (completed, read, added, still)
     }
@@ -3323,6 +3529,7 @@ impl MopperApp {
         self.open_kept = false;
         self.include_personal.clear();
         self.cancel_preview();
+        self.preview_cache.clear();
         self.found_unchecked.clear();
         self.open_folder.clear();
         self.largest_all = false;
@@ -3459,6 +3666,8 @@ impl MopperApp {
                         self.outcome[i] = None;
                         self.include_personal.retain(|(j, _)| *j != i);
                         self.finding_search_text[i] = finding_search_text(&f);
+                        self.preview_cache.invalidate_finding(&self.findings[i]);
+                        self.preview_cache.invalidate_finding(&f);
                         self.findings[i] = *f;
                     } else {
                         self.checked.push(f.default_selected());
@@ -3466,6 +3675,7 @@ impl MopperApp {
                         self.finding_drive.push(drive);
                         self.finding_search_text.push(finding_search_text(&f));
                         self.order[f.group as usize].push(self.findings.len());
+                        self.preview_cache.invalidate_finding(&f);
                         self.findings.push(*f);
                     }
                     self.findings_rev = self.findings_rev.wrapping_add(1);
@@ -3673,6 +3883,10 @@ impl MopperApp {
         if self.finding_search_text.len() < self.findings.len() {
             self.finding_search_text = self.findings.iter().map(finding_search_text).collect();
         }
+        let mut removed_paths: Vec<PathBuf> = Vec::new();
+        if let Some(d) = self.drives.get(drive) {
+            removed_paths.push(d.info.root.clone());
+        }
         let mut remap: Vec<Option<usize>> = Vec::with_capacity(self.findings.len());
         let mut next = 0usize;
         for i in 0..self.findings.len() {
@@ -3680,6 +3894,7 @@ impl MopperApp {
                 remap.push(Some(next));
                 next += 1;
             } else {
+                removed_paths.extend(self.findings[i].paths.iter().cloned());
                 remap.push(None);
             }
         }
@@ -3739,6 +3954,7 @@ impl MopperApp {
             .filter_map(|(i, k)| remap.get(i).copied().flatten().map(|new_i| (new_i, k)))
             .collect();
         self.cancel_preview();
+        self.preview_cache.invalidate_paths(&removed_paths);
         self.found_unchecked = self
             .found_unchecked
             .drain()
@@ -4035,6 +4251,7 @@ impl MopperApp {
         P: FnMut(&Path) -> std::io::Result<M> + Send + 'static,
     {
         self.cancel_preview();
+        self.preview_cache.clear();
         struct CleanJob {
             index: usize,
             finding: Finding,
@@ -4285,6 +4502,7 @@ impl MopperApp {
             if preview_overlaps {
                 self.cancel_preview();
             }
+            self.preview_cache.invalidate_paths(&cleaned_paths);
         }
     }
 
@@ -4334,6 +4552,9 @@ impl MopperApp {
         self.checked[i] = false;
         if self.preview.as_ref().is_some_and(|p| p.finding == i) {
             self.cancel_preview();
+        }
+        if let Some(f) = self.findings.get(i) {
+            self.preview_cache.invalidate_finding(f);
         }
         d
     }
@@ -5292,6 +5513,7 @@ impl MopperApp {
     /// What the app left goes under App leftovers (unticked, decision 9),
     /// and the window asks about it under the app's row.
     fn found(&mut self, app: &InstalledApp, left: uninstall::Left) -> Stage {
+        self.preview_cache.clear();
         let mut rows = Vec::new();
         for f in left.findings {
             if let Some(i) = self
@@ -6345,6 +6567,9 @@ impl MopperApp {
             if !self.include_personal.remove(&pk) && self.findings[pk.0].cleanable() {
                 self.include_personal.insert(pk);
             }
+            if let Some(f) = self.findings.get(pk.0) {
+                self.preview_cache.invalidate_finding(f);
+            }
             if let Some(slot) = self
                 .preview
                 .as_ref()
@@ -6373,13 +6598,20 @@ impl MopperApp {
             let preview_target = self.preview.as_ref().map(|p| (p.slot, p.finding));
             let preview_had_personal = preview_target
                 .is_some_and(|(_, f)| self.include_personal.iter().any(|&(i, _)| i == f));
+            let mut changed_personal_findings: Vec<usize> = Vec::new();
             if let Some(g) = c.clear_group {
                 let visible = self.checklist_matches_cached(g).into_owned();
                 for &i in &visible {
                     self.checked[i] = false;
                 }
                 let mut personal = std::mem::take(&mut self.include_personal);
-                personal.retain(|&(i, _)| !visible.contains(&i));
+                personal.retain(|&(i, _)| {
+                    let remove = visible.contains(&i);
+                    if remove {
+                        changed_personal_findings.push(i);
+                    }
+                    !remove
+                });
                 self.include_personal = personal;
             }
             if c.clear_selection {
@@ -6389,7 +6621,13 @@ impl MopperApp {
                     }
                 }
                 let mut personal = std::mem::take(&mut self.include_personal);
-                personal.retain(|&(i, _)| self.finding_drive_of(i) != self.drive_sel);
+                personal.retain(|&(i, _)| {
+                    let remove = self.finding_drive_of(i) == self.drive_sel;
+                    if remove {
+                        changed_personal_findings.push(i);
+                    }
+                    !remove
+                });
                 self.include_personal = personal;
             }
             if c.reset_selection {
@@ -6399,8 +6637,19 @@ impl MopperApp {
                     }
                 }
                 let mut personal = std::mem::take(&mut self.include_personal);
-                personal.retain(|&(i, _)| self.finding_drive_of(i) != self.drive_sel);
+                personal.retain(|&(i, _)| {
+                    let remove = self.finding_drive_of(i) == self.drive_sel;
+                    if remove {
+                        changed_personal_findings.push(i);
+                    }
+                    !remove
+                });
                 self.include_personal = personal;
+            }
+            for i in changed_personal_findings {
+                if let Some(f) = self.findings.get(i) {
+                    self.preview_cache.invalidate_finding(f);
+                }
             }
             if preview_had_personal {
                 if let Some((slot, finding)) = preview_target {
@@ -6529,6 +6778,8 @@ impl MopperApp {
                             self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                             self.drive_search_cache = None;
                             self.cancel_preview();
+                            self.preview_cache
+                                .invalidate_paths(std::slice::from_ref(&root));
                             if self.largest_files.drive_root.as_ref() == Some(&root) {
                                 self.reset_largest_files();
                             }
@@ -13702,10 +13953,7 @@ impl MopperApp {
     ) -> Option<(Option<egui::Id>, f32)> {
         let state = self.preview.as_ref().filter(|p| p.finding == i)?;
         let f = self.findings.get(i)?;
-        let (action_text, action_color) = match f.action {
-            Action::DeleteNow => ("Delete now", CAUTION),
-            Action::Recycle => ("Recycle Bin", MIST),
-        };
+        let (action_text, action_color) = preview_action_label(f.action);
         Frame::new()
             .fill(ABYSS)
             .stroke(Stroke::new(1.0, SHORE))
@@ -13746,70 +13994,27 @@ impl MopperApp {
                         }
                         None
                     }
-                    PreviewStage::Ready(res) => {
-                        let all_missing = !f.paths.is_empty()
-                            && res.missing_roots as usize >= f.paths.len();
-                        let summary = if all_missing && res.total_matched == 0 {
-                            if f.paths.len() == 1 {
-                                "This folder is no longer on disk. It may have already been removed or moved.".to_string()
-                            } else {
-                                "These folders are no longer on disk. They may have already been removed or moved.".to_string()
-                            }
-                        } else if res.total_matched == 0 {
-                            format!("No matching files found · {action_text}")
-                        } else if res.total_matched > res.items.len() as u64 {
-                            format!(
-                                "Showing largest {} of {} matched files ({}) · {action_text}",
-                                fmt_count(res.items.len() as u64),
-                                fmt_count(res.total_matched),
-                                amount(res.total_bytes),
-                            )
-                        } else {
-                            let noun = if res.total_matched == 1 {
-                                "file"
-                            } else {
-                                "files"
-                            };
-                            format!(
-                                "{} matched {noun} ({}) · {action_text}",
-                                fmt_count(res.total_matched),
-                                amount(res.total_bytes),
-                            )
-                        };
+                    PreviewStage::Ready(ready) => {
+                        let res = &ready.result;
                         let resp = ui.add(
-                            egui::Label::new(RichText::new(&summary).size(12.0).color(FOAM)).wrap(),
+                            egui::Label::new(RichText::new(&ready.summary).size(12.0).color(FOAM))
+                                .wrap(),
                         );
-                        a11y::live_status(&resp, &summary);
+                        a11y::live_status(&resp, &ready.summary);
 
-                        if let Some(excl) = preview_exclusion_summary(res, f.scope.min_age_days) {
+                        if let Some(excl) = &ready.exclusion_summary {
                             ui.add(
                                 egui::Label::new(RichText::new(excl).size(12.0).color(MIST)).wrap(),
                             );
                         }
-                        if res.missing_roots > 0 && !(all_missing && res.total_matched == 0) {
-                            let note = if res.missing_roots == 1 {
-                                "1 folder is no longer on disk.".to_string()
-                            } else {
-                                format!(
-                                    "{} are no longer on disk.",
-                                    plural(res.missing_roots, "folder", "folders")
-                                )
-                            };
+                        if let Some(note) = &ready.missing_note {
                             ui.add(
                                 egui::Label::new(RichText::new(note).size(12.0).color(MIST)).wrap(),
                             );
                         }
-                        if res.unreadable_dirs > 0 {
+                        if let Some(note) = &ready.unreadable_note {
                             ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "{} couldn't be listed.",
-                                        plural(res.unreadable_dirs, "folder", "folders")
-                                    ))
-                                    .size(12.0)
-                                    .color(MIST),
-                                )
-                                .wrap(),
+                                egui::Label::new(RichText::new(note).size(12.0).color(MIST)).wrap(),
                             );
                         }
                         if res.missing_roots > 0 && self.can_scan_again() {
@@ -13886,36 +14091,26 @@ impl MopperApp {
                                         }
                                     }
 
+                                    let meta_font = role_font(TypeRole::Caption);
+                                    let action_galley = ui.painter().layout_no_wrap(
+                                        action_text.into(),
+                                        meta_font.clone(),
+                                        action_color,
+                                    );
+                                    let act_w = action_galley.size().x;
                                     let last_idx = res.items.len().saturating_sub(1);
                                     for (idx, item) in res.items.iter().enumerate() {
-                                        let size_str = amount(item.bytes);
-                                        let age_str = if item.mtime > 0 {
-                                            fmt_age(item.mtime)
-                                        } else {
-                                            "from scan".to_string()
-                                        };
+                                        let meta_text =
+                                            ready.item_meta.get(idx).map_or("", String::as_str);
                                         let row_resp = ui
                                             .horizontal_top(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                                let meta_text = format!("{size_str} · {age_str}");
-                                                let meta_w = ui
-                                                    .painter()
-                                                    .layout_no_wrap(
-                                                        meta_text.clone(),
-                                                        FontId::proportional(12.0),
-                                                        MIST,
-                                                    )
-                                                    .size()
-                                                    .x;
-                                                let act_w = ui
-                                                    .painter()
-                                                    .layout_no_wrap(
-                                                        action_text.into(),
-                                                        FontId::proportional(12.0),
-                                                        action_color,
-                                                    )
-                                                    .size()
-                                                    .x;
+                                                let meta_galley = ui.painter().layout_no_wrap(
+                                                    meta_text.to_owned(),
+                                                    meta_font.clone(),
+                                                    MIST,
+                                                );
+                                                let meta_w = meta_galley.size().x;
                                                 let right_w = meta_w + act_w + 16.0;
                                                 let path_w =
                                                     (ui.available_width() - right_w).max(80.0);
@@ -13937,16 +14132,8 @@ impl MopperApp {
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Min),
                                                     |ui| {
-                                                        ui.label(
-                                                            RichText::new(action_text)
-                                                                .size(12.0)
-                                                                .color(action_color),
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(meta_text)
-                                                                .size(12.0)
-                                                                .color(MIST),
-                                                        );
+                                                        ui.label(Arc::clone(&action_galley));
+                                                        ui.label(meta_galley);
                                                     },
                                                 );
                                             })
@@ -59851,9 +60038,10 @@ mod tests {
             .expect("preview should open immediately");
         assert_eq!(state.slot, PreviewSlot::Row(0));
         assert_eq!(state.finding, 0);
-        let PreviewStage::Ready(res) = &state.stage else {
+        let PreviewStage::Ready(ready) = &state.stage else {
             panic!("named-file rule preview must be Ready immediately without background thread");
         };
+        let res = &ready.result;
         assert!(res.from_seen);
         assert_eq!(res.total_matched, 2);
         assert_eq!(res.items[0].rel_path, "thumbcache_256.db");
@@ -60141,6 +60329,7 @@ mod tests {
                 stage: PreviewStage::Loading(PreviewWalk {
                     handle: None,
                     cancel: cancel.clone(),
+                    cache_key: PreviewCacheKey::default(),
                 }),
             });
             cancel
@@ -60258,6 +60447,7 @@ mod tests {
                 stage: PreviewStage::Loading(PreviewWalk {
                     handle: None,
                     cancel: cancel.clone(),
+                    cache_key: PreviewCacheKey::default(),
                 }),
             });
             cancel
@@ -60267,11 +60457,11 @@ mod tests {
             for _ in 0..200 {
                 let _ = app.poll_preview();
                 if let Some(FindingPreviewState {
-                    stage: PreviewStage::Ready(res),
+                    stage: PreviewStage::Ready(ready),
                     ..
                 }) = app.preview.as_ref()
                 {
-                    return res.clone();
+                    return ready.result.clone();
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -60431,6 +60621,7 @@ mod tests {
                 stage: PreviewStage::Loading(PreviewWalk {
                     handle: None,
                     cancel: cancel.clone(),
+                    cache_key: PreviewCacheKey::default(),
                 }),
             });
             cancel
@@ -60498,10 +60689,11 @@ mod tests {
         // 3. Overlapping parent preview is cancelled when its child finding is cleaned.
         {
             let mut app = make_app();
+            let ready = ReadyPreview::new(preview::PreviewResult::default(), &app.findings[0], 0);
             app.preview = Some(FindingPreviewState {
                 slot: PreviewSlot::Row(0),
                 finding: 0,
-                stage: PreviewStage::Ready(preview::PreviewResult::default()),
+                stage: PreviewStage::Ready(ready),
             });
             let r = deleted_receipt();
             app.clean_state = CleanState::Running {
@@ -61059,13 +61251,18 @@ mod tests {
         app.scans_running = 0;
 
         // 1. Single-root finding with missing root shows plain-English copy and clickable Scan again.
+        let single_missing = ReadyPreview::new(
+            preview::PreviewResult {
+                missing_roots: 1,
+                ..Default::default()
+            },
+            &app.findings[0],
+            0,
+        );
         app.preview = Some(FindingPreviewState {
             slot: PreviewSlot::Row(0),
             finding: 0,
-            stage: PreviewStage::Ready(preview::PreviewResult {
-                missing_roots: 1,
-                ..Default::default()
-            }),
+            stage: PreviewStage::Ready(single_missing),
         });
 
         let render_preview = |app: &MopperApp| {
@@ -61144,10 +61341,8 @@ mod tests {
         app.findings[0]
             .paths
             .push(PathBuf::from(r"C:\Users\Demo\AppData\Local\GoneRoot"));
-        app.preview = Some(FindingPreviewState {
-            slot: PreviewSlot::Row(0),
-            finding: 0,
-            stage: PreviewStage::Ready(preview::PreviewResult {
+        let partial_missing = ReadyPreview::new(
+            preview::PreviewResult {
                 items: vec![preview::PreviewItem {
                     rel_path: "AliveRoot/cache.bin".into(),
                     bytes: 4096,
@@ -61157,7 +61352,14 @@ mod tests {
                 total_bytes: 4096,
                 missing_roots: 1,
                 ..Default::default()
-            }),
+            },
+            &app.findings[0],
+            0,
+        );
+        app.preview = Some(FindingPreviewState {
+            slot: PreviewSlot::Row(0),
+            finding: 0,
+            stage: PreviewStage::Ready(partial_missing),
         });
         let partial_shapes = render_preview(&app);
         assert!(
@@ -61262,5 +61464,438 @@ mod tests {
             vec![r"Preview files: C:\Users\Demo\AppData\Local\OldApp"],
             "fully recycled leftover row must hide Preview files while partial row keeps it"
         );
+    }
+
+    #[test]
+    fn ready_preview_precomputes_strings_matching_expected_copy() {
+        let now = 2_000_000_000u64;
+        let mut f = test_finding(
+            "Temp cache",
+            "Rebuilt automatically.",
+            Some("chrome_cache"),
+            10 << 20,
+            r"C:\Cache\One",
+        );
+        f.action = Action::DeleteNow;
+        f.scope.min_age_days = 7;
+
+        // 1. Truncated matched list + exclusions + unreadable + item_meta (with and without mtime).
+        let res = preview::PreviewResult {
+            items: vec![
+                preview::PreviewItem {
+                    rel_path: "big.bin".into(),
+                    bytes: 4 * 1024 * 1024,
+                    mtime: now - 3 * 86_400,
+                },
+                preview::PreviewItem {
+                    rel_path: "seen.bin".into(),
+                    bytes: 2048,
+                    mtime: 0,
+                },
+            ],
+            total_matched: 250,
+            total_bytes: 10 * 1024 * 1024,
+            excluded_by_age: 4,
+            excluded_personal: 1,
+            unreadable_dirs: 2,
+            ..Default::default()
+        };
+        let ready = ReadyPreview::new(res, &f, now);
+        assert_eq!(
+            ready.summary,
+            format!(
+                "Showing largest 2 of 250 matched files ({}) · Delete now",
+                amount(10 * 1024 * 1024)
+            )
+        );
+        assert_eq!(
+            ready.exclusion_summary.as_deref(),
+            Some("Untouched: 4 files newer than 7 days kept, 1 personal item kept.")
+        );
+        assert_eq!(ready.missing_note, None);
+        assert_eq!(
+            ready.unreadable_note.as_deref(),
+            Some("2 folders couldn't be listed.")
+        );
+        assert_eq!(
+            ready.item_meta,
+            vec![
+                format!("{} · 3 days ago", amount(4 * 1024 * 1024)),
+                format!("{} · from scan", amount(2048)),
+            ]
+        );
+
+        // 2. Exact single match and Recycle Bin action.
+        f.action = Action::Recycle;
+        let one = ReadyPreview::new(
+            preview::PreviewResult {
+                items: vec![preview::PreviewItem {
+                    rel_path: "only.log".into(),
+                    bytes: 512,
+                    mtime: now - 100,
+                }],
+                total_matched: 1,
+                total_bytes: 512,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            one.summary,
+            format!("1 matched file ({}) · Recycle Bin", amount(512))
+        );
+        assert_eq!(
+            one.item_meta,
+            vec![format!("{} · within the last hour", amount(512))]
+        );
+
+        // 3. Zero matches (root exists) vs all missing (single & multi root) vs partial missing.
+        let empty = ReadyPreview::new(preview::PreviewResult::default(), &f, now);
+        assert_eq!(empty.summary, "No matching files found · Recycle Bin");
+        assert_eq!(empty.missing_note, None);
+
+        let all_missing_one = ReadyPreview::new(
+            preview::PreviewResult {
+                missing_roots: 1,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            all_missing_one.summary,
+            "This folder is no longer on disk. It may have already been removed or moved."
+        );
+        assert_eq!(all_missing_one.missing_note, None);
+
+        f.paths.push(PathBuf::from(r"C:\Cache\Two"));
+        let all_missing_two = ReadyPreview::new(
+            preview::PreviewResult {
+                missing_roots: 2,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            all_missing_two.summary,
+            "These folders are no longer on disk. They may have already been removed or moved."
+        );
+        assert_eq!(all_missing_two.missing_note, None);
+
+        let partial_missing = ReadyPreview::new(
+            preview::PreviewResult {
+                items: vec![preview::PreviewItem {
+                    rel_path: "One/a.tmp".into(),
+                    bytes: 1024,
+                    mtime: 0,
+                }],
+                total_matched: 1,
+                total_bytes: 1024,
+                missing_roots: 1,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            partial_missing.missing_note.as_deref(),
+            Some("1 folder is no longer on disk.")
+        );
+    }
+
+    #[test]
+    fn preview_cache_bounds_at_16_with_lru_and_skips_cancelled_and_from_seen() {
+        let mut cache = PreviewCache::default();
+        let make_key = |n: usize| PreviewCacheKey {
+            paths: vec![PathBuf::from(format!("/c/cache_{n}"))],
+            rule: Some("chrome_cache"),
+            scope: Scope::default(),
+            exclude: vec![],
+            kept_personal: vec![],
+            measured_at: 1_700_000_000,
+        };
+        let make_res = |n: usize| preview::PreviewResult {
+            total_matched: n as u64,
+            total_bytes: (n as u64) * 1024,
+            ..Default::default()
+        };
+
+        // Cancelled and from_seen results must never enter the cache.
+        cache.insert(
+            make_key(999),
+            preview::PreviewResult {
+                cancelled: true,
+                ..make_res(999)
+            },
+        );
+        cache.insert(
+            make_key(998),
+            preview::PreviewResult {
+                from_seen: true,
+                ..make_res(998)
+            },
+        );
+        assert!(cache.entries.is_empty());
+
+        // Fill to PREVIEW_CACHE_CAP (16).
+        for i in 0..PREVIEW_CACHE_CAP {
+            cache.insert(make_key(i), make_res(i));
+        }
+        assert_eq!(cache.entries.len(), PREVIEW_CACHE_CAP);
+
+        // Touch entry 0 so entry 1 becomes LRU.
+        assert_eq!(
+            cache.get(&make_key(0)).map(|r| r.total_matched),
+            Some(0),
+            "entry 0 should hit and move to MRU"
+        );
+
+        // Insert 17th entry: entry 1 must be evicted, entry 0 and 16 retained.
+        cache.insert(make_key(PREVIEW_CACHE_CAP), make_res(PREVIEW_CACHE_CAP));
+        assert_eq!(cache.entries.len(), PREVIEW_CACHE_CAP);
+        assert!(
+            cache.get(&make_key(1)).is_none(),
+            "LRU entry 1 must be evicted at the 16-entry bound"
+        );
+        assert!(cache.get(&make_key(0)).is_some());
+        assert!(cache.get(&make_key(PREVIEW_CACHE_CAP)).is_some());
+    }
+
+    #[test]
+    fn preview_cache_hits_on_hide_reopen_and_row_switch() {
+        let dir = std::env::temp_dir().join(format!(
+            "mopper_preview_cache_hit_{}_{}",
+            std::process::id(),
+            crate::model::now_unix()
+        ));
+        let dir_a = dir.join("a");
+        let dir_b = dir.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("alpha.bin"), vec![1u8; 2048]).unwrap();
+        std::fs::write(dir_b.join("beta.bin"), vec![2u8; 4096]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        app.clock = || 2_000_000_000;
+        tx.send(ScanEvent::Drives(vec![test_drive(&dir)])).unwrap();
+        app.drain_events();
+
+        let mut fa = test_finding(
+            "Cache A",
+            "Rebuilt.",
+            Some("chrome_cache"),
+            2048,
+            &dir_a.to_string_lossy(),
+        );
+        fa.measured_at = 2_000_000_000;
+        let mut fb = test_finding(
+            "Cache B",
+            "Rebuilt.",
+            Some("chrome_cache"),
+            4096,
+            &dir_b.to_string_lossy(),
+        );
+        fb.measured_at = 2_000_000_000;
+        app.findings.extend([fa, fb]);
+        app.checked.extend([true, true]);
+        app.outcome.extend([None, None]);
+        app.order[Group::CachesTemp as usize].extend([0, 1]);
+
+        let wait_ready = |app: &mut MopperApp| {
+            for _ in 0..200 {
+                let _ = app.poll_preview();
+                if matches!(
+                    app.preview.as_ref().map(|p| &p.stage),
+                    Some(PreviewStage::Ready(_))
+                ) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for preview walk");
+        };
+
+        // First open of row 0 walks disk and caches result.
+        app.start_preview(PreviewSlot::Row(0), 0);
+        wait_ready(&mut app);
+        assert_eq!(app.preview_cache.entries.len(), 1);
+
+        // Hide and reopen row 0 -> instant cache hit without spawning a thread.
+        app.toggle_preview(PreviewSlot::Row(0), 0);
+        assert!(app.preview.is_none());
+        app.toggle_preview(PreviewSlot::Row(0), 0);
+        assert!(
+            matches!(
+                app.preview.as_ref().map(|p| &p.stage),
+                Some(PreviewStage::Ready(ready)) if ready.result.total_matched == 1
+            ),
+            "reopening hidden preview must hit PreviewCache immediately"
+        );
+        assert!(
+            app.poll_preview().is_none(),
+            "cache hit must not spawn a background walk"
+        );
+
+        // Switch to row 1 (miss -> walk) then switch back to row 0 (instant hit).
+        app.start_preview(PreviewSlot::Row(1), 1);
+        wait_ready(&mut app);
+        assert_eq!(app.preview_cache.entries.len(), 2);
+
+        app.start_preview(PreviewSlot::Row(0), 0);
+        assert!(
+            matches!(
+                app.preview.as_ref().map(|p| &p.stage),
+                Some(PreviewStage::Ready(ready))
+                    if ready.result.items.len() == 1 && ready.result.items[0].rel_path == "alpha.bin"
+            ),
+            "switching back to row 0 must hit PreviewCache immediately"
+        );
+        assert!(app.poll_preview().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_cache_invalidates_on_rescan_cleanup_mutations_and_personal_toggle() {
+        let make_app = || {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            app.scans_running = 0;
+            app.clock = || 2_000_000_000;
+            tx.send(ScanEvent::Drives(vec![
+                test_drive(Path::new("/c")),
+                test_drive(Path::new("/d")),
+            ]))
+            .unwrap();
+            app.drain_events();
+
+            let mut f0 = test_finding("C cache", "Rebuilt.", Some("chrome_cache"), 4096, "/c/app");
+            f0.measured_at = 2_000_000_000;
+            f0.personal.push(PersonalData {
+                label: "Saves".into(),
+                path: PathBuf::from("/c/app/saves"),
+                bytes: 1024,
+            });
+            let mut f1 = test_finding("D cache", "Rebuilt.", Some("chrome_cache"), 4096, "/d/app");
+            f1.measured_at = 2_000_000_000;
+
+            app.findings.extend([f0.clone(), f1.clone()]);
+            app.finding_drive.extend([0, 1]);
+            app.checked.extend([true, true]);
+            app.outcome.extend([None, None]);
+            app.order[Group::CachesTemp as usize].extend([0, 1]);
+
+            let k0 = PreviewCacheKey::new(&f0, vec![PathBuf::from("/c/app/saves")]);
+            let k1 = PreviewCacheKey::new(&f1, vec![]);
+            let sample = preview::PreviewResult {
+                items: vec![preview::PreviewItem {
+                    rel_path: "stale.bin".into(),
+                    bytes: 4096,
+                    mtime: 1_999_999_000,
+                }],
+                total_matched: 1,
+                total_bytes: 4096,
+                ..Default::default()
+            };
+            app.preview_cache.insert(k0.clone(), sample.clone());
+            app.preview_cache.insert(k1.clone(), sample);
+            (app, tx, k0, k1)
+        };
+
+        // 1. scan_again clears the entire cache.
+        {
+            let (mut app, _tx, _k0, _k1) = make_app();
+            app.scan_again();
+            assert!(
+                app.preview_cache.entries.is_empty(),
+                "scan_again must clear preview_cache"
+            );
+        }
+
+        // 2. clear_drive_findings(0) evicts drive C entries and keeps drive D entries.
+        {
+            let (mut app, _tx, k0, k1) = make_app();
+            app.clear_drive_findings(0);
+            assert!(
+                app.preview_cache.get(&k0).is_none(),
+                "clear_drive_findings(0) must evict C: cached previews"
+            );
+            assert!(
+                app.preview_cache.get(&k1).is_some(),
+                "clear_drive_findings(0) should keep unrelated D: cached previews"
+            );
+        }
+
+        // 3. ScanEvent::Finding replacement invalidates the updated finding's cache entry.
+        {
+            let (mut app, tx, k0, k1) = make_app();
+            let mut updated = app.findings[0].clone();
+            updated.measured_at = 2_000_000_100;
+            tx.send(ScanEvent::Finding(Box::new(updated))).unwrap();
+            app.drain_events();
+            assert!(
+                app.preview_cache.get(&k0).is_none(),
+                "ScanEvent::Finding update must evict old cached preview"
+            );
+            assert!(app.preview_cache.get(&k1).is_some());
+        }
+
+        // 4. start_cleaning_these_with_probe clears cached previews so deleted files are never served.
+        {
+            let (mut app, _tx, _k0, _k1) = make_app();
+            app.start_cleaning_these_with_probe(
+                vec![0],
+                |_job| {
+                    Err(std::io::Error::other(
+                        "spawn blocked in cache invalidation test",
+                    ))
+                },
+                |_| Err::<(), _>(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            );
+            assert!(
+                app.preview_cache.entries.is_empty(),
+                "start_cleaning_these_with_probe must clear preview_cache"
+            );
+        }
+
+        // 5. include_personal toggle evicts the affected finding's cached preview.
+        {
+            let (mut app, _tx, k0, k1) = make_app();
+            app.apply(Clicks {
+                personal: Some((0, 0)),
+                ..Default::default()
+            });
+            assert!(
+                app.preview_cache.get(&k0).is_none(),
+                "toggling include_personal must evict cached preview for that finding"
+            );
+            assert!(
+                app.preview_cache.get(&k1).is_some(),
+                "toggling include_personal on row 0 should keep unrelated row 1 cached"
+            );
+        }
+
+        // 6. Post-uninstall leftover merge (`found`) clears preview_cache.
+        {
+            let (mut app, _tx, _k0, _k1) = make_app();
+            let dummy_app = InstalledApp {
+                name: "OldApp".into(),
+                ..Default::default()
+            };
+            let _ = app.found(
+                &dummy_app,
+                uninstall::Left {
+                    findings: vec![],
+                    shared: vec![],
+                    elsewhere: None,
+                    apps: vec![],
+                },
+            );
+            assert!(
+                app.preview_cache.entries.is_empty(),
+                "post-uninstall leftover merge must clear preview_cache"
+            );
+        }
     }
 }
