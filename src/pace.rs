@@ -101,7 +101,10 @@ pub fn init_thread() {
 
 static MONITOR: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
-fn monitor_active() -> bool {
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn monitor_active() -> bool {
     ACTIVE.load(Relaxed) || EXTRA_ACTIVE.load(Relaxed) > 0
 }
 
@@ -248,5 +251,19 @@ mod tests {
             decide(Mode::Adaptive, Some(60_000), Some(0.0), &mut d),
             FAST
         );
+    }
+
+    #[test]
+    fn nested_enter_active_keeps_monitor_active_until_all_drop() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!monitor_active());
+        let first = enter_active();
+        assert!(monitor_active());
+        let second = enter_active();
+        assert!(monitor_active());
+        drop(first);
+        assert!(monitor_active());
+        drop(second);
+        assert!(!monitor_active());
     }
 }
