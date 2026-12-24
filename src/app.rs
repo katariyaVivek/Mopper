@@ -8082,9 +8082,7 @@ impl MopperApp {
                     };
                     if let Some(resp) = folder_row_with_id(
                         ui,
-                        entry
-                            .is_dir
-                            .then(|| folder_row_id(self.drive_sel, &[], entry.name)),
+                        Some(folder_row_id(self.drive_sel, &[], entry.name)),
                         FolderRow {
                             name: entry.name,
                             bytes: entry.bytes,
@@ -8096,6 +8094,7 @@ impl MopperApp {
                             open,
                             openness: chev_t,
                             depth: 0,
+                            has_context_menu: true,
                         },
                     ) {
                         let entry_path = d.info.root.join(entry.name);
@@ -9056,7 +9055,7 @@ impl MopperApp {
             };
             if let Some(resp) = folder_row_with_id(
                 ui,
-                can_open.then(|| folder_row_id(self.drive_sel, path, &child.name)),
+                Some(folder_row_id(self.drive_sel, path, &child.name)),
                 FolderRow {
                     name: &child.name,
                     bytes: child.bytes,
@@ -9068,6 +9067,7 @@ impl MopperApp {
                     open,
                     openness: chev_t,
                     depth,
+                    has_context_menu: true,
                 },
             ) {
                 if can_open && resp.clicked() {
@@ -9167,6 +9167,7 @@ impl MopperApp {
                     open: false,
                     openness: 0.0,
                     depth,
+                    has_context_menu: false,
                 },
             );
         }
@@ -10220,10 +10221,12 @@ impl MopperApp {
                                         }
                                         ui.add_space(4.0);
                                     }
-                                    for (fname, fbytes) in big_files {
+                                    for (idx, (fname, fbytes)) in big_files.iter().enumerate() {
                                         hline(ui);
-                                        let resp = inspect_item_row_with_meta(
+                                        let id = ui.scope_id().with(("inspect_file", idx, fname));
+                                        let resp = inspect_item_row_with_id(
                                             ui,
+                                            id,
                                             fname,
                                             &amount(*fbytes),
                                             InspectItemKind::File,
@@ -16168,16 +16171,108 @@ fn inspect_item_row_inner(
     resp
 }
 
-/// Read-only right-click context menu for a folder row (Decision 18).
+/// Shared context-menu wrapper for folder and file rows (Decision 18, WCAG 2.2
+/// SC 2.1.1 / 2.1.2 / 4.1.2). Opens on secondary mouse click (anchored at the
+/// pointer) or on `Shift+F10` / `Menu` while `resp` has keyboard focus
+/// (anchored to `resp`'s rectangle with focus moved onto the first item and
+/// restored to `resp.id` when dismissed).
+fn row_context_menu(
+    resp: &egui::Response,
+    menu_label: &str,
+    add_contents: impl FnOnce(&mut Ui) -> (Option<egui::Id>, bool),
+) {
+    a11y::context_menu_trigger(resp, "Press Shift+F10 or Menu for actions");
+
+    let popup_id = egui::Popup::default_response_id(resp);
+    let kb_open_key = popup_id.with("row_context_menu_keyboard");
+    let focus_first_key = popup_id.with("row_context_menu_focus_first");
+    let was_open = egui::Popup::is_id_open(&resp.ctx, popup_id);
+
+    // A screen reader's ShowContextMenu request opens it as the keyboard does.
+    let keyboard_open = resp.ctx.input(|i| {
+        i.has_accesskit_action_request(resp.id, egui::accesskit::Action::ShowContextMenu)
+    }) || (resp.has_focus()
+        && resp.ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Menu)
+        }));
+    let pointer_open = resp.container_secondary_clicked();
+    let open_cmd = if keyboard_open {
+        resp.ctx.data_mut(|d| {
+            d.insert_temp(kb_open_key, true);
+            d.insert_temp(focus_first_key, true);
+        });
+        resp.ctx.request_repaint();
+        Some(egui::SetOpenCommand::Bool(true))
+    } else if pointer_open {
+        resp.ctx.data_mut(|d| {
+            d.insert_temp(kb_open_key, false);
+            d.remove::<bool>(focus_first_key);
+        });
+        Some(egui::SetOpenCommand::Bool(true))
+    } else if resp.container_clicked() {
+        Some(egui::SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+
+    let opened_by_keyboard = resp
+        .ctx
+        .data(|d| d.get_temp::<bool>(kb_open_key).unwrap_or(false));
+
+    let mut popup = egui::Popup::menu(resp)
+        .accessible_name(menu_label)
+        .open_memory(open_cmd);
+    if !opened_by_keyboard {
+        popup = popup.at_pointer_fixed();
+    }
+
+    let mut suppress_focus_restore = false;
+    popup.show(|ui| {
+        let (first_id, suppress) = add_contents(ui);
+        suppress_focus_restore = suppress;
+        if let Some(first_id) = first_id {
+            let should_focus_first = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(focus_first_key).unwrap_or(false));
+            if should_focus_first {
+                ui.memory_mut(|m| m.request_focus(first_id));
+                ui.ctx().request_repaint();
+                if !ui.is_sizing_pass() {
+                    ui.ctx().data_mut(|d| d.remove::<bool>(focus_first_key));
+                }
+            }
+        }
+    });
+
+    let is_open_after = egui::Popup::is_id_open(&resp.ctx, popup_id);
+    if !is_open_after {
+        if was_open && opened_by_keyboard && !suppress_focus_restore {
+            resp.request_focus();
+            resp.ctx.request_repaint();
+        }
+        if was_open || !keyboard_open {
+            resp.ctx.data_mut(|d| {
+                d.remove::<bool>(kb_open_key);
+                d.remove::<bool>(focus_first_key);
+            });
+        }
+    }
+}
+
+/// Read-only context menu for a folder row (Decision 18).
 fn folder_context_menu(
     resp: &egui::Response,
     path: &Path,
     c: &mut Clicks,
     on_inspect: impl FnOnce(&mut Clicks),
 ) {
-    resp.container_context_menu(|ui| {
-        if ui.button("Inspect").clicked() {
+    row_context_menu(resp, "Folder actions", |ui| {
+        let mut navigated = false;
+        let inspect = ui.button("Inspect");
+        if inspect.clicked() {
             on_inspect(c);
+            navigated = true;
             ui.close();
         }
         if ui.button("Show in Explorer").clicked() {
@@ -16189,13 +16284,15 @@ fn folder_context_menu(
             c.copy = Some((format!("folder-path:{text}"), text));
             ui.close();
         }
+        (Some(inspect.id), navigated)
     });
 }
 
-/// Read-only right-click context menu for a file row (Decision 18).
+/// Read-only context menu for a file row (Decision 18).
 fn file_context_menu(resp: &egui::Response, path: &Path, c: &mut Clicks) {
-    resp.container_context_menu(|ui| {
-        if ui.button("Show in Explorer").clicked() {
+    row_context_menu(resp, "File actions", |ui| {
+        let explorer = ui.button("Show in Explorer");
+        if explorer.clicked() {
             c.explorer = Some(ExplorerTarget::File(path.to_path_buf()));
             ui.close();
         }
@@ -16204,6 +16301,7 @@ fn file_context_menu(resp: &egui::Response, path: &Path, c: &mut Clicks) {
             c.copy = Some((format!("file-path:{text}"), text));
             ui.close();
         }
+        (Some(explorer.id), false)
     });
 }
 
@@ -16495,6 +16593,7 @@ struct FolderRow<'a> {
     open: bool,
     openness: f32,
     depth: usize,
+    has_context_menu: bool,
 }
 
 /// One line of the largest-folders list. Returns true when clicked.
@@ -16519,11 +16618,14 @@ fn folder_row_with_id(
         open,
         openness,
         depth,
+        has_context_menu,
     } = row;
     let h = if depth == 0 { 30.0 } else { 24.0 };
     let width = ui.available_width();
     let prospective = Rect::from_min_size(ui.cursor().min, Vec2::new(width, h));
-    let is_focused = id.is_some_and(|id| ui.ctx().memory(|m| m.has_focus(id)));
+    let is_focused = id.is_some_and(|id| {
+        ui.ctx().memory(|m| m.has_focus(id)) || egui::Popup::is_id_open(ui.ctx(), id.with("popup"))
+    });
     if !is_focused && !ui.is_rect_visible(prospective) {
         ui.allocate_space(Vec2::new(width, h));
         ui.skip_ahead_auto_ids(1);
@@ -16558,7 +16660,7 @@ fn folder_row_with_id(
     let has_tooltip = cut || !meta_text.is_empty();
     let sense = if can_open {
         Sense::click()
-    } else if has_tooltip {
+    } else if has_tooltip || has_context_menu {
         Sense::focusable_noninteractive()
     } else {
         Sense::hover()
@@ -16613,7 +16715,7 @@ fn folder_row_with_id(
     let size_rect =
         Align2::RIGHT_CENTER.anchor_size(Pos2::new(rect.max.x - 6.0, rect.center().y), sg.size());
     p.galley(size_rect.min, sg, MIST);
-    if !can_open && has_tooltip {
+    if !can_open && (has_tooltip || has_context_menu) {
         paint_focus_ring(ui, rect, 6.0, &resp);
     }
     if has_tooltip {
@@ -16965,7 +17067,9 @@ fn update_keyboard_focus_mode(ctx: &egui::Context) {
             || i.key_pressed(egui::Key::ArrowLeft)
             || i.key_pressed(egui::Key::ArrowRight)
             || i.key_pressed(egui::Key::Enter)
-            || i.key_pressed(egui::Key::Space);
+            || i.key_pressed(egui::Key::Space)
+            || i.key_pressed(egui::Key::Menu)
+            || (i.modifiers.shift && i.key_pressed(egui::Key::F10));
         (pointer, nav)
     });
     let pass = ctx.cumulative_pass_nr();
@@ -57900,6 +58004,643 @@ mod tests {
         assert!(
             app.inspected.is_none(),
             "third Escape should close inspected"
+        );
+    }
+
+    #[test]
+    fn keyboard_context_menu_on_root_large_file_triggers_actions_and_restores_focus() {
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node("Users", 100 << 30, vec![])],
+        );
+        let mut app = app_with_tree(tree);
+        app.drives[0].root_files = vec![("pagefile.sys".into(), 16 << 30)];
+        let file_id = folder_row_id(0, &[], "pagefile.sys");
+        let size = Vec2::new(800.0, 1200.0);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let run_largest = |events: Vec<egui::Event>, clicks: &mut Clicks| {
+            let mut last_shapes = Vec::new();
+            let mut last_tree = None;
+            let frames = if events.is_empty() { 1 } else { 2 };
+            for frame in 0..frames {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        focused: true,
+                        events: if frame == 0 { events.clone() } else { vec![] },
+                        ..Default::default()
+                    },
+                    |ui| {
+                        update_keyboard_focus_mode(ui.ctx());
+                        ui.set_width(240.0);
+                        app.largest(ui, &app.drives[0], clicks);
+                    },
+                );
+                out.textures_delta.clear();
+                last_tree = out.platform_output.accesskit_update.take();
+                last_shapes = flatten_shapes(&out);
+            }
+            (last_shapes, last_tree)
+        };
+
+        // Prime layout and verify AccessKit popup metadata on the root large file.
+        let (_, tree_update) = run_largest(vec![], &mut Clicks::default());
+        let tree_update = tree_update.expect("accesskit update");
+        let file_node = tree_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == file_id.accesskit_id())
+            .map(|(_, n)| n)
+            .expect("AccessKit node for root large file");
+        assert_eq!(
+            file_node.has_popup(),
+            Some(egui::accesskit::HasPopup::Menu),
+            "root large file must advertise HasPopup::Menu"
+        );
+        assert!(
+            file_node.supports_action(egui::accesskit::Action::ShowContextMenu),
+            "root large file must advertise Action::ShowContextMenu"
+        );
+
+        // Focus root large file via keyboard and verify visible focus ring.
+        ctx.memory_mut(|m| m.request_focus(file_id));
+        let _ = run_largest(
+            vec![tooltip_key_event(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+            )],
+            &mut Clicks::default(),
+        );
+        // Re-focus explicitly in case ArrowDown moved focus, then settle.
+        ctx.memory_mut(|m| m.request_focus(file_id));
+        let (shapes, _) = run_largest(vec![], &mut Clicks::default());
+        assert!(
+            ctx.memory(|m| m.has_focus(file_id)),
+            "root large file row must accept keyboard focus"
+        );
+        assert!(
+            shapes_have_focus_ring(&shapes),
+            "focused root large file row must paint a visible focus ring"
+        );
+
+        // Shift+F10 opens the file context menu with no pointer present and focuses Show in Explorer.
+        let (menu_shapes, _) = run_largest(
+            vec![tooltip_key_event(egui::Key::F10, egui::Modifiers::SHIFT)],
+            &mut Clicks::default(),
+        );
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "Shift+F10 on focused root large file must open context menu"
+        );
+        assert!(last_text_rect_in_shapes(&menu_shapes, "Show in Explorer").is_some());
+        assert!(last_text_rect_in_shapes(&menu_shapes, "Copy path").is_some());
+        assert!(
+            last_text_rect_in_shapes(&menu_shapes, "Inspect").is_none(),
+            "file context menu must not offer Inspect"
+        );
+        assert!(
+            !ctx.memory(|m| m.has_focus(file_id)) && ctx.memory(|m| m.focused().is_some()),
+            "opening menu by keyboard must move focus into the popup"
+        );
+
+        // Enter activates the focused first item (Show in Explorer) and restores focus to the row.
+        let mut clicks = Clicks::default();
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut clicks,
+        );
+        let expected_file = Path::new(r"C:\").join("pagefile.sys");
+        assert_eq!(
+            clicks.explorer,
+            Some(ExplorerTarget::File(expected_file.clone()))
+        );
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(
+            ctx.memory(|m| m.has_focus(file_id)),
+            "closing keyboard-opened file menu after Show in Explorer must restore focus to row"
+        );
+
+        // Key::Menu opens the menu, ArrowDown moves to Copy path, and Space activates Copy path.
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Menu, egui::Modifiers::NONE)],
+            &mut Clicks::default(),
+        );
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "Key::Menu on focused root large file must open context menu"
+        );
+        let _ = run_largest(
+            vec![tooltip_key_event(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+            )],
+            &mut Clicks::default(),
+        );
+        let mut copy_clicks = Clicks::default();
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Space, egui::Modifiers::NONE)],
+            &mut copy_clicks,
+        );
+        assert_eq!(
+            copy_clicks.copy,
+            Some((
+                format!("file-path:{}", expected_file.display()),
+                expected_file.display().to_string()
+            ))
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(file_id)),
+            "closing keyboard-opened file menu after Copy path must restore focus to row"
+        );
+    }
+
+    #[test]
+    fn screen_reader_show_context_menu_request_opens_row_menu() {
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node("Users", 100 << 30, vec![])],
+        );
+        let mut app = app_with_tree(tree);
+        app.drives[0].root_files = vec![("pagefile.sys".into(), 16 << 30)];
+        let file_id = folder_row_id(0, &[], "pagefile.sys");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let run = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 1200.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(240.0);
+                    app.largest(ui, &app.drives[0], &mut Clicks::default());
+                },
+            );
+            out.textures_delta.clear();
+            flatten_shapes(&out)
+        };
+        run(vec![]);
+        // The row advertises Action::ShowContextMenu; invoking it needs no prior focus.
+        run(vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::ShowContextMenu,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: file_id.accesskit_id(),
+                data: None,
+            },
+        )]);
+        let shapes = run(vec![]);
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "the advertised ShowContextMenu action must open the row's menu"
+        );
+        assert!(last_text_rect_in_shapes(&shapes, "Copy path").is_some());
+        assert!(
+            ctx.memory(|m| m.focused().is_some_and(|id| id != file_id)),
+            "focus must move into the menu"
+        );
+    }
+
+    #[test]
+    fn keyboard_context_menu_on_depth3_folder_focus_ring_and_actions() {
+        // Depth-3 folder with 0 bytes/files/newest has no tooltip metadata and can_open = false,
+        // yet must still be keyboard-focusable with a visible focus ring and context menu.
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node(
+                "Users",
+                150 << 30,
+                vec![dir_node(
+                    "alex",
+                    140 << 30,
+                    vec![dir_node(
+                        "AppData",
+                        56 << 30,
+                        vec![dir_node("Local", 0, vec![])],
+                    )],
+                )],
+            )],
+        );
+        let mut app = app_with_tree(tree);
+        app.open_folder = vec!["Users".into(), "alex".into(), "AppData".into()];
+        let local_id = folder_row_id(
+            0,
+            &["Users".into(), "alex".into(), "AppData".into()],
+            "Local",
+        );
+        let expected_local = Path::new(r"C:\")
+            .join("Users")
+            .join("alex")
+            .join("AppData")
+            .join("Local");
+
+        let size = Vec2::new(800.0, 1200.0);
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let run_largest = |events: Vec<egui::Event>, clicks: &mut Clicks| {
+            let mut last_shapes = Vec::new();
+            let frames = if events.is_empty() { 1 } else { 2 };
+            for frame in 0..frames {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        focused: true,
+                        events: if frame == 0 { events.clone() } else { vec![] },
+                        ..Default::default()
+                    },
+                    |ui| {
+                        update_keyboard_focus_mode(ui.ctx());
+                        ui.set_width(240.0);
+                        app.largest(ui, &app.drives[0], clicks);
+                    },
+                );
+                out.textures_delta.clear();
+                last_shapes = flatten_shapes(&out);
+            }
+            last_shapes
+        };
+
+        let init_shapes = run_largest(vec![], &mut Clicks::default());
+        let local_rect = text_rect_in_shapes(&init_shapes, "Local").expect("depth-3 Local row");
+
+        // Focus depth-3 folder row with keyboard focus mode active.
+        ctx.memory_mut(|m| m.request_focus(local_id));
+        let focused_shapes = run_largest(vec![], &mut Clicks::default());
+        assert!(
+            ctx.memory(|m| m.has_focus(local_id)),
+            "depth-3 folder without tooltip must accept keyboard focus"
+        );
+        assert!(
+            shapes_have_focus_ring(&focused_shapes),
+            "focused depth-3 folder without tooltip must paint a visible focus ring"
+        );
+
+        // Shift+F10 opens menu anchored near the row rect with pointer absent, focusing Inspect.
+        let menu_shapes = run_largest(
+            vec![tooltip_key_event(egui::Key::F10, egui::Modifiers::SHIFT)],
+            &mut Clicks::default(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let inspect_rect =
+            last_text_rect_in_shapes(&menu_shapes, "Inspect").expect("Inspect menu item");
+        assert!(
+            (inspect_rect.min.y - local_rect.max.y).abs() < 60.0
+                && inspect_rect.min.x < local_rect.max.x + 260.0,
+            "keyboard-opened menu must anchor near the focused row rect (row={local_rect:?}, menu={inspect_rect:?})"
+        );
+        let mut inspect_clicks = Clicks::default();
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut inspect_clicks,
+        );
+        assert_eq!(inspect_clicks.inspect, Some(expected_local.clone()));
+        assert_eq!(inspect_clicks.inspect_trigger, Some(local_id));
+
+        // Re-focus Local, open via Key::Menu, Tab to Show in Explorer, and activate with Enter.
+        ctx.memory_mut(|m| m.request_focus(local_id));
+        let _ = run_largest(vec![], &mut Clicks::default());
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Menu, egui::Modifiers::NONE)],
+            &mut Clicks::default(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+            &mut Clicks::default(),
+        );
+        let mut explorer_clicks = Clicks::default();
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut explorer_clicks,
+        );
+        assert_eq!(
+            explorer_clicks.explorer,
+            Some(ExplorerTarget::Folder(expected_local.clone()))
+        );
+
+        // Open via Shift+F10, ArrowDown twice to Copy path, and activate with Space.
+        assert!(ctx.memory(|m| m.has_focus(local_id)));
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::F10, egui::Modifiers::SHIFT)],
+            &mut Clicks::default(),
+        );
+        let _ = run_largest(
+            vec![tooltip_key_event(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+            )],
+            &mut Clicks::default(),
+        );
+        let _ = run_largest(
+            vec![tooltip_key_event(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+            )],
+            &mut Clicks::default(),
+        );
+        let mut copy_clicks = Clicks::default();
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Space, egui::Modifiers::NONE)],
+            &mut copy_clicks,
+        );
+        assert_eq!(
+            copy_clicks.copy,
+            Some((
+                format!("folder-path:{}", expected_local.display()),
+                expected_local.display().to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn keyboard_context_menu_on_inspector_search_subfolder_and_file_rows() {
+        let root_path = PathBuf::from(r"C:\Users\Alex\Downloads");
+        let mut root_node = node("Downloads", 12 << 30);
+        root_node.children = vec![dir_node(
+            "Installers",
+            6 << 30,
+            vec![node("Nightly", 2 << 30)],
+        )];
+        root_node.other_bytes = 5 << 30;
+        let mut app = app_with_tree(dir_node(r"C:\", 100 << 30, vec![]));
+        app.inspected = Some(InspectedFolder {
+            root_path: root_path.clone(),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![("ubuntu-24.04-desktop.iso".into(), 5 << 30)],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let size = Vec2::new(800.0, 1200.0);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let run_inspected = |app: &mut MopperApp, events: Vec<egui::Event>, clicks: &mut Clicks| {
+            let mut last_tree = None;
+            let frames = if events.is_empty() { 1 } else { 2 };
+            for frame in 0..frames {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        focused: true,
+                        events: if frame == 0 { events.clone() } else { vec![] },
+                        ..Default::default()
+                    },
+                    |ui| {
+                        update_keyboard_focus_mode(ui.ctx());
+                        app.sync_inspect_search();
+                        app.inspected_block(ui, clicks);
+                    },
+                );
+                out.textures_delta.clear();
+                last_tree = out.platform_output.accesskit_update.take();
+            }
+            last_tree.expect("accesskit update")
+        };
+
+        let find_nid_by_prefix = |tree: &egui::accesskit::TreeUpdate, prefix: &str| {
+            tree.nodes
+                .iter()
+                .find_map(|(nid, n)| {
+                    n.label()
+                        .is_some_and(|l| l.starts_with(prefix))
+                        .then_some(*nid)
+                })
+                .unwrap_or_else(|| panic!("missing node with prefix {prefix:?}"))
+        };
+
+        let tab_to_nid = |app: &mut MopperApp, target: egui::accesskit::NodeId| {
+            for _ in 0..32 {
+                if ctx.memory(|m| m.focused().map(|id| id.accesskit_id())) == Some(target) {
+                    return;
+                }
+                let _ = run_inspected(
+                    app,
+                    vec![tooltip_key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+                    &mut Clicks::default(),
+                );
+            }
+            panic!("failed to reach target node {target:?} via Tab");
+        };
+
+        // 1. Inspector subfolder row: Tab -> Key::Menu -> Enter activates Inspect (inspect_child).
+        let tree = run_inspected(&mut app, vec![], &mut Clicks::default());
+        let child_nid = find_nid_by_prefix(&tree, "Installers, ");
+        tab_to_nid(&mut app, child_nid);
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::Menu, egui::Modifiers::NONE)],
+            &mut Clicks::default(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let mut child_clicks = Clicks::default();
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut child_clicks,
+        );
+        assert_eq!(child_clicks.inspect_child, Some("Installers".into()));
+
+        // 2. Inspector big_files row: Tab -> Shift+F10 -> ArrowDown -> Enter activates Copy path.
+        let file_nid = find_nid_by_prefix(&tree, "ubuntu-24.04-desktop.iso, ");
+        tab_to_nid(&mut app, file_nid);
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::F10, egui::Modifiers::SHIFT)],
+            &mut Clicks::default(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+            )],
+            &mut Clicks::default(),
+        );
+        let mut file_clicks = Clicks::default();
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut file_clicks,
+        );
+        let expected_iso = root_path.join("ubuntu-24.04-desktop.iso");
+        assert_eq!(
+            file_clicks.copy,
+            Some((
+                format!("file-path:{}", expected_iso.display()),
+                expected_iso.display().to_string()
+            ))
+        );
+
+        // 3. Inspector search result row: Tab -> Shift+F10 -> Enter activates Inspect (inspect_descendant).
+        app.inspect_query = "Nightly".into();
+        let search_tree = run_inspected(&mut app, vec![], &mut Clicks::default());
+        let match_nid = search_tree
+            .nodes
+            .iter()
+            .find_map(|(nid, n)| {
+                (n.role() == a11y::Role::Button && n.label().is_some_and(|l| l.contains("Nightly")))
+                    .then_some(*nid)
+            })
+            .expect("missing inspector search result node for Nightly");
+        tab_to_nid(&mut app, match_nid);
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::F10, egui::Modifiers::SHIFT)],
+            &mut Clicks::default(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let mut search_clicks = Clicks::default();
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut search_clicks,
+        );
+        assert_eq!(
+            search_clicks.inspect_descendant,
+            Some(vec!["Installers".into(), "Nightly".into()])
+        );
+    }
+
+    #[test]
+    fn keyboard_context_menu_escape_and_outside_click_restore_focus_and_preserve_panels() {
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node(
+                "Users",
+                150 << 30,
+                vec![dir_node("Alex", 140 << 30, vec![])],
+            )],
+        );
+        let mut app = app_with_tree(tree);
+        app.open_folder = vec!["Users".into()];
+        let root_path = PathBuf::from(r"C:\Users\Alex\Downloads");
+        let mut root_node = node("Downloads", 10 << 30);
+        root_node.other_bytes = 5 << 30;
+        app.inspected = Some(InspectedFolder {
+            root_path,
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![("ubuntu-24.04-desktop.iso".into(), 5 << 30)],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let users_id = folder_row_id(0, &[], "Users");
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let _ = step(&ctx, frame_input(), &mut app);
+        ctx.memory_mut(|m| m.request_focus(users_id));
+        let _ = step(&ctx, frame_input(), &mut app);
+        assert!(ctx.memory(|m| m.has_focus(users_id)));
+
+        // Open context menu via Shift+F10; settle one repaint so popup is visible and focused.
+        let _ = step(
+            &ctx,
+            key_input(egui::Key::F10, egui::Modifiers::SHIFT),
+            &mut app,
+        );
+        let _ = step(&ctx, frame_input(), &mut app);
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "Shift+F10 must open context menu on focused Users row"
+        );
+
+        // Escape closes context menu, restores focus to Users row, and preserves open_folder & inspected.
+        let _ = step(
+            &ctx,
+            key_input(egui::Key::Escape, egui::Modifiers::NONE),
+            &mut app,
+        );
+        let _ = step(&ctx, frame_input(), &mut app);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(
+            ctx.memory(|m| m.has_focus(users_id)),
+            "Escape must restore keyboard focus to triggering row"
+        );
+        assert!(
+            !app.open_folder.is_empty(),
+            "Escape closing keyboard context menu must not close open_folder"
+        );
+        assert!(
+            app.inspected.is_some(),
+            "Escape closing keyboard context menu must not close inspected"
+        );
+
+        // Reopen with Key::Menu, then dismiss by clicking outside; focus must return to Users row.
+        let _ = step(
+            &ctx,
+            key_input(egui::Key::Menu, egui::Modifiers::NONE),
+            &mut app,
+        );
+        let _ = step(&ctx, frame_input(), &mut app);
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        let outside = Pos2::new(900.0, 650.0);
+        let _ = step(
+            &ctx,
+            egui::RawInput {
+                screen_rect: frame_input().screen_rect,
+                events: vec![
+                    egui::Event::PointerMoved(outside),
+                    egui::Event::PointerButton {
+                        pos: outside,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut app,
+        );
+        let _ = step(
+            &ctx,
+            egui::RawInput {
+                screen_rect: frame_input().screen_rect,
+                events: vec![
+                    egui::Event::PointerMoved(outside),
+                    egui::Event::PointerButton {
+                        pos: outside,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut app,
+        );
+        let _ = step(&ctx, frame_input(), &mut app);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(
+            ctx.memory(|m| m.has_focus(users_id)),
+            "outside click dismissing keyboard-opened menu must restore focus to triggering row"
         );
     }
 
