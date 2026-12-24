@@ -16187,11 +16187,14 @@ fn row_context_menu(
     let focus_first_key = popup_id.with("row_context_menu_focus_first");
     let was_open = egui::Popup::is_id_open(&resp.ctx, popup_id);
 
-    let keyboard_open = resp.has_focus()
+    // A screen reader's ShowContextMenu request opens it as the keyboard does.
+    let keyboard_open = resp.ctx.input(|i| {
+        i.has_accesskit_action_request(resp.id, egui::accesskit::Action::ShowContextMenu)
+    }) || (resp.has_focus()
         && resp.ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
                 || i.consume_key(egui::Modifiers::NONE, egui::Key::Menu)
-        });
+        }));
     let pointer_open = resp.container_secondary_clicked();
     let open_cmd = if keyboard_open {
         resp.ctx.data_mut(|d| {
@@ -57742,6 +57745,57 @@ mod tests {
         assert!(
             ctx.memory(|m| m.has_focus(file_id)),
             "closing keyboard-opened file menu after Copy path must restore focus to row"
+        );
+    }
+
+    #[test]
+    fn screen_reader_show_context_menu_request_opens_row_menu() {
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node("Users", 100 << 30, vec![])],
+        );
+        let mut app = app_with_tree(tree);
+        app.drives[0].root_files = vec![("pagefile.sys".into(), 16 << 30)];
+        let file_id = folder_row_id(0, &[], "pagefile.sys");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let run = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 1200.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(240.0);
+                    app.largest(ui, &app.drives[0], &mut Clicks::default());
+                },
+            );
+            out.textures_delta.clear();
+            flatten_shapes(&out)
+        };
+        run(vec![]);
+        // The row advertises Action::ShowContextMenu; invoking it needs no prior focus.
+        run(vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::ShowContextMenu,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: file_id.accesskit_id(),
+                data: None,
+            },
+        )]);
+        let shapes = run(vec![]);
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "the advertised ShowContextMenu action must open the row's menu"
+        );
+        assert!(last_text_rect_in_shapes(&shapes, "Copy path").is_some());
+        assert!(
+            ctx.memory(|m| m.focused().is_some_and(|id| id != file_id)),
+            "focus must move into the menu"
         );
     }
 
