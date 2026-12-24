@@ -146,6 +146,8 @@ pub struct PreviewResult {
     pub skipped_links: u64,
     /// Cloud-only placeholder files skipped.
     pub skipped_cloud: u64,
+    /// Root folders that no longer exist on disk.
+    pub missing_roots: u64,
     /// Directories that could not be listed.
     pub unreadable_dirs: u64,
     /// True if cancelled before finishing.
@@ -232,6 +234,10 @@ pub fn preview_finding(
             }
             Ok(meta) if !meta.is_dir() => continue,
             Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                root_res.missing_roots += 1;
+                continue;
+            }
             Err(_) => {
                 root_res.unreadable_dirs += 1;
                 continue;
@@ -255,6 +261,7 @@ pub fn preview_finding(
 fn finalize_preview(mut root_res: PreviewResult, workers: WorkerPreviews) -> PreviewResult {
     let mut merged = workers.into_merged();
     merged.res.skipped_links += root_res.skipped_links;
+    merged.res.missing_roots += root_res.missing_roots;
     merged.res.unreadable_dirs += root_res.unreadable_dirs;
     merged.res.cancelled |= root_res.cancelled;
     root_res = merged.res;
@@ -306,6 +313,7 @@ impl WorkerPreview {
         self.res.excluded_cache += other.res.excluded_cache;
         self.res.skipped_links += other.res.skipped_links;
         self.res.skipped_cloud += other.res.skipped_cloud;
+        self.res.missing_roots += other.res.missing_roots;
         self.res.unreadable_dirs += other.res.unreadable_dirs;
         self.res.cancelled |= other.res.cancelled;
     }
@@ -541,8 +549,14 @@ fn walk_dir(
         if worker.res.cancelled {
             return true;
         }
-        if listed.is_err() {
-            worker.res.unreadable_dirs += 1;
+        if let Err(e) = listed {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                if depth == 0 {
+                    worker.res.missing_roots += 1;
+                }
+            } else {
+                worker.res.unreadable_dirs += 1;
+            }
         }
         false
     });
@@ -1064,5 +1078,38 @@ mod tests {
         let res = run_in_pool(4, || preview_finding(&f, &[], 2_000_000_000, &cancel));
         assert!(res.cancelled);
         assert!(res.items.is_empty());
+    }
+
+    #[test]
+    fn missing_single_root_counts_as_missing_not_unreadable() {
+        let tmp = TempDir::new("missing-single");
+        let gone = tmp.path().join("already-recycled");
+        let f = make_finding(vec![gone]);
+        let cancel = AtomicBool::new(false);
+        let res = preview_finding(&f, &[], 2_000_000_000, &cancel);
+        assert_eq!(res.missing_roots, 1);
+        assert_eq!(res.unreadable_dirs, 0);
+        assert_eq!(res.total_matched, 0);
+        assert!(res.items.is_empty());
+        assert!(!res.cancelled);
+    }
+
+    #[test]
+    fn mixed_roots_lists_surviving_files_and_counts_missing_root() {
+        let tmp = TempDir::new("mixed-roots");
+        let gone = tmp.path().join("gone-root");
+        let alive = tmp.path().join("alive-root");
+        fs::create_dir_all(&alive).unwrap();
+        fs::write(alive.join("cache.bin"), vec![7u8; 256]).unwrap();
+
+        let f = make_finding(vec![gone, alive]);
+        let cancel = AtomicBool::new(false);
+        let res = preview_finding(&f, &[], 2_000_000_000, &cancel);
+        assert_eq!(res.missing_roots, 1);
+        assert_eq!(res.unreadable_dirs, 0);
+        assert_eq!(res.total_matched, 1);
+        assert_eq!(res.total_bytes, 256);
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].rel_path, "alive-root/cache.bin");
     }
 }

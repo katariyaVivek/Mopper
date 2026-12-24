@@ -12153,7 +12153,9 @@ impl MopperApp {
             if let Some(label) = self.kept_label(i) {
                 line.push_str(&format!(" · {label} kept, {}", amount(self.kept(i))));
             }
-            let preview_open = self.preview_is_open(PreviewSlot::FoundLeftover(i), i);
+            let show_preview = can_check || needs_details;
+            let preview_open =
+                show_preview && self.preview_is_open(PreviewSlot::FoundLeftover(i), i);
             let preview_label = if preview_open {
                 "Hide preview"
             } else {
@@ -12193,13 +12195,15 @@ impl MopperApp {
                         );
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
-                            if disclosure_link_labeled(
-                                ui,
-                                preview_label,
-                                &format!("{preview_label}: {path_display}"),
-                                12.0,
-                                preview_open,
-                            ) {
+                            if show_preview
+                                && disclosure_link_labeled(
+                                    ui,
+                                    preview_label,
+                                    &format!("{preview_label}: {path_display}"),
+                                    12.0,
+                                    preview_open,
+                                )
+                            {
                                 c.toggle_preview = Some((PreviewSlot::FoundLeftover(i), i));
                             }
                             if let Some(dir) = f.paths.first() {
@@ -13743,7 +13747,15 @@ impl MopperApp {
                         None
                     }
                     PreviewStage::Ready(res) => {
-                        let summary = if res.total_matched == 0 {
+                        let all_missing = !f.paths.is_empty()
+                            && res.missing_roots as usize >= f.paths.len();
+                        let summary = if all_missing && res.total_matched == 0 {
+                            if f.paths.len() == 1 {
+                                "This folder is no longer on disk. It may have already been removed or moved.".to_string()
+                            } else {
+                                "These folders are no longer on disk. They may have already been removed or moved.".to_string()
+                            }
+                        } else if res.total_matched == 0 {
                             format!("No matching files found · {action_text}")
                         } else if res.total_matched > res.items.len() as u64 {
                             format!(
@@ -13774,6 +13786,19 @@ impl MopperApp {
                                 egui::Label::new(RichText::new(excl).size(12.0).color(MIST)).wrap(),
                             );
                         }
+                        if res.missing_roots > 0 && !(all_missing && res.total_matched == 0) {
+                            let note = if res.missing_roots == 1 {
+                                "1 folder is no longer on disk.".to_string()
+                            } else {
+                                format!(
+                                    "{} are no longer on disk.",
+                                    plural(res.missing_roots, "folder", "folders")
+                                )
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(note).size(12.0).color(MIST)).wrap(),
+                            );
+                        }
                         if res.unreadable_dirs > 0 {
                             ui.add(
                                 egui::Label::new(
@@ -13786,6 +13811,9 @@ impl MopperApp {
                                 )
                                 .wrap(),
                             );
+                        }
+                        if res.missing_roots > 0 && self.can_scan_again() {
+                            recovery_link(ui, RecoveryAction::ScanAgain, 12.0, c);
                         }
 
                         if !res.items.is_empty() {
@@ -61022,6 +61050,217 @@ mod tests {
         assert!(
             thread_name.starts_with("mopper-test-pool-"),
             "expected worker thread name starting with 'mopper-test-pool-', got {thread_name:?}"
+        );
+    }
+
+    #[test]
+    fn preview_missing_folders_shows_copy_and_gated_scan_again_recovery() {
+        let mut app = preview_test_app_with_items(0);
+        app.scans_running = 0;
+
+        // 1. Single-root finding with missing root shows plain-English copy and clickable Scan again.
+        app.preview = Some(FindingPreviewState {
+            slot: PreviewSlot::Row(0),
+            finding: 0,
+            stage: PreviewStage::Ready(preview::PreviewResult {
+                missing_roots: 1,
+                ..Default::default()
+            }),
+        });
+
+        let render_preview = |app: &MopperApp| {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+                },
+            );
+            out.textures_delta.clear();
+            flatten_shapes(&out)
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                ..Default::default()
+            },
+            |ui| {
+                app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+            },
+        );
+        out.textures_delta.clear();
+        let shapes = flatten_shapes(&out);
+        assert!(
+            text_rect_in_shapes(
+                &shapes,
+                "This folder is no longer on disk. It may have already been removed or moved."
+            )
+            .is_some(),
+            "single missing root should show plain-English missing-folder copy"
+        );
+        assert!(
+            !shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("No matching files found"))),
+            "single missing root must not show 'No matching files found'"
+        );
+        assert!(
+            !shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("couldn't be listed"))),
+            "missing root must not show unreadable folder copy"
+        );
+        let scan_again_rect = text_rect_in_shapes(&shapes, "Scan again")
+            .expect("Scan again recovery link should render when idle");
+
+        let mut clicks = Clicks::default();
+        let _ = click_at(
+            &ctx,
+            Vec2::new(720.0, 480.0),
+            scan_again_rect.center(),
+            &mut |ui| {
+                app.preview_panel(ui, 0, 620.0, &mut clicks);
+            },
+        );
+        assert!(
+            clicks.scan_again,
+            "clicking Scan again in preview_panel should emit Clicks::scan_again"
+        );
+
+        // 2. While a scan is active (!can_scan_again), Scan again must be omitted.
+        app.scans_running = 1;
+        let busy_shapes = render_preview(&app);
+        assert!(
+            text_rect_in_shapes(&busy_shapes, "Scan again").is_none(),
+            "Scan again must be omitted while can_scan_again() is false"
+        );
+        app.scans_running = 0;
+
+        // 3. Multi-root finding with 1 missing root and 1 surviving root keeps matched summary,
+        //    lists surviving files, shows muted missing-folder note, and renders Scan again.
+        app.findings[0]
+            .paths
+            .push(PathBuf::from(r"C:\Users\Demo\AppData\Local\GoneRoot"));
+        app.preview = Some(FindingPreviewState {
+            slot: PreviewSlot::Row(0),
+            finding: 0,
+            stage: PreviewStage::Ready(preview::PreviewResult {
+                items: vec![preview::PreviewItem {
+                    rel_path: "AliveRoot/cache.bin".into(),
+                    bytes: 4096,
+                    mtime: 0,
+                }],
+                total_matched: 1,
+                total_bytes: 4096,
+                missing_roots: 1,
+                ..Default::default()
+            }),
+        });
+        let partial_shapes = render_preview(&app);
+        assert!(
+            partial_shapes.iter().any(
+                |s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("1 matched file"))
+            ),
+            "partial missing multi-root should keep matched file summary"
+        );
+        assert!(
+            text_rect_in_shapes(&partial_shapes, "1 folder is no longer on disk.").is_some(),
+            "partial missing multi-root should show muted missing-folder note"
+        );
+        assert!(
+            text_rect_in_shapes(&partial_shapes, "AliveRoot/cache.bin").is_some(),
+            "partial missing multi-root should still list surviving matched files"
+        );
+        assert!(
+            text_rect_in_shapes(&partial_shapes, "Scan again").is_some(),
+            "partial missing multi-root should render Scan again when idle"
+        );
+    }
+
+    #[test]
+    fn found_panel_hides_preview_link_for_fully_recycled_leftovers() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+        app.scans_running = 0;
+
+        let mut f0 = test_finding(
+            "OldApp Recycled",
+            "Left by OldApp.",
+            Some("leftover"),
+            10 << 20,
+            r"C:\Users\Demo\AppData\Roaming\OldApp",
+        );
+        f0.group = Group::Leftovers;
+        f0.action = Action::Recycle;
+        f0.left_by = Some("OldApp".into());
+
+        let mut f1 = test_finding(
+            "OldApp Partial",
+            "Left by OldApp.",
+            Some("leftover"),
+            20 << 20,
+            r"C:\Users\Demo\AppData\Local\OldApp",
+        );
+        f1.group = Group::Leftovers;
+        f1.action = Action::Recycle;
+        f1.left_by = Some("OldApp".into());
+
+        app.findings.push(f0);
+        app.findings.push(f1);
+        app.checked.extend([false, false]);
+        app.order[Group::Leftovers as usize].extend([0, 1]);
+
+        let mut fully_recycled = Receipt {
+            measured: 10 << 20,
+            ..Default::default()
+        };
+        fully_recycled.recycled.bytes = 10 << 20;
+        fully_recycled.recycled.files = 5;
+        fully_recycled.recycled.count = 1;
+
+        let mut partially_recycled = Receipt {
+            measured: 20 << 20,
+            ..Default::default()
+        };
+        partially_recycled.recycled.bytes = 12 << 20;
+        partially_recycled.recycled.files = 3;
+        partially_recycled.recycled.count = 3;
+        partially_recycled.in_use.bytes = 8 << 20;
+        partially_recycled.in_use.files = 2;
+        partially_recycled.in_use.count = 2;
+
+        app.outcome
+            .extend([Some(Ok(fully_recycled)), Some(Ok(partially_recycled))]);
+
+        let tree = a11y_tree(|ui| {
+            app.found_panel(
+                ui,
+                FoundView {
+                    name: "OldApp",
+                    rows: &[0, 1],
+                    shared: &[],
+                    elsewhere: None,
+                    stopped: false,
+                },
+                &mut Clicks::default(),
+            );
+        });
+
+        let preview_labels: Vec<&str> = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label())
+            .filter(|l| l.starts_with("Preview files:"))
+            .collect();
+        assert_eq!(
+            preview_labels,
+            vec![r"Preview files: C:\Users\Demo\AppData\Local\OldApp"],
+            "fully recycled leftover row must hide Preview files while partial row keeps it"
         );
     }
 }
