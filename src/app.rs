@@ -4282,6 +4282,20 @@ impl MopperApp {
             {
                 self.cancel_largest_files();
             }
+            let preview_overlaps = self
+                .preview
+                .as_ref()
+                .and_then(|preview| self.findings.get(preview.finding))
+                .is_some_and(|finding| {
+                    finding.paths.iter().any(|fp| {
+                        cleaned_paths
+                            .iter()
+                            .any(|cp| is_within(cp, fp) || is_within(fp, cp))
+                    })
+                });
+            if preview_overlaps {
+                self.cancel_preview();
+            }
         }
     }
 
@@ -4329,6 +4343,9 @@ impl MopperApp {
                 .collect();
         }
         self.checked[i] = false;
+        if self.preview.as_ref().is_some_and(|p| p.finding == i) {
+            self.cancel_preview();
+        }
         d
     }
 
@@ -6359,7 +6376,12 @@ impl MopperApp {
                 self.checked[i] = !all;
             }
         }
-        if !matches!(self.clean_state, CleanState::Running { .. }) {
+        if !matches!(self.clean_state, CleanState::Running { .. })
+            && (c.clear_group.is_some() || c.clear_selection || c.reset_selection)
+        {
+            let preview_target = self.preview.as_ref().map(|p| (p.slot, p.finding));
+            let preview_had_personal = preview_target
+                .is_some_and(|(_, f)| self.include_personal.iter().any(|&(i, _)| i == f));
             if let Some(g) = c.clear_group {
                 let visible = self.checklist_matches_cached(g).into_owned();
                 for &i in &visible {
@@ -6388,6 +6410,13 @@ impl MopperApp {
                 let mut personal = std::mem::take(&mut self.include_personal);
                 personal.retain(|&(i, _)| self.finding_drive_of(i) != self.drive_sel);
                 self.include_personal = personal;
+            }
+            if preview_had_personal {
+                if let Some((slot, finding)) = preview_target {
+                    if !self.include_personal.iter().any(|&(i, _)| i == finding) {
+                        self.start_preview(slot, finding);
+                    }
+                }
             }
         }
         if let Some(g) = c.show_more {
@@ -60127,6 +60156,398 @@ mod tests {
             "starting cleanup must cancel preview walk"
         );
         assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn preview_refreshes_only_when_bulk_reset_removes_previewed_personal_entry() {
+        let dir =
+            std::env::temp_dir().join(format!("mopper_preview_bulk_reset_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("OldApp");
+        let personal_dir = root.join("Saves");
+        std::fs::create_dir_all(&personal_dir).unwrap();
+        std::fs::write(root.join("cache.bin"), vec![0u8; 2048]).unwrap();
+        std::fs::write(personal_dir.join("save.dat"), vec![0u8; 4096]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![
+            test_drive(Path::new(r"C:\")),
+            test_drive(Path::new(r"D:\")),
+        ]))
+        .unwrap();
+        app.drain_events();
+        app.scans_running = 0;
+
+        let mut f0 = test_finding(
+            "OldApp Data",
+            "Left by OldApp.",
+            Some("leftover"),
+            6144,
+            &root.to_string_lossy(),
+        );
+        f0.group = Group::Leftovers;
+        f0.action = Action::Recycle;
+        f0.measured_at = u64::MAX;
+        f0.personal.push(PersonalData {
+            label: "Saved games".into(),
+            path: personal_dir.clone(),
+            bytes: 4096,
+        });
+
+        let mut f1 = test_finding(
+            "D Drive Cache",
+            "Cache on D.",
+            Some("user-temp"),
+            10 << 20,
+            r"D:\Temp\Cache",
+        );
+        f1.group = Group::CachesTemp;
+
+        app.findings.push(f0);
+        app.findings.push(f1);
+        app.finding_drive = vec![0, 1];
+        app.checked.extend([true, true]);
+        app.order[Group::Leftovers as usize].push(0);
+        app.order[Group::CachesTemp as usize].push(1);
+        app.outcome.extend([None, None]);
+        app.open_row = Some(0);
+
+        let install_loading = |app: &mut MopperApp, slot: PreviewSlot, finding: usize| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.preview = Some(FindingPreviewState {
+                slot,
+                finding,
+                stage: PreviewStage::Loading(PreviewWalk {
+                    handle: None,
+                    cancel: cancel.clone(),
+                }),
+            });
+            cancel
+        };
+
+        let wait_preview = |app: &mut MopperApp| -> preview::PreviewResult {
+            for _ in 0..200 {
+                let _ = app.poll_preview();
+                if let Some(FindingPreviewState {
+                    stage: PreviewStage::Ready(res),
+                    ..
+                }) = app.preview.as_ref()
+                {
+                    return res.clone();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for preview walk to finish");
+        };
+
+        // 1. Bulk reset when previewed finding has NO include_personal entry must NOT restart preview.
+        let c_no_personal = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            clear_group: Some(Group::Leftovers),
+            ..Default::default()
+        });
+        assert!(
+            !c_no_personal.load(Relaxed),
+            "clear_group without a personal entry for the previewed finding must not restart preview"
+        );
+
+        // 2. Clearing a different group must NOT restart preview even when finding 0 has personal included.
+        app.include_personal.insert((0, 0));
+        let c_other_group = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            clear_group: Some(Group::CachesTemp),
+            ..Default::default()
+        });
+        assert!(
+            !c_other_group.load(Relaxed),
+            "clear_group on an unrelated group must not restart preview"
+        );
+        assert!(app.include_personal.contains(&(0, 0)));
+
+        // 3. clear_selection on a different drive must NOT restart preview for drive 0's finding.
+        app.drive_sel = 1;
+        let c_other_drive = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            clear_selection: true,
+            ..Default::default()
+        });
+        assert!(
+            !c_other_drive.load(Relaxed),
+            "clear_selection on another drive must not restart preview"
+        );
+        assert!(app.include_personal.contains(&(0, 0)));
+        app.drive_sel = 0;
+
+        // 4. clear_group on finding 0's group removes (0, 0) and refreshes the preview so personal files are excluded.
+        let c_group = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            clear_group: Some(Group::Leftovers),
+            ..Default::default()
+        });
+        assert!(
+            c_group.load(Relaxed),
+            "clear_group removing previewed finding's personal entry must restart preview"
+        );
+        assert!(!app.include_personal.contains(&(0, 0)));
+        let res_group = wait_preview(&mut app);
+        assert_eq!(
+            app.preview.as_ref().map(|p| (p.slot, p.finding)),
+            Some((PreviewSlot::Row(0), 0))
+        );
+        assert_eq!(res_group.excluded_personal, 1);
+        assert!(
+            res_group
+                .items
+                .iter()
+                .all(|it| !it.rel_path.contains("save.dat")),
+            "refreshed preview after clear_group must exclude kept personal files: {:?}",
+            res_group.items
+        );
+
+        // 5. clear_selection on finding 0's drive refreshes a FoundLeftover preview.
+        app.include_personal.insert((0, 0));
+        let c_sel = install_loading(&mut app, PreviewSlot::FoundLeftover(0), 0);
+        app.apply(Clicks {
+            clear_selection: true,
+            ..Default::default()
+        });
+        assert!(
+            c_sel.load(Relaxed),
+            "clear_selection removing previewed finding's personal entry must restart preview"
+        );
+        let res_sel = wait_preview(&mut app);
+        assert_eq!(
+            app.preview.as_ref().map(|p| (p.slot, p.finding)),
+            Some((PreviewSlot::FoundLeftover(0), 0))
+        );
+        assert_eq!(res_sel.excluded_personal, 1);
+        assert!(res_sel
+            .items
+            .iter()
+            .all(|it| !it.rel_path.contains("save.dat")));
+
+        // 6. reset_selection on finding 0's drive refreshes the open preview.
+        app.include_personal.insert((0, 0));
+        let c_reset = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            reset_selection: true,
+            ..Default::default()
+        });
+        assert!(
+            c_reset.load(Relaxed),
+            "reset_selection removing previewed finding's personal entry must restart preview"
+        );
+        let res_reset = wait_preview(&mut app);
+        assert_eq!(
+            app.preview.as_ref().map(|p| (p.slot, p.finding)),
+            Some((PreviewSlot::Row(0), 0))
+        );
+        assert_eq!(res_reset.excluded_personal, 1);
+        assert!(res_reset
+            .items
+            .iter()
+            .all(|it| !it.rel_path.contains("save.dat")));
+
+        app.cancel_preview();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_cancels_after_clean_panic_recovery_and_overlapping_paths() {
+        let make_app = || {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            tx.send(ScanEvent::Drives(vec![
+                test_drive(Path::new(r"C:\")),
+                test_drive(Path::new(r"D:\")),
+            ]))
+            .unwrap();
+            app.drain_events();
+            app.scans_running = 0;
+
+            let findings = [
+                ("App Parent", r"C:\Users\Demo\AppData\Local\App", 0usize),
+                (
+                    "App Child",
+                    r"C:\Users\Demo\AppData\Local\App\Cache",
+                    0usize,
+                ),
+                ("App Sibling", r"C:\Users\Demo\AppData\Local\AppTwo", 0usize),
+                ("Other Drive", r"D:\Temp\Other", 1usize),
+            ];
+            for (idx, (title, path, drive)) in findings.into_iter().enumerate() {
+                let f = test_finding(title, "Test finding.", Some("user-temp"), 10 << 20, path);
+                app.findings.push(f);
+                app.finding_drive.push(drive);
+                app.checked.push(true);
+                app.order[Group::CachesTemp as usize].push(idx);
+                app.outcome.push(None);
+            }
+            app
+        };
+
+        let install_loading = |app: &mut MopperApp, slot: PreviewSlot, finding: usize| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.preview = Some(FindingPreviewState {
+                slot,
+                finding,
+                stage: PreviewStage::Loading(PreviewWalk {
+                    handle: None,
+                    cancel: cancel.clone(),
+                }),
+            });
+            cancel
+        };
+
+        let deleted_receipt = || {
+            let mut r = Receipt {
+                measured: 10 << 20,
+                ..Default::default()
+            };
+            r.deleted.bytes = 10 << 20;
+            r.deleted.files = 3;
+            r.deleted.count = 3;
+            r
+        };
+
+        // 1. Normal completion cancels a preview reopened on the cleaned finding itself (Row and FoundLeftover).
+        for slot in [PreviewSlot::Row(0), PreviewSlot::FoundLeftover(0)] {
+            let mut app = make_app();
+            let cancel = install_loading(&mut app, slot, 0);
+            let r = deleted_receipt();
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(move || CleanResult {
+                    outcomes: vec![(0, Ok(r))],
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                })),
+                logs: vec![(0, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                cancel.load(Relaxed),
+                "finish_cleaning must cancel loading preview for cleaned finding ({slot:?})"
+            );
+            assert!(app.preview.is_none());
+        }
+
+        // 2. Overlapping child preview is cancelled when its parent finding is cleaned.
+        {
+            let mut app = make_app();
+            let cancel = install_loading(&mut app, PreviewSlot::Row(1), 1);
+            let r = deleted_receipt();
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(move || CleanResult {
+                    outcomes: vec![(0, Ok(r))],
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                })),
+                logs: vec![(0, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                cancel.load(Relaxed),
+                "cleaning parent path must cancel overlapping child preview"
+            );
+            assert!(app.preview.is_none());
+        }
+
+        // 3. Overlapping parent preview is cancelled when its child finding is cleaned.
+        {
+            let mut app = make_app();
+            app.preview = Some(FindingPreviewState {
+                slot: PreviewSlot::Row(0),
+                finding: 0,
+                stage: PreviewStage::Ready(preview::PreviewResult::default()),
+            });
+            let r = deleted_receipt();
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(move || CleanResult {
+                    outcomes: vec![(1, Ok(r))],
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                })),
+                logs: vec![(1, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                app.preview.is_none(),
+                "cleaning child path must cancel overlapping parent preview"
+            );
+        }
+
+        // 4. Non-overlapping prefix sibling and other-drive previews remain untouched.
+        for unaffected in [2usize, 3usize] {
+            let mut app = make_app();
+            let cancel = install_loading(&mut app, PreviewSlot::Row(unaffected), unaffected);
+            let r = deleted_receipt();
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(move || CleanResult {
+                    outcomes: vec![(0, Ok(r))],
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                })),
+                logs: vec![(0, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                !cancel.load(Relaxed),
+                "unaffected finding {unaffected} preview must stay uncancelled"
+            );
+            assert_eq!(
+                app.preview.as_ref().map(|p| p.finding),
+                Some(unaffected),
+                "unaffected finding {unaffected} preview must remain open"
+            );
+        }
+
+        // 5. Cleaner panic recovery (after_stop) cancels a preview on a cleaned finding
+        //    and leaves an unrelated finding's preview intact.
+        {
+            let mut app = make_app();
+            let cancel_cleaned = install_loading(&mut app, PreviewSlot::Row(0), 0);
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(|| -> CleanResult {
+                    panic!("simulated cleaner panic");
+                })),
+                logs: vec![(0, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                cancel_cleaned.load(Relaxed),
+                "after_stop panic recovery must cancel loading preview for cleaned finding"
+            );
+            assert!(app.preview.is_none());
+
+            let cancel_unrelated = install_loading(&mut app, PreviewSlot::Row(3), 3);
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(|| -> CleanResult {
+                    panic!("simulated cleaner panic");
+                })),
+                logs: vec![(0, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                !cancel_unrelated.load(Relaxed),
+                "after_stop panic recovery must leave unrelated preview uncancelled"
+            );
+            assert_eq!(app.preview.as_ref().map(|p| p.finding), Some(3));
+        }
     }
 
     #[test]
