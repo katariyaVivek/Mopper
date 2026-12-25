@@ -16643,6 +16643,13 @@ fn row_context_menu(
 
     let mut suppress_focus_restore = false;
     popup.show(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.inactive.fg_stroke.color = FOAM;
+        widgets.hovered.weak_bg_fill = CURRENT;
+        widgets.hovered.fg_stroke.color = FOAM;
+        widgets.active.weak_bg_fill = SHORE;
+        widgets.active.fg_stroke.color = FOAM;
+
         let (first_id, suppress) = add_contents(ui);
         suppress_focus_restore = suppress;
         if let Some(first_id) = first_id {
@@ -16674,6 +16681,15 @@ fn row_context_menu(
     }
 }
 
+/// One action button inside a row context menu, painted with Mopper's
+/// standard 2 px `SHALLOWS` keyboard focus ring.
+fn context_menu_item(ui: &mut Ui, label: &str) -> egui::Response {
+    let resp = ui.button(label);
+    let rounding = ui.style().interact(&resp).corner_radius;
+    paint_focus_ring(ui, resp.rect, rounding, &resp);
+    resp
+}
+
 /// Read-only context menu for a folder row (Decision 18).
 fn folder_context_menu(
     resp: &egui::Response,
@@ -16683,17 +16699,17 @@ fn folder_context_menu(
 ) {
     row_context_menu(resp, "Folder actions", |ui| {
         let mut navigated = false;
-        let inspect = ui.button("Inspect");
+        let inspect = context_menu_item(ui, "Inspect");
         if inspect.clicked() {
             on_inspect(c);
             navigated = true;
             ui.close();
         }
-        if ui.button("Show in Explorer").clicked() {
+        if context_menu_item(ui, "Show in Explorer").clicked() {
             c.explorer = Some(ExplorerTarget::Folder(path.to_path_buf()));
             ui.close();
         }
-        if ui.button("Copy path").clicked() {
+        if context_menu_item(ui, "Copy path").clicked() {
             let text = path.display().to_string();
             c.copy = Some((format!("folder-path:{text}"), text));
             ui.close();
@@ -16705,12 +16721,12 @@ fn folder_context_menu(
 /// Read-only context menu for a file row (Decision 18).
 fn file_context_menu(resp: &egui::Response, path: &Path, c: &mut Clicks) {
     row_context_menu(resp, "File actions", |ui| {
-        let explorer = ui.button("Show in Explorer");
+        let explorer = context_menu_item(ui, "Show in Explorer");
         if explorer.clicked() {
             c.explorer = Some(ExplorerTarget::File(path.to_path_buf()));
             ui.close();
         }
-        if ui.button("Copy path").clicked() {
+        if context_menu_item(ui, "Copy path").clicked() {
             let text = path.display().to_string();
             c.copy = Some((format!("file-path:{text}"), text));
             ui.close();
@@ -59212,6 +59228,405 @@ mod tests {
             ctx.memory(|m| m.has_focus(users_id)),
             "outside click dismissing keyboard-opened menu must restore focus to triggering row"
         );
+    }
+
+    #[test]
+    fn context_menu_focus_ring_on_shift_f10_menu_and_arrow_navigation() {
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node("Users", 100 << 30, vec![])],
+        );
+        let mut app = app_with_tree(tree);
+        app.drives[0].root_files = vec![("pagefile.sys".into(), 16 << 30)];
+        let folder_id = folder_row_id(0, &[], "Users");
+        let file_id = folder_row_id(0, &[], "pagefile.sys");
+        let size = Vec2::new(800.0, 1200.0);
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let global_active_fill = ctx
+            .style_of(egui::Theme::Dark)
+            .visuals
+            .widgets
+            .active
+            .weak_bg_fill;
+        let global_hovered_fill = ctx
+            .style_of(egui::Theme::Dark)
+            .visuals
+            .widgets
+            .hovered
+            .weak_bg_fill;
+
+        let mut now = 0.0;
+        let mut run_largest = |events: Vec<egui::Event>| {
+            let frames = if events.is_empty() { 1 } else { 2 };
+            let mut last_out = None;
+            for frame in 0..frames {
+                now += 0.5;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(now),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        focused: true,
+                        events: if frame == 0 { events.clone() } else { vec![] },
+                        ..Default::default()
+                    },
+                    |ui| {
+                        update_keyboard_focus_mode(ui.ctx());
+                        ui.set_width(240.0);
+                        app.largest(ui, &app.drives[0], &mut Clicks::default());
+                    },
+                );
+                out.textures_delta.clear();
+                last_out = Some(out);
+            }
+            last_out.expect("at least one frame")
+        };
+
+        let assert_ring_on_item = |out: &egui::FullOutput,
+                                   focused_label: &str,
+                                   other_labels: &[&str],
+                                   case: &str| {
+            let shapes = flatten_shapes(out);
+            let focused_text = last_text_rect_in_shapes(&shapes, focused_label)
+                .unwrap_or_else(|| panic!("{case}: missing menu item {focused_label:?}"));
+            let rings = focus_rings(out);
+            let (clip, ring_rect, _) = rings
+                .iter()
+                .copied()
+                .find(|(_, r, _)| r.intersects(focused_text))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{case}: expected 2 px SHALLOWS outside focus ring on {focused_label:?} ({focused_text:?}), got rings {rings:?}"
+                    )
+                });
+            let outer = ring_rect.expand(2.0);
+            assert!(
+                clip.contains_rect(outer),
+                "{case}: focus ring {outer:?} on {focused_label:?} must not be clipped by {clip:?}"
+            );
+            let has_shore_fill = shapes.iter().any(|s| match s {
+                egui::Shape::Rect(r) => r.fill == SHORE && r.rect.intersects(focused_text),
+                _ => false,
+            });
+            assert!(
+                has_shore_fill,
+                "{case}: focused menu item {focused_label:?} must use Water-palette SHORE active fill"
+            );
+            for other in other_labels {
+                let other_text = last_text_rect_in_shapes(&shapes, other)
+                    .unwrap_or_else(|| panic!("{case}: missing sibling item {other:?}"));
+                assert!(
+                    !outer.intersects(other_text),
+                    "{case}: focus ring {outer:?} on {focused_label:?} must not overlap {other:?} ({other_text:?})"
+                );
+            }
+        };
+
+        // Prime layout.
+        let _ = run_largest(vec![]);
+
+        // 1. Folder context menu via Shift+F10, then ArrowDown across all three items.
+        ctx.memory_mut(|m| m.request_focus(folder_id));
+        let _ = run_largest(vec![]);
+        let out = run_largest(vec![tooltip_key_event(
+            egui::Key::F10,
+            egui::Modifiers::SHIFT,
+        )]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        assert_ring_on_item(
+            &out,
+            "Inspect",
+            &["Show in Explorer", "Copy path"],
+            "folder Shift+F10",
+        );
+
+        let out = run_largest(vec![tooltip_key_event(
+            egui::Key::ArrowDown,
+            egui::Modifiers::NONE,
+        )]);
+        assert_ring_on_item(
+            &out,
+            "Show in Explorer",
+            &["Inspect", "Copy path"],
+            "folder ArrowDown #1",
+        );
+
+        let out = run_largest(vec![tooltip_key_event(
+            egui::Key::ArrowDown,
+            egui::Modifiers::NONE,
+        )]);
+        assert_ring_on_item(
+            &out,
+            "Copy path",
+            &["Inspect", "Show in Explorer"],
+            "folder ArrowDown #2",
+        );
+
+        let _ = run_largest(vec![tooltip_key_event(
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        // 2. Folder context menu via Key::Menu.
+        let out = run_largest(vec![tooltip_key_event(
+            egui::Key::Menu,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        assert_ring_on_item(
+            &out,
+            "Inspect",
+            &["Show in Explorer", "Copy path"],
+            "folder Menu",
+        );
+        let _ = run_largest(vec![tooltip_key_event(
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        // 3. File context menu via Shift+F10, then ArrowDown to Copy path.
+        ctx.memory_mut(|m| m.request_focus(file_id));
+        let _ = run_largest(vec![]);
+        let out = run_largest(vec![tooltip_key_event(
+            egui::Key::F10,
+            egui::Modifiers::SHIFT,
+        )]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        assert_ring_on_item(&out, "Show in Explorer", &["Copy path"], "file Shift+F10");
+
+        let out = run_largest(vec![tooltip_key_event(
+            egui::Key::ArrowDown,
+            egui::Modifiers::NONE,
+        )]);
+        assert_ring_on_item(&out, "Copy path", &["Show in Explorer"], "file ArrowDown");
+
+        let _ = run_largest(vec![tooltip_key_event(
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        // 4. File context menu via Key::Menu.
+        let out = run_largest(vec![tooltip_key_event(
+            egui::Key::Menu,
+            egui::Modifiers::NONE,
+        )]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        assert_ring_on_item(&out, "Show in Explorer", &["Copy path"], "file Menu");
+
+        // Global setup_style visuals must stay untouched by the popup-scoped override.
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark)
+                .visuals
+                .widgets
+                .active
+                .weak_bg_fill,
+            global_active_fill,
+            "row_context_menu must not mutate global active.weak_bg_fill"
+        );
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark)
+                .visuals
+                .widgets
+                .hovered
+                .weak_bg_fill,
+            global_hovered_fill,
+            "row_context_menu must not mutate global hovered.weak_bg_fill"
+        );
+    }
+
+    #[test]
+    fn context_menu_accesskit_show_context_menu_paints_focus_ring_without_prior_keyboard_input() {
+        for (is_folder, first_label, second_label) in [
+            (true, "Inspect", "Show in Explorer"),
+            (false, "Show in Explorer", "Copy path"),
+        ] {
+            let tree = dir_node(
+                r"C:\",
+                200 << 30,
+                vec![dir_node("Users", 100 << 30, vec![])],
+            );
+            let mut app = app_with_tree(tree);
+            app.drives[0].root_files = vec![("pagefile.sys".into(), 16 << 30)];
+            let target_id = if is_folder {
+                folder_row_id(0, &[], "Users")
+            } else {
+                folder_row_id(0, &[], "pagefile.sys")
+            };
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            setup_style(&ctx);
+
+            let mut now = 0.0;
+            let mut run = |events: Vec<egui::Event>| {
+                now += 0.5;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(now),
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(800.0, 1200.0),
+                        )),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        update_keyboard_focus_mode(ui.ctx());
+                        ui.set_width(240.0);
+                        app.largest(ui, &app.drives[0], &mut Clicks::default());
+                    },
+                );
+                out.textures_delta.clear();
+                out
+            };
+
+            // Prime layout with zero keyboard input.
+            let _ = run(vec![]);
+            assert!(!keyboard_focus_active(&ctx));
+
+            // Fire AccessKit ShowContextMenu with no prior keyboard input.
+            let _ = run(vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::ShowContextMenu,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: target_id.accesskit_id(),
+                    data: None,
+                },
+            )]);
+            let out = run(vec![]);
+            assert!(egui::Popup::is_any_open(&ctx));
+
+            let shapes = flatten_shapes(&out);
+            let first_rect = last_text_rect_in_shapes(&shapes, first_label)
+                .unwrap_or_else(|| panic!("missing {first_label:?}"));
+            let second_rect = last_text_rect_in_shapes(&shapes, second_label)
+                .unwrap_or_else(|| panic!("missing {second_label:?}"));
+            let rings = focus_rings(&out);
+            let (clip, ring_rect, _) = rings
+                .iter()
+                .copied()
+                .find(|(_, r, _)| r.intersects(first_rect))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "AccessKit ShowContextMenu must paint 2 px SHALLOWS ring on {first_label:?}, got {rings:?}"
+                    )
+                });
+            let outer = ring_rect.expand(2.0);
+            assert!(clip.contains_rect(outer));
+            assert!(!outer.intersects(second_rect));
+
+            // Moving focus with ArrowDown moves the ring onto the next item.
+            let _ = run(vec![tooltip_key_event(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+            )]);
+            let out = run(vec![]);
+            let shapes = flatten_shapes(&out);
+            let second_rect = last_text_rect_in_shapes(&shapes, second_label)
+                .unwrap_or_else(|| panic!("missing {second_label:?}"));
+            let rings = focus_rings(&out);
+            assert!(
+                rings.iter().any(|(clip, r, _)| {
+                    r.intersects(second_rect) && clip.contains_rect(r.expand(2.0))
+                }),
+                "ArrowDown after ShowContextMenu must move focus ring onto {second_label:?}, got {rings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_menu_pointer_open_omits_focus_ring_and_uses_water_palette() {
+        for (row_label, hover_item_label) in [("Users", "Copy path"), ("pagefile.sys", "Copy path")]
+        {
+            let tree = dir_node(
+                r"C:\",
+                200 << 30,
+                vec![dir_node("Users", 100 << 30, vec![])],
+            );
+            let mut app = app_with_tree(tree);
+            app.drives[0].root_files = vec![("pagefile.sys".into(), 16 << 30)];
+            let size = Vec2::new(800.0, 1200.0);
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+
+            let mut now = 0.0;
+            let mut run = |events: Vec<egui::Event>| {
+                now += 0.5;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(now),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        update_keyboard_focus_mode(ui.ctx());
+                        ui.set_width(240.0);
+                        app.largest(ui, &app.drives[0], &mut Clicks::default());
+                    },
+                );
+                out.textures_delta.clear();
+                out
+            };
+
+            let init = run(vec![]);
+            let init_shapes = flatten_shapes(&init);
+            let row_pos = text_rect_in_shapes(&init_shapes, row_label)
+                .unwrap_or_else(|| panic!("missing row {row_label:?}"))
+                .center();
+
+            // Right-click the row to open the context menu via pointer.
+            let _ = run(vec![
+                egui::Event::PointerMoved(row_pos),
+                egui::Event::PointerButton {
+                    pos: row_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: row_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let out = run(vec![egui::Event::PointerMoved(row_pos)]);
+            assert!(
+                egui::Popup::is_any_open(&ctx),
+                "right-clicking {row_label:?} must open context menu"
+            );
+            assert!(
+                focus_rings(&out).is_empty(),
+                "pointer-opened context menu on {row_label:?} must not paint a keyboard focus ring, got {:?}",
+                focus_rings(&out)
+            );
+
+            // Hovering a menu item uses Water-palette CURRENT fill and still paints no focus ring.
+            let shapes = flatten_shapes(&out);
+            let item_rect = last_text_rect_in_shapes(&shapes, hover_item_label)
+                .unwrap_or_else(|| panic!("missing menu item {hover_item_label:?}"));
+            let _ = run(vec![egui::Event::PointerMoved(item_rect.center())]);
+            let hovered_out = run(vec![egui::Event::PointerMoved(item_rect.center())]);
+            assert!(
+                focus_rings(&hovered_out).is_empty(),
+                "hovering pointer-opened menu item must not paint a keyboard focus ring"
+            );
+            let hovered_shapes = flatten_shapes(&hovered_out);
+            let has_current_fill = hovered_shapes.iter().any(|s| match s {
+                egui::Shape::Rect(r) => r.fill == CURRENT && r.rect.intersects(item_rect),
+                _ => false,
+            });
+            assert!(
+                has_current_fill,
+                "hovered menu item {hover_item_label:?} must use Water-palette CURRENT fill"
+            );
+        }
     }
 
     #[test]
