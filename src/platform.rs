@@ -1161,6 +1161,127 @@ pub fn long_path(p: &Path) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
 }
 
+/// File metadata read from an open Win32 handle without following links.
+#[cfg(windows)]
+pub(crate) struct HandleInfo {
+    pub(crate) is_dir: bool,
+    pub(crate) is_reparse: bool,
+    pub(crate) is_cloud: bool,
+    pub(crate) size: u64,
+    pub(crate) mtime: u64,
+    pub(crate) ctime: u64,
+    pub(crate) links: u32,
+}
+
+/// Opens `path` without following reparse points, optionally with `FILE_FLAG_BACKUP_SEMANTICS`.
+#[cfg(windows)]
+pub(crate) fn open_no_follow(
+    path: &Path,
+    access: u32,
+    share: u32,
+    backup_semantics: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if backup_semantics {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    std::fs::OpenOptions::new()
+        .access_mode(access)
+        .share_mode(share)
+        .custom_flags(flags)
+        .open(path)
+}
+
+/// Reads file attributes, size, timestamps, and link count from an open handle.
+#[cfg(windows)]
+pub(crate) fn file_info_by_handle(
+    h: std::os::windows::io::RawHandle,
+) -> std::io::Result<HandleInfo> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(h as _, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let a = info.dwFileAttributes;
+    let unix = |t: windows_sys::Win32::Foundation::FILETIME| {
+        crate::walk::filetime_to_unix(((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64)
+    };
+    Ok(HandleInfo {
+        is_dir: a & FILE_ATTRIBUTE_DIRECTORY != 0,
+        is_reparse: a & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+        is_cloud: a
+            & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_OFFLINE)
+            != 0,
+        size: ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64,
+        mtime: unix(info.ftLastWriteTime),
+        ctime: unix(info.ftCreationTime),
+        links: info.nNumberOfLinks,
+    })
+}
+
+/// Returns true when `h` still resolves to `dir\name` (with 8.3 names expanded).
+#[cfg(windows)]
+pub(crate) fn matches_final_path(
+    h: std::os::windows::io::RawHandle,
+    dir: &Path,
+    name: &str,
+) -> bool {
+    matches!(final_path(h), Some(real) if norm(&real) == norm(&long_path(dir).join(name)))
+}
+
+/// Marks an open handle for POSIX-style deletion, falling back to
+/// `FileDispositionInfo` on OS errors 1, 50, or 87.
+#[cfg(windows)]
+pub(crate) fn delete_by_handle(h: std::os::windows::io::RawHandle) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX,
+    };
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            h as _,
+            FileDispositionInfoEx,
+            &ex as *const _ as *const _,
+            std::mem::size_of_val(&ex) as u32,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(1 | 50 | 87)) {
+            return Err(err);
+        }
+        let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                h as _,
+                FileDispositionInfo,
+                &old as *const _ as *const _,
+                std::mem::size_of_val(&old) as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 // ------------------------------------------------- drive classification --
 
 /// Storage bus types Windows reports (`STORAGE_BUS_TYPE`, ntddstor.h).
