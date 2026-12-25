@@ -117,6 +117,23 @@ pub fn describe(resp: &Response, description: &str) {
     });
 }
 
+/// Annotate a widget that opens a context menu via secondary click or keyboard
+/// (`Shift+F10` / `Menu`), exposing `HasPopup::Menu`, `Action::ShowContextMenu`,
+/// and a fallback description when no description is already set.
+pub fn context_menu_trigger(resp: &Response, hint: &str) {
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.add_action(egui::accesskit::Action::ShowContextMenu);
+        if !hint.is_empty()
+            && !node.description().is_some_and(|d| !d.is_empty())
+            && node.label() != Some(hint)
+            && node.value() != Some(hint)
+        {
+            node.set_description(hint);
+        }
+    });
+}
+
 /// Expose a heading (`Role::Heading`) with a one-based hierarchical `level`
 /// (`1` = top-level `<h1>`, `2` = major section, `3` = subsection).
 ///
@@ -762,5 +779,38 @@ mod tests {
         assert_eq!(status_node.value(), None);
         assert_eq!(status_node.live(), Some(Live::Polite));
         assert!(status_node.is_live_atomic());
+    }
+
+    #[test]
+    fn context_menu_trigger_sets_popup_metadata_and_preserves_existing_description() {
+        let ctx = egui::Context::default();
+        let update = run_a11y(&ctx, 0.0, |ui| {
+            let (_, r_plain) =
+                ui.allocate_exact_size(Vec2::new(160.0, 24.0), Sense::focusable_noninteractive());
+            static_text(&r_plain, "pagefile.sys, 8 GB");
+            context_menu_trigger(&r_plain, "Press Shift+F10 or Menu for actions");
+
+            let (_, r_btn) = ui.allocate_exact_size(Vec2::new(160.0, 24.0), Sense::click());
+            button(
+                &r_btn,
+                "Downloads, 10 GB",
+                true,
+                Some("Open folder in inspector"),
+            );
+            context_menu_trigger(&r_btn, "Press Shift+F10 or Menu for actions");
+        });
+
+        let plain = find_node(&update, "pagefile.sys, 8 GB");
+        assert_eq!(plain.has_popup(), Some(egui::accesskit::HasPopup::Menu));
+        assert!(plain.supports_action(egui::accesskit::Action::ShowContextMenu));
+        assert_eq!(
+            plain.description(),
+            Some("Press Shift+F10 or Menu for actions")
+        );
+
+        let btn = find_node(&update, "Downloads, 10 GB");
+        assert_eq!(btn.has_popup(), Some(egui::accesskit::HasPopup::Menu));
+        assert!(btn.supports_action(egui::accesskit::Action::ShowContextMenu));
+        assert_eq!(btn.description(), Some("Open folder in inspector"));
     }
 }

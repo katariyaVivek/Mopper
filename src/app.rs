@@ -18,6 +18,7 @@ use crate::motion::{self, Motion};
 use crate::platform::{
     self, is_within, AppSource, ExplorerTarget, InstalledApp, KnownDirs, WinTool,
 };
+use crate::preview;
 use crate::scanner::{Command, Scan};
 use crate::uninstall;
 use crate::walk;
@@ -28,7 +29,7 @@ use eframe::egui::{
     Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Frame,
     Id, Margin, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, TextFormat, Ui, UiBuilder, Vec2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -342,6 +343,9 @@ struct Clicks {
     uninstall_check: bool,
     uninstall_close: bool,
     uninstall_clean: bool,
+    found_toggle_check: Option<usize>,
+    toggle_preview: Option<(PreviewSlot, usize)>,
+    retry_preview: Option<(PreviewSlot, usize)>,
     choose_folder: bool,
     inspect: Option<PathBuf>,
     inspect_trigger: Option<egui::Id>,
@@ -442,6 +446,222 @@ impl LargestFilesState {
     fn is_scanning(&self) -> bool {
         matches!(self.stage, LargestFilesStage::Scanning(_))
     }
+}
+
+/// Where an inline scoped file preview is currently open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewSlot {
+    /// Inside an expanded checklist row (`MopperApp::opened`).
+    Row(usize),
+    /// Inside a post-uninstall leftover item (`MopperApp::found_panel`).
+    FoundLeftover(usize),
+}
+
+/// Maximum number of completed `PreviewResult` entries kept in memory.
+const PREVIEW_CACHE_CAP: usize = 16;
+
+/// Cache key identifying a finding's preview inputs so cached results are only
+/// reused when the finding's scope, paths, exclusions, kept personal items, and
+/// scan timestamp still match.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PreviewCacheKey {
+    paths: Vec<PathBuf>,
+    rule: Option<&'static str>,
+    scope: Scope,
+    exclude: Vec<PathBuf>,
+    kept_personal: Vec<PathBuf>,
+    measured_at: u64,
+}
+
+impl PreviewCacheKey {
+    fn new(f: &Finding, mut kept_personal: Vec<PathBuf>) -> Self {
+        kept_personal.sort();
+        Self {
+            paths: f.paths.clone(),
+            rule: f.rule,
+            scope: f.scope,
+            exclude: f.exclude.clone(),
+            kept_personal,
+            measured_at: f.measured_at,
+        }
+    }
+
+    fn overlaps_any(&self, paths: &[PathBuf]) -> bool {
+        self.paths
+            .iter()
+            .any(|kp| paths.iter().any(|p| is_within(p, kp) || is_within(kp, p)))
+    }
+}
+
+/// Bounded in-memory LRU cache of completed `PreviewResult` walks.
+#[derive(Default)]
+struct PreviewCache {
+    entries: VecDeque<(PreviewCacheKey, preview::PreviewResult)>,
+}
+
+impl PreviewCache {
+    fn get(&mut self, key: &PreviewCacheKey) -> Option<preview::PreviewResult> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let result = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(result)
+    }
+
+    fn insert(&mut self, key: PreviewCacheKey, result: preview::PreviewResult) {
+        if result.cancelled || result.from_seen {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= PREVIEW_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, result));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn invalidate_paths(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        self.entries.retain(|(k, _)| !k.overlaps_any(paths));
+    }
+
+    fn invalidate_finding(&mut self, f: &Finding) {
+        if f.paths.is_empty() {
+            self.entries
+                .retain(|(k, _)| !(k.paths.is_empty() && k.rule == f.rule));
+        } else {
+            self.invalidate_paths(&f.paths);
+        }
+    }
+}
+
+fn preview_action_label(action: Action) -> (&'static str, Color32) {
+    match action {
+        Action::DeleteNow => ("Delete now", CAUTION),
+        Action::Recycle => ("Recycle Bin", MIST),
+    }
+}
+
+/// Precomputed display strings for a ready inline file preview, built once
+/// when the preview enters `Ready` so repaints allocate zero formatting strings
+/// and perform zero clock syscalls.
+struct ReadyPreview {
+    result: preview::PreviewResult,
+    summary: String,
+    exclusion_summary: Option<String>,
+    missing_note: Option<String>,
+    unreadable_note: Option<String>,
+    item_meta: Vec<String>,
+}
+
+impl ReadyPreview {
+    fn new(result: preview::PreviewResult, f: &Finding, now_unix: u64) -> Self {
+        let (action_text, _) = preview_action_label(f.action);
+        let all_missing = !f.paths.is_empty() && result.missing_roots as usize >= f.paths.len();
+        let summary = if all_missing && result.total_matched == 0 {
+            if f.paths.len() == 1 {
+                "This folder is no longer on disk. It may have already been removed or moved."
+                    .to_string()
+            } else {
+                "These folders are no longer on disk. They may have already been removed or moved."
+                    .to_string()
+            }
+        } else if result.total_matched == 0 {
+            format!("No matching files found · {action_text}")
+        } else if result.total_matched > result.items.len() as u64 {
+            format!(
+                "Showing largest {} of {} matched files ({}) · {action_text}",
+                fmt_count(result.items.len() as u64),
+                fmt_count(result.total_matched),
+                amount(result.total_bytes),
+            )
+        } else {
+            let noun = if result.total_matched == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            format!(
+                "{} matched {noun} ({}) · {action_text}",
+                fmt_count(result.total_matched),
+                amount(result.total_bytes),
+            )
+        };
+        let exclusion_summary = preview_exclusion_summary(&result, f.scope.min_age_days);
+        let missing_note =
+            if result.missing_roots > 0 && !(all_missing && result.total_matched == 0) {
+                if result.missing_roots == 1 {
+                    Some("1 folder is no longer on disk.".to_string())
+                } else {
+                    Some(format!(
+                        "{} are no longer on disk.",
+                        plural(result.missing_roots, "folder", "folders")
+                    ))
+                }
+            } else {
+                None
+            };
+        let unreadable_note = if result.unreadable_dirs > 0 {
+            Some(format!(
+                "{} couldn't be listed.",
+                plural(result.unreadable_dirs, "folder", "folders")
+            ))
+        } else {
+            None
+        };
+        let item_meta = result
+            .items
+            .iter()
+            .map(|item| {
+                let size_str = amount(item.bytes);
+                if item.mtime > 0 {
+                    format!("{size_str} · {}", fmt_age_at(item.mtime, now_unix))
+                } else {
+                    format!("{size_str} · from scan")
+                }
+            })
+            .collect();
+        Self {
+            result,
+            summary,
+            exclusion_summary,
+            missing_note,
+            unreadable_note,
+            item_meta,
+        }
+    }
+}
+
+/// A running `mopper-preview` background thread. Dropping it cancels the walk.
+struct PreviewWalk {
+    handle: Option<std::thread::JoinHandle<preview::PreviewResult>>,
+    cancel: Arc<AtomicBool>,
+    cache_key: PreviewCacheKey,
+}
+
+impl Drop for PreviewWalk {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+enum PreviewStage {
+    Loading(PreviewWalk),
+    Ready(ReadyPreview),
+    Error(crate::errors::UserError),
+}
+
+struct FindingPreviewState {
+    slot: PreviewSlot,
+    finding: usize,
+    stage: PreviewStage,
 }
 
 type BigFilesResult = (u64, walk::DirectTopFiles);
@@ -1402,6 +1622,25 @@ fn start_looking_spawn_error(name: String, err: &std::io::Error) -> Stage {
     }
 }
 
+/// Runs a parallel on-demand walk inside a scoped, bounded Rayon thread pool
+/// sized to `Tuning::from_env().threads` with low memory priority and the pace
+/// monitor awake for the full call. Falls back to running `f` on the caller
+/// thread if pool creation fails.
+fn run_in_paced_pool<R: Send>(name_prefix: &'static str, f: impl FnOnce() -> R + Send) -> R {
+    crate::pace::init_thread();
+    let _pace_guard = crate::pace::enter_active();
+    let threads = crate::scanner::Tuning::from_env().threads;
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |i| format!("{name_prefix}-{i}"))
+        .start_handler(|_| crate::pace::init_thread())
+        .build()
+    {
+        Ok(pool) => pool.install(f),
+        Err(_) => f(),
+    }
+}
+
 struct FoundView<'a> {
     name: &'a str,
     rows: &'a [usize],
@@ -1692,6 +1931,12 @@ pub struct MopperApp {
     /// Personal data you chose to include in cleaning: (finding, which).
     /// Everything else in `personal` is kept (decision 13).
     include_personal: std::collections::HashSet<(usize, usize)>,
+    /// Active inline scoped file preview (expanded row or post-uninstall leftover).
+    preview: Option<FindingPreviewState>,
+    /// Bounded in-memory cache of completed `PreviewResult` walks.
+    preview_cache: PreviewCache,
+    /// Post-uninstall leftover finding indices explicitly unchecked in `found_panel`.
+    found_unchecked: std::collections::HashSet<usize>,
     open_folder: Vec<String>,
     largest_all: bool,
     /// Live search query inside *Largest on C:* (in-memory `d.tree` search).
@@ -1860,6 +2105,9 @@ impl MopperApp {
             scroll_to_row: None,
             open_kept: false,
             include_personal: Default::default(),
+            preview: None,
+            preview_cache: PreviewCache::default(),
+            found_unchecked: Default::default(),
             open_folder: vec![],
             largest_all: false,
             drive_query: String::new(),
@@ -2072,19 +2320,8 @@ impl MopperApp {
         match std::thread::Builder::new()
             .name("mopper-disk-space".into())
             .spawn(move || {
-                crate::pace::init_thread();
-                let _pace_guard = crate::pace::enter_active();
-                let threads = crate::scanner::Tuning::from_env().threads;
-                let run = || sample_fn(&path, &c_flag, &c_prog);
-                let sample = match rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .thread_name(|i| format!("mopper-disk-space-{i}"))
-                    .start_handler(|_| crate::pace::init_thread())
-                    .build()
-                {
-                    Ok(pool) => pool.install(run),
-                    Err(_) => run(),
-                };
+                let sample =
+                    run_in_paced_pool("mopper-disk-space", || sample_fn(&path, &c_flag, &c_prog));
                 repaint();
                 (generation, sample)
             }) {
@@ -2195,8 +2432,9 @@ impl MopperApp {
                                     older_than: 0,
                                     denied: None,
                                 };
-                                let (mut node, top) =
-                                    w.walk_with_top_direct_files(&walk_path, name, 5);
+                                let (mut node, top) = run_in_paced_pool("mopper-inspect", || {
+                                    w.walk_with_top_direct_files(&walk_path, name, 5)
+                                });
                                 let (big_files, cloud_files, free_space) = if c_flag.load(Relaxed) {
                                     (Vec::new(), Vec::new(), None)
                                 } else {
@@ -2520,10 +2758,7 @@ impl MopperApp {
         match std::thread::Builder::new()
             .name("mopper-largest-files".into())
             .spawn(move || {
-                crate::pace::init_thread();
-                let _pace_guard = crate::pace::enter_active();
-                let threads = crate::scanner::Tuning::from_env().threads;
-                let run = || {
+                let res = run_in_paced_pool("mopper-largest", || {
                     walk::scan_largest_files_and_types(
                         &walk_root,
                         walk::LARGEST_FILES_MIN_BYTES,
@@ -2531,16 +2766,7 @@ impl MopperApp {
                         &c_flag,
                         &c_cnt,
                     )
-                };
-                let res = match rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .thread_name(|i| format!("mopper-largest-{i}"))
-                    .start_handler(|_| crate::pace::init_thread())
-                    .build()
-                {
-                    Ok(pool) => pool.install(run),
-                    Err(_) => run(),
-                };
+                });
                 repaint();
                 res
             }) {
@@ -2597,6 +2823,143 @@ impl MopperApp {
         }
         if self.largest_files_running() {
             Some(Duration::from_millis(250))
+        } else {
+            None
+        }
+    }
+
+    fn preview_is_open(&self, slot: PreviewSlot, finding: usize) -> bool {
+        self.preview
+            .as_ref()
+            .is_some_and(|p| p.slot == slot && p.finding == finding)
+    }
+
+    fn cancel_preview(&mut self) {
+        // Dropping `PreviewWalk` sets its atomic cancel flag immediately.
+        if let Some(p) = self.preview.take() {
+            self.open_tech_details
+                .remove(&format!("preview-error:{}", p.finding));
+        }
+    }
+
+    fn cancel_preview_if(&mut self, pred: impl FnOnce(PreviewSlot) -> bool) {
+        if self.preview.as_ref().is_some_and(|p| pred(p.slot)) {
+            self.cancel_preview();
+        }
+    }
+
+    fn toggle_preview(&mut self, slot: PreviewSlot, finding: usize) {
+        if self.preview_is_open(slot, finding) {
+            self.cancel_preview();
+            return;
+        }
+        self.start_preview(slot, finding);
+    }
+
+    fn start_preview(&mut self, slot: PreviewSlot, finding: usize) {
+        self.cancel_preview();
+        let Some(f) = self.findings.get(finding) else {
+            return;
+        };
+        let now_unix = (self.clock)();
+        // Named-file rules (Scope::only_files) render Finding::seen immediately
+        // with zero disk I/O.
+        if !f.scope.only_files.is_empty() {
+            let ready = ReadyPreview::new(preview::from_seen(f), f, now_unix);
+            self.preview = Some(FindingPreviewState {
+                slot,
+                finding,
+                stage: PreviewStage::Ready(ready),
+            });
+            return;
+        }
+        let kept_personal: Vec<PathBuf> = f
+            .personal
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| !self.include_personal.contains(&(finding, k)))
+            .map(|(_, p)| p.path.clone())
+            .collect();
+        let cache_key = PreviewCacheKey::new(f, kept_personal.clone());
+        if let Some(cached) = self.preview_cache.get(&cache_key) {
+            let ready = ReadyPreview::new(cached, f, now_unix);
+            self.preview = Some(FindingPreviewState {
+                slot,
+                finding,
+                stage: PreviewStage::Ready(ready),
+            });
+            return;
+        }
+        let snapshot = f.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
+        let repaint = repaint_window();
+        let stage = match std::thread::Builder::new()
+            .name("mopper-preview".into())
+            .spawn(move || {
+                let res = run_in_paced_pool("mopper-preview", || {
+                    preview::preview_finding(&snapshot, &kept_personal, now_unix, &cancel_worker)
+                });
+                repaint();
+                res
+            }) {
+            Ok(handle) => PreviewStage::Loading(PreviewWalk {
+                handle: Some(handle),
+                cancel,
+                cache_key,
+            }),
+            Err(e) => PreviewStage::Error(crate::errors::classify_io_error(
+                &e,
+                crate::errors::IoContext::StartPreviewThread,
+            )),
+        };
+        self.preview = Some(FindingPreviewState {
+            slot,
+            finding,
+            stage,
+        });
+    }
+
+    /// Poll the `mopper-preview` worker thread. Returns `Some(Duration)` only
+    /// while loading so idle repaints stay at zero.
+    fn poll_preview(&mut self) -> Option<Duration> {
+        let finished = matches!(
+            self.preview.as_ref().map(|p| &p.stage),
+            Some(PreviewStage::Loading(walk))
+                if walk.handle.as_ref().is_some_and(|h| h.is_finished())
+        );
+        if finished {
+            if let Some(mut state) = self.preview.take() {
+                if let PreviewStage::Loading(mut walk) = state.stage {
+                    let cache_key = std::mem::take(&mut walk.cache_key);
+                    match walk.handle.take().map(|h| h.join()) {
+                        Some(Ok(res)) if res.cancelled => {
+                            // Cancelled before completion: leave closed and do not cache.
+                        }
+                        Some(Ok(res)) => {
+                            self.preview_cache.insert(cache_key, res.clone());
+                            if let Some(f) = self.findings.get(state.finding) {
+                                let ready = ReadyPreview::new(res, f, (self.clock)());
+                                state.stage = PreviewStage::Ready(ready);
+                                self.preview = Some(state);
+                            }
+                        }
+                        _ => {
+                            state.stage = PreviewStage::Error(UserError::with_next_step(
+                                "Listing matching files stopped unexpectedly.",
+                                "Try again.",
+                            ));
+                            self.preview = Some(state);
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(
+            self.preview.as_ref().map(|p| &p.stage),
+            Some(PreviewStage::Loading(_))
+        ) {
+            Some(Duration::from_millis(120))
         } else {
             None
         }
@@ -3086,6 +3449,9 @@ impl MopperApp {
             if let Some(f) = self.findings.get_mut(i) {
                 f.denied.retain(|p| !done.contains(p.as_path()));
             }
+            if let Some(f) = self.findings.get(i) {
+                self.preview_cache.invalidate_finding(f);
+            }
         }
         (completed, read, added, still)
     }
@@ -3162,6 +3528,9 @@ impl MopperApp {
         self.scroll_to_row = None;
         self.open_kept = false;
         self.include_personal.clear();
+        self.cancel_preview();
+        self.preview_cache.clear();
+        self.found_unchecked.clear();
         self.open_folder.clear();
         self.largest_all = false;
         self.reset_largest_files();
@@ -3297,6 +3666,8 @@ impl MopperApp {
                         self.outcome[i] = None;
                         self.include_personal.retain(|(j, _)| *j != i);
                         self.finding_search_text[i] = finding_search_text(&f);
+                        self.preview_cache.invalidate_finding(&self.findings[i]);
+                        self.preview_cache.invalidate_finding(&f);
                         self.findings[i] = *f;
                     } else {
                         self.checked.push(f.default_selected());
@@ -3304,6 +3675,7 @@ impl MopperApp {
                         self.finding_drive.push(drive);
                         self.finding_search_text.push(finding_search_text(&f));
                         self.order[f.group as usize].push(self.findings.len());
+                        self.preview_cache.invalidate_finding(&f);
                         self.findings.push(*f);
                     }
                     self.findings_rev = self.findings_rev.wrapping_add(1);
@@ -3511,6 +3883,10 @@ impl MopperApp {
         if self.finding_search_text.len() < self.findings.len() {
             self.finding_search_text = self.findings.iter().map(finding_search_text).collect();
         }
+        let mut removed_paths: Vec<PathBuf> = Vec::new();
+        if let Some(d) = self.drives.get(drive) {
+            removed_paths.push(d.info.root.clone());
+        }
         let mut remap: Vec<Option<usize>> = Vec::with_capacity(self.findings.len());
         let mut next = 0usize;
         for i in 0..self.findings.len() {
@@ -3518,6 +3894,7 @@ impl MopperApp {
                 remap.push(Some(next));
                 next += 1;
             } else {
+                removed_paths.extend(self.findings[i].paths.iter().cloned());
                 remap.push(None);
             }
         }
@@ -3575,6 +3952,13 @@ impl MopperApp {
             .include_personal
             .drain()
             .filter_map(|(i, k)| remap.get(i).copied().flatten().map(|new_i| (new_i, k)))
+            .collect();
+        self.cancel_preview();
+        self.preview_cache.invalidate_paths(&removed_paths);
+        self.found_unchecked = self
+            .found_unchecked
+            .drain()
+            .filter_map(|i| remap.get(i).copied().flatten())
             .collect();
         if let Some(UninstallJob {
             stage: Stage::Found { rows, .. },
@@ -3866,6 +4250,8 @@ impl MopperApp {
     ) where
         P: FnMut(&Path) -> std::io::Result<M> + Send + 'static,
     {
+        self.cancel_preview();
+        self.preview_cache.clear();
         struct CleanJob {
             index: usize,
             finding: Finding,
@@ -4102,6 +4488,21 @@ impl MopperApp {
             {
                 self.cancel_largest_files();
             }
+            let preview_overlaps = self
+                .preview
+                .as_ref()
+                .and_then(|preview| self.findings.get(preview.finding))
+                .is_some_and(|finding| {
+                    finding.paths.iter().any(|fp| {
+                        cleaned_paths
+                            .iter()
+                            .any(|cp| is_within(cp, fp) || is_within(fp, cp))
+                    })
+                });
+            if preview_overlaps {
+                self.cancel_preview();
+            }
+            self.preview_cache.invalidate_paths(&cleaned_paths);
         }
     }
 
@@ -4149,6 +4550,12 @@ impl MopperApp {
                 .collect();
         }
         self.checked[i] = false;
+        if self.preview.as_ref().is_some_and(|p| p.finding == i) {
+            self.cancel_preview();
+        }
+        if let Some(f) = self.findings.get(i) {
+            self.preview_cache.invalidate_finding(f);
+        }
         d
     }
 
@@ -4855,9 +5262,12 @@ impl MopperApp {
             self.launch_tool(WinTool::InstalledApps);
             return;
         }
+        let app = r.app.clone();
         self.open_tech_details.remove("uninstall-note");
+        self.cancel_preview_if(|s| matches!(s, PreviewSlot::FoundLeftover(_)));
+        self.found_unchecked.clear();
         self.uninstall = Some(UninstallJob {
-            app: r.app.clone(),
+            app,
             stage: Stage::Ask,
         });
         self.request_focus(uninstall_cancel_id());
@@ -5082,8 +5492,10 @@ impl MopperApp {
         match std::thread::Builder::new()
             .name("mopper-left".into())
             .spawn(move || {
-                let now = apps_now(&dirs);
-                let left = uninstall::left_behind(&app, now, &dirs, &listed, &cancel_worker);
+                let left = run_in_paced_pool("mopper-left", || {
+                    let now = apps_now(&dirs);
+                    uninstall::left_behind(&app, now, &dirs, &listed, &cancel_worker)
+                });
                 if let Some(c) = ctx {
                     c.request_repaint();
                 }
@@ -5101,6 +5513,7 @@ impl MopperApp {
     /// What the app left goes under App leftovers (unticked, decision 9),
     /// and the window asks about it under the app's row.
     fn found(&mut self, app: &InstalledApp, left: uninstall::Left) -> Stage {
+        self.preview_cache.clear();
         let mut rows = Vec::new();
         for f in left.findings {
             if let Some(i) = self
@@ -5162,6 +5575,7 @@ impl MopperApp {
             self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
             self.visible_apps_cache = None;
         }
+        self.found_unchecked.clear();
         Stage::Found {
             rows,
             shared: left.shared,
@@ -5170,8 +5584,8 @@ impl MopperApp {
         }
     }
 
-    /// *Recycle* under the uninstalled app: cleans exactly what it left, as
-    /// the dock would, without touching what else is ticked.
+    /// *Recycle* under the uninstalled app: cleans the checked rows it left, as
+    /// the dock would, without touching unchecked folders or what else is ticked.
     fn clean_left(&mut self) {
         let Some(UninstallJob {
             stage: Stage::Found { rows, .. },
@@ -5183,7 +5597,11 @@ impl MopperApp {
         let rows: Vec<usize> = rows
             .iter()
             .copied()
-            .filter(|&i| self.outcome[i].is_none() && self.findings[i].cleanable())
+            .filter(|&i| {
+                self.outcome[i].is_none()
+                    && self.findings[i].cleanable()
+                    && !self.found_unchecked.contains(&i)
+            })
             .collect();
         if rows.is_empty() || self.clean_blocker().is_some() {
             return;
@@ -5448,6 +5866,9 @@ impl MopperApp {
         if let Some(after) = self.poll_largest_files() {
             ui.ctx().request_repaint_after(after);
         }
+        if let Some(after) = self.poll_preview() {
+            ui.ctx().request_repaint_after(after);
+        }
         if let Some((_, at)) = &self.copied {
             let elapsed = at.elapsed();
             if elapsed >= COPIED_FOR {
@@ -5619,6 +6040,19 @@ impl MopperApp {
                             });
                     });
                 a11y::landmark(&dock_resp.response, a11y::Role::Region, "Clean actions");
+                let copy_status_resp = ui.interact(
+                    Rect::from_min_size(full.min, Vec2::ZERO),
+                    clipboard_status_id(),
+                    Sense::hover(),
+                );
+                a11y::live_status(
+                    &copy_status_resp,
+                    if self.copied_key().is_some() {
+                        "Copied"
+                    } else {
+                        ""
+                    },
+                );
             });
         let drop_alpha = motion::animate_bool(
             ui.ctx(),
@@ -5664,6 +6098,7 @@ impl MopperApp {
                 c.history_forget_dismiss = true;
             } else if let Some(row) = self.open_row.take() {
                 self.open_kept = false;
+                self.cancel_preview_if(|s| matches!(s, PreviewSlot::Row(_)));
                 self.request_focus(finding_row_id(row));
             } else if self.directions.is_some() {
                 c.dismiss_directions = true;
@@ -6108,9 +6543,13 @@ impl MopperApp {
                         self.show_more[group_idx] = true;
                     }
                 }
+                let prev_open = self.open_row;
                 self.open_row = Some(i);
                 self.open_kept = false;
                 self.scroll_to_row = Some(i);
+                if prev_open != self.open_row {
+                    self.cancel_preview_if(|s| matches!(s, PreviewSlot::Row(_)));
+                }
             } else {
                 self.open_row = if self.open_row == Some(i) {
                     None
@@ -6118,6 +6557,7 @@ impl MopperApp {
                     Some(i)
                 };
                 self.open_kept = false;
+                self.cancel_preview_if(|s| matches!(s, PreviewSlot::Row(_)));
             }
         }
         if c.kept {
@@ -6126,6 +6566,17 @@ impl MopperApp {
         if let Some(pk) = c.personal {
             if !self.include_personal.remove(&pk) && self.findings[pk.0].cleanable() {
                 self.include_personal.insert(pk);
+            }
+            if let Some(f) = self.findings.get(pk.0) {
+                self.preview_cache.invalidate_finding(f);
+            }
+            if let Some(slot) = self
+                .preview
+                .as_ref()
+                .filter(|p| p.finding == pk.0)
+                .map(|p| p.slot)
+            {
+                self.start_preview(slot, pk.0);
             }
         }
         if let Some(g) = c.group_box {
@@ -6141,14 +6592,26 @@ impl MopperApp {
                 self.checked[i] = !all;
             }
         }
-        if !matches!(self.clean_state, CleanState::Running { .. }) {
+        if !matches!(self.clean_state, CleanState::Running { .. })
+            && (c.clear_group.is_some() || c.clear_selection || c.reset_selection)
+        {
+            let preview_target = self.preview.as_ref().map(|p| (p.slot, p.finding));
+            let preview_had_personal = preview_target
+                .is_some_and(|(_, f)| self.include_personal.iter().any(|&(i, _)| i == f));
+            let mut changed_personal_findings: Vec<usize> = Vec::new();
             if let Some(g) = c.clear_group {
                 let visible = self.checklist_matches_cached(g).into_owned();
                 for &i in &visible {
                     self.checked[i] = false;
                 }
                 let mut personal = std::mem::take(&mut self.include_personal);
-                personal.retain(|&(i, _)| !visible.contains(&i));
+                personal.retain(|&(i, _)| {
+                    let remove = visible.contains(&i);
+                    if remove {
+                        changed_personal_findings.push(i);
+                    }
+                    !remove
+                });
                 self.include_personal = personal;
             }
             if c.clear_selection {
@@ -6158,7 +6621,13 @@ impl MopperApp {
                     }
                 }
                 let mut personal = std::mem::take(&mut self.include_personal);
-                personal.retain(|&(i, _)| self.finding_drive_of(i) != self.drive_sel);
+                personal.retain(|&(i, _)| {
+                    let remove = self.finding_drive_of(i) == self.drive_sel;
+                    if remove {
+                        changed_personal_findings.push(i);
+                    }
+                    !remove
+                });
                 self.include_personal = personal;
             }
             if c.reset_selection {
@@ -6168,8 +6637,26 @@ impl MopperApp {
                     }
                 }
                 let mut personal = std::mem::take(&mut self.include_personal);
-                personal.retain(|&(i, _)| self.finding_drive_of(i) != self.drive_sel);
+                personal.retain(|&(i, _)| {
+                    let remove = self.finding_drive_of(i) == self.drive_sel;
+                    if remove {
+                        changed_personal_findings.push(i);
+                    }
+                    !remove
+                });
                 self.include_personal = personal;
+            }
+            for i in changed_personal_findings {
+                if let Some(f) = self.findings.get(i) {
+                    self.preview_cache.invalidate_finding(f);
+                }
+            }
+            if preview_had_personal {
+                if let Some((slot, finding)) = preview_target {
+                    if !self.include_personal.iter().any(|&(i, _)| i == finding) {
+                        self.start_preview(slot, finding);
+                    }
+                }
             }
         }
         if let Some(g) = c.show_more {
@@ -6246,6 +6733,7 @@ impl MopperApp {
                 self.folder_children_all.clear();
                 self.open_row = None;
                 self.scroll_to_row = None;
+                self.cancel_preview();
                 self.history.confirm_forget = None;
             }
         }
@@ -6289,6 +6777,9 @@ impl MopperApp {
                             self.scans_running += 1;
                             self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                             self.drive_search_cache = None;
+                            self.cancel_preview();
+                            self.preview_cache
+                                .invalidate_paths(std::slice::from_ref(&root));
                             if self.largest_files.drive_root.as_ref() == Some(&root) {
                                 self.reset_largest_files();
                             }
@@ -6317,6 +6808,7 @@ impl MopperApp {
         if let Some((key, text)) = c.copy {
             if let Some(ctx) = ctx {
                 ctx.copy_text(text);
+                ctx.request_repaint();
                 ctx.request_repaint_after(COPIED_FOR);
             }
             self.copied = Some((key, Instant::now()));
@@ -6433,6 +6925,8 @@ impl MopperApp {
         if c.uninstall_close && !self.uninstall_busy() && self.uninstall.is_some() {
             let target = self.uninstall_return_focus();
             self.uninstall = None;
+            self.cancel_preview_if(|s| matches!(s, PreviewSlot::FoundLeftover(_)));
+            self.found_unchecked.clear();
             self.open_tech_details.remove("uninstall-note");
             if let Some(target) = target {
                 self.request_focus(target);
@@ -6441,8 +6935,19 @@ impl MopperApp {
         if visible_apps_dirty {
             self.sync_visible_apps();
         }
+        if let Some(i) = c.found_toggle_check {
+            if !self.found_unchecked.remove(&i) {
+                self.found_unchecked.insert(i);
+            }
+        }
         if c.uninstall_clean {
             self.clean_left();
+        }
+        if let Some((slot, i)) = c.toggle_preview {
+            self.toggle_preview(slot, i);
+        }
+        if let Some((slot, i)) = c.retry_preview {
+            self.start_preview(slot, i);
         }
         if c.choose_folder {
             self.inspect_return_focus = Some(choose_folder_id());
@@ -7864,9 +8369,7 @@ impl MopperApp {
                     };
                     if let Some(resp) = folder_row_with_id(
                         ui,
-                        entry
-                            .is_dir
-                            .then(|| folder_row_id(self.drive_sel, &[], entry.name)),
+                        Some(folder_row_id(self.drive_sel, &[], entry.name)),
                         FolderRow {
                             name: entry.name,
                             bytes: entry.bytes,
@@ -7878,6 +8381,7 @@ impl MopperApp {
                             open,
                             openness: chev_t,
                             depth: 0,
+                            has_context_menu: true,
                         },
                     ) {
                         let entry_path = d.info.root.join(entry.name);
@@ -7947,7 +8451,6 @@ impl MopperApp {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let summary_clicked = copy_action_link(
                     ui,
-                    &summary_key,
                     "Copy summary",
                     &format!("Copy summary: {letter}"),
                     12.0,
@@ -7956,7 +8459,6 @@ impl MopperApp {
                 ui.label(RichText::new("·").size(12.0).color(MIST));
                 let csv_clicked = copy_action_link(
                     ui,
-                    &csv_key,
                     "Copy CSV",
                     &format!("Copy CSV: {letter}"),
                     12.0,
@@ -8840,7 +9342,7 @@ impl MopperApp {
             };
             if let Some(resp) = folder_row_with_id(
                 ui,
-                can_open.then(|| folder_row_id(self.drive_sel, path, &child.name)),
+                Some(folder_row_id(self.drive_sel, path, &child.name)),
                 FolderRow {
                     name: &child.name,
                     bytes: child.bytes,
@@ -8852,6 +9354,7 @@ impl MopperApp {
                     open,
                     openness: chev_t,
                     depth,
+                    has_context_menu: true,
                 },
             ) {
                 if can_open && resp.clicked() {
@@ -8951,6 +9454,7 @@ impl MopperApp {
                     open: false,
                     openness: 0.0,
                     depth,
+                    has_context_menu: false,
                 },
             );
         }
@@ -8983,7 +9487,6 @@ impl MopperApp {
                 ui.label(RichText::new("·").size(12.0).color(MIST));
                 if copy_action_link(
                     ui,
-                    &copy_key,
                     "Copy path",
                     &format!("Copy path: {folder_name}"),
                     12.0,
@@ -10005,10 +10508,12 @@ impl MopperApp {
                                         }
                                         ui.add_space(4.0);
                                     }
-                                    for (fname, fbytes) in big_files {
+                                    for (idx, (fname, fbytes)) in big_files.iter().enumerate() {
                                         hline(ui);
-                                        let resp = inspect_item_row_with_meta(
+                                        let id = ui.scope_id().with(("inspect_file", idx, fname));
+                                        let resp = inspect_item_row_with_id(
                                             ui,
+                                            id,
                                             fname,
                                             &amount(*fbytes),
                                             InspectItemKind::File,
@@ -10226,7 +10731,6 @@ impl MopperApp {
                     }
                     if copy_action_link(
                         ui,
-                        &copy_path_key,
                         "Copy path",
                         &format!("Copy path: {title}"),
                         13.0,
@@ -10250,7 +10754,6 @@ impl MopperApp {
                         ui.label(RichText::new("·").size(13.0).color(MIST));
                         let summary_clicked = copy_action_link(
                             ui,
-                            &summary_key,
                             "Copy summary",
                             &format!("Copy summary: {title}"),
                             13.0,
@@ -10259,7 +10762,6 @@ impl MopperApp {
                         ui.label(RichText::new("·").size(13.0).color(MIST));
                         let csv_clicked = copy_action_link(
                             ui,
-                            &csv_key,
                             "Copy CSV",
                             &format!("Copy CSV: {title}"),
                             13.0,
@@ -11775,10 +12277,15 @@ impl MopperApp {
             .copied()
             .filter(|&i| self.outcome[i].is_none())
             .collect();
-        let to_clean: Vec<usize> = waiting
+        let waiting_cleanable: Vec<usize> = waiting
             .iter()
             .copied()
             .filter(|&i| self.findings[i].cleanable())
+            .collect();
+        let to_clean: Vec<usize> = waiting_cleanable
+            .iter()
+            .copied()
+            .filter(|&i| !self.found_unchecked.contains(&i))
             .collect();
         let running = matches!(self.clean_state, CleanState::Running { .. });
         let stopping = matches!(self.clean_state, CleanState::Running { stopping: true, .. });
@@ -11846,9 +12353,16 @@ impl MopperApp {
         }
         for &i in rows {
             let f = &self.findings[i];
-            let mut line = format!("{} · ", f.paths[0].display());
+            let path_display = f
+                .paths
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let can_check = self.outcome[i].is_none() && f.cleanable();
+            let is_checked = !self.found_unchecked.contains(&i);
+            let mut line = format!("{path_display} · ");
             let needs_details = match &self.outcome[i] {
-                None if stopped && !mine_running => {
+                None if stopped && !mine_running && f.cleanable() && is_checked => {
                     line.push_str(&format!("not started · {}", amount(self.reclaimable(i))));
                     false
                 }
@@ -11890,19 +12404,80 @@ impl MopperApp {
             if let Some(label) = self.kept_label(i) {
                 line.push_str(&format!(" · {label} kept, {}", amount(self.kept(i))));
             }
-            if needs_details {
+            let show_preview = can_check || needs_details;
+            let preview_open =
+                show_preview && self.preview_is_open(PreviewSlot::FoundLeftover(i), i);
+            let preview_label = if preview_open {
+                "Hide preview"
+            } else {
+                "Preview files"
+            };
+            ui.push_id(("found-leftover", i), |ui| {
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new("·").size(13.0).color(MIST));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(RichText::new(&line).size(13.0).color(MIST));
-                        recovery_link(ui, RecoveryAction::OpenFinding(i), 13.0, c);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if can_check {
+                        let (hit_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(MIN_TARGET), Sense::hover());
+                        let box_rect = Rect::from_center_size(hit_rect.center(), Vec2::splat(16.0));
+                        let cb_label = format!("Recycle leftover folder: {path_display}");
+                        let resp = check_box(
+                            ui,
+                            box_rect,
+                            ui.scope_id().with(("found-check", i)),
+                            if is_checked { 2 } else { 0 },
+                            !running,
+                            &cb_label,
+                        );
+                        if !running && resp.clicked() {
+                            c.found_toggle_check = Some(i);
+                        }
+                    } else {
+                        ui.label(RichText::new("·").size(13.0).color(MIST));
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&line)
+                                    .size(13.0)
+                                    .color(if can_check && is_checked { FOAM } else { MIST }),
+                            )
+                            .wrap(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            if show_preview
+                                && disclosure_link_labeled(
+                                    ui,
+                                    preview_label,
+                                    &format!("{preview_label}: {path_display}"),
+                                    12.0,
+                                    preview_open,
+                                )
+                            {
+                                c.toggle_preview = Some((PreviewSlot::FoundLeftover(i), i));
+                            }
+                            if let Some(dir) = f.paths.first() {
+                                if link_labeled(
+                                    ui,
+                                    "Show in Explorer",
+                                    &format!("Show in Explorer: {path_display}"),
+                                    12.0,
+                                ) {
+                                    c.explorer = Some(ExplorerTarget::Folder(dir.clone()));
+                                }
+                            }
+                            if needs_details {
+                                recovery_link(ui, RecoveryAction::OpenFinding(i), 12.0, c);
+                            }
+                        });
+                        if preview_open {
+                            let panel_w = ui.available_width();
+                            self.preview_panel(ui, i, panel_w, c);
+                        }
                     });
                 });
-            } else {
-                bullet(ui, &line);
-            }
+            });
         }
         for (path, why) in shared {
             bullet(ui, &format!("Kept {}: {why}.", path.display()));
@@ -11937,49 +12512,72 @@ impl MopperApp {
             || rows
                 .iter()
                 .any(|&i| matches!(&self.outcome[i], Some(Ok(r)) if r.stopped));
-        if !to_clean.is_empty() && !mine_running {
+        if !waiting_cleanable.is_empty() && !mine_running {
             let total: u64 = to_clean.iter().map(|&i| self.reclaimable(i)).sum();
             let block = self.clean_blocker();
-            let can = block.is_none();
+            let can = block.is_none() && !to_clean.is_empty();
             if stopped {
-                let note = if to_clean.len() == 1 {
-                    "1 folder wasn't started yet. You can recycle it now or leave it under App leftovers.".to_string()
-                } else {
-                    format!(
-                        "{} folders weren't started yet. You can recycle them now or leave them under App leftovers.",
-                        to_clean.len()
-                    )
-                };
-                small(ui, &note);
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    if button(
+                if to_clean.is_empty() {
+                    small(
                         ui,
-                        &format!("Recycle remaining {}", amount(total)),
-                        ButtonTone::Standard,
-                        can,
-                    ) {
-                        c.uninstall_clean = true;
-                    }
-                    if recycled_any {
-                        recovery_link(ui, RecoveryAction::Tool(WinTool::RecycleBin), 13.0, c);
-                    }
-                    if link_labeled(ui, "Close", &format!("Close: {name} leftovers"), 13.0) {
-                        c.uninstall_close = true;
-                    }
-                });
+                        "Unchecked folders stay where they are unless you tick one above. Scan again to check what's left on disk.",
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        if any_stopped && self.can_scan_again() {
+                            recovery_link(ui, RecoveryAction::ScanAgain, 13.0, c);
+                        }
+                        if recycled_any {
+                            recovery_link(ui, RecoveryAction::Tool(WinTool::RecycleBin), 13.0, c);
+                        }
+                        if link_labeled(ui, "Close", &format!("Close: {name} leftovers"), 13.0) {
+                            c.uninstall_close = true;
+                        }
+                    });
+                } else {
+                    let note = if to_clean.len() == 1 {
+                        "1 folder wasn't started yet. You can recycle it now or leave it under App leftovers.".to_string()
+                    } else {
+                        format!(
+                            "{} folders weren't started yet. You can recycle them now or leave them under App leftovers.",
+                            to_clean.len()
+                        )
+                    };
+                    small(ui, &note);
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        if button(
+                            ui,
+                            &format!("Recycle remaining {}", amount(total)),
+                            ButtonTone::Standard,
+                            can,
+                        ) {
+                            c.uninstall_clean = true;
+                        }
+                        if recycled_any {
+                            recovery_link(ui, RecoveryAction::Tool(WinTool::RecycleBin), 13.0, c);
+                        }
+                        if link_labeled(ui, "Close", &format!("Close: {name} leftovers"), 13.0) {
+                            c.uninstall_close = true;
+                        }
+                    });
+                }
             } else {
                 small(
                     ui,
-                    if to_clean.len() == 1 {
+                    if to_clean.is_empty() {
+                        "Tick at least one folder above to send it to the Recycle Bin. Unchecked folders stay where they are."
+                    } else if to_clean.len() == 1 {
                         "Send it to the Recycle Bin? You can restore it from there. Anything that looks like your own files stays where it is. It's also listed under App leftovers."
                     } else {
                         "Send them to the Recycle Bin? You can restore them from there. Anything that looks like your own files stays where it is. They're also listed under App leftovers."
                     },
                 );
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     if button(
                         ui,
                         &format!("Recycle {}", amount(total)),
@@ -11988,16 +12586,23 @@ impl MopperApp {
                     ) {
                         c.uninstall_clean = true;
                     }
-                    ui.add_space(12.0);
+                    if any_stopped && self.can_scan_again() {
+                        recovery_link(ui, RecoveryAction::ScanAgain, 13.0, c);
+                    }
+                    if recycled_any {
+                        recovery_link(ui, RecoveryAction::Tool(WinTool::RecycleBin), 13.0, c);
+                    }
                     if button(ui, "Keep them", ButtonTone::Outline, !running) {
                         c.uninstall_close = true;
                     }
                 });
             }
-            if let Some(why) = block {
-                small(ui, why);
+            if !stopped || !to_clean.is_empty() {
+                if let Some(why) = block {
+                    small(ui, why);
+                }
             }
-        } else if !waiting.is_empty() && to_clean.is_empty() {
+        } else if !waiting.is_empty() && waiting_cleanable.is_empty() {
             small(ui, &format!("{LATER_SHORT}: they're listed under App leftovers, and Mopper leaves them where they are."));
             if link_labeled(ui, "Close", &format!("Close: {name} leftovers"), 13.0) {
                 c.uninstall_close = true;
@@ -12971,14 +13576,41 @@ impl MopperApp {
                     for (idx, path) in f.paths.iter().take(3).enumerate() {
                         let text = path.display().to_string();
                         let key = format!("path:{i}:{idx}");
-                        if path_copy_row(ui, &text, self.is_copied(&key)) {
+                        let (copied_click, explorer_click) =
+                            path_action_row(ui, &text, self.is_copied(&key), true);
+                        if copied_click {
                             c.copy = Some((key, text));
+                        }
+                        if explorer_click {
+                            c.explorer = Some(ExplorerTarget::Folder(path.clone()));
                         }
                     }
                     if f.paths.len() > 3 {
                         bullet(ui, &format!("and {} more folders", f.paths.len() - 3));
                     }
                     ui.add_space(6.0);
+                    let preview_open = self.preview_is_open(PreviewSlot::Row(i), i);
+                    let preview_label = if preview_open {
+                        "Hide preview"
+                    } else {
+                        "Preview files"
+                    };
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(MIN_TARGET);
+                        if disclosure_link_labeled(
+                            ui,
+                            preview_label,
+                            &format!("{preview_label}: {}", f.title),
+                            13.0,
+                            preview_open,
+                        ) {
+                            c.toggle_preview = Some((PreviewSlot::Row(i), i));
+                        }
+                    });
+                    if preview_open {
+                        self.preview_panel(ui, i, left_w, c);
+                        ui.add_space(4.0);
+                    }
                     let explorer_a11y = format!("Show in Explorer: {}", f.title);
                     let explorer_w = link_hit_size(
                         ui.painter()
@@ -13305,6 +13937,297 @@ impl MopperApp {
             });
         });
     }
+
+    /// Inline read-only scoped file preview shown inside an expanded row or
+    /// post-uninstall leftover item.
+    fn preview_panel(&self, ui: &mut Ui, i: usize, max_w: f32, c: &mut Clicks) {
+        let _ = self.preview_panel_inner(ui, i, max_w, c);
+    }
+
+    fn preview_panel_inner(
+        &self,
+        ui: &mut Ui,
+        i: usize,
+        max_w: f32,
+        c: &mut Clicks,
+    ) -> Option<(Option<egui::Id>, f32)> {
+        let state = self.preview.as_ref().filter(|p| p.finding == i)?;
+        let f = self.findings.get(i)?;
+        let (action_text, action_color) = preview_action_label(f.action);
+        Frame::new()
+            .fill(ABYSS)
+            .stroke(Stroke::new(1.0, SHORE))
+            .corner_radius(4.0)
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width((max_w - 22.0).max(160.0));
+                ui.spacing_mut().item_spacing.y = 4.0;
+                match &state.stage {
+                    PreviewStage::Loading(_) => {
+                        let msg = "Listing matching files…";
+                        let resp = ui.add(
+                            egui::Label::new(RichText::new(msg).size(12.0).color(MIST)).wrap(),
+                        );
+                        a11y::live_status(&resp, msg);
+                        None
+                    }
+                    PreviewStage::Error(err) => {
+                        let msg = err.message();
+                        let resp = ui.add(
+                            egui::Label::new(RichText::new(&msg).size(12.0).color(CAUTION)).wrap(),
+                        );
+                        a11y::live_alert(&resp, &msg);
+                        if let Some(tech) = err.technical() {
+                            ui.add_space(4.0);
+                            let key = format!("preview-error:{i}");
+                            technical_details_disclosure(
+                                ui,
+                                &key,
+                                tech,
+                                &self.open_tech_details,
+                                self.copied_key(),
+                                c,
+                            );
+                        }
+                        if link_labeled(ui, "Try again", &format!("Try again: {}", f.title), 12.0) {
+                            c.retry_preview = Some((state.slot, i));
+                        }
+                        None
+                    }
+                    PreviewStage::Ready(ready) => {
+                        let res = &ready.result;
+                        let resp = ui.add(
+                            egui::Label::new(RichText::new(&ready.summary).size(12.0).color(FOAM))
+                                .wrap(),
+                        );
+                        a11y::live_status(&resp, &ready.summary);
+
+                        if let Some(excl) = &ready.exclusion_summary {
+                            ui.add(
+                                egui::Label::new(RichText::new(excl).size(12.0).color(MIST)).wrap(),
+                            );
+                        }
+                        if let Some(note) = &ready.missing_note {
+                            ui.add(
+                                egui::Label::new(RichText::new(note).size(12.0).color(MIST)).wrap(),
+                            );
+                        }
+                        if let Some(note) = &ready.unreadable_note {
+                            ui.add(
+                                egui::Label::new(RichText::new(note).size(12.0).color(MIST)).wrap(),
+                            );
+                        }
+                        if res.missing_roots > 0 && self.can_scan_again() {
+                            recovery_link(ui, RecoveryAction::ScanAgain, 12.0, c);
+                        }
+
+                        if !res.items.is_empty() {
+                            ui.add_space(2.0);
+                            let focus_id = ui.make_persistent_id(("preview-list-focus", i));
+                            let scroll_out = egui::ScrollArea::vertical()
+                                .id_salt(("preview-list", i))
+                                .max_height(200.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+
+                                    let mut scroll_home = false;
+                                    let mut scroll_end = false;
+                                    if ui.ctx().memory(|m| m.has_focus(focus_id)) {
+                                        // egui moves focus on arrow keys before widgets see
+                                        // them, so claim Up/Down or the list loses focus.
+                                        ui.memory_mut(|m| {
+                                            m.set_focus_lock_filter(
+                                                focus_id,
+                                                egui::EventFilter {
+                                                    vertical_arrows: true,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                        });
+                                        let row_step = 20.0_f32;
+                                        let page_step =
+                                            (ui.clip_rect().height() - row_step).max(row_step);
+                                        let mut delta_y = 0.0_f32;
+                                        ui.input_mut(|inp| {
+                                            if inp.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::ArrowDown,
+                                            ) {
+                                                delta_y -= row_step;
+                                            }
+                                            if inp.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::ArrowUp,
+                                            ) {
+                                                delta_y += row_step;
+                                            }
+                                            if inp.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::PageDown,
+                                            ) {
+                                                delta_y -= page_step;
+                                            }
+                                            if inp.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::PageUp,
+                                            ) {
+                                                delta_y += page_step;
+                                            }
+                                            if inp
+                                                .consume_key(egui::Modifiers::NONE, egui::Key::Home)
+                                            {
+                                                scroll_home = true;
+                                            }
+                                            if inp
+                                                .consume_key(egui::Modifiers::NONE, egui::Key::End)
+                                            {
+                                                scroll_end = true;
+                                            }
+                                        });
+                                        if delta_y != 0.0 {
+                                            ui.scroll_with_delta(Vec2::new(0.0, delta_y));
+                                        }
+                                    }
+
+                                    let meta_font = role_font(TypeRole::Caption);
+                                    let action_galley = ui.painter().layout_no_wrap(
+                                        action_text.into(),
+                                        meta_font.clone(),
+                                        action_color,
+                                    );
+                                    let act_w = action_galley.size().x;
+                                    let last_idx = res.items.len().saturating_sub(1);
+                                    for (idx, item) in res.items.iter().enumerate() {
+                                        let meta_text =
+                                            ready.item_meta.get(idx).map_or("", String::as_str);
+                                        let row_resp = ui
+                                            .horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                let meta_galley = ui.painter().layout_no_wrap(
+                                                    meta_text.to_owned(),
+                                                    meta_font.clone(),
+                                                    MIST,
+                                                );
+                                                let meta_w = meta_galley.size().x;
+                                                let right_w = meta_w + act_w + 16.0;
+                                                let path_w =
+                                                    (ui.available_width() - right_w).max(80.0);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(path_w, 0.0),
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.set_width(path_w);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&item.rel_path)
+                                                                    .size(12.0)
+                                                                    .color(FOAM),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    },
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.label(Arc::clone(&action_galley));
+                                                        ui.label(meta_galley);
+                                                    },
+                                                );
+                                            })
+                                            .response;
+                                        if scroll_home && idx == 0 {
+                                            row_resp.scroll_to_me(Some(egui::Align::TOP));
+                                        } else if scroll_end && idx == last_idx {
+                                            row_resp.scroll_to_me(Some(egui::Align::BOTTOM));
+                                        }
+                                    }
+                                });
+                            let overflows =
+                                scroll_out.content_size.y > scroll_out.inner_rect.height() + 1.0;
+                            let registered_focus = if overflows {
+                                let region_resp = ui.interact(
+                                    scroll_out.inner_rect,
+                                    focus_id,
+                                    Sense::focusable_noninteractive(),
+                                );
+                                paint_focus_ring(ui, scroll_out.inner_rect, 4.0, &region_resp);
+                                a11y::landmark(
+                                    &region_resp,
+                                    a11y::Role::Region,
+                                    "Matched files preview",
+                                );
+                                a11y::describe(
+                                    &region_resp,
+                                    "Use Up, Down, Page Up, Page Down, Home, or End to scroll",
+                                );
+                                Some(focus_id)
+                            } else {
+                                None
+                            };
+                            Some((registered_focus, scroll_out.state.clamped_offset().y))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            })
+            .inner
+    }
+}
+
+fn preview_exclusion_summary(res: &preview::PreviewResult, min_age_days: u32) -> Option<String> {
+    if !res.has_exclusions() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if res.excluded_by_age > 0 {
+        if min_age_days > 0 {
+            parts.push(format!(
+                "{} newer than {} kept",
+                plural(res.excluded_by_age, "file", "files"),
+                plural(min_age_days as u64, "day", "days")
+            ));
+        } else {
+            parts.push(format!(
+                "{} outside scope",
+                plural(res.excluded_by_age, "file", "files")
+            ));
+        }
+    }
+    if res.excluded_changed > 0 {
+        parts.push(format!(
+            "{} changed since scan",
+            plural(res.excluded_changed, "file", "files")
+        ));
+    }
+    if res.excluded_personal > 0 {
+        parts.push(format!(
+            "{} kept",
+            plural(res.excluded_personal, "personal item", "personal items")
+        ));
+    }
+    if res.excluded_cache > 0 {
+        parts.push(format!(
+            "{} excluded",
+            plural(res.excluded_cache, "separate cache", "separate caches")
+        ));
+    }
+    if res.skipped_links > 0 {
+        parts.push(format!(
+            "{} skipped",
+            plural(res.skipped_links, "link", "links")
+        ));
+    }
+    if res.skipped_cloud > 0 {
+        parts.push(format!(
+            "{} skipped",
+            plural(res.skipped_cloud, "cloud-only file", "cloud-only files")
+        ));
+    }
+    Some(format!("Untouched: {}.", parts.join(", ")))
 }
 
 // ------------------------------------------------------------- copy --
@@ -13774,14 +14697,7 @@ fn what_happened_with_copy(ui: &mut Ui, p: WhatHappenedParams<'_>, c: &mut Click
         if !actions.is_empty() {
             ui.label(RichText::new("·").size(12.0).color(MIST));
         }
-        if copy_action_link(
-            ui,
-            &receipt_key,
-            "Copy receipt",
-            &a11y_label,
-            12.0,
-            p.copied,
-        ) {
+        if copy_action_link(ui, "Copy receipt", &a11y_label, 12.0, p.copied) {
             let payload = export::receipt_summary(&export::ReceiptExport {
                 title: p.title,
                 letter,
@@ -15650,16 +16566,108 @@ fn inspect_item_row_inner(
     resp
 }
 
-/// Read-only right-click context menu for a folder row (Decision 18).
+/// Shared context-menu wrapper for folder and file rows (Decision 18, WCAG 2.2
+/// SC 2.1.1 / 2.1.2 / 4.1.2). Opens on secondary mouse click (anchored at the
+/// pointer) or on `Shift+F10` / `Menu` while `resp` has keyboard focus
+/// (anchored to `resp`'s rectangle with focus moved onto the first item and
+/// restored to `resp.id` when dismissed).
+fn row_context_menu(
+    resp: &egui::Response,
+    menu_label: &str,
+    add_contents: impl FnOnce(&mut Ui) -> (Option<egui::Id>, bool),
+) {
+    a11y::context_menu_trigger(resp, "Press Shift+F10 or Menu for actions");
+
+    let popup_id = egui::Popup::default_response_id(resp);
+    let kb_open_key = popup_id.with("row_context_menu_keyboard");
+    let focus_first_key = popup_id.with("row_context_menu_focus_first");
+    let was_open = egui::Popup::is_id_open(&resp.ctx, popup_id);
+
+    // A screen reader's ShowContextMenu request opens it as the keyboard does.
+    let keyboard_open = resp.ctx.input(|i| {
+        i.has_accesskit_action_request(resp.id, egui::accesskit::Action::ShowContextMenu)
+    }) || (resp.has_focus()
+        && resp.ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Menu)
+        }));
+    let pointer_open = resp.container_secondary_clicked();
+    let open_cmd = if keyboard_open {
+        resp.ctx.data_mut(|d| {
+            d.insert_temp(kb_open_key, true);
+            d.insert_temp(focus_first_key, true);
+        });
+        resp.ctx.request_repaint();
+        Some(egui::SetOpenCommand::Bool(true))
+    } else if pointer_open {
+        resp.ctx.data_mut(|d| {
+            d.insert_temp(kb_open_key, false);
+            d.remove::<bool>(focus_first_key);
+        });
+        Some(egui::SetOpenCommand::Bool(true))
+    } else if resp.container_clicked() {
+        Some(egui::SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+
+    let opened_by_keyboard = resp
+        .ctx
+        .data(|d| d.get_temp::<bool>(kb_open_key).unwrap_or(false));
+
+    let mut popup = egui::Popup::menu(resp)
+        .accessible_name(menu_label)
+        .open_memory(open_cmd);
+    if !opened_by_keyboard {
+        popup = popup.at_pointer_fixed();
+    }
+
+    let mut suppress_focus_restore = false;
+    popup.show(|ui| {
+        let (first_id, suppress) = add_contents(ui);
+        suppress_focus_restore = suppress;
+        if let Some(first_id) = first_id {
+            let should_focus_first = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(focus_first_key).unwrap_or(false));
+            if should_focus_first {
+                ui.memory_mut(|m| m.request_focus(first_id));
+                ui.ctx().request_repaint();
+                if !ui.is_sizing_pass() {
+                    ui.ctx().data_mut(|d| d.remove::<bool>(focus_first_key));
+                }
+            }
+        }
+    });
+
+    let is_open_after = egui::Popup::is_id_open(&resp.ctx, popup_id);
+    if !is_open_after {
+        if was_open && opened_by_keyboard && !suppress_focus_restore {
+            resp.request_focus();
+            resp.ctx.request_repaint();
+        }
+        if was_open || !keyboard_open {
+            resp.ctx.data_mut(|d| {
+                d.remove::<bool>(kb_open_key);
+                d.remove::<bool>(focus_first_key);
+            });
+        }
+    }
+}
+
+/// Read-only context menu for a folder row (Decision 18).
 fn folder_context_menu(
     resp: &egui::Response,
     path: &Path,
     c: &mut Clicks,
     on_inspect: impl FnOnce(&mut Clicks),
 ) {
-    resp.container_context_menu(|ui| {
-        if ui.button("Inspect").clicked() {
+    row_context_menu(resp, "Folder actions", |ui| {
+        let mut navigated = false;
+        let inspect = ui.button("Inspect");
+        if inspect.clicked() {
             on_inspect(c);
+            navigated = true;
             ui.close();
         }
         if ui.button("Show in Explorer").clicked() {
@@ -15671,13 +16679,15 @@ fn folder_context_menu(
             c.copy = Some((format!("folder-path:{text}"), text));
             ui.close();
         }
+        (Some(inspect.id), navigated)
     });
 }
 
-/// Read-only right-click context menu for a file row (Decision 18).
+/// Read-only context menu for a file row (Decision 18).
 fn file_context_menu(resp: &egui::Response, path: &Path, c: &mut Clicks) {
-    resp.container_context_menu(|ui| {
-        if ui.button("Show in Explorer").clicked() {
+    row_context_menu(resp, "File actions", |ui| {
+        let explorer = ui.button("Show in Explorer");
+        if explorer.clicked() {
             c.explorer = Some(ExplorerTarget::File(path.to_path_buf()));
             ui.close();
         }
@@ -15686,6 +16696,7 @@ fn file_context_menu(resp: &egui::Response, path: &Path, c: &mut Clicks) {
             c.copy = Some((format!("file-path:{text}"), text));
             ui.close();
         }
+        (Some(explorer.id), false)
     });
 }
 
@@ -15977,6 +16988,7 @@ struct FolderRow<'a> {
     open: bool,
     openness: f32,
     depth: usize,
+    has_context_menu: bool,
 }
 
 /// One line of the largest-folders list. Returns true when clicked.
@@ -16001,11 +17013,14 @@ fn folder_row_with_id(
         open,
         openness,
         depth,
+        has_context_menu,
     } = row;
     let h = if depth == 0 { 30.0 } else { 24.0 };
     let width = ui.available_width();
     let prospective = Rect::from_min_size(ui.cursor().min, Vec2::new(width, h));
-    let is_focused = id.is_some_and(|id| ui.ctx().memory(|m| m.has_focus(id)));
+    let is_focused = id.is_some_and(|id| {
+        ui.ctx().memory(|m| m.has_focus(id)) || egui::Popup::is_id_open(ui.ctx(), id.with("popup"))
+    });
     if !is_focused && !ui.is_rect_visible(prospective) {
         ui.allocate_space(Vec2::new(width, h));
         ui.skip_ahead_auto_ids(1);
@@ -16040,7 +17055,7 @@ fn folder_row_with_id(
     let has_tooltip = cut || !meta_text.is_empty();
     let sense = if can_open {
         Sense::click()
-    } else if has_tooltip {
+    } else if has_tooltip || has_context_menu {
         Sense::focusable_noninteractive()
     } else {
         Sense::hover()
@@ -16095,7 +17110,7 @@ fn folder_row_with_id(
     let size_rect =
         Align2::RIGHT_CENTER.anchor_size(Pos2::new(rect.max.x - 6.0, rect.center().y), sg.size());
     p.galley(size_rect.min, sg, MIST);
-    if !can_open && has_tooltip {
+    if !can_open && (has_tooltip || has_context_menu) {
         paint_focus_ring(ui, rect, 6.0, &resp);
     }
     if has_tooltip {
@@ -16447,7 +17462,9 @@ fn update_keyboard_focus_mode(ctx: &egui::Context) {
             || i.key_pressed(egui::Key::ArrowLeft)
             || i.key_pressed(egui::Key::ArrowRight)
             || i.key_pressed(egui::Key::Enter)
-            || i.key_pressed(egui::Key::Space);
+            || i.key_pressed(egui::Key::Space)
+            || i.key_pressed(egui::Key::Menu)
+            || (i.modifiers.shift && i.key_pressed(egui::Key::F10));
         (pointer, nav)
     });
     let pass = ctx.cumulative_pass_nr();
@@ -17088,11 +18105,29 @@ fn bullet(ui: &mut Ui, text: &str) {
     });
 }
 
+fn clipboard_status_id() -> egui::Id {
+    egui::Id::unique("clipboard-copy-status")
+}
+
+#[cfg(test)]
 fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
+    let origin = ui.cursor().min;
+    let clicked = path_action_row(ui, text, copied, false).0;
+    let status_resp = ui.interact(
+        Rect::from_min_size(origin, Vec2::ZERO),
+        ui.scope_id().with(("path-copy-status", text)),
+        Sense::hover(),
+    );
+    a11y::live_status(&status_resp, if copied { "Copied" } else { "" });
+    clicked
+}
+
+fn path_action_row(ui: &mut Ui, text: &str, copied: bool, show_explorer: bool) -> (bool, bool) {
     let label = if copied { "Copied" } else { "Copy" };
     let color = if copied { SAFE } else { SHALLOWS };
-    let mut clicked = false;
-    let frame_resp = Frame::new()
+    let mut copy_clicked = false;
+    let mut explorer_clicked = false;
+    Frame::new()
         .fill(ABYSS)
         .stroke(Stroke::new(1.0, SHORE))
         .corner_radius(4.0)
@@ -17107,7 +18142,20 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
                     .size()
                     .x
                     + 4.0;
-                let text_w = (ui.available_width() - copy_w - 8.0).max(40.0);
+                let explorer_w = if show_explorer {
+                    ui.painter()
+                        .layout_no_wrap(
+                            "Show in Explorer".into(),
+                            FontId::proportional(12.0),
+                            SHALLOWS,
+                        )
+                        .size()
+                        .x
+                        + 12.0
+                } else {
+                    0.0
+                };
+                let text_w = (ui.available_width() - copy_w - explorer_w - 8.0).max(40.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(text_w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
@@ -17122,25 +18170,30 @@ fn path_copy_row(ui: &mut Ui, text: &str, copied: bool) -> bool {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     if link_color_labeled(ui, label, &format!("{label}: {text}"), 12.0, color) {
-                        clicked = true;
+                        copy_clicked = true;
+                    }
+                    if show_explorer
+                        && link_color_labeled(
+                            ui,
+                            "Show in Explorer",
+                            &format!("Show in Explorer: {text}"),
+                            12.0,
+                            SHALLOWS,
+                        )
+                    {
+                        explorer_clicked = true;
                     }
                 });
             });
         });
-    let status_resp = ui.interact(
-        Rect::from_min_size(frame_resp.response.rect.min, Vec2::ZERO),
-        ui.scope_id().with(("path-copy-status", text)),
-        Sense::hover(),
-    );
-    a11y::live_status(&status_resp, if copied { "Copied" } else { "" });
-    clicked
+    (copy_clicked, explorer_clicked)
 }
 
-/// Inline copy action link that switches to `"Copied"` in `SAFE` and emits a
-/// polite AccessKit live status while active.
+/// Inline copy action link that switches to `"Copied"` in `SAFE` while active.
+/// Screen-reader confirmation is announced by the persistent app-level
+/// clipboard live status region in [`MopperApp::draw`].
 fn copy_action_link(
     ui: &mut Ui,
-    id_salt: &str,
     label: &str,
     accessible_label: &str,
     size: f32,
@@ -17153,16 +18206,7 @@ fn copy_action_link(
         accessible_label.to_string()
     };
     let color = if copied { SAFE } else { SHALLOWS };
-    let resp = link_color_labeled_response(ui, text, &a11y_label, size, color);
-    if copied {
-        let status_resp = ui.interact(
-            Rect::from_min_size(resp.rect.min, Vec2::ZERO),
-            ui.scope_id().with(("copy-action-status", id_salt)),
-            Sense::hover(),
-        );
-        a11y::live_status(&status_resp, "Copied");
-    }
-    resp.clicked()
+    link_color_labeled(ui, text, &a11y_label, size, color)
 }
 
 /// Returns the allocated hit-box size for a text link, enforcing at least
@@ -17467,6 +18511,18 @@ fn disclosure_link_color(
 ) -> bool {
     let resp = inline_link_response(ui, None, text, size, color);
     a11y::disclosure(&resp, text, expanded);
+    resp.clicked()
+}
+
+fn disclosure_link_labeled(
+    ui: &mut Ui,
+    text: &str,
+    accessible_label: &str,
+    size: f32,
+    expanded: bool,
+) -> bool {
+    let resp = inline_link_response(ui, None, text, size, SHALLOWS);
+    a11y::disclosure(&resp, accessible_label, expanded);
     resp.clicked()
 }
 
@@ -39964,6 +41020,162 @@ mod tests {
     }
 
     #[test]
+    fn found_panel_stopped_with_unchecked_rows_gates_not_started_and_keeps_scan_again() {
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let root = PathBuf::from(r"C:\");
+        app.drives.push(DriveState {
+            info: test_drive(&root),
+            tree: DirNode::default(),
+            root_files: vec![],
+            status: DriveStatus::Done(0.0),
+            denied: vec![],
+        });
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        let mut f0 = crate::clean::tests::finding_for(vec![root.join("LeftA")], "leftover");
+        f0.group = Group::Leftovers;
+        f0.bytes = 5 * 1024 * 1024;
+        let mut f1 = crate::clean::tests::finding_for(vec![root.join("LeftB")], "leftover");
+        f1.group = Group::Leftovers;
+        f1.bytes = 3 * 1024 * 1024;
+        let mut f2 = crate::clean::tests::finding_for(vec![root.join("LeftC")], "leftover");
+        f2.group = Group::Leftovers;
+        f2.bytes = 2 * 1024 * 1024;
+        f2.rule = None;
+        assert!(!f2.cleanable());
+
+        let a_sp = sp(&amount(f0.bytes));
+        let b_sp = sp(&amount(f1.bytes));
+        let c_sp = sp(&amount(f2.bytes));
+        app.findings = vec![f0, f1, f2];
+        app.checked = vec![false, false, false];
+        app.outcome = vec![None, None, None];
+        app.order[Group::Leftovers as usize] = vec![0, 1, 2];
+
+        let view = |rows: &'static [usize], stopped: bool| FoundView {
+            name: "OldApp",
+            rows,
+            shared: &[],
+            elsewhere: None,
+            stopped,
+        };
+
+        // 1. Mixed checked + unchecked + non-cleanable stopped run:
+        //    only checked cleanable row 0 shows "not started", footer counts only to_clean (1 folder).
+        app.found_unchecked.insert(1);
+        let mixed = painted_at(1280.0, |ui| {
+            app.found_panel(ui, view(&[0, 1, 2], true), &mut Clicks::default())
+        });
+        assert!(
+            mixed
+                .iter()
+                .any(|t| t.contains(&format!("LeftA · not started · {a_sp}"))),
+            "checked cleanable row must show not started: {mixed:?}"
+        );
+        assert!(
+            mixed
+                .iter()
+                .any(|t| t.contains(&format!("LeftB · {b_sp}")) && !t.contains("not started")),
+            "unchecked row must omit not started: {mixed:?}"
+        );
+        assert!(
+            mixed
+                .iter()
+                .any(|t| t.contains(&format!("LeftC · {c_sp}")) && !t.contains("not started")),
+            "non-cleanable row must omit not started: {mixed:?}"
+        );
+        assert!(
+            mixed
+                .iter()
+                .any(|t| t.contains("1 folder wasn't started yet.")),
+            "stopped footer must count only checked to_clean rows: {mixed:?}"
+        );
+        assert!(
+            !mixed
+                .iter()
+                .any(|t| t.contains("2 folders weren't started yet.")),
+            "stopped footer must not count unchecked rows: {mixed:?}"
+        );
+        assert!(
+            mixed
+                .iter()
+                .any(|t| t == &format!("Recycle remaining {a_sp}")),
+            "Recycle remaining must total only checked rows: {mixed:?}"
+        );
+
+        // 2. All remaining cleanable rows unchecked after a stopped run:
+        //    row 0 stopped partway with partial bytes recycled, row 1 unchecked.
+        let mut partial_log = clean::Log::default();
+        partial_log.recycled.bytes = 1024 * 1024;
+        partial_log.recycled.files = 1;
+        partial_log.recycled.count = 1;
+        app.outcome[0] = Some(Ok(Receipt::stopped_partway(5 * 1024 * 1024, partial_log)));
+        let all_unchecked = painted_at(1280.0, |ui| {
+            app.found_panel(ui, view(&[0, 1], true), &mut Clicks::default())
+        });
+        assert!(
+            all_unchecked
+                .iter()
+                .any(|t| t.contains(&format!("LeftB · {b_sp}")) && !t.contains("not started")),
+            "unchecked row must omit not started when all waiting rows are unchecked: {all_unchecked:?}"
+        );
+        assert!(
+            !all_unchecked
+                .iter()
+                .any(|t| t.starts_with("Recycle remaining")),
+            "disabled Recycle remaining 0 B must be omitted when to_clean is empty: {all_unchecked:?}"
+        );
+        assert!(
+            all_unchecked
+                .iter()
+                .any(|t| t.contains("Unchecked folders stay where they are")),
+            "stopped footer must explain unchecked folders stay unless ticked above: {all_unchecked:?}"
+        );
+        assert!(
+            all_unchecked.iter().any(|t| t == "Scan again"),
+            "stopped footer with only unchecked rows must expose Scan again: {all_unchecked:?}"
+        );
+        assert!(
+            all_unchecked.iter().any(|t| t == "Open Recycle Bin"),
+            "{all_unchecked:?}"
+        );
+        assert!(
+            all_unchecked.iter().any(|t| t == "Close"),
+            "{all_unchecked:?}"
+        );
+        let c_scan = click_text(1280.0, "Scan again", |ui, c| {
+            app.found_panel(ui, view(&[0, 1], true), c)
+        });
+        assert!(c_scan.scan_again);
+
+        // When can_scan_again() is false, Scan again is hidden.
+        app.scans_running = 1;
+        let scan_blocked = painted_at(1280.0, |ui| {
+            app.found_panel(ui, view(&[0, 1], true), &mut Clicks::default())
+        });
+        assert!(
+            !scan_blocked.iter().any(|t| t == "Scan again"),
+            "Scan again must be hidden when can_scan_again() is false: {scan_blocked:?}"
+        );
+        app.scans_running = 0;
+
+        // 3. Non-stopped Stage::Found (stopped = false) with r.stopped == true on row 0 and
+        //    row 1 unchecked still exposes Scan again via any_stopped && can_scan_again().
+        let non_stopped_view = painted_at(1280.0, |ui| {
+            app.found_panel(ui, view(&[0, 1], false), &mut Clicks::default())
+        });
+        assert!(
+            non_stopped_view.iter().any(|t| t == "Scan again"),
+            "non-stopped footer with r.stopped row and unchecked row must still expose Scan again: {non_stopped_view:?}"
+        );
+        let c_non_stopped_scan = click_text(1280.0, "Scan again", |ui, c| {
+            app.found_panel(ui, view(&[0, 1], false), c)
+        });
+        assert!(c_non_stopped_scan.scan_again);
+    }
+
+    #[test]
     fn per_drive_scan_busy_guards_block_dispatch_and_disable_all_ui_triggers() {
         let (base, dirs, _ex) = setup("ui-scan-drive-busy-guards");
         let (events_tx, events) = std::sync::mpsc::channel();
@@ -50535,6 +51747,418 @@ mod tests {
     }
 
     #[test]
+    fn centralized_clipboard_live_status_covers_tech_details_launch_notice_managed_and_path_row() {
+        use egui::accesskit::{Live, Role};
+
+        let status_ak_id = clipboard_status_id().accesskit_id();
+        let assert_clipboard_status = |update: &egui::accesskit::TreeUpdate,
+                                       expected_label: &str,
+                                       context: &str| {
+            let (_, node) = update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == status_ak_id)
+                .unwrap_or_else(|| panic!("persistent clipboard status node missing ({context})"));
+            assert_eq!(node.role(), Role::Status, "{context}");
+            assert_eq!(node.live(), Some(Live::Polite), "{context}");
+            assert!(node.is_live_atomic(), "{context}");
+            assert_eq!(
+                node.label().unwrap_or_default(),
+                expected_label,
+                "{context}"
+            );
+            let copied_status_count = update
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == Role::Status && n.label() == Some("Copied"))
+                .count();
+            let expected_count = usize::from(expected_label == "Copied");
+            assert_eq!(
+                copied_status_count, expected_count,
+                "expected {expected_count} active Copied Role::Status node(s) ({context})"
+            );
+        };
+
+        let path1 = PathBuf::from(r"C:\Users\Demo\AppData\Local\Temp\Thumbnails");
+        let mut f = crate::clean::tests::finding_for(vec![path1.clone()], "thumbnails");
+        f.bytes = 256 << 20;
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.drives[0].status = DriveStatus::Done(1.0);
+        app.drives[0]
+            .root_files
+            .push(("hiberfil.sys".into(), 12 << 30));
+        app.open_row = Some(0);
+        app.managed_open = true;
+        app.directions = Some(
+            "Open Terminal as administrator and run: powercfg /h off. Run powercfg /h on to undo.",
+        );
+        let fallback_folder = r"C:\Users\Demo\AppData\Local\Temp".to_string();
+        app.launch_notice = Some(platform::LaunchError::explorer(
+            crate::errors::classify_io_error(
+                &std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "os error 2: explorer.exe not found",
+                ),
+                crate::errors::IoContext::LaunchTool {
+                    tool: "File Explorer".into(),
+                },
+            ),
+            fallback_folder.clone(),
+        ));
+        app.open_tech_details.insert("launch-notice".into());
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1280.0, 1200.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        // Initial uncopied frame: persistent node exists with empty label.
+        let mut init = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        init.textures_delta.clear();
+        assert_clipboard_status(
+            init.platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "",
+            "initial uncopied frame",
+        );
+
+        // 1. technical_details_disclosure -> Copy details.
+        let tech_pos = placed(&init)
+            .into_iter()
+            .find(|p| p.text == "Copy details")
+            .expect("expected Copy details link in expanded technical_details_disclosure")
+            .rect
+            .center();
+        let out = click_at(&ctx, size, tech_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t.contains("explorer.exe not found")
+            )),
+            "expected technical details CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO,
+            "c.copy must request an immediate repaint for the persistent live region"
+        );
+        let mut after_tech = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_tech.textures_delta.clear();
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "copying technical details must not move keyboard focus"
+        );
+        assert_clipboard_status(
+            after_tech
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "Copied",
+            "after technical_details_disclosure Copy details",
+        );
+
+        // Expire COPIED_FOR: same persistent NodeId returns to "".
+        if let Some((key, _)) = app.copied.take() {
+            app.copied = Some((key, Instant::now() - COPIED_FOR - Duration::from_millis(10)));
+        }
+        let mut expired = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        expired.textures_delta.clear();
+        assert!(app.copied.is_none(), "expired copied state must clear");
+        assert_clipboard_status(
+            expired
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "",
+            "after COPIED_FOR expiry",
+        );
+
+        // 2. launch_notice_card -> Copy folder path.
+        let notice_copy_pos = placed(&expired)
+            .into_iter()
+            .find(|p| p.text == "Copy folder path")
+            .expect("expected Copy folder path link in launch_notice_card")
+            .rect
+            .center();
+        let out = click_at(&ctx, size, notice_copy_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == &fallback_folder
+            )),
+            "expected launch notice fallback CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_notice = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_notice.textures_delta.clear();
+        assert_clipboard_status(
+            after_notice
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "Copied",
+            "after launch_notice_card Copy folder path",
+        );
+
+        // 3. managed_block -> Copy command.
+        app.copied = None;
+        let mut reset_managed = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        reset_managed.textures_delta.clear();
+        let cmd_pos = placed(&reset_managed)
+            .into_iter()
+            .find(|p| p.text == "Copy command")
+            .expect("expected Copy command link in managed_block")
+            .rect
+            .center();
+        let out = click_at(&ctx, size, cmd_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == "powercfg /h off"
+            )),
+            "expected managed_block CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_cmd = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_cmd.textures_delta.clear();
+        assert_clipboard_status(
+            after_cmd
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "Copied",
+            "after managed_block Copy command",
+        );
+
+        // 4. path_action_row inside full-app draw -> Copy emits exactly one Copied status node.
+        app.copied = None;
+        let mut reset_path = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        reset_path.textures_delta.clear();
+        let path_copy_pos = placed(&reset_path)
+            .into_iter()
+            .find(|p| p.text == "Copy")
+            .expect("expected Copy link in expanded path_action_row")
+            .rect
+            .center();
+        let out = click_at(&ctx, size, path_copy_pos, &mut |ui| app.draw(ui));
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == &path1.display().to_string()
+            )),
+            "expected path_action_row CopyText, got {:?}",
+            out.platform_output.commands
+        );
+        let mut after_path = ctx.run_ui(input, |ui| app.draw(ui));
+        after_path.textures_delta.clear();
+        assert_clipboard_status(
+            after_path
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update"),
+            "Copied",
+            "after path_action_row Copy in full app",
+        );
+    }
+
+    #[test]
+    fn centralized_clipboard_live_status_covers_folder_and_file_context_menus() {
+        use egui::accesskit::{Live, Role};
+
+        let status_ak_id = clipboard_status_id().accesskit_id();
+        let f = crate::clean::tests::finding_for(vec![PathBuf::from(r"C:\Temp")], "thumbnails");
+        let mut app = app_with(KnownDirs::default(), PathBuf::from(r"C:\"), f);
+        app.scans_running = 0;
+        app.auto_done = true;
+        app.drives[0].status = DriveStatus::Done(2.0);
+        app.drives[0].tree = DirNode {
+            name: r"C:\".into(),
+            bytes: 200 << 30,
+            files: 50_000,
+            newest: 0,
+            children: vec![DirNode {
+                name: "Users".into(),
+                bytes: 150 << 30,
+                files: 40_000,
+                newest: 0,
+                children: vec![],
+                other_bytes: 0,
+                denied: false,
+                unreadable: 0,
+                ..Default::default()
+            }],
+            other_bytes: 0,
+            denied: false,
+            unreadable: 0,
+            ..Default::default()
+        };
+        app.drives[0].root_files = vec![("hiberfil.sys".into(), 12 << 30)];
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.enable_accesskit();
+        let size = Vec2::new(1280.0, 900.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+
+        let mut init = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        init.textures_delta.clear();
+        let init_shapes = flatten_shapes(&init);
+        let folder_pos = text_rect_in_shapes(&init_shapes, "Users")
+            .expect("expected Users folder row in Largest on C:")
+            .center();
+        let file_pos = text_rect_in_shapes(&init_shapes, "hiberfil.sys")
+            .expect("expected hiberfil.sys root file row in Largest on C:")
+            .center();
+
+        // 1. folder_context_menu -> Copy path closes menu and updates persistent live status.
+        let folder_menu_shapes = click_in_ui(
+            &ctx,
+            size,
+            folder_pos,
+            egui::PointerButton::Secondary,
+            |ui| app.draw(ui),
+        );
+        let folder_copy_rect = last_text_rect_in_shapes(&folder_menu_shapes, "Copy path")
+            .expect("expected Copy path in folder_context_menu");
+        let out = click_at(&ctx, size, folder_copy_rect.center(), &mut |ui| {
+            app.draw(ui)
+        });
+        let expected_folder = Path::new(r"C:\").join("Users").display().to_string();
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == &expected_folder
+            )),
+            "expected folder_context_menu CopyText {expected_folder:?}, got {:?}",
+            out.platform_output.commands
+        );
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO,
+            "folder_context_menu copy must request immediate repaint"
+        );
+
+        let mut after_folder = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_folder.textures_delta.clear();
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "folder_context_menu must close after Copy path"
+        );
+        let folder_update = after_folder
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (_, folder_status) = folder_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == status_ak_id)
+            .expect("persistent clipboard status node must remain mounted");
+        assert_eq!(folder_status.role(), Role::Status);
+        assert_eq!(folder_status.live(), Some(Live::Polite));
+        assert!(folder_status.is_live_atomic());
+        assert_eq!(folder_status.label(), Some("Copied"));
+        assert_eq!(
+            folder_update
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == Role::Status && n.label() == Some("Copied"))
+                .count(),
+            1
+        );
+
+        // 2. file_context_menu -> Copy path closes menu and updates persistent live status.
+        app.copied = None;
+        let mut reset = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        reset.textures_delta.clear();
+        let file_menu_shapes =
+            click_in_ui(&ctx, size, file_pos, egui::PointerButton::Secondary, |ui| {
+                app.draw(ui)
+            });
+        let file_copy_rect = last_text_rect_in_shapes(&file_menu_shapes, "Copy path")
+            .expect("expected Copy path in file_context_menu");
+        let out = click_at(&ctx, size, file_copy_rect.center(), &mut |ui| app.draw(ui));
+        let expected_file = Path::new(r"C:\").join("hiberfil.sys").display().to_string();
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(t) if t == &expected_file
+            )),
+            "expected file_context_menu CopyText {expected_file:?}, got {:?}",
+            out.platform_output.commands
+        );
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO,
+            "file_context_menu copy must request immediate repaint"
+        );
+
+        let mut after_file = ctx.run_ui(input.clone(), |ui| app.draw(ui));
+        after_file.textures_delta.clear();
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "file_context_menu must close after Copy path"
+        );
+        let file_update = after_file
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (_, file_status) = file_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == status_ak_id)
+            .expect("persistent clipboard status node must remain mounted");
+        assert_eq!(file_status.role(), Role::Status);
+        assert_eq!(file_status.live(), Some(Live::Polite));
+        assert!(file_status.is_live_atomic());
+        assert_eq!(file_status.label(), Some("Copied"));
+        assert_eq!(
+            file_update
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == Role::Status && n.label() == Some("Copied"))
+                .count(),
+            1
+        );
+
+        // Expiry clears the persistent node back to "" on the same NodeId.
+        if let Some((key, _)) = app.copied.take() {
+            app.copied = Some((key, Instant::now() - COPIED_FOR - Duration::from_millis(10)));
+        }
+        let mut expired = ctx.run_ui(input, |ui| app.draw(ui));
+        expired.textures_delta.clear();
+        let expired_update = expired
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (_, expired_status) = expired_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == status_ak_id)
+            .expect("persistent clipboard status node must remain mounted after expiry");
+        assert_eq!(expired_status.label().unwrap_or_default(), "");
+    }
+
+    #[test]
     fn largest_files_enforces_drive_consent_before_listing_external_drive() {
         let root = std::env::temp_dir().join(format!("mopper-lf-consent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -56935,6 +58559,643 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_context_menu_on_root_large_file_triggers_actions_and_restores_focus() {
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node("Users", 100 << 30, vec![])],
+        );
+        let mut app = app_with_tree(tree);
+        app.drives[0].root_files = vec![("pagefile.sys".into(), 16 << 30)];
+        let file_id = folder_row_id(0, &[], "pagefile.sys");
+        let size = Vec2::new(800.0, 1200.0);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let run_largest = |events: Vec<egui::Event>, clicks: &mut Clicks| {
+            let mut last_shapes = Vec::new();
+            let mut last_tree = None;
+            let frames = if events.is_empty() { 1 } else { 2 };
+            for frame in 0..frames {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        focused: true,
+                        events: if frame == 0 { events.clone() } else { vec![] },
+                        ..Default::default()
+                    },
+                    |ui| {
+                        update_keyboard_focus_mode(ui.ctx());
+                        ui.set_width(240.0);
+                        app.largest(ui, &app.drives[0], clicks);
+                    },
+                );
+                out.textures_delta.clear();
+                last_tree = out.platform_output.accesskit_update.take();
+                last_shapes = flatten_shapes(&out);
+            }
+            (last_shapes, last_tree)
+        };
+
+        // Prime layout and verify AccessKit popup metadata on the root large file.
+        let (_, tree_update) = run_largest(vec![], &mut Clicks::default());
+        let tree_update = tree_update.expect("accesskit update");
+        let file_node = tree_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == file_id.accesskit_id())
+            .map(|(_, n)| n)
+            .expect("AccessKit node for root large file");
+        assert_eq!(
+            file_node.has_popup(),
+            Some(egui::accesskit::HasPopup::Menu),
+            "root large file must advertise HasPopup::Menu"
+        );
+        assert!(
+            file_node.supports_action(egui::accesskit::Action::ShowContextMenu),
+            "root large file must advertise Action::ShowContextMenu"
+        );
+
+        // Focus root large file via keyboard and verify visible focus ring.
+        ctx.memory_mut(|m| m.request_focus(file_id));
+        let _ = run_largest(
+            vec![tooltip_key_event(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+            )],
+            &mut Clicks::default(),
+        );
+        // Re-focus explicitly in case ArrowDown moved focus, then settle.
+        ctx.memory_mut(|m| m.request_focus(file_id));
+        let (shapes, _) = run_largest(vec![], &mut Clicks::default());
+        assert!(
+            ctx.memory(|m| m.has_focus(file_id)),
+            "root large file row must accept keyboard focus"
+        );
+        assert!(
+            shapes_have_focus_ring(&shapes),
+            "focused root large file row must paint a visible focus ring"
+        );
+
+        // Shift+F10 opens the file context menu with no pointer present and focuses Show in Explorer.
+        let (menu_shapes, _) = run_largest(
+            vec![tooltip_key_event(egui::Key::F10, egui::Modifiers::SHIFT)],
+            &mut Clicks::default(),
+        );
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "Shift+F10 on focused root large file must open context menu"
+        );
+        assert!(last_text_rect_in_shapes(&menu_shapes, "Show in Explorer").is_some());
+        assert!(last_text_rect_in_shapes(&menu_shapes, "Copy path").is_some());
+        assert!(
+            last_text_rect_in_shapes(&menu_shapes, "Inspect").is_none(),
+            "file context menu must not offer Inspect"
+        );
+        assert!(
+            !ctx.memory(|m| m.has_focus(file_id)) && ctx.memory(|m| m.focused().is_some()),
+            "opening menu by keyboard must move focus into the popup"
+        );
+
+        // Enter activates the focused first item (Show in Explorer) and restores focus to the row.
+        let mut clicks = Clicks::default();
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut clicks,
+        );
+        let expected_file = Path::new(r"C:\").join("pagefile.sys");
+        assert_eq!(
+            clicks.explorer,
+            Some(ExplorerTarget::File(expected_file.clone()))
+        );
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(
+            ctx.memory(|m| m.has_focus(file_id)),
+            "closing keyboard-opened file menu after Show in Explorer must restore focus to row"
+        );
+
+        // Key::Menu opens the menu, ArrowDown moves to Copy path, and Space activates Copy path.
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Menu, egui::Modifiers::NONE)],
+            &mut Clicks::default(),
+        );
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "Key::Menu on focused root large file must open context menu"
+        );
+        let _ = run_largest(
+            vec![tooltip_key_event(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+            )],
+            &mut Clicks::default(),
+        );
+        let mut copy_clicks = Clicks::default();
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Space, egui::Modifiers::NONE)],
+            &mut copy_clicks,
+        );
+        assert_eq!(
+            copy_clicks.copy,
+            Some((
+                format!("file-path:{}", expected_file.display()),
+                expected_file.display().to_string()
+            ))
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(file_id)),
+            "closing keyboard-opened file menu after Copy path must restore focus to row"
+        );
+    }
+
+    #[test]
+    fn screen_reader_show_context_menu_request_opens_row_menu() {
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node("Users", 100 << 30, vec![])],
+        );
+        let mut app = app_with_tree(tree);
+        app.drives[0].root_files = vec![("pagefile.sys".into(), 16 << 30)];
+        let file_id = folder_row_id(0, &[], "pagefile.sys");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+        let run = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 1200.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(240.0);
+                    app.largest(ui, &app.drives[0], &mut Clicks::default());
+                },
+            );
+            out.textures_delta.clear();
+            flatten_shapes(&out)
+        };
+        run(vec![]);
+        // The row advertises Action::ShowContextMenu; invoking it needs no prior focus.
+        run(vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::ShowContextMenu,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: file_id.accesskit_id(),
+                data: None,
+            },
+        )]);
+        let shapes = run(vec![]);
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "the advertised ShowContextMenu action must open the row's menu"
+        );
+        assert!(last_text_rect_in_shapes(&shapes, "Copy path").is_some());
+        assert!(
+            ctx.memory(|m| m.focused().is_some_and(|id| id != file_id)),
+            "focus must move into the menu"
+        );
+    }
+
+    #[test]
+    fn keyboard_context_menu_on_depth3_folder_focus_ring_and_actions() {
+        // Depth-3 folder with 0 bytes/files/newest has no tooltip metadata and can_open = false,
+        // yet must still be keyboard-focusable with a visible focus ring and context menu.
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node(
+                "Users",
+                150 << 30,
+                vec![dir_node(
+                    "alex",
+                    140 << 30,
+                    vec![dir_node(
+                        "AppData",
+                        56 << 30,
+                        vec![dir_node("Local", 0, vec![])],
+                    )],
+                )],
+            )],
+        );
+        let mut app = app_with_tree(tree);
+        app.open_folder = vec!["Users".into(), "alex".into(), "AppData".into()];
+        let local_id = folder_row_id(
+            0,
+            &["Users".into(), "alex".into(), "AppData".into()],
+            "Local",
+        );
+        let expected_local = Path::new(r"C:\")
+            .join("Users")
+            .join("alex")
+            .join("AppData")
+            .join("Local");
+
+        let size = Vec2::new(800.0, 1200.0);
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let run_largest = |events: Vec<egui::Event>, clicks: &mut Clicks| {
+            let mut last_shapes = Vec::new();
+            let frames = if events.is_empty() { 1 } else { 2 };
+            for frame in 0..frames {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        focused: true,
+                        events: if frame == 0 { events.clone() } else { vec![] },
+                        ..Default::default()
+                    },
+                    |ui| {
+                        update_keyboard_focus_mode(ui.ctx());
+                        ui.set_width(240.0);
+                        app.largest(ui, &app.drives[0], clicks);
+                    },
+                );
+                out.textures_delta.clear();
+                last_shapes = flatten_shapes(&out);
+            }
+            last_shapes
+        };
+
+        let init_shapes = run_largest(vec![], &mut Clicks::default());
+        let local_rect = text_rect_in_shapes(&init_shapes, "Local").expect("depth-3 Local row");
+
+        // Focus depth-3 folder row with keyboard focus mode active.
+        ctx.memory_mut(|m| m.request_focus(local_id));
+        let focused_shapes = run_largest(vec![], &mut Clicks::default());
+        assert!(
+            ctx.memory(|m| m.has_focus(local_id)),
+            "depth-3 folder without tooltip must accept keyboard focus"
+        );
+        assert!(
+            shapes_have_focus_ring(&focused_shapes),
+            "focused depth-3 folder without tooltip must paint a visible focus ring"
+        );
+
+        // Shift+F10 opens menu anchored near the row rect with pointer absent, focusing Inspect.
+        let menu_shapes = run_largest(
+            vec![tooltip_key_event(egui::Key::F10, egui::Modifiers::SHIFT)],
+            &mut Clicks::default(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let inspect_rect =
+            last_text_rect_in_shapes(&menu_shapes, "Inspect").expect("Inspect menu item");
+        assert!(
+            (inspect_rect.min.y - local_rect.max.y).abs() < 60.0
+                && inspect_rect.min.x < local_rect.max.x + 260.0,
+            "keyboard-opened menu must anchor near the focused row rect (row={local_rect:?}, menu={inspect_rect:?})"
+        );
+        let mut inspect_clicks = Clicks::default();
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut inspect_clicks,
+        );
+        assert_eq!(inspect_clicks.inspect, Some(expected_local.clone()));
+        assert_eq!(inspect_clicks.inspect_trigger, Some(local_id));
+
+        // Re-focus Local, open via Key::Menu, Tab to Show in Explorer, and activate with Enter.
+        ctx.memory_mut(|m| m.request_focus(local_id));
+        let _ = run_largest(vec![], &mut Clicks::default());
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Menu, egui::Modifiers::NONE)],
+            &mut Clicks::default(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+            &mut Clicks::default(),
+        );
+        let mut explorer_clicks = Clicks::default();
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut explorer_clicks,
+        );
+        assert_eq!(
+            explorer_clicks.explorer,
+            Some(ExplorerTarget::Folder(expected_local.clone()))
+        );
+
+        // Open via Shift+F10, ArrowDown twice to Copy path, and activate with Space.
+        assert!(ctx.memory(|m| m.has_focus(local_id)));
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::F10, egui::Modifiers::SHIFT)],
+            &mut Clicks::default(),
+        );
+        let _ = run_largest(
+            vec![tooltip_key_event(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+            )],
+            &mut Clicks::default(),
+        );
+        let _ = run_largest(
+            vec![tooltip_key_event(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+            )],
+            &mut Clicks::default(),
+        );
+        let mut copy_clicks = Clicks::default();
+        let _ = run_largest(
+            vec![tooltip_key_event(egui::Key::Space, egui::Modifiers::NONE)],
+            &mut copy_clicks,
+        );
+        assert_eq!(
+            copy_clicks.copy,
+            Some((
+                format!("folder-path:{}", expected_local.display()),
+                expected_local.display().to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn keyboard_context_menu_on_inspector_search_subfolder_and_file_rows() {
+        let root_path = PathBuf::from(r"C:\Users\Alex\Downloads");
+        let mut root_node = node("Downloads", 12 << 30);
+        root_node.children = vec![dir_node(
+            "Installers",
+            6 << 30,
+            vec![node("Nightly", 2 << 30)],
+        )];
+        root_node.other_bytes = 5 << 30;
+        let mut app = app_with_tree(dir_node(r"C:\", 100 << 30, vec![]));
+        app.inspected = Some(InspectedFolder {
+            root_path: root_path.clone(),
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![("ubuntu-24.04-desktop.iso".into(), 5 << 30)],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let size = Vec2::new(800.0, 1200.0);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        setup_style(&ctx);
+
+        let run_inspected = |app: &mut MopperApp, events: Vec<egui::Event>, clicks: &mut Clicks| {
+            let mut last_tree = None;
+            let frames = if events.is_empty() { 1 } else { 2 };
+            for frame in 0..frames {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        focused: true,
+                        events: if frame == 0 { events.clone() } else { vec![] },
+                        ..Default::default()
+                    },
+                    |ui| {
+                        update_keyboard_focus_mode(ui.ctx());
+                        app.sync_inspect_search();
+                        app.inspected_block(ui, clicks);
+                    },
+                );
+                out.textures_delta.clear();
+                last_tree = out.platform_output.accesskit_update.take();
+            }
+            last_tree.expect("accesskit update")
+        };
+
+        let find_nid_by_prefix = |tree: &egui::accesskit::TreeUpdate, prefix: &str| {
+            tree.nodes
+                .iter()
+                .find_map(|(nid, n)| {
+                    n.label()
+                        .is_some_and(|l| l.starts_with(prefix))
+                        .then_some(*nid)
+                })
+                .unwrap_or_else(|| panic!("missing node with prefix {prefix:?}"))
+        };
+
+        let tab_to_nid = |app: &mut MopperApp, target: egui::accesskit::NodeId| {
+            for _ in 0..32 {
+                if ctx.memory(|m| m.focused().map(|id| id.accesskit_id())) == Some(target) {
+                    return;
+                }
+                let _ = run_inspected(
+                    app,
+                    vec![tooltip_key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+                    &mut Clicks::default(),
+                );
+            }
+            panic!("failed to reach target node {target:?} via Tab");
+        };
+
+        // 1. Inspector subfolder row: Tab -> Key::Menu -> Enter activates Inspect (inspect_child).
+        let tree = run_inspected(&mut app, vec![], &mut Clicks::default());
+        let child_nid = find_nid_by_prefix(&tree, "Installers, ");
+        tab_to_nid(&mut app, child_nid);
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::Menu, egui::Modifiers::NONE)],
+            &mut Clicks::default(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let mut child_clicks = Clicks::default();
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut child_clicks,
+        );
+        assert_eq!(child_clicks.inspect_child, Some("Installers".into()));
+
+        // 2. Inspector big_files row: Tab -> Shift+F10 -> ArrowDown -> Enter activates Copy path.
+        let file_nid = find_nid_by_prefix(&tree, "ubuntu-24.04-desktop.iso, ");
+        tab_to_nid(&mut app, file_nid);
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::F10, egui::Modifiers::SHIFT)],
+            &mut Clicks::default(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(
+                egui::Key::ArrowDown,
+                egui::Modifiers::NONE,
+            )],
+            &mut Clicks::default(),
+        );
+        let mut file_clicks = Clicks::default();
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut file_clicks,
+        );
+        let expected_iso = root_path.join("ubuntu-24.04-desktop.iso");
+        assert_eq!(
+            file_clicks.copy,
+            Some((
+                format!("file-path:{}", expected_iso.display()),
+                expected_iso.display().to_string()
+            ))
+        );
+
+        // 3. Inspector search result row: Tab -> Shift+F10 -> Enter activates Inspect (inspect_descendant).
+        app.inspect_query = "Nightly".into();
+        let search_tree = run_inspected(&mut app, vec![], &mut Clicks::default());
+        let match_nid = search_tree
+            .nodes
+            .iter()
+            .find_map(|(nid, n)| {
+                (n.role() == a11y::Role::Button && n.label().is_some_and(|l| l.contains("Nightly")))
+                    .then_some(*nid)
+            })
+            .expect("missing inspector search result node for Nightly");
+        tab_to_nid(&mut app, match_nid);
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::F10, egui::Modifiers::SHIFT)],
+            &mut Clicks::default(),
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        let mut search_clicks = Clicks::default();
+        let _ = run_inspected(
+            &mut app,
+            vec![tooltip_key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            &mut search_clicks,
+        );
+        assert_eq!(
+            search_clicks.inspect_descendant,
+            Some(vec!["Installers".into(), "Nightly".into()])
+        );
+    }
+
+    #[test]
+    fn keyboard_context_menu_escape_and_outside_click_restore_focus_and_preserve_panels() {
+        let tree = dir_node(
+            r"C:\",
+            200 << 30,
+            vec![dir_node(
+                "Users",
+                150 << 30,
+                vec![dir_node("Alex", 140 << 30, vec![])],
+            )],
+        );
+        let mut app = app_with_tree(tree);
+        app.open_folder = vec!["Users".into()];
+        let root_path = PathBuf::from(r"C:\Users\Alex\Downloads");
+        let mut root_node = node("Downloads", 10 << 30);
+        root_node.other_bytes = 5 << 30;
+        app.inspected = Some(InspectedFolder {
+            root_path,
+            rel_path: vec![],
+            show_all: false,
+            sort: FolderSort::default(),
+            stage: InspectStage::Ready {
+                root_node,
+                big_files: vec![("ubuntu-24.04-desktop.iso".into(), 5 << 30)],
+            },
+            cache: None,
+            big_files_gen: 0,
+            big_files_refresh: None,
+        });
+
+        let users_id = folder_row_id(0, &[], "Users");
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+
+        let _ = step(&ctx, frame_input(), &mut app);
+        ctx.memory_mut(|m| m.request_focus(users_id));
+        let _ = step(&ctx, frame_input(), &mut app);
+        assert!(ctx.memory(|m| m.has_focus(users_id)));
+
+        // Open context menu via Shift+F10; settle one repaint so popup is visible and focused.
+        let _ = step(
+            &ctx,
+            key_input(egui::Key::F10, egui::Modifiers::SHIFT),
+            &mut app,
+        );
+        let _ = step(&ctx, frame_input(), &mut app);
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "Shift+F10 must open context menu on focused Users row"
+        );
+
+        // Escape closes context menu, restores focus to Users row, and preserves open_folder & inspected.
+        let _ = step(
+            &ctx,
+            key_input(egui::Key::Escape, egui::Modifiers::NONE),
+            &mut app,
+        );
+        let _ = step(&ctx, frame_input(), &mut app);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(
+            ctx.memory(|m| m.has_focus(users_id)),
+            "Escape must restore keyboard focus to triggering row"
+        );
+        assert!(
+            !app.open_folder.is_empty(),
+            "Escape closing keyboard context menu must not close open_folder"
+        );
+        assert!(
+            app.inspected.is_some(),
+            "Escape closing keyboard context menu must not close inspected"
+        );
+
+        // Reopen with Key::Menu, then dismiss by clicking outside; focus must return to Users row.
+        let _ = step(
+            &ctx,
+            key_input(egui::Key::Menu, egui::Modifiers::NONE),
+            &mut app,
+        );
+        let _ = step(&ctx, frame_input(), &mut app);
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        let outside = Pos2::new(900.0, 650.0);
+        let _ = step(
+            &ctx,
+            egui::RawInput {
+                screen_rect: frame_input().screen_rect,
+                events: vec![
+                    egui::Event::PointerMoved(outside),
+                    egui::Event::PointerButton {
+                        pos: outside,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut app,
+        );
+        let _ = step(
+            &ctx,
+            egui::RawInput {
+                screen_rect: frame_input().screen_rect,
+                events: vec![
+                    egui::Event::PointerMoved(outside),
+                    egui::Event::PointerButton {
+                        pos: outside,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            &mut app,
+        );
+        let _ = step(&ctx, frame_input(), &mut app);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(
+            ctx.memory(|m| m.has_focus(users_id)),
+            "outside click dismissing keyboard-opened menu must restore focus to triggering row"
+        );
+    }
+
+    #[test]
     fn collapsible_card_holds_open_fill_and_square_header_corners_until_collapse_finishes() {
         fn run_at(
             ctx: &egui::Context,
@@ -57735,5 +59996,1906 @@ mod tests {
             !clicked(None),
             "after Cancel the folding panel must not delete history"
         );
+    }
+
+    #[test]
+    fn named_file_finding_preview_opens_instantaneously_from_seen_without_disk_io() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let mut f = test_finding(
+            "Thumbnails",
+            "Windows rebuilds thumbnail caches as you browse.",
+            Some("thumbnails"),
+            4 << 20,
+            r"C:\Nonexistent\Explorer",
+        );
+        f.action = Action::DeleteNow;
+        f.scope = Scope {
+            min_age_days: 0,
+            only_files: &["thumbcache_", "iconcache_"],
+        };
+        f.seen = vec![
+            ("thumbcache_256.db".into(), 3 << 20),
+            ("iconcache_32.db".into(), 1 << 20),
+        ];
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+
+        app.apply(Clicks {
+            toggle_preview: Some((PreviewSlot::Row(0), 0)),
+            ..Default::default()
+        });
+
+        let state = app
+            .preview
+            .as_ref()
+            .expect("preview should open immediately");
+        assert_eq!(state.slot, PreviewSlot::Row(0));
+        assert_eq!(state.finding, 0);
+        let PreviewStage::Ready(ready) = &state.stage else {
+            panic!("named-file rule preview must be Ready immediately without background thread");
+        };
+        let res = &ready.result;
+        assert!(res.from_seen);
+        assert_eq!(res.total_matched, 2);
+        assert_eq!(res.items[0].rel_path, "thumbcache_256.db");
+        assert_eq!(res.items[1].rel_path, "iconcache_32.db");
+        assert!(
+            app.poll_preview().is_none(),
+            "zero idle repaints for instant named-file preview"
+        );
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| app.opened(ui, 0, &mut Clicks::default()),
+        );
+        out.textures_delta.clear();
+        let shapes = flatten_shapes(&out);
+        assert!(
+            text_rect_in_shapes(&shapes, "thumbcache_256.db").is_some(),
+            "preview should render matched seen filename"
+        );
+        assert!(
+            text_rect_in_shapes(&shapes, "Delete now").is_some(),
+            "preview should label permanent deletion targets as Delete now"
+        );
+    }
+
+    fn preview_test_app_with_items(count: usize) -> MopperApp {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let mut f = test_finding(
+            "Thumbnails",
+            "Windows rebuilds thumbnail caches as you browse.",
+            Some("thumbnails"),
+            (count as u64) << 20,
+            r"C:\Nonexistent\Explorer",
+        );
+        f.action = Action::DeleteNow;
+        f.scope = Scope {
+            min_age_days: 0,
+            only_files: &["thumbcache_"],
+        };
+        f.seen = (0..count)
+            .map(|idx| (format!("thumbcache_{idx:03}.db"), 1 << 20))
+            .collect();
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+        app.apply(Clicks {
+            toggle_preview: Some((PreviewSlot::Row(0), 0)),
+            ..Default::default()
+        });
+        app
+    }
+
+    #[test]
+    fn preview_list_overflow_supports_keyboard_scrolling_without_focus_trap() {
+        let app = preview_test_app_with_items(40);
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        ctx.global_style_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+        let size = Vec2::new(720.0, 480.0);
+        let mut time = 0.0_f64;
+
+        let mut run = |events: Vec<egui::Event>| -> (Option<egui::Id>, f32) {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut result = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                update_keyboard_focus_mode(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| {
+                    // Focusable neighbours, as in the real window: arrow keys must
+                    // scroll the list, not move focus to one of these.
+                    let _ = ui.button("Above");
+                    result = app.preview_panel_inner(ui, 0, 620.0, &mut Clicks::default());
+                    let _ = ui.button("Below");
+                });
+            });
+            out.textures_delta.clear();
+            result.expect("preview panel should render items")
+        };
+
+        let key_event = |key: egui::Key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+
+        // Initial render registers the single focusable scroll region at offset 0.
+        let (focus_id, offset_initial) = run(vec![]);
+        let focus_id = focus_id.expect("overflowing preview list must register a focus region");
+        assert_eq!(offset_initial, 0.0);
+
+        // Focus the preview scroll region and settle.
+        ctx.memory_mut(|m| m.request_focus(focus_id));
+        let (_, _) = run(vec![]);
+        assert!(ctx.memory(|m| m.has_focus(focus_id)));
+
+        // ArrowDown scrolls down by one row step and keeps focus on the region.
+        let (_, _) = run(key_event(egui::Key::ArrowDown));
+        let (_, offset_after_down) = run(vec![]);
+        assert!(
+            offset_after_down > offset_initial,
+            "ArrowDown should scroll down (was {offset_initial}, now {offset_after_down})"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(focus_id)),
+            "ArrowDown must stay consumed by the preview list"
+        );
+
+        // PageDown scrolls further down by a viewport-sized step.
+        let (_, _) = run(key_event(egui::Key::PageDown));
+        let (_, offset_after_page_down) = run(vec![]);
+        assert!(
+            offset_after_page_down > offset_after_down + 50.0,
+            "PageDown should advance by a viewport-sized step (was {offset_after_down}, now {offset_after_page_down})"
+        );
+
+        // ArrowUp scrolls back up by one row step.
+        let (_, _) = run(key_event(egui::Key::ArrowUp));
+        let (_, offset_after_up) = run(vec![]);
+        assert!(
+            offset_after_up < offset_after_page_down,
+            "ArrowUp should scroll up (was {offset_after_page_down}, now {offset_after_up})"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(focus_id)),
+            "ArrowUp must stay consumed by the preview list"
+        );
+
+        // End jumps to the bottom of the list.
+        let (_, _) = run(key_event(egui::Key::End));
+        let (_, offset_after_end) = run(vec![]);
+        assert!(
+            offset_after_end > offset_after_page_down,
+            "End should scroll to the bottom (was {offset_after_page_down}, now {offset_after_end})"
+        );
+
+        // PageUp scrolls up from the bottom.
+        let (_, _) = run(key_event(egui::Key::PageUp));
+        let (_, offset_after_page_up) = run(vec![]);
+        assert!(
+            offset_after_page_up < offset_after_end - 50.0,
+            "PageUp should scroll up by a viewport-sized step (was {offset_after_end}, now {offset_after_page_up})"
+        );
+
+        // Home jumps back to the top of the list.
+        let (_, _) = run(key_event(egui::Key::Home));
+        let (_, offset_after_home) = run(vec![]);
+        assert!(
+            offset_after_home <= 1.0,
+            "Home should return to the top (got {offset_after_home})"
+        );
+
+        // Tab is not consumed, avoiding a keyboard trap (WCAG 2.2 SC 2.1.2).
+        let (_, _) = run(key_event(egui::Key::Tab));
+        assert!(
+            !ctx.memory(|m| m.has_focus(focus_id)),
+            "Tab must be allowed to exit the preview scroll region"
+        );
+    }
+
+    #[test]
+    fn preview_list_exposes_a11y_region_only_when_overflowing() {
+        let overflowing = preview_test_app_with_items(40);
+        let tree_overflow = a11y_tree(|ui| {
+            overflowing.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+        });
+        let region = find_a11y(&tree_overflow, |n| {
+            n.role() == a11y::Role::Region && n.label() == Some("Matched files preview")
+        });
+        assert_eq!(
+            region.description(),
+            Some("Use Up, Down, Page Up, Page Down, Home, or End to scroll")
+        );
+
+        let short = preview_test_app_with_items(2);
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut short_focus = Some(egui::Id::NULL);
+        let tree_short = a11y_tree_at(&ctx, 0.0, |ui| {
+            let (focus_id, _) = short
+                .preview_panel_inner(ui, 0, 620.0, &mut Clicks::default())
+                .expect("short preview panel should render items");
+            short_focus = focus_id;
+        });
+        assert!(
+            short_focus.is_none(),
+            "non-overflowing preview list must not register a focusable scroll region"
+        );
+        assert!(
+            !tree_short
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == a11y::Role::Region
+                    && n.label() == Some("Matched files preview")),
+            "non-overflowing preview list must not emit a scroll region landmark"
+        );
+    }
+
+    #[test]
+    fn multi_folder_finding_exposes_show_in_explorer_for_each_displayed_root() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        let mut f = test_finding(
+            "Browser cache",
+            "Browser reloads web files when needed.",
+            Some("user-temp"),
+            30 << 20,
+            r"C:\Users\Demo\CacheOne",
+        );
+        f.paths.push(PathBuf::from(r"C:\Users\Demo\CacheTwo"));
+        f.paths.push(PathBuf::from(r"C:\Users\Demo\CacheThree"));
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        app.open_row = Some(0);
+
+        let tree = a11y_tree(|ui| app.opened(ui, 0, &mut Clicks::default()));
+        let link_labels: Vec<&str> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == a11y::Role::Link)
+            .filter_map(|(_, n)| n.label())
+            .collect();
+        for expected in [
+            r"Show in Explorer: C:\Users\Demo\CacheOne",
+            r"Show in Explorer: C:\Users\Demo\CacheTwo",
+            r"Show in Explorer: C:\Users\Demo\CacheThree",
+        ] {
+            assert!(
+                link_labels.contains(&expected),
+                "missing per-root Explorer link {expected:?}; got {link_labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_walk_cancels_on_row_collapse_row_switch_scan_and_clean() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+
+        for idx in 0..2 {
+            let f = test_finding(
+                &format!("Temp {idx}"),
+                "Old temporary files.",
+                Some("user-temp"),
+                10 << 20,
+                &format!(r"C:\Temp\{idx}"),
+            );
+            app.findings.push(f);
+            app.checked.push(true);
+            app.order[Group::CachesTemp as usize].push(idx);
+            app.outcome.push(None);
+        }
+
+        let install_loading = |app: &mut MopperApp, slot: PreviewSlot, finding: usize| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.preview = Some(FindingPreviewState {
+                slot,
+                finding,
+                stage: PreviewStage::Loading(PreviewWalk {
+                    handle: None,
+                    cancel: cancel.clone(),
+                    cache_key: PreviewCacheKey::default(),
+                }),
+            });
+            cancel
+        };
+
+        // 1. Collapsing the open row cancels its preview walk.
+        app.open_row = Some(0);
+        let c1 = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            toggle_open: Some(0),
+            ..Default::default()
+        });
+        assert!(c1.load(Relaxed), "collapsing row must cancel preview walk");
+        assert!(app.preview.is_none());
+
+        // 2. Switching to another row cancels the previous row's preview walk.
+        app.open_row = Some(0);
+        let c2 = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            toggle_open: Some(1),
+            ..Default::default()
+        });
+        assert!(c2.load(Relaxed), "switching rows must cancel preview walk");
+        assert!(app.preview.is_none());
+
+        // 3. Starting a scan cancels any active preview walk.
+        app.scans_running = 0;
+        let c3 = install_loading(&mut app, PreviewSlot::Row(1), 1);
+        app.scan_again();
+        assert!(c3.load(Relaxed), "starting scan must cancel preview walk");
+        assert!(app.preview.is_none());
+
+        // 4. Starting cleanup cancels any active preview walk.
+        let f = test_finding(
+            "Temp clean",
+            "Old temporary files.",
+            Some("user-temp"),
+            10 << 20,
+            r"C:\Temp\clean",
+        );
+        app.findings.push(f);
+        app.checked.push(true);
+        app.order[Group::CachesTemp as usize].push(0);
+        app.outcome.push(None);
+        let c4 = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.start_cleaning_these_with(vec![0], |_| {
+            Err(std::io::Error::other("test: do not spawn cleaner"))
+        });
+        assert!(
+            c4.load(Relaxed),
+            "starting cleanup must cancel preview walk"
+        );
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn preview_refreshes_only_when_bulk_reset_removes_previewed_personal_entry() {
+        let dir =
+            std::env::temp_dir().join(format!("mopper_preview_bulk_reset_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("OldApp");
+        let personal_dir = root.join("Saves");
+        std::fs::create_dir_all(&personal_dir).unwrap();
+        std::fs::write(root.join("cache.bin"), vec![0u8; 2048]).unwrap();
+        std::fs::write(personal_dir.join("save.dat"), vec![0u8; 4096]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![
+            test_drive(Path::new(r"C:\")),
+            test_drive(Path::new(r"D:\")),
+        ]))
+        .unwrap();
+        app.drain_events();
+        app.scans_running = 0;
+
+        let mut f0 = test_finding(
+            "OldApp Data",
+            "Left by OldApp.",
+            Some("leftover"),
+            6144,
+            &root.to_string_lossy(),
+        );
+        f0.group = Group::Leftovers;
+        f0.action = Action::Recycle;
+        f0.measured_at = u64::MAX;
+        f0.personal.push(PersonalData {
+            label: "Saved games".into(),
+            path: personal_dir.clone(),
+            bytes: 4096,
+        });
+
+        let mut f1 = test_finding(
+            "D Drive Cache",
+            "Cache on D.",
+            Some("user-temp"),
+            10 << 20,
+            r"D:\Temp\Cache",
+        );
+        f1.group = Group::CachesTemp;
+
+        app.findings.push(f0);
+        app.findings.push(f1);
+        app.finding_drive = vec![0, 1];
+        app.checked.extend([true, true]);
+        app.order[Group::Leftovers as usize].push(0);
+        app.order[Group::CachesTemp as usize].push(1);
+        app.outcome.extend([None, None]);
+        app.open_row = Some(0);
+
+        let install_loading = |app: &mut MopperApp, slot: PreviewSlot, finding: usize| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.preview = Some(FindingPreviewState {
+                slot,
+                finding,
+                stage: PreviewStage::Loading(PreviewWalk {
+                    handle: None,
+                    cancel: cancel.clone(),
+                    cache_key: PreviewCacheKey::default(),
+                }),
+            });
+            cancel
+        };
+
+        let wait_preview = |app: &mut MopperApp| -> preview::PreviewResult {
+            for _ in 0..200 {
+                let _ = app.poll_preview();
+                if let Some(FindingPreviewState {
+                    stage: PreviewStage::Ready(ready),
+                    ..
+                }) = app.preview.as_ref()
+                {
+                    return ready.result.clone();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for preview walk to finish");
+        };
+
+        // 1. Bulk reset when previewed finding has NO include_personal entry must NOT restart preview.
+        let c_no_personal = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            clear_group: Some(Group::Leftovers),
+            ..Default::default()
+        });
+        assert!(
+            !c_no_personal.load(Relaxed),
+            "clear_group without a personal entry for the previewed finding must not restart preview"
+        );
+
+        // 2. Clearing a different group must NOT restart preview even when finding 0 has personal included.
+        app.include_personal.insert((0, 0));
+        let c_other_group = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            clear_group: Some(Group::CachesTemp),
+            ..Default::default()
+        });
+        assert!(
+            !c_other_group.load(Relaxed),
+            "clear_group on an unrelated group must not restart preview"
+        );
+        assert!(app.include_personal.contains(&(0, 0)));
+
+        // 3. clear_selection on a different drive must NOT restart preview for drive 0's finding.
+        app.drive_sel = 1;
+        let c_other_drive = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            clear_selection: true,
+            ..Default::default()
+        });
+        assert!(
+            !c_other_drive.load(Relaxed),
+            "clear_selection on another drive must not restart preview"
+        );
+        assert!(app.include_personal.contains(&(0, 0)));
+        app.drive_sel = 0;
+
+        // 4. clear_group on finding 0's group removes (0, 0) and refreshes the preview so personal files are excluded.
+        let c_group = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            clear_group: Some(Group::Leftovers),
+            ..Default::default()
+        });
+        assert!(
+            c_group.load(Relaxed),
+            "clear_group removing previewed finding's personal entry must restart preview"
+        );
+        assert!(!app.include_personal.contains(&(0, 0)));
+        let res_group = wait_preview(&mut app);
+        assert_eq!(
+            app.preview.as_ref().map(|p| (p.slot, p.finding)),
+            Some((PreviewSlot::Row(0), 0))
+        );
+        assert_eq!(res_group.excluded_personal, 1);
+        assert!(
+            res_group
+                .items
+                .iter()
+                .all(|it| !it.rel_path.contains("save.dat")),
+            "refreshed preview after clear_group must exclude kept personal files: {:?}",
+            res_group.items
+        );
+
+        // 5. clear_selection on finding 0's drive refreshes a FoundLeftover preview.
+        app.include_personal.insert((0, 0));
+        let c_sel = install_loading(&mut app, PreviewSlot::FoundLeftover(0), 0);
+        app.apply(Clicks {
+            clear_selection: true,
+            ..Default::default()
+        });
+        assert!(
+            c_sel.load(Relaxed),
+            "clear_selection removing previewed finding's personal entry must restart preview"
+        );
+        let res_sel = wait_preview(&mut app);
+        assert_eq!(
+            app.preview.as_ref().map(|p| (p.slot, p.finding)),
+            Some((PreviewSlot::FoundLeftover(0), 0))
+        );
+        assert_eq!(res_sel.excluded_personal, 1);
+        assert!(res_sel
+            .items
+            .iter()
+            .all(|it| !it.rel_path.contains("save.dat")));
+
+        // 6. reset_selection on finding 0's drive refreshes the open preview.
+        app.include_personal.insert((0, 0));
+        let c_reset = install_loading(&mut app, PreviewSlot::Row(0), 0);
+        app.apply(Clicks {
+            reset_selection: true,
+            ..Default::default()
+        });
+        assert!(
+            c_reset.load(Relaxed),
+            "reset_selection removing previewed finding's personal entry must restart preview"
+        );
+        let res_reset = wait_preview(&mut app);
+        assert_eq!(
+            app.preview.as_ref().map(|p| (p.slot, p.finding)),
+            Some((PreviewSlot::Row(0), 0))
+        );
+        assert_eq!(res_reset.excluded_personal, 1);
+        assert!(res_reset
+            .items
+            .iter()
+            .all(|it| !it.rel_path.contains("save.dat")));
+
+        app.cancel_preview();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_cancels_after_clean_panic_recovery_and_overlapping_paths() {
+        let make_app = || {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            tx.send(ScanEvent::Drives(vec![
+                test_drive(Path::new(r"C:\")),
+                test_drive(Path::new(r"D:\")),
+            ]))
+            .unwrap();
+            app.drain_events();
+            app.scans_running = 0;
+
+            let findings = [
+                ("App Parent", r"C:\Users\Demo\AppData\Local\App", 0usize),
+                (
+                    "App Child",
+                    r"C:\Users\Demo\AppData\Local\App\Cache",
+                    0usize,
+                ),
+                ("App Sibling", r"C:\Users\Demo\AppData\Local\AppTwo", 0usize),
+                ("Other Drive", r"D:\Temp\Other", 1usize),
+            ];
+            for (idx, (title, path, drive)) in findings.into_iter().enumerate() {
+                let f = test_finding(title, "Test finding.", Some("user-temp"), 10 << 20, path);
+                app.findings.push(f);
+                app.finding_drive.push(drive);
+                app.checked.push(true);
+                app.order[Group::CachesTemp as usize].push(idx);
+                app.outcome.push(None);
+            }
+            app
+        };
+
+        let install_loading = |app: &mut MopperApp, slot: PreviewSlot, finding: usize| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.preview = Some(FindingPreviewState {
+                slot,
+                finding,
+                stage: PreviewStage::Loading(PreviewWalk {
+                    handle: None,
+                    cancel: cancel.clone(),
+                    cache_key: PreviewCacheKey::default(),
+                }),
+            });
+            cancel
+        };
+
+        let deleted_receipt = || {
+            let mut r = Receipt {
+                measured: 10 << 20,
+                ..Default::default()
+            };
+            r.deleted.bytes = 10 << 20;
+            r.deleted.files = 3;
+            r.deleted.count = 3;
+            r
+        };
+
+        // 1. Normal completion cancels a preview reopened on the cleaned finding itself (Row and FoundLeftover).
+        for slot in [PreviewSlot::Row(0), PreviewSlot::FoundLeftover(0)] {
+            let mut app = make_app();
+            let cancel = install_loading(&mut app, slot, 0);
+            let r = deleted_receipt();
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(move || CleanResult {
+                    outcomes: vec![(0, Ok(r))],
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                })),
+                logs: vec![(0, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                cancel.load(Relaxed),
+                "finish_cleaning must cancel loading preview for cleaned finding ({slot:?})"
+            );
+            assert!(app.preview.is_none());
+        }
+
+        // 2. Overlapping child preview is cancelled when its parent finding is cleaned.
+        {
+            let mut app = make_app();
+            let cancel = install_loading(&mut app, PreviewSlot::Row(1), 1);
+            let r = deleted_receipt();
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(move || CleanResult {
+                    outcomes: vec![(0, Ok(r))],
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                })),
+                logs: vec![(0, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                cancel.load(Relaxed),
+                "cleaning parent path must cancel overlapping child preview"
+            );
+            assert!(app.preview.is_none());
+        }
+
+        // 3. Overlapping parent preview is cancelled when its child finding is cleaned.
+        {
+            let mut app = make_app();
+            let ready = ReadyPreview::new(preview::PreviewResult::default(), &app.findings[0], 0);
+            app.preview = Some(FindingPreviewState {
+                slot: PreviewSlot::Row(0),
+                finding: 0,
+                stage: PreviewStage::Ready(ready),
+            });
+            let r = deleted_receipt();
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(move || CleanResult {
+                    outcomes: vec![(1, Ok(r))],
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                })),
+                logs: vec![(1, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                app.preview.is_none(),
+                "cleaning child path must cancel overlapping parent preview"
+            );
+        }
+
+        // 4. Non-overlapping prefix sibling and other-drive previews remain untouched.
+        for unaffected in [2usize, 3usize] {
+            let mut app = make_app();
+            let cancel = install_loading(&mut app, PreviewSlot::Row(unaffected), unaffected);
+            let r = deleted_receipt();
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(move || CleanResult {
+                    outcomes: vec![(0, Ok(r))],
+                    removed_personal: std::collections::HashMap::new(),
+                    bin: None,
+                    stopped: false,
+                })),
+                logs: vec![(0, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                !cancel.load(Relaxed),
+                "unaffected finding {unaffected} preview must stay uncancelled"
+            );
+            assert_eq!(
+                app.preview.as_ref().map(|p| p.finding),
+                Some(unaffected),
+                "unaffected finding {unaffected} preview must remain open"
+            );
+        }
+
+        // 5. Cleaner panic recovery (after_stop) cancels a preview on a cleaned finding
+        //    and leaves an unrelated finding's preview intact.
+        {
+            let mut app = make_app();
+            let cancel_cleaned = install_loading(&mut app, PreviewSlot::Row(0), 0);
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(|| -> CleanResult {
+                    panic!("simulated cleaner panic");
+                })),
+                logs: vec![(0, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                cancel_cleaned.load(Relaxed),
+                "after_stop panic recovery must cancel loading preview for cleaned finding"
+            );
+            assert!(app.preview.is_none());
+
+            let cancel_unrelated = install_loading(&mut app, PreviewSlot::Row(3), 3);
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(|| -> CleanResult {
+                    panic!("simulated cleaner panic");
+                })),
+                logs: vec![(0, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+            assert!(
+                !cancel_unrelated.load(Relaxed),
+                "after_stop panic recovery must leave unrelated preview uncancelled"
+            );
+            assert_eq!(app.preview.as_ref().map(|p| p.finding), Some(3));
+        }
+    }
+
+    #[test]
+    fn found_panel_checkboxes_update_recycle_total_and_leave_unchecked_untouched() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+        app.scans_running = 0;
+
+        let mut f0 = test_finding(
+            "OldApp Config",
+            "Left by OldApp.",
+            Some("leftover"),
+            10 << 20,
+            r"C:\Users\Demo\AppData\Roaming\OldApp",
+        );
+        f0.group = Group::Leftovers;
+        f0.action = Action::Recycle;
+        f0.left_by = Some("OldApp".into());
+
+        let mut f1 = test_finding(
+            "OldApp Cache",
+            "Left by OldApp.",
+            Some("leftover"),
+            25 << 20,
+            r"C:\Users\Demo\AppData\Local\OldApp",
+        );
+        f1.group = Group::Leftovers;
+        f1.action = Action::Recycle;
+        f1.left_by = Some("OldApp".into());
+
+        app.findings.push(f0);
+        app.findings.push(f1);
+        app.checked.extend([false, false]);
+        app.order[Group::Leftovers as usize].extend([0, 1]);
+        app.outcome.extend([None, None]);
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "OldApp".into(),
+                ..Default::default()
+            },
+            stage: Stage::Found {
+                rows: vec![0, 1],
+                shared: vec![],
+                elsewhere: None,
+                stopped: false,
+            },
+        });
+
+        let render_found = |app: &MopperApp| {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.found_panel(
+                        ui,
+                        FoundView {
+                            name: "OldApp",
+                            rows: &[0, 1],
+                            shared: &[],
+                            elsewhere: None,
+                            stopped: false,
+                        },
+                        &mut Clicks::default(),
+                    )
+                },
+            );
+            out.textures_delta.clear();
+            flatten_shapes(&out)
+        };
+
+        // Initially both folders are checked: 10 MB + 25 MB = 35 MB.
+        let shapes_both = render_found(&app);
+        assert!(
+            text_rect_in_shapes(&shapes_both, &format!("Recycle {}", amount(35 << 20))).is_some(),
+            "initially Recycle button should total both leftover folders (35 MB)"
+        );
+        assert!(
+            text_rect_in_shapes(&shapes_both, "Preview files").is_some(),
+            "found_panel should expose Preview files toggle"
+        );
+        assert!(
+            text_rect_in_shapes(&shapes_both, "Show in Explorer").is_some(),
+            "found_panel should expose Show in Explorer link"
+        );
+
+        // Uncheck folder 0 (10 MB): Recycle button should drop to 25 MB.
+        app.apply(Clicks {
+            found_toggle_check: Some(0),
+            ..Default::default()
+        });
+        assert!(app.found_unchecked.contains(&0));
+        let shapes_one = render_found(&app);
+        assert!(
+            text_rect_in_shapes(&shapes_one, &format!("Recycle {}", amount(25 << 20))).is_some(),
+            "unchecking 10 MB folder must update Recycle button total to 25 MB"
+        );
+
+        // Verify a11y tree exposes checkboxes for both leftover folders with expected states.
+        let tree = a11y_tree(|ui| {
+            app.found_panel(
+                ui,
+                FoundView {
+                    name: "OldApp",
+                    rows: &[0, 1],
+                    shared: &[],
+                    elsewhere: None,
+                    stopped: false,
+                },
+                &mut Clicks::default(),
+            )
+        });
+        let checkboxes: Vec<(&str, Option<a11y::Toggled>)> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == a11y::Role::CheckBox)
+            .filter_map(|(_, n)| n.label().map(|l| (l, n.toggled())))
+            .collect();
+        assert_eq!(checkboxes.len(), 2, "expected 2 leftover checkboxes");
+        assert!(checkboxes.contains(&(
+            r"Recycle leftover folder: C:\Users\Demo\AppData\Roaming\OldApp",
+            Some(a11y::Toggled::False)
+        )));
+        assert!(checkboxes.contains(&(
+            r"Recycle leftover folder: C:\Users\Demo\AppData\Local\OldApp",
+            Some(a11y::Toggled::True)
+        )));
+
+        // Calling clean_left() should only queue the checked folder (index 1) and leave index 0 untouched.
+        app.clean_left();
+        let CleanState::Running { logs, .. } = &app.clean_state else {
+            panic!("clean_left should start cleaning checked leftover folder");
+        };
+        let queued: Vec<usize> = logs.iter().map(|(idx, _)| *idx).collect();
+        assert_eq!(
+            queued,
+            vec![1],
+            "clean_left must recycle only checked folder 1 and leave unchecked folder 0 untouched"
+        );
+        assert!(
+            app.outcome[0].is_none(),
+            "unchecked leftover folder 0 must remain untouched"
+        );
+    }
+
+    #[test]
+    fn found_panel_reticking_unchecked_folder_after_stop_restores_recycle_remaining() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+        app.auto_done = true;
+        app.scans_running = 0;
+
+        let mut f0 = test_finding(
+            "OldApp Config",
+            "Left by OldApp.",
+            Some("leftover"),
+            10 << 20,
+            r"C:\Users\Demo\AppData\Roaming\OldApp",
+        );
+        f0.group = Group::Leftovers;
+        f0.action = Action::Recycle;
+        f0.left_by = Some("OldApp".into());
+
+        let mut f1 = test_finding(
+            "OldApp Cache",
+            "Left by OldApp.",
+            Some("leftover"),
+            25 << 20,
+            r"C:\Users\Demo\AppData\Local\OldApp",
+        );
+        f1.group = Group::Leftovers;
+        f1.action = Action::Recycle;
+        f1.left_by = Some("OldApp".into());
+
+        app.findings.extend([f0, f1]);
+        app.checked.extend([false, false]);
+        app.order[Group::Leftovers as usize].extend([0, 1]);
+        app.outcome.extend([
+            None,
+            Some(Ok(Receipt::stopped_partway(
+                25 << 20,
+                clean::Log::default(),
+            ))),
+        ]);
+        app.found_unchecked.insert(0);
+        app.uninstall = Some(UninstallJob {
+            app: InstalledApp {
+                name: "OldApp".into(),
+                ..Default::default()
+            },
+            stage: Stage::Found {
+                rows: vec![0, 1],
+                shared: vec![],
+                elsewhere: None,
+                stopped: true,
+            },
+        });
+
+        let view = || FoundView {
+            name: "OldApp",
+            rows: &[0, 1],
+            shared: &[],
+            elsewhere: None,
+            stopped: true,
+        };
+        let ten_sp = sp(&amount(10 << 20));
+        let recycle_rem = format!("Recycle remaining {ten_sp}");
+
+        // While folder 0 is unchecked, Recycle remaining is omitted and Scan again is offered.
+        let before_retick = painted_at(900.0, |ui| {
+            app.found_panel(ui, view(), &mut Clicks::default())
+        });
+        assert!(
+            !before_retick
+                .iter()
+                .any(|t| t.starts_with("Recycle remaining")),
+            "Recycle remaining must stay hidden while all waiting rows are unchecked: {before_retick:?}"
+        );
+        assert!(
+            before_retick.iter().any(|t| t == "Scan again"),
+            "Scan again must be available while no waiting rows are checked: {before_retick:?}"
+        );
+
+        // Re-tick folder 0: Recycle remaining returns with its size and activates uninstall_clean.
+        app.apply(Clicks {
+            found_toggle_check: Some(0),
+            ..Default::default()
+        });
+        assert!(!app.found_unchecked.contains(&0));
+        let after_retick = painted_at(900.0, |ui| {
+            app.found_panel(ui, view(), &mut Clicks::default())
+        });
+        assert!(
+            after_retick
+                .iter()
+                .any(|t| t.contains(&format!("not started · {ten_sp}"))),
+            "re-ticked folder must now show not started status: {after_retick:?}"
+        );
+        assert!(
+            after_retick
+                .iter()
+                .any(|t| t.contains("1 folder wasn't started yet.")),
+            "re-ticking folder 0 must restore unstarted folder count: {after_retick:?}"
+        );
+        assert!(
+            after_retick.iter().any(|t| t == &recycle_rem),
+            "re-ticking folder 0 must restore enabled Recycle remaining button: {after_retick:?}"
+        );
+        let c_recycle = click_text(900.0, &recycle_rem, |ui, c| app.found_panel(ui, view(), c));
+        assert!(
+            c_recycle.uninstall_clean,
+            "restored Recycle remaining button must be enabled and trigger uninstall_clean"
+        );
+    }
+
+    #[test]
+    fn preview_error_renders_technical_details_and_inline_retry_for_row_and_leftover() {
+        let spawn_err = crate::errors::classify_io_error(
+            &std::io::Error::other("os error 1455: paging file too small"),
+            crate::errors::IoContext::StartPreviewThread,
+        );
+        let crash_err = crate::errors::UserError::with_next_step(
+            "Listing matching files stopped unexpectedly.",
+            "Try again.",
+        );
+
+        for slot in [PreviewSlot::Row(0), PreviewSlot::FoundLeftover(0)] {
+            let mut app = preview_test_app_with_items(2);
+            app.preview = Some(FindingPreviewState {
+                slot,
+                finding: 0,
+                stage: PreviewStage::Error(spawn_err.clone()),
+            });
+
+            // 1. Spawn error shows message, collapsed Technical details toggle, and Try again link.
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut clicks = Clicks::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut clicks);
+                },
+            );
+            out.textures_delta.clear();
+            let shapes = flatten_shapes(&out);
+            assert!(
+                text_rect_in_shapes(
+                    &shapes,
+                    "Mopper couldn't start the file preview. Close other busy apps and try again."
+                )
+                .is_some(),
+                "error message should render for {slot:?}"
+            );
+            let tech_toggle_rect = text_rect_in_shapes(&shapes, "▸ Technical details")
+                .expect("collapsed Technical details toggle should render when technical is Some");
+            assert!(
+                !shapes
+                    .iter()
+                    .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("1455"))),
+                "raw OS text must stay collapsed until expanded"
+            );
+            assert!(
+                text_rect_in_shapes(&shapes, "Try again").is_some(),
+                "inline Try again link should render"
+            );
+
+            // Verify accessible label for Try again and disclosure role for Technical details.
+            let tree = a11y_tree(|ui| {
+                app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+            });
+            assert!(
+                tree.nodes.iter().any(|(_, n)| n.role() == a11y::Role::Link
+                    && n.label() == Some("Try again: Thumbnails")),
+                "Try again link must expose contextual accessible label for {slot:?}"
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some("Technical details")
+                        && n.is_expanded() == Some(false)),
+                "Technical details disclosure must start collapsed for {slot:?}"
+            );
+
+            // 2. Clicking Technical details emits toggle_tech_details and expands raw OS text.
+            let mut toggle_clicks = Clicks::default();
+            let _ = click_at(
+                &ctx,
+                Vec2::new(720.0, 480.0),
+                tech_toggle_rect.center(),
+                &mut |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut toggle_clicks);
+                },
+            );
+            assert_eq!(
+                toggle_clicks.toggle_tech_details.as_deref(),
+                Some("preview-error:0")
+            );
+            app.apply(toggle_clicks);
+            assert!(app.open_tech_details.contains("preview-error:0"));
+
+            let mut expanded_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                    time: Some(1.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+                },
+            );
+            expanded_out.textures_delta.clear();
+            let expanded_shapes = flatten_shapes(&expanded_out);
+            assert!(
+                text_rect_in_shapes(&expanded_shapes, "os error 1455: paging file too small")
+                    .is_some(),
+                "expanded Technical details should show raw OS error text for {slot:?}"
+            );
+
+            let expanded_retry_rect = text_rect_in_shapes(&expanded_shapes, "Try again")
+                .expect("Try again link should remain visible when Technical details is expanded");
+
+            // 3. Clicking Try again emits Clicks::retry_preview and restarts preview in place.
+            let mut retry_clicks = Clicks::default();
+            let _ = click_at(
+                &ctx,
+                Vec2::new(720.0, 480.0),
+                expanded_retry_rect.center(),
+                &mut |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut retry_clicks);
+                },
+            );
+            assert_eq!(retry_clicks.retry_preview, Some((slot, 0)));
+            app.apply(retry_clicks);
+            assert!(
+                !app.open_tech_details.contains("preview-error:0"),
+                "restarting preview should clear open Technical details state for {slot:?}"
+            );
+            assert!(
+                app.preview_is_open(slot, 0),
+                "retry_preview must keep preview open in place for {slot:?}"
+            );
+            assert!(
+                matches!(
+                    app.preview.as_ref().map(|p| &p.stage),
+                    Some(PreviewStage::Ready(_))
+                ),
+                "retry_preview should restart preview via start_preview for {slot:?}"
+            );
+
+            // 4. Error without technical details (e.g. worker panic) omits Technical details
+            //    but still renders Try again.
+            app.preview = Some(FindingPreviewState {
+                slot,
+                finding: 0,
+                stage: PreviewStage::Error(crash_err.clone()),
+            });
+            let mut no_tech_out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                    time: Some(2.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+                },
+            );
+            no_tech_out.textures_delta.clear();
+            let no_tech_shapes = flatten_shapes(&no_tech_out);
+            assert!(text_rect_in_shapes(
+                &no_tech_shapes,
+                "Listing matching files stopped unexpectedly. Try again."
+            )
+            .is_some());
+            assert!(
+                !no_tech_shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("Technical details"))),
+                "Technical details must be omitted when err.technical() is None"
+            );
+            assert!(
+                text_rect_in_shapes(&no_tech_shapes, "Try again").is_some(),
+                "Try again must still render when err.technical() is None"
+            );
+
+            // 5. Stale finding index on retry_preview exits safely without panicking.
+            app.apply(Clicks {
+                retry_preview: Some((slot, 999)),
+                ..Default::default()
+            });
+            assert!(
+                app.preview.is_none(),
+                "stale finding index should cancel and stay closed"
+            );
+        }
+    }
+
+    #[test]
+    fn run_in_paced_pool_paces_and_bounds_threads() {
+        let expected_threads = crate::scanner::Tuning::from_env().threads;
+        let (active_inside, num_threads, thread_name) =
+            run_in_paced_pool("mopper-test-pool", || {
+                (
+                    crate::pace::monitor_active(),
+                    rayon::current_num_threads(),
+                    std::thread::current().name().unwrap_or("").to_owned(),
+                )
+            });
+        assert!(
+            active_inside,
+            "pace monitor should be active inside run_in_paced_pool"
+        );
+        assert_eq!(num_threads, expected_threads);
+        assert!(
+            thread_name.starts_with("mopper-test-pool-"),
+            "expected worker thread name starting with 'mopper-test-pool-', got {thread_name:?}"
+        );
+    }
+
+    #[test]
+    fn preview_missing_folders_shows_copy_and_gated_scan_again_recovery() {
+        let mut app = preview_test_app_with_items(0);
+        app.scans_running = 0;
+
+        // 1. Single-root finding with missing root shows plain-English copy and clickable Scan again.
+        let single_missing = ReadyPreview::new(
+            preview::PreviewResult {
+                missing_roots: 1,
+                ..Default::default()
+            },
+            &app.findings[0],
+            0,
+        );
+        app.preview = Some(FindingPreviewState {
+            slot: PreviewSlot::Row(0),
+            finding: 0,
+            stage: PreviewStage::Ready(single_missing),
+        });
+
+        let render_preview = |app: &MopperApp| {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+                },
+            );
+            out.textures_delta.clear();
+            flatten_shapes(&out)
+        };
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                ..Default::default()
+            },
+            |ui| {
+                app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+            },
+        );
+        out.textures_delta.clear();
+        let shapes = flatten_shapes(&out);
+        assert!(
+            text_rect_in_shapes(
+                &shapes,
+                "This folder is no longer on disk. It may have already been removed or moved."
+            )
+            .is_some(),
+            "single missing root should show plain-English missing-folder copy"
+        );
+        assert!(
+            !shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("No matching files found"))),
+            "single missing root must not show 'No matching files found'"
+        );
+        assert!(
+            !shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("couldn't be listed"))),
+            "missing root must not show unreadable folder copy"
+        );
+        let scan_again_rect = text_rect_in_shapes(&shapes, "Scan again")
+            .expect("Scan again recovery link should render when idle");
+
+        let mut clicks = Clicks::default();
+        let _ = click_at(
+            &ctx,
+            Vec2::new(720.0, 480.0),
+            scan_again_rect.center(),
+            &mut |ui| {
+                app.preview_panel(ui, 0, 620.0, &mut clicks);
+            },
+        );
+        assert!(
+            clicks.scan_again,
+            "clicking Scan again in preview_panel should emit Clicks::scan_again"
+        );
+
+        // 2. While a scan is active (!can_scan_again), Scan again must be omitted.
+        app.scans_running = 1;
+        let busy_shapes = render_preview(&app);
+        assert!(
+            text_rect_in_shapes(&busy_shapes, "Scan again").is_none(),
+            "Scan again must be omitted while can_scan_again() is false"
+        );
+        app.scans_running = 0;
+
+        // 3. Multi-root finding with 1 missing root and 1 surviving root keeps matched summary,
+        //    lists surviving files, shows muted missing-folder note, and renders Scan again.
+        app.findings[0]
+            .paths
+            .push(PathBuf::from(r"C:\Users\Demo\AppData\Local\GoneRoot"));
+        let partial_missing = ReadyPreview::new(
+            preview::PreviewResult {
+                items: vec![preview::PreviewItem {
+                    rel_path: "AliveRoot/cache.bin".into(),
+                    bytes: 4096,
+                    mtime: 0,
+                }],
+                total_matched: 1,
+                total_bytes: 4096,
+                missing_roots: 1,
+                ..Default::default()
+            },
+            &app.findings[0],
+            0,
+        );
+        app.preview = Some(FindingPreviewState {
+            slot: PreviewSlot::Row(0),
+            finding: 0,
+            stage: PreviewStage::Ready(partial_missing),
+        });
+        let partial_shapes = render_preview(&app);
+        assert!(
+            partial_shapes.iter().any(
+                |s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("1 matched file"))
+            ),
+            "partial missing multi-root should keep matched file summary"
+        );
+        assert!(
+            text_rect_in_shapes(&partial_shapes, "1 folder is no longer on disk.").is_some(),
+            "partial missing multi-root should show muted missing-folder note"
+        );
+        assert!(
+            text_rect_in_shapes(&partial_shapes, "AliveRoot/cache.bin").is_some(),
+            "partial missing multi-root should still list surviving matched files"
+        );
+        assert!(
+            text_rect_in_shapes(&partial_shapes, "Scan again").is_some(),
+            "partial missing multi-root should render Scan again when idle"
+        );
+    }
+
+    #[test]
+    fn found_panel_hides_preview_link_for_fully_recycled_leftovers() {
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        tx.send(ScanEvent::Drives(vec![test_drive(Path::new(r"C:\"))]))
+            .unwrap();
+        app.drain_events();
+        app.scans_running = 0;
+
+        let mut f0 = test_finding(
+            "OldApp Recycled",
+            "Left by OldApp.",
+            Some("leftover"),
+            10 << 20,
+            r"C:\Users\Demo\AppData\Roaming\OldApp",
+        );
+        f0.group = Group::Leftovers;
+        f0.action = Action::Recycle;
+        f0.left_by = Some("OldApp".into());
+
+        let mut f1 = test_finding(
+            "OldApp Partial",
+            "Left by OldApp.",
+            Some("leftover"),
+            20 << 20,
+            r"C:\Users\Demo\AppData\Local\OldApp",
+        );
+        f1.group = Group::Leftovers;
+        f1.action = Action::Recycle;
+        f1.left_by = Some("OldApp".into());
+
+        app.findings.push(f0);
+        app.findings.push(f1);
+        app.checked.extend([false, false]);
+        app.order[Group::Leftovers as usize].extend([0, 1]);
+
+        let mut fully_recycled = Receipt {
+            measured: 10 << 20,
+            ..Default::default()
+        };
+        fully_recycled.recycled.bytes = 10 << 20;
+        fully_recycled.recycled.files = 5;
+        fully_recycled.recycled.count = 1;
+
+        let mut partially_recycled = Receipt {
+            measured: 20 << 20,
+            ..Default::default()
+        };
+        partially_recycled.recycled.bytes = 12 << 20;
+        partially_recycled.recycled.files = 3;
+        partially_recycled.recycled.count = 3;
+        partially_recycled.in_use.bytes = 8 << 20;
+        partially_recycled.in_use.files = 2;
+        partially_recycled.in_use.count = 2;
+
+        app.outcome
+            .extend([Some(Ok(fully_recycled)), Some(Ok(partially_recycled))]);
+
+        let tree = a11y_tree(|ui| {
+            app.found_panel(
+                ui,
+                FoundView {
+                    name: "OldApp",
+                    rows: &[0, 1],
+                    shared: &[],
+                    elsewhere: None,
+                    stopped: false,
+                },
+                &mut Clicks::default(),
+            );
+        });
+
+        let preview_labels: Vec<&str> = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label())
+            .filter(|l| l.starts_with("Preview files:"))
+            .collect();
+        assert_eq!(
+            preview_labels,
+            vec![r"Preview files: C:\Users\Demo\AppData\Local\OldApp"],
+            "fully recycled leftover row must hide Preview files while partial row keeps it"
+        );
+    }
+
+    #[test]
+    fn ready_preview_precomputes_strings_matching_expected_copy() {
+        let now = 2_000_000_000u64;
+        let mut f = test_finding(
+            "Temp cache",
+            "Rebuilt automatically.",
+            Some("chrome_cache"),
+            10 << 20,
+            r"C:\Cache\One",
+        );
+        f.action = Action::DeleteNow;
+        f.scope.min_age_days = 7;
+
+        // 1. Truncated matched list + exclusions + unreadable + item_meta (with and without mtime).
+        let res = preview::PreviewResult {
+            items: vec![
+                preview::PreviewItem {
+                    rel_path: "big.bin".into(),
+                    bytes: 4 * 1024 * 1024,
+                    mtime: now - 3 * 86_400,
+                },
+                preview::PreviewItem {
+                    rel_path: "seen.bin".into(),
+                    bytes: 2048,
+                    mtime: 0,
+                },
+            ],
+            total_matched: 250,
+            total_bytes: 10 * 1024 * 1024,
+            excluded_by_age: 4,
+            excluded_personal: 1,
+            unreadable_dirs: 2,
+            ..Default::default()
+        };
+        let ready = ReadyPreview::new(res, &f, now);
+        assert_eq!(
+            ready.summary,
+            format!(
+                "Showing largest 2 of 250 matched files ({}) · Delete now",
+                amount(10 * 1024 * 1024)
+            )
+        );
+        assert_eq!(
+            ready.exclusion_summary.as_deref(),
+            Some("Untouched: 4 files newer than 7 days kept, 1 personal item kept.")
+        );
+        assert_eq!(ready.missing_note, None);
+        assert_eq!(
+            ready.unreadable_note.as_deref(),
+            Some("2 folders couldn't be listed.")
+        );
+        assert_eq!(
+            ready.item_meta,
+            vec![
+                format!("{} · 3 days ago", amount(4 * 1024 * 1024)),
+                format!("{} · from scan", amount(2048)),
+            ]
+        );
+
+        // 2. Exact single match and Recycle Bin action.
+        f.action = Action::Recycle;
+        let one = ReadyPreview::new(
+            preview::PreviewResult {
+                items: vec![preview::PreviewItem {
+                    rel_path: "only.log".into(),
+                    bytes: 512,
+                    mtime: now - 100,
+                }],
+                total_matched: 1,
+                total_bytes: 512,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            one.summary,
+            format!("1 matched file ({}) · Recycle Bin", amount(512))
+        );
+        assert_eq!(
+            one.item_meta,
+            vec![format!("{} · within the last hour", amount(512))]
+        );
+
+        // 3. Zero matches (root exists) vs all missing (single & multi root) vs partial missing.
+        let empty = ReadyPreview::new(preview::PreviewResult::default(), &f, now);
+        assert_eq!(empty.summary, "No matching files found · Recycle Bin");
+        assert_eq!(empty.missing_note, None);
+
+        let all_missing_one = ReadyPreview::new(
+            preview::PreviewResult {
+                missing_roots: 1,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            all_missing_one.summary,
+            "This folder is no longer on disk. It may have already been removed or moved."
+        );
+        assert_eq!(all_missing_one.missing_note, None);
+
+        f.paths.push(PathBuf::from(r"C:\Cache\Two"));
+        let all_missing_two = ReadyPreview::new(
+            preview::PreviewResult {
+                missing_roots: 2,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            all_missing_two.summary,
+            "These folders are no longer on disk. They may have already been removed or moved."
+        );
+        assert_eq!(all_missing_two.missing_note, None);
+
+        let partial_missing = ReadyPreview::new(
+            preview::PreviewResult {
+                items: vec![preview::PreviewItem {
+                    rel_path: "One/a.tmp".into(),
+                    bytes: 1024,
+                    mtime: 0,
+                }],
+                total_matched: 1,
+                total_bytes: 1024,
+                missing_roots: 1,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            partial_missing.missing_note.as_deref(),
+            Some("1 folder is no longer on disk.")
+        );
+    }
+
+    #[test]
+    fn preview_cache_bounds_at_16_with_lru_and_skips_cancelled_and_from_seen() {
+        let mut cache = PreviewCache::default();
+        let make_key = |n: usize| PreviewCacheKey {
+            paths: vec![PathBuf::from(format!("/c/cache_{n}"))],
+            rule: Some("chrome_cache"),
+            scope: Scope::default(),
+            exclude: vec![],
+            kept_personal: vec![],
+            measured_at: 1_700_000_000,
+        };
+        let make_res = |n: usize| preview::PreviewResult {
+            total_matched: n as u64,
+            total_bytes: (n as u64) * 1024,
+            ..Default::default()
+        };
+
+        // Cancelled and from_seen results must never enter the cache.
+        cache.insert(
+            make_key(999),
+            preview::PreviewResult {
+                cancelled: true,
+                ..make_res(999)
+            },
+        );
+        cache.insert(
+            make_key(998),
+            preview::PreviewResult {
+                from_seen: true,
+                ..make_res(998)
+            },
+        );
+        assert!(cache.entries.is_empty());
+
+        // Fill to PREVIEW_CACHE_CAP (16).
+        for i in 0..PREVIEW_CACHE_CAP {
+            cache.insert(make_key(i), make_res(i));
+        }
+        assert_eq!(cache.entries.len(), PREVIEW_CACHE_CAP);
+
+        // Touch entry 0 so entry 1 becomes LRU.
+        assert_eq!(
+            cache.get(&make_key(0)).map(|r| r.total_matched),
+            Some(0),
+            "entry 0 should hit and move to MRU"
+        );
+
+        // Insert 17th entry: entry 1 must be evicted, entry 0 and 16 retained.
+        cache.insert(make_key(PREVIEW_CACHE_CAP), make_res(PREVIEW_CACHE_CAP));
+        assert_eq!(cache.entries.len(), PREVIEW_CACHE_CAP);
+        assert!(
+            cache.get(&make_key(1)).is_none(),
+            "LRU entry 1 must be evicted at the 16-entry bound"
+        );
+        assert!(cache.get(&make_key(0)).is_some());
+        assert!(cache.get(&make_key(PREVIEW_CACHE_CAP)).is_some());
+    }
+
+    #[test]
+    fn preview_cache_hits_on_hide_reopen_and_row_switch() {
+        let dir = std::env::temp_dir().join(format!(
+            "mopper_preview_cache_hit_{}_{}",
+            std::process::id(),
+            crate::model::now_unix()
+        ));
+        let dir_a = dir.join("a");
+        let dir_b = dir.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("alpha.bin"), vec![1u8; 2048]).unwrap();
+        std::fs::write(dir_b.join("beta.bin"), vec![2u8; 4096]).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        app.clock = || 2_000_000_000;
+        tx.send(ScanEvent::Drives(vec![test_drive(&dir)])).unwrap();
+        app.drain_events();
+
+        let mut fa = test_finding(
+            "Cache A",
+            "Rebuilt.",
+            Some("chrome_cache"),
+            2048,
+            &dir_a.to_string_lossy(),
+        );
+        fa.measured_at = 2_000_000_000;
+        let mut fb = test_finding(
+            "Cache B",
+            "Rebuilt.",
+            Some("chrome_cache"),
+            4096,
+            &dir_b.to_string_lossy(),
+        );
+        fb.measured_at = 2_000_000_000;
+        app.findings.extend([fa, fb]);
+        app.checked.extend([true, true]);
+        app.outcome.extend([None, None]);
+        app.order[Group::CachesTemp as usize].extend([0, 1]);
+
+        let wait_ready = |app: &mut MopperApp| {
+            for _ in 0..200 {
+                let _ = app.poll_preview();
+                if matches!(
+                    app.preview.as_ref().map(|p| &p.stage),
+                    Some(PreviewStage::Ready(_))
+                ) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for preview walk");
+        };
+
+        // First open of row 0 walks disk and caches result.
+        app.start_preview(PreviewSlot::Row(0), 0);
+        wait_ready(&mut app);
+        assert_eq!(app.preview_cache.entries.len(), 1);
+
+        // Hide and reopen row 0 -> instant cache hit without spawning a thread.
+        app.toggle_preview(PreviewSlot::Row(0), 0);
+        assert!(app.preview.is_none());
+        app.toggle_preview(PreviewSlot::Row(0), 0);
+        assert!(
+            matches!(
+                app.preview.as_ref().map(|p| &p.stage),
+                Some(PreviewStage::Ready(ready)) if ready.result.total_matched == 1
+            ),
+            "reopening hidden preview must hit PreviewCache immediately"
+        );
+        assert!(
+            app.poll_preview().is_none(),
+            "cache hit must not spawn a background walk"
+        );
+
+        // Switch to row 1 (miss -> walk) then switch back to row 0 (instant hit).
+        app.start_preview(PreviewSlot::Row(1), 1);
+        wait_ready(&mut app);
+        assert_eq!(app.preview_cache.entries.len(), 2);
+
+        app.start_preview(PreviewSlot::Row(0), 0);
+        assert!(
+            matches!(
+                app.preview.as_ref().map(|p| &p.stage),
+                Some(PreviewStage::Ready(ready))
+                    if ready.result.items.len() == 1 && ready.result.items[0].rel_path == "alpha.bin"
+            ),
+            "switching back to row 0 must hit PreviewCache immediately"
+        );
+        assert!(app.poll_preview().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_cache_invalidates_on_rescan_cleanup_mutations_and_personal_toggle() {
+        let make_app = || {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            app.scans_running = 0;
+            app.clock = || 2_000_000_000;
+            tx.send(ScanEvent::Drives(vec![
+                test_drive(Path::new("/c")),
+                test_drive(Path::new("/d")),
+            ]))
+            .unwrap();
+            app.drain_events();
+
+            let mut f0 = test_finding("C cache", "Rebuilt.", Some("chrome_cache"), 4096, "/c/app");
+            f0.measured_at = 2_000_000_000;
+            f0.personal.push(PersonalData {
+                label: "Saves".into(),
+                path: PathBuf::from("/c/app/saves"),
+                bytes: 1024,
+            });
+            let mut f1 = test_finding("D cache", "Rebuilt.", Some("chrome_cache"), 4096, "/d/app");
+            f1.measured_at = 2_000_000_000;
+
+            app.findings.extend([f0.clone(), f1.clone()]);
+            app.finding_drive.extend([0, 1]);
+            app.checked.extend([true, true]);
+            app.outcome.extend([None, None]);
+            app.order[Group::CachesTemp as usize].extend([0, 1]);
+
+            let k0 = PreviewCacheKey::new(&f0, vec![PathBuf::from("/c/app/saves")]);
+            let k1 = PreviewCacheKey::new(&f1, vec![]);
+            let sample = preview::PreviewResult {
+                items: vec![preview::PreviewItem {
+                    rel_path: "stale.bin".into(),
+                    bytes: 4096,
+                    mtime: 1_999_999_000,
+                }],
+                total_matched: 1,
+                total_bytes: 4096,
+                ..Default::default()
+            };
+            app.preview_cache.insert(k0.clone(), sample.clone());
+            app.preview_cache.insert(k1.clone(), sample);
+            (app, tx, k0, k1)
+        };
+
+        // 1. scan_again clears the entire cache.
+        {
+            let (mut app, _tx, _k0, _k1) = make_app();
+            app.scan_again();
+            assert!(
+                app.preview_cache.entries.is_empty(),
+                "scan_again must clear preview_cache"
+            );
+        }
+
+        // 2. clear_drive_findings(0) evicts drive C entries and keeps drive D entries.
+        {
+            let (mut app, _tx, k0, k1) = make_app();
+            app.clear_drive_findings(0);
+            assert!(
+                app.preview_cache.get(&k0).is_none(),
+                "clear_drive_findings(0) must evict C: cached previews"
+            );
+            assert!(
+                app.preview_cache.get(&k1).is_some(),
+                "clear_drive_findings(0) should keep unrelated D: cached previews"
+            );
+        }
+
+        // 3. ScanEvent::Finding replacement invalidates the updated finding's cache entry.
+        {
+            let (mut app, tx, k0, k1) = make_app();
+            let mut updated = app.findings[0].clone();
+            updated.measured_at = 2_000_000_100;
+            tx.send(ScanEvent::Finding(Box::new(updated))).unwrap();
+            app.drain_events();
+            assert!(
+                app.preview_cache.get(&k0).is_none(),
+                "ScanEvent::Finding update must evict old cached preview"
+            );
+            assert!(app.preview_cache.get(&k1).is_some());
+        }
+
+        // 4. start_cleaning_these_with_probe clears cached previews so deleted files are never served.
+        {
+            let (mut app, _tx, _k0, _k1) = make_app();
+            app.start_cleaning_these_with_probe(
+                vec![0],
+                |_job| {
+                    Err(std::io::Error::other(
+                        "spawn blocked in cache invalidation test",
+                    ))
+                },
+                |_| Err::<(), _>(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            );
+            assert!(
+                app.preview_cache.entries.is_empty(),
+                "start_cleaning_these_with_probe must clear preview_cache"
+            );
+        }
+
+        // 5. include_personal toggle evicts the affected finding's cached preview.
+        {
+            let (mut app, _tx, k0, k1) = make_app();
+            app.apply(Clicks {
+                personal: Some((0, 0)),
+                ..Default::default()
+            });
+            assert!(
+                app.preview_cache.get(&k0).is_none(),
+                "toggling include_personal must evict cached preview for that finding"
+            );
+            assert!(
+                app.preview_cache.get(&k1).is_some(),
+                "toggling include_personal on row 0 should keep unrelated row 1 cached"
+            );
+        }
+
+        // 6. Post-uninstall leftover merge (`found`) clears preview_cache.
+        {
+            let (mut app, _tx, _k0, _k1) = make_app();
+            let dummy_app = InstalledApp {
+                name: "OldApp".into(),
+                ..Default::default()
+            };
+            let _ = app.found(
+                &dummy_app,
+                uninstall::Left {
+                    findings: vec![],
+                    shared: vec![],
+                    elsewhere: None,
+                    apps: vec![],
+                },
+            );
+            assert!(
+                app.preview_cache.entries.is_empty(),
+                "post-uninstall leftover merge must clear preview_cache"
+            );
+        }
     }
 }
