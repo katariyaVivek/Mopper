@@ -515,6 +515,9 @@ impl PreviewCache {
         if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
             self.entries.remove(pos);
         }
+        if result.unreadable_dirs > 0 || result.missing_roots > 0 {
+            return;
+        }
         while self.entries.len() >= PREVIEW_CACHE_CAP {
             self.entries.pop_front();
         }
@@ -573,6 +576,11 @@ impl ReadyPreview {
                 "These folders are no longer on disk. They may have already been removed or moved."
                     .to_string()
             }
+        } else if result.total_matched == 0 && result.unreadable_dirs > 0 {
+            format!(
+                "Mopper couldn't list {}, so it can't confirm whether any matching files are inside.",
+                plural(result.unreadable_dirs, "folder", "folders"),
+            )
         } else if result.total_matched == 0 {
             format!("No matching files found · {action_text}")
         } else if result.total_matched > result.items.len() as u64 {
@@ -608,7 +616,7 @@ impl ReadyPreview {
             } else {
                 None
             };
-        let unreadable_note = if result.unreadable_dirs > 0 {
+        let unreadable_note = if result.unreadable_dirs > 0 && result.total_matched > 0 {
             Some(format!(
                 "{} couldn't be listed.",
                 plural(result.unreadable_dirs, "folder", "folders")
@@ -14019,6 +14027,17 @@ impl MopperApp {
                         }
                         if res.missing_roots > 0 && self.can_scan_again() {
                             recovery_link(ui, RecoveryAction::ScanAgain, 12.0, c);
+                        }
+                        if res.total_matched == 0
+                            && res.unreadable_dirs > 0
+                            && link_labeled(
+                                ui,
+                                "Try again",
+                                &format!("Try again: {}", f.title),
+                                12.0,
+                            )
+                        {
+                            c.retry_preview = Some((state.slot, i));
                         }
 
                         if !res.items.is_empty() {
@@ -61603,6 +61622,248 @@ mod tests {
             partial_missing.missing_note.as_deref(),
             Some("1 folder is no longer on disk.")
         );
+
+        // 4. Unreadable zero-match previews (single, multiple, mixed missing + unreadable)
+        //    vs partial matches with an unreadable subfolder.
+        let unreadable_one = ReadyPreview::new(
+            preview::PreviewResult {
+                unreadable_dirs: 1,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            unreadable_one.summary,
+            "Mopper couldn't list 1 folder, so it can't confirm whether any matching files are inside."
+        );
+        assert_eq!(unreadable_one.unreadable_note, None);
+        assert_eq!(unreadable_one.missing_note, None);
+
+        let unreadable_many = ReadyPreview::new(
+            preview::PreviewResult {
+                unreadable_dirs: 2,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            unreadable_many.summary,
+            "Mopper couldn't list 2 folders, so it can't confirm whether any matching files are inside."
+        );
+        assert_eq!(unreadable_many.unreadable_note, None);
+
+        let mixed_missing_unreadable = ReadyPreview::new(
+            preview::PreviewResult {
+                missing_roots: 1,
+                unreadable_dirs: 1,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            mixed_missing_unreadable.summary,
+            "Mopper couldn't list 1 folder, so it can't confirm whether any matching files are inside."
+        );
+        assert_eq!(
+            mixed_missing_unreadable.missing_note.as_deref(),
+            Some("1 folder is no longer on disk.")
+        );
+        assert_eq!(mixed_missing_unreadable.unreadable_note, None);
+
+        let partial_unreadable = ReadyPreview::new(
+            preview::PreviewResult {
+                items: vec![preview::PreviewItem {
+                    rel_path: "One/a.tmp".into(),
+                    bytes: 1024,
+                    mtime: 0,
+                }],
+                total_matched: 1,
+                total_bytes: 1024,
+                unreadable_dirs: 1,
+                ..Default::default()
+            },
+            &f,
+            now,
+        );
+        assert_eq!(
+            partial_unreadable.summary,
+            format!("1 matched file ({}) · Recycle Bin", amount(1024))
+        );
+        assert_eq!(
+            partial_unreadable.unreadable_note.as_deref(),
+            Some("1 folder couldn't be listed.")
+        );
+    }
+
+    #[test]
+    fn preview_unreadable_folders_shows_honest_summary_and_try_again_recovery() {
+        let mut app = preview_test_app_with_items(0);
+        app.scans_running = 0;
+
+        let render_preview = |app: &MopperApp| {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+                },
+            );
+            out.textures_delta.clear();
+            flatten_shapes(&out)
+        };
+
+        // 1. Single unreadable root shows plain-English summary, omits duplicate unreadable_note,
+        //    and renders clickable Try again emitting Clicks::retry_preview.
+        let unreadable_one = ReadyPreview::new(
+            preview::PreviewResult {
+                unreadable_dirs: 1,
+                ..Default::default()
+            },
+            &app.findings[0],
+            0,
+        );
+        app.preview = Some(FindingPreviewState {
+            slot: PreviewSlot::Row(0),
+            finding: 0,
+            stage: PreviewStage::Ready(unreadable_one),
+        });
+
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                ..Default::default()
+            },
+            |ui| {
+                app.preview_panel(ui, 0, 620.0, &mut Clicks::default());
+            },
+        );
+        out.textures_delta.clear();
+        let shapes = flatten_shapes(&out);
+        assert!(
+            text_rect_in_shapes(
+                &shapes,
+                "Mopper couldn't list 1 folder, so it can't confirm whether any matching files are inside."
+            )
+            .is_some(),
+            "unreadable root should show plain-English summary"
+        );
+        assert!(
+            !shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("No matching files found"))),
+            "unreadable root must not show 'No matching files found'"
+        );
+        assert!(
+            !shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == "1 folder couldn't be listed.")),
+            "unreadable zero-match preview must not repeat unreadable_note"
+        );
+        let try_again_rect = text_rect_in_shapes(&shapes, "Try again")
+            .expect("Try again link should render for unreadable zero-match preview");
+
+        let mut clicks = Clicks::default();
+        let _ = click_at(
+            &ctx,
+            Vec2::new(720.0, 480.0),
+            try_again_rect.center(),
+            &mut |ui| {
+                app.preview_panel(ui, 0, 620.0, &mut clicks);
+            },
+        );
+        assert_eq!(
+            clicks.retry_preview,
+            Some((PreviewSlot::Row(0), 0)),
+            "clicking Try again in Ready unreadable preview should emit Clicks::retry_preview"
+        );
+
+        // 2. Mixed missing and unreadable multi-root keeps missing_note, omits unreadable_note,
+        //    and offers both Scan again (when idle) and Try again.
+        app.findings[0]
+            .paths
+            .push(PathBuf::from(r"C:\Users\Demo\AppData\Local\GoneRoot"));
+        let mixed = ReadyPreview::new(
+            preview::PreviewResult {
+                missing_roots: 1,
+                unreadable_dirs: 1,
+                ..Default::default()
+            },
+            &app.findings[0],
+            0,
+        );
+        app.preview = Some(FindingPreviewState {
+            slot: PreviewSlot::Row(0),
+            finding: 0,
+            stage: PreviewStage::Ready(mixed),
+        });
+        let mixed_shapes = render_preview(&app);
+        assert!(
+            text_rect_in_shapes(
+                &mixed_shapes,
+                "Mopper couldn't list 1 folder, so it can't confirm whether any matching files are inside."
+            )
+            .is_some(),
+            "mixed missing and unreadable roots should show unreadable summary"
+        );
+        assert!(
+            text_rect_in_shapes(&mixed_shapes, "1 folder is no longer on disk.").is_some(),
+            "mixed missing and unreadable roots should keep missing_note"
+        );
+        assert!(
+            !mixed_shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == "1 folder couldn't be listed.")),
+            "mixed missing and unreadable roots must not repeat unreadable_note"
+        );
+        assert!(
+            text_rect_in_shapes(&mixed_shapes, "Scan again").is_some(),
+            "mixed missing and unreadable roots should offer Scan again when idle"
+        );
+        assert!(
+            text_rect_in_shapes(&mixed_shapes, "Try again").is_some(),
+            "mixed missing and unreadable roots should offer Try again"
+        );
+
+        // 3. Partial matches with an unreadable subfolder keep matched summary and unreadable_note,
+        //    and do not show Try again.
+        let partial = ReadyPreview::new(
+            preview::PreviewResult {
+                items: vec![preview::PreviewItem {
+                    rel_path: "AliveRoot/cache.bin".into(),
+                    bytes: 4096,
+                    mtime: 0,
+                }],
+                total_matched: 1,
+                total_bytes: 4096,
+                unreadable_dirs: 1,
+                ..Default::default()
+            },
+            &app.findings[0],
+            0,
+        );
+        app.preview = Some(FindingPreviewState {
+            slot: PreviewSlot::Row(0),
+            finding: 0,
+            stage: PreviewStage::Ready(partial),
+        });
+        let partial_shapes = render_preview(&app);
+        assert!(
+            partial_shapes.iter().any(
+                |s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("1 matched file"))
+            ),
+            "partial match with unreadable subfolder should keep matched file summary"
+        );
+        assert!(
+            text_rect_in_shapes(&partial_shapes, "1 folder couldn't be listed.").is_some(),
+            "partial match with unreadable subfolder should keep unreadable_note"
+        );
+        assert!(
+            text_rect_in_shapes(&partial_shapes, "Try again").is_none(),
+            "partial match with unreadable subfolder should not show Try again"
+        );
     }
 
     #[test]
@@ -61661,6 +61922,183 @@ mod tests {
         );
         assert!(cache.get(&make_key(0)).is_some());
         assert!(cache.get(&make_key(PREVIEW_CACHE_CAP)).is_some());
+
+        // Results with unreadable_dirs > 0 or missing_roots > 0 must never be cached,
+        // and must evict any older cached entry for the same key.
+        cache.insert(
+            make_key(0),
+            preview::PreviewResult {
+                unreadable_dirs: 1,
+                ..make_res(0)
+            },
+        );
+        assert!(
+            cache.get(&make_key(0)).is_none(),
+            "unreadable result must not be cached and must evict older entry for that key"
+        );
+
+        cache.insert(
+            make_key(PREVIEW_CACHE_CAP),
+            preview::PreviewResult {
+                missing_roots: 1,
+                ..make_res(PREVIEW_CACHE_CAP)
+            },
+        );
+        assert!(
+            cache.get(&make_key(PREVIEW_CACHE_CAP)).is_none(),
+            "missing-root result must not be cached and must evict older entry for that key"
+        );
+
+        // Cancelled and from_seen early returns must still leave any existing entry intact.
+        cache.insert(make_key(2), make_res(2));
+        cache.insert(
+            make_key(2),
+            preview::PreviewResult {
+                cancelled: true,
+                ..make_res(2)
+            },
+        );
+        cache.insert(
+            make_key(2),
+            preview::PreviewResult {
+                from_seen: true,
+                ..make_res(2)
+            },
+        );
+        assert_eq!(
+            cache.get(&make_key(2)).map(|r| r.total_matched),
+            Some(2),
+            "cancelled and from_seen early returns must not evict an existing entry"
+        );
+    }
+
+    #[test]
+    fn preview_cache_reopens_after_missing_folder_returns_and_retries_unreadable() {
+        let dir = std::env::temp_dir().join(format!(
+            "mopper_preview_missing_return_{}_{}",
+            std::process::id(),
+            crate::model::now_unix()
+        ));
+        let root = dir.join("cache_root");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (mut app, tx) = bare_app(KnownDirs::default());
+        app.clock = || 2_000_000_000;
+        tx.send(ScanEvent::Drives(vec![test_drive(&dir)])).unwrap();
+        app.drain_events();
+
+        let mut f = test_finding(
+            "Returning Cache",
+            "Rebuilt.",
+            Some("chrome_cache"),
+            4096,
+            &root.to_string_lossy(),
+        );
+        f.measured_at = 2_000_000_000;
+        app.findings.push(f);
+        app.checked.push(true);
+        app.outcome.push(None);
+        app.order[Group::CachesTemp as usize].push(0);
+
+        let wait_ready = |app: &mut MopperApp| {
+            for _ in 0..200 {
+                let _ = app.poll_preview();
+                if matches!(
+                    app.preview.as_ref().map(|p| &p.stage),
+                    Some(PreviewStage::Ready(_))
+                ) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for preview walk");
+        };
+
+        // 1. First open while root is missing -> missing_roots == 1 and NOT cached.
+        app.start_preview(PreviewSlot::Row(0), 0);
+        wait_ready(&mut app);
+        assert!(
+            matches!(
+                app.preview.as_ref().map(|p| &p.stage),
+                Some(PreviewStage::Ready(ready)) if ready.result.missing_roots == 1 && ready.result.total_matched == 0
+            ),
+            "first preview should report the missing root"
+        );
+        assert!(
+            app.preview_cache.entries.is_empty(),
+            "missing-root preview result must not be cached"
+        );
+
+        // 2. Folder comes back on disk with a file; hide and reopen must walk disk again.
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("restored.bin"), vec![7u8; 4096]).unwrap();
+
+        app.toggle_preview(PreviewSlot::Row(0), 0);
+        assert!(app.preview.is_none());
+        app.toggle_preview(PreviewSlot::Row(0), 0);
+        assert!(
+            matches!(
+                app.preview.as_ref().map(|p| &p.stage),
+                Some(PreviewStage::Loading(_))
+            ),
+            "reopening after a missing-root result must spawn a fresh walk instead of hitting cache"
+        );
+        wait_ready(&mut app);
+        assert!(
+            matches!(
+                app.preview.as_ref().map(|p| &p.stage),
+                Some(PreviewStage::Ready(ready))
+                    if ready.result.missing_roots == 0
+                        && ready.result.total_matched == 1
+                        && ready.result.items.len() == 1
+                        && ready.result.items[0].rel_path == "restored.bin"
+            ),
+            "reopening after the missing folder returns must find the restored file"
+        );
+        assert_eq!(
+            app.preview_cache.entries.len(),
+            1,
+            "clean preview result after folder returns should be cached"
+        );
+
+        // 3. If a subsequent walk reports unreadable_dirs > 0, insert evicts the older entry
+        //    and does not cache the unreadable result, so Try again walks disk again.
+        let key = PreviewCacheKey::new(&app.findings[0], vec![]);
+        app.preview_cache.insert(
+            key,
+            preview::PreviewResult {
+                unreadable_dirs: 1,
+                ..Default::default()
+            },
+        );
+        assert!(
+            app.preview_cache.entries.is_empty(),
+            "unreadable result must evict older entry and stay uncached"
+        );
+        app.apply(Clicks {
+            retry_preview: Some((PreviewSlot::Row(0), 0)),
+            ..Default::default()
+        });
+        assert!(
+            matches!(
+                app.preview.as_ref().map(|p| &p.stage),
+                Some(PreviewStage::Loading(_))
+            ),
+            "Try again after an unreadable result must spawn a fresh walk"
+        );
+        wait_ready(&mut app);
+        assert!(
+            matches!(
+                app.preview.as_ref().map(|p| &p.stage),
+                Some(PreviewStage::Ready(ready))
+                    if ready.result.unreadable_dirs == 0
+                        && ready.result.total_matched == 1
+                        && ready.result.items[0].rel_path == "restored.bin"
+            ),
+            "Try again walk should recover and display matched files"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
