@@ -101,7 +101,7 @@ pub fn init_thread() {
 
 static MONITOR: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
-fn monitor_active() -> bool {
+pub(crate) fn monitor_active() -> bool {
     ACTIVE.load(Relaxed) || EXTRA_ACTIVE.load(Relaxed) > 0
 }
 
@@ -115,20 +115,27 @@ pub fn set_active(on: bool) {
 
 /// RAII guard keeping the pace monitor awake for on-demand background walks
 /// without clobbering `scanner.rs`'s `set_active(bool)` state.
-pub struct ActiveGuard;
+pub struct ActiveGuard(&'static AtomicU32);
+
+impl ActiveGuard {
+    fn enter(count: &'static AtomicU32) -> Self {
+        count.fetch_add(1, Relaxed);
+        Self(count)
+    }
+}
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        EXTRA_ACTIVE.fetch_sub(1, Relaxed);
+        self.0.fetch_sub(1, Relaxed);
     }
 }
 
 pub fn enter_active() -> ActiveGuard {
-    EXTRA_ACTIVE.fetch_add(1, Relaxed);
+    let guard = ActiveGuard::enter(&EXTRA_ACTIVE);
     if let Some(t) = MONITOR.get() {
         t.unpark();
     }
-    ActiveGuard
+    guard
 }
 
 /// Hysteresis for the disk signal.
@@ -248,5 +255,18 @@ mod tests {
             decide(Mode::Adaptive, Some(60_000), Some(0.0), &mut d),
             FAST
         );
+    }
+
+    #[test]
+    fn nested_guards_stay_counted_until_all_drop() {
+        // Its own count: other tests run walks that hold `EXTRA_ACTIVE` meanwhile.
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let first = ActiveGuard::enter(&COUNT);
+        let second = ActiveGuard::enter(&COUNT);
+        assert_eq!(COUNT.load(Relaxed), 2);
+        drop(first);
+        assert_eq!(COUNT.load(Relaxed), 1);
+        drop(second);
+        assert_eq!(COUNT.load(Relaxed), 0);
     }
 }

@@ -3578,7 +3578,7 @@ impl HardLinkTracker {
         }
     }
 
-    fn merge(&mut self, other: Self) {
+    fn merge(&mut self, mut other: Self) {
         self.sample.logical_bytes = self
             .sample
             .logical_bytes
@@ -3608,8 +3608,10 @@ impl HardLinkTracker {
             .unreadable
             .saturating_add(other.sample.unreadable);
 
-        if self.seen_links.is_empty() {
-            self.seen_links = other.seen_links;
+        if other.seen_links.len() > self.seen_links.len() {
+            std::mem::swap(&mut self.seen_links, &mut other.seen_links);
+        }
+        if other.seen_links.is_empty() {
             return;
         }
         for (key, (other_total, other_seen, other_alloc)) in other.seen_links {
@@ -3807,12 +3809,91 @@ fn query_file_allocation(path: &Path) -> FileAllocation {
     }
 }
 
+#[cfg(windows)]
+type WorkerTrackerSlot = (HardLinkTracker, Vec<u16>);
+#[cfg(not(windows))]
+type WorkerTrackerSlot = HardLinkTracker;
+
+/// Per-worker `HardLinkTracker` pool (plus a reusable UTF-16 path buffer on
+/// Windows) shared across a full `walk_disk_space_dir` traversal so tracker
+/// creation and merging scale with Rayon worker threads rather than branching
+/// directories.
+struct WorkerTrackers {
+    slots: Vec<std::sync::Mutex<Option<WorkerTrackerSlot>>>,
+    fallback: std::sync::Mutex<Option<WorkerTrackerSlot>>,
+    #[cfg(test)]
+    created: std::sync::atomic::AtomicUsize,
+}
+
+impl WorkerTrackers {
+    fn new() -> Self {
+        let slots = (0..rayon::current_num_threads())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        Self {
+            slots,
+            fallback: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            created: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Runs `f` with the current Rayon worker's tracker slot (lazily
+    /// initialized), or `fallback` when called outside a Rayon worker thread.
+    /// Callers must not recurse or schedule Rayon work inside `f`.
+    fn with_local<R>(&self, f: impl FnOnce(&mut WorkerTrackerSlot) -> R) -> R {
+        let slot = rayon::current_thread_index()
+            .and_then(|idx| self.slots.get(idx))
+            .unwrap_or(&self.fallback);
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_or_insert_with(|| {
+            #[cfg(test)]
+            self.created.fetch_add(1, Ordering::Relaxed);
+            #[cfg(windows)]
+            {
+                (HardLinkTracker::default(), Vec::with_capacity(268))
+            }
+            #[cfg(not(windows))]
+            {
+                HardLinkTracker::default()
+            }
+        });
+        f(entry)
+    }
+
+    fn into_merged(self) -> HardLinkTracker {
+        let mut iter = self
+            .slots
+            .into_iter()
+            .chain(std::iter::once(self.fallback))
+            .filter_map(|slot| {
+                let entry = slot.into_inner().unwrap_or_else(|e| e.into_inner())?;
+                #[cfg(windows)]
+                let tracker = entry.0;
+                #[cfg(not(windows))]
+                let tracker = entry;
+                Some(tracker)
+            });
+        let Some(mut acc) = iter.next() else {
+            return HardLinkTracker::default();
+        };
+        for tracker in iter {
+            acc.merge(tracker);
+        }
+        acc
+    }
+
+    #[cfg(test)]
+    fn created_count(&self) -> usize {
+        self.created.load(Ordering::Relaxed)
+    }
+}
+
 fn walk_disk_space_dir(
     dir: &Path,
-    tracker: &mut HardLinkTracker,
+    trackers: &WorkerTrackers,
     cancel: &AtomicBool,
     progress: &std::sync::atomic::AtomicU64,
-    #[cfg(windows)] wide_buf: &mut Vec<u16>,
 ) {
     if cancel.load(Ordering::Relaxed) {
         return;
@@ -3822,127 +3903,106 @@ fn walk_disk_space_dir(
     let mut entry_count = 0u32;
     let mut dir_progress = 0u64;
 
-    #[cfg(windows)]
-    let prefix_len = {
-        use std::os::windows::ffi::OsStrExt;
-        write_windows_extended_dir_prefix(dir.as_os_str().encode_wide(), wide_buf);
-        wide_buf.len()
-    };
     #[cfg(not(windows))]
     let mut file_path = dir.to_path_buf();
 
-    let res = crate::walk::list_dir(dir, &mut |e| {
-        if cancelled_in_dir {
-            return;
-        }
-        entry_count = entry_count.wrapping_add(1);
-        if entry_count & 63 == 0 && cancel.load(Ordering::Relaxed) {
-            cancelled_in_dir = true;
-            return;
-        }
-        if e.is_link {
-            return;
-        }
-        if e.is_dir {
-            subdirs.push(e.join_to(dir));
-            return;
-        }
-        if e.cloud {
-            tracker.sample.cloud_files_skipped =
-                tracker.sample.cloud_files_skipped.saturating_add(1);
+    trackers.with_local(|slot| {
+        #[cfg(windows)]
+        let (tracker, wide_buf) = slot;
+        #[cfg(not(windows))]
+        let tracker = slot;
+
+        #[cfg(windows)]
+        let prefix_len = {
+            use std::os::windows::ffi::OsStrExt;
+            write_windows_extended_dir_prefix(dir.as_os_str().encode_wide(), wide_buf);
+            wide_buf.len()
+        };
+
+        let res = crate::walk::list_dir(dir, &mut |e| {
+            if cancelled_in_dir {
+                return;
+            }
+            entry_count = entry_count.wrapping_add(1);
+            if entry_count & 63 == 0 && cancel.load(Ordering::Relaxed) {
+                cancelled_in_dir = true;
+                return;
+            }
+            if e.is_link {
+                return;
+            }
+            if e.is_dir {
+                subdirs.push(e.join_to(dir));
+                return;
+            }
+            if e.cloud {
+                tracker.sample.cloud_files_skipped =
+                    tracker.sample.cloud_files_skipped.saturating_add(1);
+                dir_progress += 1;
+                if dir_progress >= 256 {
+                    progress.fetch_add(dir_progress, Ordering::Relaxed);
+                    dir_progress = 0;
+                }
+                return;
+            }
+
+            #[cfg(windows)]
+            let alloc = {
+                wide_buf.truncate(prefix_len);
+                wide_buf.extend_from_slice(e.raw_name_wide());
+                wide_buf.push(0);
+                // SAFETY: `wide_buf` is NUL-terminated immediately above.
+                unsafe { query_file_allocation_wide(wide_buf.as_ptr()) }
+            };
+            #[cfg(not(windows))]
+            let alloc = {
+                file_path.push(e.raw_name_os());
+                let alloc = query_file_allocation(&file_path);
+                file_path.pop();
+                alloc
+            };
+
+            match alloc {
+                FileAllocation::Measured { allocated, link } => {
+                    tracker.record_file(e.size, allocated, link);
+                }
+                #[cfg(windows)]
+                FileAllocation::CloudOnly => {
+                    tracker.sample.cloud_files_skipped =
+                        tracker.sample.cloud_files_skipped.saturating_add(1);
+                }
+                FileAllocation::SkipLink => {}
+                FileAllocation::Unreadable => {
+                    tracker.sample.unreadable = tracker.sample.unreadable.saturating_add(1);
+                }
+            }
             dir_progress += 1;
             if dir_progress >= 256 {
                 progress.fetch_add(dir_progress, Ordering::Relaxed);
                 dir_progress = 0;
             }
-            return;
-        }
-
-        #[cfg(windows)]
-        let alloc = {
-            wide_buf.truncate(prefix_len);
-            wide_buf.extend_from_slice(e.raw_name_wide());
-            wide_buf.push(0);
-            // SAFETY: `wide_buf` is NUL-terminated immediately above.
-            unsafe { query_file_allocation_wide(wide_buf.as_ptr()) }
-        };
-        #[cfg(not(windows))]
-        let alloc = {
-            file_path.push(e.raw_name_os());
-            let alloc = query_file_allocation(&file_path);
-            file_path.pop();
-            alloc
-        };
-
-        match alloc {
-            FileAllocation::Measured { allocated, link } => {
-                tracker.record_file(e.size, allocated, link);
-            }
-            #[cfg(windows)]
-            FileAllocation::CloudOnly => {
-                tracker.sample.cloud_files_skipped =
-                    tracker.sample.cloud_files_skipped.saturating_add(1);
-            }
-            FileAllocation::SkipLink => {}
-            FileAllocation::Unreadable => {
-                tracker.sample.unreadable = tracker.sample.unreadable.saturating_add(1);
-            }
-        }
-        dir_progress += 1;
-        if dir_progress >= 256 {
-            progress.fetch_add(dir_progress, Ordering::Relaxed);
-            dir_progress = 0;
+        });
+        if res.is_err() && !cancelled_in_dir && !cancel.load(Ordering::Relaxed) {
+            tracker.sample.unreadable = tracker.sample.unreadable.saturating_add(1);
         }
     });
+
     if dir_progress > 0 {
         progress.fetch_add(dir_progress, Ordering::Relaxed);
     }
-    if cancelled_in_dir || cancel.load(Ordering::Relaxed) {
-        return;
-    }
-    if res.is_err() {
-        tracker.sample.unreadable = tracker.sample.unreadable.saturating_add(1);
-    }
-    if subdirs.is_empty() {
+    if cancelled_in_dir || cancel.load(Ordering::Relaxed) || subdirs.is_empty() {
         return;
     }
     if subdirs.len() == 1 {
         let sub = subdirs.pop().unwrap();
         drop(subdirs);
-        #[cfg(windows)]
-        walk_disk_space_dir(&sub, tracker, cancel, progress, wide_buf);
-        #[cfg(not(windows))]
-        walk_disk_space_dir(&sub, tracker, cancel, progress);
+        walk_disk_space_dir(&sub, trackers, cancel, progress);
         return;
     }
 
-    #[cfg(windows)]
-    let merged = subdirs
+    subdirs
         .into_par_iter()
-        .fold(
-            || (HardLinkTracker::default(), Vec::<u16>::with_capacity(268)),
-            |(mut acc, mut buf), sub| {
-                walk_disk_space_dir(&sub, &mut acc, cancel, progress, &mut buf);
-                (acc, buf)
-            },
-        )
-        .map(|(acc, _)| acc)
-        .reduce(HardLinkTracker::default, |mut a, b| {
-            a.merge(b);
-            a
-        });
-    #[cfg(not(windows))]
-    let merged = subdirs
-        .into_par_iter()
-        .fold(HardLinkTracker::default, |mut acc, sub| {
-            walk_disk_space_dir(&sub, &mut acc, cancel, progress);
-            acc
-        })
-        .reduce(HardLinkTracker::default, |mut a, b| {
-            a.merge(b);
-            a
-        });
-    tracker.merge(merged);
+        .for_each(|sub| walk_disk_space_dir(&sub, trackers, cancel, progress));
 }
 
 /// Measures allocated disk space and hard-link sharing for `root` on demand.
@@ -3955,37 +4015,33 @@ pub fn sample_disk_space(
     cancel: &AtomicBool,
     progress: &std::sync::atomic::AtomicU64,
 ) -> DiskSpaceSample {
-    let mut tracker = HardLinkTracker::default();
     if cancel.load(Ordering::Relaxed) {
-        return tracker.finish(true);
+        return HardLinkTracker::default().finish(true);
     }
     match inspect_path_kind(root) {
         PathKind::Link => {
+            let mut tracker = HardLinkTracker::default();
             tracker.sample.root_issue = Some(DiskSpaceRootIssue::Link);
             return tracker.finish(false);
         }
         PathKind::NotFound => {
+            let mut tracker = HardLinkTracker::default();
             tracker.sample.root_issue = Some(DiskSpaceRootIssue::NotFound);
             return tracker.finish(false);
         }
         PathKind::Unreadable(_) => {
+            let mut tracker = HardLinkTracker::default();
             tracker.sample.root_issue = Some(DiskSpaceRootIssue::Unreadable);
             return tracker.finish(false);
         }
         PathKind::Dir | PathKind::File(_) => {}
     }
 
-    #[cfg(windows)]
-    {
-        let mut wide_buf: Vec<u16> = Vec::with_capacity(268);
-        walk_disk_space_dir(root, &mut tracker, cancel, progress, &mut wide_buf);
-    }
-    #[cfg(not(windows))]
-    {
-        walk_disk_space_dir(root, &mut tracker, cancel, progress);
-    }
-
-    tracker.finish(cancel.load(Ordering::Relaxed))
+    let trackers = WorkerTrackers::new();
+    walk_disk_space_dir(root, &trackers, cancel, progress);
+    trackers
+        .into_merged()
+        .finish(cancel.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -6040,6 +6096,184 @@ mod tests {
 
             let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_link_tracker_merge_swap_preserves_identical_sample() {
+        let build_pair = || {
+            let mut small = HardLinkTracker::default();
+            // Single-link file + 2 hard-linked files (one overlapping with large, one disjoint).
+            small.record_file(12_000, 8_192, Some((1, 1, 1)));
+            small.record_file(40_000, 32_768, Some((1, 10, 3)));
+            small.record_file(40_000, 32_768, Some((1, 10, 3)));
+            small.record_file(24_000, 24_576, Some((1, 20, 4)));
+            small.sample.cloud_files_skipped = 2;
+            small.sample.unreadable = 1;
+
+            let mut large = HardLinkTracker::default();
+            // Overlap with small on file 10 (total_nlink=3 -> becomes internal-only)
+            // and file 20 (total_nlink=5 > small's 4 -> remains external).
+            large.record_file(40_000, 32_768, Some((1, 10, 3)));
+            large.record_file(24_000, 24_576, Some((1, 20, 5)));
+            large.record_file(24_000, 24_576, Some((1, 20, 5)));
+            // Many distinct hard-linked files so large.seen_links.len() >> small.seen_links.len().
+            for id in 100..600u64 {
+                let nlink = if id % 3 == 0 { 2 } else { 3 };
+                large.record_file(16_000, 16_384, Some((1, id, nlink)));
+                if id % 2 == 0 {
+                    large.record_file(16_000, 16_384, Some((1, id, nlink)));
+                }
+            }
+            large.record_file(9_000, 8_192, Some((1, 2, 1)));
+            large.sample.cloud_files_skipped = 7;
+            large.sample.unreadable = 4;
+            (small, large)
+        };
+
+        // Serial reference combining all records in one tracker.
+        let mut serial = HardLinkTracker::default();
+        serial.record_file(12_000, 8_192, Some((1, 1, 1)));
+        serial.record_file(40_000, 32_768, Some((1, 10, 3)));
+        serial.record_file(40_000, 32_768, Some((1, 10, 3)));
+        serial.record_file(24_000, 24_576, Some((1, 20, 4)));
+        serial.record_file(40_000, 32_768, Some((1, 10, 3)));
+        serial.record_file(24_000, 24_576, Some((1, 20, 5)));
+        serial.record_file(24_000, 24_576, Some((1, 20, 5)));
+        for id in 100..600u64 {
+            let nlink = if id % 3 == 0 { 2 } else { 3 };
+            serial.record_file(16_000, 16_384, Some((1, id, nlink)));
+            if id % 2 == 0 {
+                serial.record_file(16_000, 16_384, Some((1, id, nlink)));
+            }
+        }
+        serial.record_file(9_000, 8_192, Some((1, 2, 1)));
+        serial.sample.cloud_files_skipped = 9;
+        serial.sample.unreadable = 5;
+        let expected = serial.finish(false);
+
+        // Large child merged into small parent (triggers seen_links swap).
+        let (mut small_into_parent, large_child) = build_pair();
+        assert!(large_child.seen_links.len() > small_into_parent.seen_links.len());
+        small_into_parent.merge(large_child);
+        assert_eq!(small_into_parent.finish(false), expected);
+
+        // Small child merged into large parent (no swap).
+        let (small_child, mut large_parent) = build_pair();
+        assert!(large_parent.seen_links.len() > small_child.seen_links.len());
+        large_parent.merge(small_child);
+        assert_eq!(large_parent.finish(false), expected);
+
+        // Merging an empty tracker into a populated tracker and vice versa.
+        let (_, mut populated) = build_pair();
+        let populated_expected = build_pair().1.finish(false);
+        populated.merge(HardLinkTracker::default());
+        assert_eq!(populated.finish(false), populated_expected);
+
+        let mut empty = HardLinkTracker::default();
+        empty.merge(build_pair().1);
+        assert_eq!(empty.finish(false), populated_expected);
+    }
+
+    #[test]
+    fn sample_disk_space_reuses_worker_trackers_across_branching_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "mopper-disk-space-worker-trackers-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let payload = vec![b'w'; 8 * 1024];
+        // Build 4 top-level dirs x 10 subdirs (40+ branching directories) with files.
+        for a in 0..4 {
+            for b in 0..10 {
+                let leaf = root.join(format!("a_{a}")).join(format!("b_{b}"));
+                std::fs::create_dir_all(&leaf).unwrap();
+                for f in 0..3 {
+                    std::fs::write(leaf.join(format!("f_{f}.bin")), &payload).unwrap();
+                }
+            }
+        }
+        // Cross-branch internal hard link across 3 distant leaves.
+        let cross_src = root.join("a_0").join("b_0").join("cross.bin");
+        std::fs::write(&cross_src, &payload).unwrap();
+        std::fs::hard_link(
+            &cross_src,
+            root.join("a_2").join("b_5").join("cross_l1.bin"),
+        )
+        .unwrap();
+        std::fs::hard_link(
+            &cross_src,
+            root.join("a_3").join("b_9").join("cross_l2.bin"),
+        )
+        .unwrap();
+        // Cross-branch external hard link (2 inside + 1 outside).
+        let ext_src = root.join("a_1").join("b_2").join("ext.bin");
+        std::fs::write(&ext_src, &payload).unwrap();
+        std::fs::hard_link(&ext_src, root.join("a_3").join("b_4").join("ext_in.bin")).unwrap();
+        std::fs::hard_link(&ext_src, outside.join("ext_out.bin")).unwrap();
+
+        // 1-thread reference run.
+        let single_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let progress_ref = std::sync::atomic::AtomicU64::new(0);
+        let expected = single_pool.install(|| sample_disk_space(&root, &cancel, &progress_ref));
+        assert_eq!(expected.files_measured, 4 * 10 * 3 + 3 + 2);
+        assert_eq!(expected.internal_hard_links, 3);
+        assert_eq!(expected.external_hard_link_files, 1);
+
+        // 4-thread pool: tracker creation stays bounded by worker thread count (<= 4),
+        // not the 40+ branching directories.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let progress_pool = std::sync::atomic::AtomicU64::new(0);
+        let (created_in_pool, pooled_sample) = pool.install(|| {
+            let trackers = WorkerTrackers::new();
+            walk_disk_space_dir(&root, &trackers, &cancel, &progress_pool);
+            let created = trackers.created_count();
+            (created, trackers.into_merged().finish(false))
+        });
+        assert!(
+            (1..=4).contains(&created_in_pool),
+            "expected 1..=4 worker trackers for 4-thread pool, got {created_in_pool}"
+        );
+        assert_eq!(pooled_sample, expected);
+        assert_eq!(
+            progress_pool.load(Ordering::Relaxed),
+            expected.files_measured
+        );
+
+        // Direct call outside a Rayon pool (exercises fallback slot for root).
+        let progress_direct = std::sync::atomic::AtomicU64::new(0);
+        let direct_sample = sample_disk_space(&root, &cancel, &progress_direct);
+        assert_eq!(direct_sample, expected);
+        assert_eq!(
+            progress_direct.load(Ordering::Relaxed),
+            expected.files_measured
+        );
+
+        // Immediate cancellation creates zero worker trackers.
+        let cancel_now = AtomicBool::new(true);
+        let progress_cancel = std::sync::atomic::AtomicU64::new(0);
+        let (created_cancelled, cancelled_sample) = pool.install(|| {
+            let trackers = WorkerTrackers::new();
+            walk_disk_space_dir(&root, &trackers, &cancel_now, &progress_cancel);
+            let created = trackers.created_count();
+            (created, trackers.into_merged().finish(true))
+        });
+        assert_eq!(created_cancelled, 0);
+        assert!(cancelled_sample.cancelled);
+        assert_eq!(cancelled_sample.files_measured, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

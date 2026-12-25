@@ -147,6 +147,8 @@ pub enum IoContext {
     StartInspectThread,
     /// Starting the background largest-files scan thread.
     StartLargestFilesThread,
+    /// Starting the background file-preview thread.
+    StartPreviewThread,
     /// Starting the elevated measuring helper (`ShellExecuteExW` / process spawn).
     #[cfg(any(windows, test))]
     ElevatedStart,
@@ -289,6 +291,10 @@ fn classify_parts(
         ),
         IoContext::StartLargestFilesThread => UserError::with_next_step(
             "Mopper couldn't start scanning this drive for largest files.",
+            "Close other busy apps and try again.",
+        ),
+        IoContext::StartPreviewThread => UserError::with_next_step(
+            "Mopper couldn't start the file preview.",
             "Close other busy apps and try again.",
         ),
         #[cfg(any(windows, test))]
@@ -863,6 +869,21 @@ mod tests {
         assert!(!largest_thread.message().contains("1455"));
         assert_eq!(
             largest_thread.technical(),
+            Some("os error 1455: paging file too small")
+        );
+
+        let preview_thread = classify_io_error(
+            &io::Error::other("os error 1455: paging file too small"),
+            IoContext::StartPreviewThread,
+        );
+        assert_eq!(
+            preview_thread.message(),
+            "Mopper couldn't start the file preview. Close other busy apps and try again."
+        );
+        assert!(preview_thread.next_step.is_some());
+        assert!(!preview_thread.message().contains("1455"));
+        assert_eq!(
+            preview_thread.technical(),
             Some("os error 1455: paging file too small")
         );
     }
