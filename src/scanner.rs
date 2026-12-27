@@ -54,10 +54,11 @@ pub struct Scan {
 
 impl Scan {
     /// Cooperatively stop the active scan pass while keeping the scanner
-    /// thread alive for a later `Rescan` or `ScanDrive`.
-    pub fn stop(&self) {
+    /// thread alive for a later `Rescan` or `ScanDrive`. Returns `false` if
+    /// the scanner thread has already exited.
+    pub fn stop(&self) -> bool {
         self.cancel.store(true, Relaxed);
-        let _ = self.commands.send(Command::Stop);
+        self.commands.send(Command::Stop).is_ok()
     }
 }
 

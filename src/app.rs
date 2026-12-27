@@ -1996,6 +1996,11 @@ pub struct MopperApp {
     /// *Scan again* was clicked and the scanner hasn't started over yet:
     /// what it sends until then belongs to the last scan and is dropped.
     restarting: bool,
+    /// True once a disconnected scanner channel has been recovered, so
+    /// recovery runs once per dead scanner until a new scanner is started.
+    scanner_disconnected: bool,
+    /// Spawns a fresh scanner thread when the previous one has exited; tests swap it.
+    start_scan_fn: fn() -> Scan,
     /// The drive that was selected before *Scan again*, chosen again once
     /// the new drive list arrives.
     reselect: Option<PathBuf>,
@@ -2143,6 +2148,8 @@ impl MopperApp {
             scan_stopped: false,
             stopping_scan: false,
             restarting: false,
+            scanner_disconnected: false,
+            start_scan_fn: || crate::scanner::start(repaint_window()),
             reselect: None,
             can_elevate: elevated::available(),
             retry: None,
@@ -3137,8 +3144,39 @@ impl MopperApp {
     /// Cooperatively stop the active scan pass.
     fn stop_scan(&mut self) {
         if self.scans_running > 0 && !self.restarting && !self.stopping_scan {
-            self.stopping_scan = true;
-            self.scan.stop();
+            if self.scan.stop() {
+                self.stopping_scan = true;
+            } else {
+                self.handle_scanner_disconnect();
+            }
+        }
+    }
+
+    /// Recovers UI and scan state once when the background scanner thread exits
+    /// unexpectedly and its channels disconnect.
+    fn handle_scanner_disconnect(&mut self) {
+        if self.scanner_disconnected {
+            return;
+        }
+        self.scanner_disconnected = true;
+        let was_active = self.scans_running > 0 || self.restarting;
+        self.scans_running = 0;
+        self.restarting = false;
+        self.stopping_scan = false;
+        self.scan.progress.drive.store(usize::MAX, Relaxed);
+        if was_active {
+            for d in &mut self.drives {
+                if matches!(d.status, DriveStatus::Scanning(_) | DriveStatus::Queued) {
+                    d.status = DriveStatus::Failed(crate::errors::UserError::with_next_step(
+                        "Scanning stopped unexpectedly before this drive finished.",
+                        "Try scanning again.",
+                    ));
+                }
+            }
+            if !self.auto_done {
+                self.scan_stopped = true;
+            }
+            self.phase = "Scan stopped unexpectedly".into();
         }
     }
 
@@ -3586,12 +3624,23 @@ impl MopperApp {
             Ok(()) => self.restarting = true,
             // The scanner thread has stopped (it only does when Mopper
             // closes, or if it failed): start a new one.
-            Err(_) => self.scan = crate::scanner::start(repaint_window()),
+            Err(_) => {
+                self.scan = (self.start_scan_fn)();
+                self.scanner_disconnected = false;
+            }
         }
     }
 
     fn drain_events(&mut self) {
-        while let Ok(e) = self.scan.events.try_recv() {
+        loop {
+            let e = match self.scan.events.try_recv() {
+                Ok(e) => e,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.handle_scanner_disconnect();
+                    break;
+                }
+            };
             if self.restarting {
                 if matches!(e, ScanEvent::Restarted) {
                     self.restarting = false;
@@ -6756,8 +6805,8 @@ impl MopperApp {
                 self.scan_drive_blocker().is_none()
             };
             if allowed {
-                if let Some(s) = self.drives.get_mut(d) {
-                    let cmd = if is_rescan {
+                let cmd = self.drives.get(d).and_then(|s| {
+                    if is_rescan {
                         Some(Command::RescanDriveTree(d))
                     } else if matches!(
                         s.status,
@@ -6766,9 +6815,11 @@ impl MopperApp {
                         Some(Command::ScanDrive(d))
                     } else {
                         None
-                    };
-                    if let Some(cmd) = cmd {
-                        if self.scan.commands.send(cmd).is_ok() {
+                    }
+                });
+                if let Some(cmd) = cmd {
+                    if self.scan.commands.send(cmd).is_ok() {
+                        if let Some(s) = self.drives.get_mut(d) {
                             let root = s.info.root.clone();
                             s.status = DriveStatus::Queued;
                             let old_tree = std::mem::replace(
@@ -6794,6 +6845,11 @@ impl MopperApp {
                             if !is_rescan {
                                 self.clear_drive_findings(d);
                             }
+                        }
+                    } else {
+                        self.handle_scanner_disconnect();
+                        if self.can_scan_again() {
+                            self.scan_again();
                         }
                     }
                 }
@@ -21840,7 +21896,9 @@ mod tests {
     /// names, every kind of row, personal data, a row Mopper never cleans,
     /// lower bounds, and the widest amounts `fmt_bytes` writes.
     fn showcase() -> MopperApp {
-        let (mut app, _events) = bare_app(KnownDirs::default());
+        let (mut app, events) = bare_app(KnownDirs::default());
+        // Keep the mock event sender alive so draw() does not see a disconnected scanner.
+        std::mem::forget(events);
         let c = PathBuf::from(r"C:\");
         let mut cd = test_drive(&c);
         cd.label = "Windows".into();
@@ -28959,7 +29017,8 @@ mod tests {
 
     fn keyboard_test_app() -> (MopperApp, std::sync::mpsc::Receiver<Command>) {
         let (events_tx, events) = std::sync::mpsc::channel();
-        drop(events_tx);
+        // Keep the mock event sender alive so draw() does not treat the live command channel as disconnected.
+        std::mem::forget(events_tx);
         let (commands, commands_rx) = std::sync::mpsc::channel();
         let progress = Arc::new(Progress::default());
         progress.drive.store(usize::MAX, Relaxed);
@@ -62749,6 +62808,459 @@ mod tests {
                 app.preview_cache.entries.is_empty(),
                 "post-uninstall leftover merge must clear preview_cache"
             );
+        }
+    }
+
+    mod scanner_disconnect_tests {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc::{Receiver, Sender};
+
+        fn channel_scan(
+            active_drive: usize,
+        ) -> (Scan, Sender<ScanEvent>, Receiver<Command>, Arc<AtomicBool>) {
+            let (events_tx, events) = std::sync::mpsc::channel();
+            let (commands, commands_rx) = std::sync::mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let progress = Arc::new(Progress {
+                drive: AtomicUsize::new(active_drive),
+                ..Default::default()
+            });
+            let scan = Scan {
+                events,
+                commands,
+                cancel: cancel.clone(),
+                shutdown: Arc::new(AtomicBool::new(false)),
+                progress,
+            };
+            (scan, events_tx, commands_rx, cancel)
+        }
+
+        fn drive_done(drive: usize, seconds: f32) -> ScanEvent {
+            ScanEvent::DriveDone {
+                drive,
+                seconds,
+                files: 0,
+                dirs: 0,
+                bytes: 0,
+                unreadable: 0,
+                denied: vec![],
+            }
+        }
+
+        #[test]
+        fn disconnect_during_active_scan_recovers_state_and_stops_repaints() {
+            static SPAWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+            fn fake_spawn() -> Scan {
+                SPAWN_COUNT.fetch_add(1, Ordering::Relaxed);
+                let (events_tx, events) = std::sync::mpsc::channel();
+                let (commands, commands_rx) = std::sync::mpsc::channel();
+                std::mem::forget(events_tx);
+                std::mem::forget(commands_rx);
+                Scan {
+                    events,
+                    commands,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    shutdown: Arc::new(AtomicBool::new(false)),
+                    progress: Arc::new(Progress {
+                        drive: AtomicUsize::new(usize::MAX),
+                        ..Default::default()
+                    }),
+                }
+            }
+
+            let before_spawns = SPAWN_COUNT.load(Ordering::Relaxed);
+            let (scan, events_tx, commands_rx, _cancel) = channel_scan(1);
+            let mut app = MopperApp::with(scan, KnownDirs::default());
+            app.flush_history();
+            app.can_elevate = true;
+            app.start_scan_fn = fake_spawn;
+
+            let c = PathBuf::from(r"C:\");
+            let d = PathBuf::from(r"D:\");
+            let e = PathBuf::from(r"E:\");
+            let f = PathBuf::from(r"F:\");
+            let mut f_usb = test_drive(&f);
+            f_usb.kind = DriveKind::Removable;
+            events_tx
+                .send(ScanEvent::Drives(vec![
+                    test_drive(&c),
+                    test_drive(&d),
+                    test_drive(&e),
+                    f_usb,
+                ]))
+                .unwrap();
+            events_tx
+                .send(ScanEvent::DriveDone {
+                    drive: 0,
+                    seconds: 1.0,
+                    files: 0,
+                    dirs: 0,
+                    bytes: 0,
+                    unreadable: 1,
+                    denied: vec![PathBuf::from(r"C:\Protected")],
+                })
+                .unwrap();
+            events_tx
+                .send(ScanEvent::DriveRootFiles {
+                    drive: 1,
+                    files: vec![],
+                    bytes: 0,
+                })
+                .unwrap();
+            app.drain_events();
+
+            assert!(matches!(app.drives[0].status, DriveStatus::Done(_)));
+            assert!(matches!(app.drives[1].status, DriveStatus::Scanning(_)));
+            assert!(matches!(app.drives[2].status, DriveStatus::Queued));
+            assert!(matches!(app.drives[3].status, DriveStatus::NotScanned));
+            assert!(app.is_active());
+            assert!(app.is_actively_working());
+            assert!(app.scan_again_blocker().is_some());
+            assert!(app.uninstall_blocker().is_some());
+            assert!(app.largest_files_blocker().is_some());
+            assert!(!app.can_retry());
+
+            // Scanner thread exits mid-scan.
+            drop(events_tx);
+            drop(commands_rx);
+            app.drain_events();
+
+            assert_eq!(app.scans_running, 0);
+            assert!(!app.restarting);
+            assert!(!app.stopping_scan);
+            assert!(app.scanner_disconnected);
+            assert_eq!(app.scan.progress.drive.load(Ordering::Relaxed), usize::MAX);
+            assert!(!app.is_active());
+            assert!(!app.is_actively_working());
+            assert!(app.scan_stopped);
+            assert_eq!(app.phase, "Scan stopped unexpectedly");
+            assert!(app.scan_again_blocker().is_none());
+            assert!(app.uninstall_blocker().is_none());
+            assert!(app.largest_files_blocker().is_none());
+            assert!(app.can_retry());
+
+            // Completed and untouched drives are preserved; active/queued drives fail cleanly.
+            assert!(matches!(app.drives[0].status, DriveStatus::Done(_)));
+            assert!(matches!(app.drives[3].status, DriveStatus::NotScanned));
+            for idx in [1, 2] {
+                match &app.drives[idx].status {
+                    DriveStatus::Failed(err) => {
+                        let msg = err.message();
+                        assert!(
+                            msg.contains("stopped unexpectedly")
+                                && msg.contains("Try scanning again"),
+                            "unexpected recovery copy: {msg}"
+                        );
+                        for jargon in ["channel", "thread", "panic", "mpsc", "disconnect"] {
+                            assert!(
+                                !msg.to_ascii_lowercase().contains(jargon),
+                                "recovery copy leaked internal jargon ({jargon}): {msg}"
+                            );
+                        }
+                    }
+                    other => panic!("drive {idx} expected Failed, got {other:?}"),
+                }
+            }
+
+            // Polling again after recovery is a no-op.
+            app.drain_events();
+            assert_eq!(app.scans_running, 0);
+            assert!(app.scanner_disconnected);
+
+            // Selecting the failed drive renders "Try scanning again", and Scan again respawns.
+            app.drive_sel = 1;
+            let card =
+                painted(|ui| app.drive_prompt_card(ui, &app.drives[1], &mut Clicks::default()));
+            assert!(
+                card.iter().any(|t| t == "Try scanning again"),
+                "failed drive card should offer Try scanning again: {card:?}"
+            );
+
+            app.apply(Clicks {
+                scan_again: true,
+                ..Default::default()
+            });
+            assert_eq!(SPAWN_COUNT.load(Ordering::Relaxed), before_spawns + 1);
+            assert!(!app.scanner_disconnected);
+            assert_eq!(app.scans_running, 1);
+            assert!(!app.restarting);
+        }
+
+        #[test]
+        fn disconnect_during_restarting_unblocks_scan_again() {
+            let (scan, events_tx, commands_rx, _cancel) = channel_scan(usize::MAX);
+            let mut app = MopperApp::with(scan, KnownDirs::default());
+            app.flush_history();
+            events_tx
+                .send(ScanEvent::Drives(vec![test_drive(&PathBuf::from(r"C:\"))]))
+                .unwrap();
+            events_tx.send(ScanEvent::Done).unwrap();
+            app.drain_events();
+            assert!(app.can_scan_again());
+
+            // Click Scan again while old scanner is still open -> restarting = true.
+            app.apply(Clicks {
+                scan_again: true,
+                ..Default::default()
+            });
+            assert!(app.restarting);
+            assert_eq!(app.scans_running, 1);
+            assert!(matches!(commands_rx.try_recv(), Ok(Command::Rescan)));
+
+            // Scanner exits before emitting ScanEvent::Restarted.
+            drop(events_tx);
+            drop(commands_rx);
+            app.drain_events();
+
+            assert_eq!(app.scans_running, 0);
+            assert!(!app.restarting);
+            assert!(!app.stopping_scan);
+            assert!(app.scan_stopped);
+            assert_eq!(app.phase, "Scan stopped unexpectedly");
+            assert!(!app.is_active());
+            assert!(!app.is_actively_working());
+            assert!(app.can_scan_again());
+
+            let header = painted(|ui| app.header(ui, &mut Clicks::default()));
+            assert!(
+                header.iter().any(|t| t == "Scan stopped unexpectedly"),
+                "{header:?}"
+            );
+            assert!(header.iter().any(|t| t == "Scan again"), "{header:?}");
+        }
+
+        #[test]
+        fn disconnect_before_drives_arrive_shows_unexpected_stop_and_scan_again() {
+            let (scan, events_tx, commands_rx, _cancel) = channel_scan(usize::MAX);
+            let mut app = MopperApp::with(scan, KnownDirs::default());
+            app.flush_history();
+            assert!(app.drives.is_empty());
+            assert_eq!(app.scans_running, 1);
+
+            drop(events_tx);
+            drop(commands_rx);
+            app.drain_events();
+
+            assert_eq!(app.scans_running, 0);
+            assert!(!app.restarting);
+            assert!(app.scan_stopped);
+            assert_eq!(app.phase, "Scan stopped unexpectedly");
+            assert!(app.can_scan_again());
+
+            let header = painted(|ui| app.header(ui, &mut Clicks::default()));
+            assert!(
+                header.iter().any(|t| t == "Scan stopped unexpectedly"),
+                "{header:?}"
+            );
+            assert!(header.iter().any(|t| t == "Scan again"), "{header:?}");
+        }
+
+        #[test]
+        fn stop_scan_on_dead_channel_recovers_instead_of_sticking_on_stopping() {
+            let (scan, _events_tx, commands_rx, cancel) = channel_scan(0);
+            let mut app = MopperApp::with(scan, KnownDirs::default());
+            app.flush_history();
+            app.drives = vec![DriveState {
+                info: test_drive(&PathBuf::from(r"C:\")),
+                status: DriveStatus::Scanning(Instant::now()),
+                tree: DirNode::default(),
+                root_files: vec![],
+                denied: vec![],
+            }];
+
+            // Command receiver is gone before drain_events observes disconnect.
+            drop(commands_rx);
+            app.apply(Clicks {
+                stop_scan: true,
+                ..Default::default()
+            });
+
+            assert!(cancel.load(Ordering::Relaxed));
+            assert!(!app.stopping_scan, "must not stick on Stopping");
+            assert_eq!(app.scans_running, 0);
+            assert!(app.scanner_disconnected);
+            assert_eq!(app.scan.progress.drive.load(Ordering::Relaxed), usize::MAX);
+            assert!(!app.is_active());
+            assert!(!app.is_actively_working());
+            assert!(matches!(app.drives[0].status, DriveStatus::Failed(_)));
+            assert!(app.can_scan_again());
+
+            let header = painted(|ui| app.header(ui, &mut Clicks::default()));
+            assert!(!header.iter().any(|t| t == "Stopping"), "{header:?}");
+            assert!(header.iter().any(|t| t == "Scan again"), "{header:?}");
+        }
+
+        #[test]
+        fn normal_done_and_cooperative_stop_are_not_reported_as_failure_on_disconnect() {
+            // Normal finish followed by channel close.
+            {
+                let (scan, events_tx, commands_rx, _cancel) = channel_scan(usize::MAX);
+                let mut app = MopperApp::with(scan, KnownDirs::default());
+                app.flush_history();
+                events_tx
+                    .send(ScanEvent::Drives(vec![test_drive(&PathBuf::from(r"C:\"))]))
+                    .unwrap();
+                events_tx.send(drive_done(0, 0.5)).unwrap();
+                events_tx.send(ScanEvent::Done).unwrap();
+                drop(events_tx);
+                drop(commands_rx);
+                app.drain_events();
+
+                assert!(app.auto_done);
+                assert!(!app.scan_stopped);
+                assert_eq!(app.scans_running, 0);
+                assert!(app.scanner_disconnected);
+                assert_eq!(app.phase, "Scan complete");
+                assert!(matches!(app.drives[0].status, DriveStatus::Done(_)));
+                assert!(!app.is_active());
+            }
+
+            // Cooperative Stop followed by channel close.
+            {
+                let (scan, events_tx, commands_rx, _cancel) = channel_scan(usize::MAX);
+                let mut app = MopperApp::with(scan, KnownDirs::default());
+                app.flush_history();
+                events_tx
+                    .send(ScanEvent::Drives(vec![test_drive(&PathBuf::from(r"C:\"))]))
+                    .unwrap();
+                events_tx
+                    .send(ScanEvent::DriveRootFiles {
+                        drive: 0,
+                        files: vec![],
+                        bytes: 0,
+                    })
+                    .unwrap();
+                app.drain_events();
+
+                app.apply(Clicks {
+                    stop_scan: true,
+                    ..Default::default()
+                });
+                assert!(app.stopping_scan);
+                assert!(matches!(commands_rx.try_recv(), Ok(Command::Stop)));
+
+                events_tx.send(ScanEvent::Stopped).unwrap();
+                drop(events_tx);
+                drop(commands_rx);
+                app.drain_events();
+
+                assert!(app.scan_stopped);
+                assert!(!app.stopping_scan);
+                assert_eq!(app.scans_running, 0);
+                assert!(app.scanner_disconnected);
+                assert_eq!(app.phase, "Scan stopped");
+                assert!(matches!(app.drives[0].status, DriveStatus::Stopped));
+                assert!(!app.is_active());
+            }
+        }
+
+        #[test]
+        fn idle_disconnect_then_per_drive_scan_or_rescan_respawns_scanner() {
+            static RESPAWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+            fn fake_spawn() -> Scan {
+                RESPAWN_COUNT.fetch_add(1, Ordering::Relaxed);
+                let (events_tx, events) = std::sync::mpsc::channel();
+                let (commands, commands_rx) = std::sync::mpsc::channel();
+                std::mem::forget(events_tx);
+                std::mem::forget(commands_rx);
+                Scan {
+                    events,
+                    commands,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    shutdown: Arc::new(AtomicBool::new(false)),
+                    progress: Arc::new(Progress {
+                        drive: AtomicUsize::new(usize::MAX),
+                        ..Default::default()
+                    }),
+                }
+            }
+
+            let make_idle_disconnected = || {
+                let (scan, events_tx, commands_rx, _cancel) = channel_scan(usize::MAX);
+                let mut app = MopperApp::with(scan, KnownDirs::default());
+                app.flush_history();
+                app.start_scan_fn = fake_spawn;
+                let mut usb = test_drive(&PathBuf::from(r"D:\"));
+                usb.kind = DriveKind::Removable;
+                events_tx
+                    .send(ScanEvent::Drives(vec![
+                        test_drive(&PathBuf::from(r"C:\")),
+                        usb,
+                    ]))
+                    .unwrap();
+                events_tx.send(drive_done(0, 0.5)).unwrap();
+                events_tx.send(ScanEvent::Done).unwrap();
+                app.drain_events();
+                // Scanner exits while idle after Done.
+                drop(events_tx);
+                drop(commands_rx);
+                app.drain_events();
+                assert!(matches!(app.drives[0].status, DriveStatus::Done(_)));
+                assert!(matches!(app.drives[1].status, DriveStatus::NotScanned));
+                assert!(app.scanner_disconnected);
+                app
+            };
+
+            // 1. Per-drive Scan on an unscanned USB drive respawns the scanner.
+            {
+                let before = RESPAWN_COUNT.load(Ordering::Relaxed);
+                let mut app = make_idle_disconnected();
+                app.apply(Clicks {
+                    scan_drive: Some(1),
+                    ..Default::default()
+                });
+                assert_eq!(RESPAWN_COUNT.load(Ordering::Relaxed), before + 1);
+                assert!(!app.scanner_disconnected);
+                assert_eq!(app.scans_running, 1);
+                assert!(!app.restarting);
+            }
+
+            // 2. Per-drive Rescan on a completed drive respawns the scanner.
+            {
+                let before = RESPAWN_COUNT.load(Ordering::Relaxed);
+                let mut app = make_idle_disconnected();
+                app.apply(Clicks {
+                    scan_drive: Some(0),
+                    ..Default::default()
+                });
+                assert_eq!(RESPAWN_COUNT.load(Ordering::Relaxed), before + 1);
+                assert!(!app.scanner_disconnected);
+                assert_eq!(app.scans_running, 1);
+                assert!(!app.restarting);
+            }
+
+            // 3. Clicking "Try scanning again" (scan_drive) on a drive failed by disconnect respawns.
+            {
+                let before = RESPAWN_COUNT.load(Ordering::Relaxed);
+                let (scan, events_tx, commands_rx, _cancel) = channel_scan(0);
+                let mut app = MopperApp::with(scan, KnownDirs::default());
+                app.flush_history();
+                app.start_scan_fn = fake_spawn;
+                events_tx
+                    .send(ScanEvent::Drives(vec![test_drive(&PathBuf::from(r"C:\"))]))
+                    .unwrap();
+                events_tx
+                    .send(ScanEvent::DriveRootFiles {
+                        drive: 0,
+                        files: vec![],
+                        bytes: 0,
+                    })
+                    .unwrap();
+                app.drain_events();
+                drop(events_tx);
+                drop(commands_rx);
+                app.drain_events();
+                assert!(matches!(app.drives[0].status, DriveStatus::Failed(_)));
+
+                app.apply(Clicks {
+                    scan_drive: Some(0),
+                    ..Default::default()
+                });
+                assert_eq!(RESPAWN_COUNT.load(Ordering::Relaxed), before + 1);
+                assert!(!app.scanner_disconnected);
+                assert_eq!(app.scans_running, 1);
+            }
         }
     }
 }
