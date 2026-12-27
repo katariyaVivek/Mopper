@@ -668,19 +668,13 @@ fn pin_dir(dir: &Path) -> Result<Option<Held>, HistoryIoError> {
 /// the open handle that it is a plain file directly in `dir` within `MAX_FILE`.
 #[cfg(windows)]
 fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>, HistoryIoError> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
     };
     let path = dir.join(name);
-    let file = match std::fs::OpenOptions::new()
-        .access_mode(FILE_GENERIC_READ)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(&path)
-    {
+    let file = match platform::open_no_follow(&path, FILE_GENERIC_READ, FILE_SHARE_READ, true) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(HistoryIoError::Io(e)),
@@ -691,14 +685,10 @@ fn open_read_plain_file(dir: &Path, name: &str) -> Result<Option<std::fs::File>,
     {
         return Err(HistoryIoError::Guard("it isn't a plain file".into()));
     }
-    match platform::final_path(file.as_raw_handle()) {
-        Some(real)
-            if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => {}
-        _ => {
-            return Err(HistoryIoError::Guard(
-                "it moved while Mopper was checking it".into(),
-            ))
-        }
+    if !platform::matches_final_path(file.as_raw_handle(), dir, name) {
+        return Err(HistoryIoError::Guard(
+            "it moved while Mopper was checking it".into(),
+        ));
     }
     if meta.len() > MAX_FILE {
         return Err(HistoryIoError::Guard(
@@ -761,51 +751,41 @@ fn create_new_plain_file(path: &Path) -> io::Result<std::fs::File> {
 /// reparse point, or directory) and resolves directly inside `dir`.
 #[cfg(windows)]
 fn verify_plain_file_if_there(dir: &Path, name: &str) -> Result<(), HistoryIoError> {
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     let path = dir.join(name);
-    let file = match std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(&path)
-    {
+    let file = match platform::open_no_follow(
+        &path,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        true,
+    ) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(HistoryIoError::Io(e)),
     };
     let h = file.as_raw_handle();
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(h as _, &mut info) } == 0 {
-        return Err(HistoryIoError::Io(io::Error::last_os_error()));
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let info = platform::file_info_by_handle(h)?;
+    if info.is_reparse {
         return Err(HistoryIoError::Guard(format!(
             "{} is a link, and Mopper doesn't read or write through links",
             path.display()
         )));
     }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+    if info.is_dir {
         return Err(HistoryIoError::Guard(format!(
             "{} isn't a plain file",
             path.display()
         )));
     }
-    match platform::final_path(h) {
-        Some(real)
-            if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) =>
-        {
-            Ok(())
-        }
-        _ => Err(HistoryIoError::Guard(
+    if !platform::matches_final_path(h, dir, name) {
+        return Err(HistoryIoError::Guard(
             "it moved while Mopper was checking it".into(),
-        )),
+        ));
     }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -831,82 +811,41 @@ fn verify_plain_file_if_there(dir: &Path, name: &str) -> Result<(), HistoryIoErr
 /// and deletes through that handle (matching `clean::remove_checked`).
 #[cfg(windows)]
 fn remove_plain_file_if_there(dir: &Path, name: &str) -> Result<(), HistoryIoError> {
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle,
-        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, SYNCHRONIZE,
+        DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, SYNCHRONIZE,
     };
     let path = dir.join(name);
-    let file = match std::fs::OpenOptions::new()
-        .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(&path)
-    {
+    let file = match platform::open_no_follow(
+        &path,
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ,
+        true,
+    ) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(HistoryIoError::Io(e)),
     };
     let h = file.as_raw_handle();
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(h as _, &mut info) } == 0 {
-        return Err(HistoryIoError::Io(io::Error::last_os_error()));
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let info = platform::file_info_by_handle(h)?;
+    if info.is_reparse {
         return Err(HistoryIoError::Guard(format!(
             "{} is a link, and Mopper doesn't touch links",
             path.display()
         )));
     }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+    if info.is_dir {
         return Err(HistoryIoError::Guard(format!(
             "{} isn't a plain file",
             path.display()
         )));
     }
-    match platform::final_path(h) {
-        Some(real)
-            if platform::norm(&real) == platform::norm(&platform::long_path(dir).join(name)) => {}
-        _ => {
-            return Err(HistoryIoError::Guard(
-                "it moved while Mopper was checking it".into(),
-            ))
-        }
+    if !platform::matches_final_path(h, dir, name) {
+        return Err(HistoryIoError::Guard(
+            "it moved while Mopper was checking it".into(),
+        ));
     }
-    let ex = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    };
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            h as _,
-            FileDispositionInfoEx,
-            &ex as *const _ as *const _,
-            std::mem::size_of_val(&ex) as u32,
-        )
-    };
-    if ok == 0 {
-        let err = io::Error::last_os_error();
-        if !matches!(err.raw_os_error(), Some(1 | 50 | 87)) {
-            return Err(HistoryIoError::Io(err));
-        }
-        let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        if unsafe {
-            SetFileInformationByHandle(
-                h as _,
-                FileDispositionInfo,
-                &old as *const _ as *const _,
-                std::mem::size_of_val(&old) as u32,
-            )
-        } == 0
-        {
-            return Err(HistoryIoError::Io(io::Error::last_os_error()));
-        }
-    }
+    platform::delete_by_handle(h)?;
     drop(file);
     Ok(())
 }
