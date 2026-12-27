@@ -1570,8 +1570,13 @@ enum Stage {
     },
     /// The started uninstaller process closed while Windows still lists the
     /// app (cancelled, repaired, failed, or handed off to another window).
-    /// Non-blocking: offers *Check again* and *Close*.
-    StillListed { checked_again: bool },
+    /// Non-blocking, but Mopper goes on checking every second: many
+    /// uninstallers copy themselves elsewhere and close the first process
+    /// while their real window is still open. Offers *Check again* and *Close*.
+    StillListed {
+        checked: Instant,
+        checked_again: bool,
+    },
     /// Windows no longer lists it; Mopper looks for what it left.
     Looking {
         handle: std::thread::JoinHandle<uninstall::Left>,
@@ -5375,6 +5380,7 @@ impl MopperApp {
 
     /// Moves the uninstall along. Returns how soon to look again.
     fn poll_uninstall(&mut self) -> Option<Duration> {
+        let blocked = self.uninstall_blocker().is_some();
         let mut job = self.uninstall.take()?;
         let name = job.app.name.clone();
         let mut again = None;
@@ -5417,7 +5423,10 @@ impl MopperApp {
                 let now = Instant::now();
                 let exited = exited.or_else(|| process.as_ref().is_some_and(platform::UninstallProcess::has_exited).then_some(now));
                 match (self.os.listed)(&job.app) {
-                    true if exited.is_some_and(|e| e.elapsed() >= SETTLE) => Stage::StillListed { checked_again: false },
+                    true if exited.is_some_and(|e| e.elapsed() >= SETTLE) => {
+                        again = Some(Duration::from_secs(1));
+                        Stage::StillListed { checked: now, checked_again: false }
+                    }
                     true => {
                         again = Some(Duration::from_secs(1));
                         Stage::Waiting { checked: now, gone: None, process, started, exited }
@@ -5430,6 +5439,18 @@ impl MopperApp {
                         again = Some(Duration::from_secs(1));
                         Stage::Waiting { checked: now, gone: gone.or(Some(now)), process, started, exited }
                     }
+                }
+            }
+            // The first process handed over to another window (or the app was
+            // removed some other way): follow it to the end without a click.
+            // Held back while something else runs, then picked up.
+            Stage::StillListed { checked, checked_again } if checked.elapsed() >= Duration::from_secs(1) => {
+                let now = Instant::now();
+                again = Some(Duration::from_secs(1));
+                if blocked || (self.os.listed)(&job.app) {
+                    Stage::StillListed { checked: now, checked_again }
+                } else {
+                    Stage::Waiting { checked: now, gone: Some(now), process: None, started: now, exited: None }
                 }
             }
             Stage::Looking {
@@ -5464,7 +5485,9 @@ impl MopperApp {
             stage => {
                 again = match stage {
                     Stage::Starting(_) | Stage::Looking { .. } => Some(Duration::from_millis(250)),
-                    Stage::Waiting { .. } => Some(Duration::from_secs(1)),
+                    Stage::Waiting { .. } | Stage::StillListed { .. } => {
+                        Some(Duration::from_secs(1))
+                    }
                     _ => None,
                 };
                 stage
@@ -5486,6 +5509,7 @@ impl MopperApp {
         if matches!(job.stage, Stage::StillListed { .. }) {
             job.stage = if (self.os.listed)(&job.app) {
                 Stage::StillListed {
+                    checked: Instant::now(),
                     checked_again: true,
                 }
             } else {
@@ -12235,12 +12259,12 @@ impl MopperApp {
                         c.uninstall_stop = true;
                     }
                 }
-                Stage::StillListed { checked_again } => {
+                Stage::StillListed { checked_again, .. } => {
                     say(ui, &format!("The uninstaller for {name} closed, but Windows still lists it."));
                     if *checked_again {
-                        small(ui, &format!("Checked just now — Windows still lists {name}. If its uninstaller is still open in another window, finish it there and click Check again."));
+                        small(ui, &format!("Checked just now — Windows still lists {name}. If its uninstaller is still open in another window, finish it there: Mopper keeps checking."));
                     } else {
-                        small(ui, "If you cancelled or repaired it, nothing more is needed. If it opened another window to finish uninstalling, click Check again once that window closes.");
+                        small(ui, "If you cancelled or repaired it, nothing more is needed. If it opened another window, finish there: Mopper keeps checking and carries on once Windows no longer lists the app.");
                     }
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
@@ -21366,11 +21390,15 @@ mod tests {
             *checked = due();
             *exited = Some(long_ago);
         }
-        assert!(app.poll_uninstall().is_none());
+        assert!(
+            app.poll_uninstall().is_some(),
+            "goes on checking after the first process closed"
+        );
         assert!(matches!(
             app.uninstall.as_ref().unwrap().stage,
             Stage::StillListed {
-                checked_again: false
+                checked_again: false,
+                ..
             }
         ));
         assert!(!app.uninstall_busy());
@@ -21453,6 +21481,7 @@ mod tests {
             app: stub.clone(),
             stage: Stage::StillListed {
                 checked_again: false,
+                checked: Instant::now(),
             },
         });
 
@@ -21464,7 +21493,8 @@ mod tests {
         assert!(matches!(
             app.uninstall.as_ref().unwrap().stage,
             Stage::StillListed {
-                checked_again: true
+                checked_again: true,
+                ..
             }
         ));
         let rechecked = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
@@ -21515,6 +21545,119 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// Uninstallers that copy themselves elsewhere (NSIS does) close the
+    /// process Mopper started while their own window is still open. Mopper
+    /// follows such an uninstall to its end without a click: from the click
+    /// on *Uninstall*, held back while something else runs, and through a
+    /// rollback.
+    #[test]
+    fn an_uninstaller_that_hands_over_to_another_process_is_followed_to_the_end() {
+        static LISTED: AtomicBool = AtomicBool::new(true);
+        const OS: uninstall::Os = uninstall::Os {
+            // The first process closes at once.
+            start: |_| {
+                Ok(Some(platform::UninstallProcess::mock(Arc::new(
+                    AtomicBool::new(true),
+                ))))
+            },
+            listed: |_| LISTED.load(Ordering::SeqCst),
+            apps: |_| vec![],
+        };
+        let due_now = |app: &mut MopperApp| match &mut app.uninstall.as_mut().unwrap().stage {
+            Stage::Waiting {
+                checked,
+                gone,
+                exited,
+                ..
+            } => {
+                *checked = due();
+                let long_ago = due() - SETTLE;
+                *gone = gone.map(|_| long_ago);
+                *exited = exited.map(|_| long_ago);
+            }
+            Stage::StillListed { checked, .. } => *checked = due(),
+            _ => {}
+        };
+
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let stub = InstalledApp {
+            name: "ZzqStub".into(),
+            removable: true,
+            ..Default::default()
+        };
+        (
+            app.apps,
+            app.apps_loaded,
+            app.auto_done,
+            app.scans_running,
+            app.os,
+        ) = (vec![stub], true, true, 0, OS);
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            uninstall_ask: Some(0),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            uninstall_go: true,
+            ..Default::default()
+        });
+        poll_until(&mut app, |s| matches!(s, Stage::Waiting { .. }));
+        for _ in 0..2 {
+            due_now(&mut app);
+            app.poll_uninstall();
+        }
+        assert!(matches!(
+            app.uninstall.as_ref().unwrap().stage,
+            Stage::StillListed { .. }
+        ));
+
+        // Its real window is still open: the note stays, and so does the watch.
+        due_now(&mut app);
+        assert!(app.poll_uninstall().is_some());
+        assert!(matches!(
+            app.uninstall.as_ref().unwrap().stage,
+            Stage::StillListed { .. }
+        ));
+        assert!(!app.uninstall_busy(), "never blocks the rest of Mopper");
+
+        // Removed while a scan runs: held back until the scan is done.
+        LISTED.store(false, Ordering::SeqCst);
+        app.scans_running = 1;
+        due_now(&mut app);
+        assert!(app.poll_uninstall().is_some());
+        assert!(matches!(
+            app.uninstall.as_ref().unwrap().stage,
+            Stage::StillListed { .. }
+        ));
+        app.scans_running = 0;
+        due_now(&mut app);
+        app.poll_uninstall();
+        assert!(matches!(
+            app.uninstall.as_ref().unwrap().stage,
+            Stage::Waiting { gone: Some(_), .. }
+        ));
+
+        // A rollback lists it again: nothing is looked for yet.
+        LISTED.store(true, Ordering::SeqCst);
+        due_now(&mut app);
+        app.poll_uninstall();
+        assert!(matches!(
+            app.uninstall.as_ref().unwrap().stage,
+            Stage::Waiting { gone: None, .. }
+        ));
+
+        LISTED.store(false, Ordering::SeqCst);
+        for _ in 0..2 {
+            due_now(&mut app);
+            app.poll_uninstall();
+        }
+        poll_until(&mut app, |s| matches!(s, Stage::Found { .. }));
+        assert!(app.apps_view[0].gone);
+    }
+
     /// *Check again* in `Stage::StillListed` is guarded by `uninstall_blocker()`
     /// in both the handler and UI across active cleanup, pending confirmation,
     /// admin retry, and active scan states, while keeping *Close* enabled.
@@ -21541,6 +21684,7 @@ mod tests {
                 app: target,
                 stage: Stage::StillListed {
                     checked_again: false,
+                    checked: Instant::now(),
                 },
             });
             app
@@ -21633,7 +21777,8 @@ mod tests {
                 matches!(
                     app.uninstall.as_ref().map(|j| &j.stage),
                     Some(Stage::StillListed {
-                        checked_again: false
+                        checked_again: false,
+                        ..
                     })
                 ),
                 "check_uninstall_again must stay in Stage::StillListed when {label}"
@@ -22288,6 +22433,7 @@ mod tests {
             "uninstall still listed",
             uninstall_showcase(Stage::StillListed {
                 checked_again: false,
+                checked: Instant::now(),
             }),
         ));
         let found = || Stage::Found {
@@ -29529,6 +29675,7 @@ mod tests {
                 app: alpha.clone(),
                 stage: Stage::StillListed {
                     checked_again: false,
+                    checked: Instant::now(),
                 },
             });
             let _ = run_wide(&mut app, vec![]);
@@ -47887,6 +48034,7 @@ mod tests {
             app: demo_app,
             stage: Stage::StillListed {
                 checked_again: false,
+                checked: Instant::now(),
             },
         });
         let uninst_tree = a11y_tree(|ui| app.uninstall_panel(ui, &mut Clicks::default()));
@@ -53732,6 +53880,7 @@ mod tests {
             Stage::Ask,
             Stage::StillListed {
                 checked_again: false,
+                checked: Instant::now(),
             },
             Stage::Found {
                 rows: vec![],

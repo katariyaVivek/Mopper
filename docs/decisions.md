@@ -355,9 +355,12 @@ when.
   closes while Windows still lists the app for 3 seconds (cancelled,
   repaired, failed, or a stub uninstaller that handed off to another
   window), Mopper leaves the blocking wait state, re-enables *Scan again*
-  and other *Uninstall* links, and shows a note with *Check again* (which
-  re-checks whether Windows still lists the app and looks for leftovers if
-  gone) and *Close*. If Windows didn't return a process handle or the
+  and other *Uninstall* links, and shows a note with *Check again* and
+  *Close*. Many uninstallers (NSIS ones, for example) copy themselves
+  elsewhere and close the first process at once, so while that note is open
+  Mopper goes on checking every second and looks for leftovers by itself
+  once Windows no longer lists the app; if a scan or cleanup is running
+  then, it waits for that to finish first. If Windows didn't return a process handle or the
   uninstaller stays open past 2 minutes, Mopper keeps polling with *Stop
   waiting* available and shows a reminder. *Stop waiting* ends the wait and
   says Scan again finds what it left later. Scan again isn't offered while
