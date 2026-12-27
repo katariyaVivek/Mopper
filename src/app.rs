@@ -2015,6 +2015,8 @@ pub struct MopperApp {
     retry_fn: RetryFn,
     /// Inline notice shown when File Explorer or a Windows Settings tool fails to launch.
     launch_notice: Option<platform::LaunchError>,
+    /// One-shot scroll target: bring `launch_notice_card` into view on launch failure.
+    scroll_to_launch_notice: bool,
     /// Expanded "Technical details" disclosures keyed by stable UI slot id.
     open_tech_details: std::collections::HashSet<String>,
     /// How to open a Windows Settings tool: `platform::open_tool`; tests swap it.
@@ -2151,6 +2153,7 @@ impl MopperApp {
             retry_technical: None,
             retry_fn: elevated::retry_streaming_dyn,
             launch_notice: None,
+            scroll_to_launch_notice: false,
             open_tech_details: std::collections::HashSet::new(),
             open_tool_fn: platform::open_tool,
             show_in_explorer_fn: platform::show_in_explorer,
@@ -3159,11 +3162,13 @@ impl MopperApp {
         match (self.open_tool_fn)(tool) {
             Ok(()) => {
                 self.launch_notice = None;
+                self.scroll_to_launch_notice = false;
                 self.open_tech_details.remove("launch-notice");
             }
             Err(err) => {
                 self.open_tech_details.remove("launch-notice");
                 self.launch_notice = Some(*err);
+                self.scroll_to_launch_notice = true;
             }
         }
     }
@@ -3172,11 +3177,13 @@ impl MopperApp {
         match (self.show_in_explorer_fn)(target) {
             Ok(()) => {
                 self.launch_notice = None;
+                self.scroll_to_launch_notice = false;
                 self.open_tech_details.remove("launch-notice");
             }
             Err(err) => {
                 self.open_tech_details.remove("launch-notice");
                 self.launch_notice = Some(*err);
+                self.scroll_to_launch_notice = true;
             }
         }
     }
@@ -6130,6 +6137,7 @@ impl MopperApp {
         // Consume any one-shot scroll target drawn this frame before applying new clicks.
         self.scroll_to_row = None;
         self.scroll_to_inspect = false;
+        self.scroll_to_launch_notice = false;
         self.apply_with_ctx(c, Some(ui.ctx()));
         if let Some(id) = self.pending_focus.take() {
             ui.ctx().memory_mut(|m| m.request_focus(id));
@@ -6828,6 +6836,7 @@ impl MopperApp {
         }
         if c.dismiss_launch_notice {
             self.launch_notice = None;
+            self.scroll_to_launch_notice = false;
             self.open_tech_details.remove("launch-notice");
         }
         if c.retry {
@@ -10876,6 +10885,9 @@ impl MopperApp {
                     }
                 });
             });
+        if self.scroll_to_launch_notice {
+            resp.response.scroll_to_me(Some(egui::Align::TOP));
+        }
         let status_text = format!("{title}. {body}");
         let status_resp = ui.interact(
             text_rect,
@@ -62748,6 +62760,462 @@ mod tests {
             assert!(
                 app.preview_cache.entries.is_empty(),
                 "post-uninstall leftover merge must clear preview_cache"
+            );
+        }
+    }
+
+    mod launch_notice_scroll_tests {
+        use super::*;
+
+        fn fail_explorer(target: &ExplorerTarget) -> Result<(), Box<platform::LaunchError>> {
+            Err(Box::new(platform::LaunchError::explorer(
+                crate::errors::classify_io_error(
+                    &std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "os error 2: explorer.exe not found",
+                    ),
+                    crate::errors::IoContext::LaunchTool {
+                        tool: "File Explorer".into(),
+                    },
+                ),
+                target.fallback_folder(),
+            )))
+        }
+
+        fn fail_tool(tool: WinTool) -> Result<(), Box<platform::LaunchError>> {
+            Err(Box::new(platform::LaunchError::for_tool(
+                tool,
+                crate::errors::classify_io_error(
+                    &std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "os error 5: access denied launching tool",
+                    ),
+                    crate::errors::IoContext::LaunchTool {
+                        tool: tool.tool_name().into(),
+                    },
+                ),
+            )))
+        }
+
+        fn ok_explorer(_target: &ExplorerTarget) -> Result<(), Box<platform::LaunchError>> {
+            Ok(())
+        }
+
+        fn ok_tool(_tool: WinTool) -> Result<(), Box<platform::LaunchError>> {
+            Ok(())
+        }
+
+        fn build_scrollable_app() -> MopperApp {
+            let root = PathBuf::from(r"C:\");
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            tx.send(ScanEvent::Drives(vec![test_drive(&root)])).unwrap();
+            tx.send(ScanEvent::DriveChild {
+                drive: 0,
+                node: DirNode {
+                    name: "Games".into(),
+                    bytes: 12 << 30,
+                    children: vec![DirNode {
+                        name: "Saves".into(),
+                        bytes: 4 << 30,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            tx.send(ScanEvent::DriveDone {
+                drive: 0,
+                seconds: 0.2,
+                files: 100,
+                dirs: 10,
+                bytes: 12 << 30,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+            for i in 0..30 {
+                tx.send(ScanEvent::Finding(Box::new(Finding {
+                    group: Group::CachesTemp,
+                    title: format!("Cache item {i}"),
+                    app: "App".into(),
+                    paths: vec![root.join(format!("Cache{i}"))],
+                    bytes: 10 << 20,
+                    files: 1,
+                    newest: 0,
+                    confidence: Confidence::Verified,
+                    action: Action::DeleteNow,
+                    consequence: String::new(),
+                    evidence: vec![],
+                    personal: vec![],
+                    inside: vec![],
+                    preselect: false,
+                    rebuilt: true,
+                    rule: None,
+                    scope: Scope::default(),
+                    seen: vec![],
+                    measured_at: 0,
+                    unreadable: 0,
+                    exclude: vec![],
+                    denied: vec![],
+                    left_by: None,
+                })))
+                .unwrap();
+            }
+            tx.send(ScanEvent::Done).unwrap();
+            app.drain_events();
+            app.show_more = [true, true];
+            app.show_in_explorer_fn = fail_explorer;
+            app.open_tool_fn = fail_tool;
+            app
+        }
+
+        fn make_ctx() -> egui::Context {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            ctx.enable_accesskit();
+            ctx
+        }
+
+        fn step_frame(
+            ctx: &egui::Context,
+            app: &mut MopperApp,
+            size: Vec2,
+            t: &mut f64,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            *t += 0.25;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(*t),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            out
+        }
+
+        fn settle(
+            ctx: &egui::Context,
+            app: &mut MopperApp,
+            size: Vec2,
+            t: &mut f64,
+            frames: usize,
+        ) -> egui::FullOutput {
+            let mut out = step_frame(ctx, app, size, t, vec![]);
+            for _ in 1..frames {
+                out = step_frame(ctx, app, size, t, vec![]);
+            }
+            out
+        }
+
+        fn scroll_checklist_down(
+            ctx: &egui::Context,
+            app: &mut MopperApp,
+            size: Vec2,
+            t: &mut f64,
+        ) -> egui::FullOutput {
+            let _ = step_frame(
+                ctx,
+                app,
+                size,
+                t,
+                vec![
+                    egui::Event::PointerMoved(Pos2::new(620.0, 260.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -900.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                        source: egui::MouseWheelSource::Wheel,
+                    },
+                ],
+            );
+            settle(ctx, app, size, t, 4)
+        }
+
+        fn click_point(
+            ctx: &egui::Context,
+            app: &mut MopperApp,
+            size: Vec2,
+            t: &mut f64,
+            pos: Pos2,
+        ) -> egui::FullOutput {
+            step_frame(
+                ctx,
+                app,
+                size,
+                t,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+        }
+
+        fn has_launch_status_a11y(out: &egui::FullOutput, expected: &str) -> bool {
+            let Some(update) = &out.platform_output.accesskit_update else {
+                return false;
+            };
+            update.nodes.iter().any(|(_, node)| {
+                node.role() == a11y::Role::Status
+                    && node.live() == Some(a11y::Live::Polite)
+                    && node.is_live_atomic()
+                    && node.label().is_some_and(|l| l.contains(expected))
+            })
+        }
+
+        #[test]
+        fn lower_page_failure_scrolls_once_keeps_a11y_and_never_snaps_back() {
+            let mut app = build_scrollable_app();
+            let ctx = make_ctx();
+            let size = Vec2::new(960.0, 520.0);
+            let mut t = 0.0;
+
+            let _ = step_frame(&ctx, &mut app, size, &mut t, vec![]);
+            let scrolled = scroll_checklist_down(&ctx, &mut app, size, &mut t);
+            let visible_after_scroll = placed(&scrolled);
+            assert!(
+                !visible_after_scroll
+                    .iter()
+                    .any(|p| p.text == "Cache item 0"),
+                "expected top checklist item to be scrolled off-screen"
+            );
+
+            // Expand a visible lower-page finding and click its Show in Explorer link.
+            let lower_idx = visible_after_scroll
+                .iter()
+                .find_map(|p| p.text.strip_prefix("Cache item ")?.parse::<usize>().ok())
+                .expect("expected a lower Cache item to be visible after scrolling");
+            app.open_row = Some(lower_idx);
+            let expanded = settle(&ctx, &mut app, size, &mut t, 4);
+            let show_link = placed(&expanded)
+                .into_iter()
+                .find(|p| p.text == "Show in Explorer" && p.rect.min.x > 300.0)
+                .expect("expected Show in Explorer link inside expanded lower finding");
+
+            // Clicking the lower-page link fails launch and arms the one-shot scroll flag.
+            let _ = click_point(&ctx, &mut app, size, &mut t, show_link.rect.center());
+            assert!(app.launch_notice.is_some());
+            assert!(
+                app.scroll_to_launch_notice,
+                "launch failure must arm scroll_to_launch_notice"
+            );
+
+            // One render consumes the scroll flag while requesting scroll_to_me(TOP).
+            let _ = step_frame(&ctx, &mut app, size, &mut t, vec![]);
+            assert!(
+                !app.scroll_to_launch_notice,
+                "scroll_to_launch_notice must clear after one rendered frame"
+            );
+
+            // After settling, the error card is visible at the top of the viewport with live status.
+            let settled = settle(&ctx, &mut app, size, &mut t, 4);
+            let heading = placed(&settled)
+                .into_iter()
+                .find(|p| p.text == "Couldn't open File Explorer")
+                .expect("launch error card must scroll into view after lower-page failure");
+            assert!(
+                heading.rect.min.y >= 0.0 && heading.rect.max.y <= size.y,
+                "launch error heading must be on-screen, got {:?}",
+                heading.rect
+            );
+            assert!(
+                has_launch_status_a11y(&settled, "Couldn't open File Explorer"),
+                "AccessKit polite live status must remain present after scrolling"
+            );
+
+            // Scrolling away while the error card remains open must never snap back.
+            let scrolled_away = scroll_checklist_down(&ctx, &mut app, size, &mut t);
+            assert!(app.launch_notice.is_some());
+            assert!(!app.scroll_to_launch_notice);
+            assert!(
+                !placed(&scrolled_away)
+                    .iter()
+                    .any(|p| p.text == "Couldn't open File Explorer"),
+                "launch error card must not snap back into view when scrolling away"
+            );
+        }
+
+        #[test]
+        fn left_rail_failure_scrolls_into_view_and_preserves_focus() {
+            let mut app = build_scrollable_app();
+            app.open_folder = vec!["Games".into()];
+            let ctx = make_ctx();
+            let size = Vec2::new(1180.0, 680.0);
+            let mut t = 0.0;
+
+            let _ = step_frame(&ctx, &mut app, size, &mut t, vec![]);
+            let scrolled = scroll_checklist_down(&ctx, &mut app, size, &mut t);
+            assert!(
+                !placed(&scrolled).iter().any(|p| p.text == "Cache item 0"),
+                "expected top checklist item to be scrolled off-screen"
+            );
+
+            let rail_show = placed(&scrolled)
+                .into_iter()
+                .find(|p| p.text == "Show in Explorer" && p.rect.max.x < 330.0)
+                .expect("expected Show in Explorer link in left rail");
+
+            // Click Show in Explorer in the left rail to trigger the launch failure.
+            let _ = click_point(&ctx, &mut app, size, &mut t, rail_show.rect.center());
+            assert!(app.scroll_to_launch_notice);
+
+            // Place keyboard focus on a left-rail control before the scroll frame renders;
+            // scrolling the launch error card into view must keep focus where it is.
+            let keep_focus = choose_folder_id();
+            ctx.memory_mut(|m| m.request_focus(keep_focus));
+
+            let _ = step_frame(&ctx, &mut app, size, &mut t, vec![]);
+            assert!(!app.scroll_to_launch_notice);
+            let settled = settle(&ctx, &mut app, size, &mut t, 4);
+
+            let heading = placed(&settled)
+                .into_iter()
+                .find(|p| p.text == "Couldn't open File Explorer")
+                .expect("launch error card must scroll into view after left-rail failure");
+            assert!(
+                heading.rect.min.y >= 0.0 && heading.rect.max.y <= size.y,
+                "launch error heading must be on-screen, got {:?}",
+                heading.rect
+            );
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(keep_focus),
+                "scrolling launch error card into view must keep keyboard focus where it is"
+            );
+            assert!(
+                has_launch_status_a11y(&settled, "Couldn't open File Explorer"),
+                "AccessKit polite live status must be emitted on left-rail failure"
+            );
+        }
+
+        #[test]
+        fn bottom_dock_failure_scrolls_into_view_and_rescrolls_on_repeat_failure() {
+            let mut app = build_scrollable_app();
+            app.last_clean = Some(Cleaned {
+                drive: 0,
+                deleted: 0,
+                recycled: 10 << 20,
+                left: 0,
+                problems: 0,
+                refused: 0,
+                first_issue: None,
+                stopped: false,
+            });
+            let ctx = make_ctx();
+            let size = Vec2::new(960.0, 520.0);
+            let mut t = 0.0;
+
+            let _ = step_frame(&ctx, &mut app, size, &mut t, vec![]);
+            let scrolled = scroll_checklist_down(&ctx, &mut app, size, &mut t);
+            assert!(
+                !placed(&scrolled).iter().any(|p| p.text == "Cache item 0"),
+                "expected top checklist item to be scrolled off-screen"
+            );
+
+            let dock_btn = placed(&scrolled)
+                .into_iter()
+                .find(|p| p.text == "Open Recycle Bin" && p.rect.min.y > size.y - 80.0)
+                .expect("expected Open Recycle Bin in bottom dock");
+
+            let _ = click_point(&ctx, &mut app, size, &mut t, dock_btn.rect.center());
+            assert!(app.scroll_to_launch_notice);
+            let _ = step_frame(&ctx, &mut app, size, &mut t, vec![]);
+            assert!(!app.scroll_to_launch_notice);
+            let settled = settle(&ctx, &mut app, size, &mut t, 4);
+
+            let heading = placed(&settled)
+                .into_iter()
+                .find(|p| p.text == "Couldn't open Recycle Bin")
+                .expect("launch error card must scroll into view after bottom-dock failure");
+            assert!(
+                heading.rect.min.y >= 0.0 && heading.rect.max.y <= size.y,
+                "launch error heading must be on-screen, got {:?}",
+                heading.rect
+            );
+            assert!(
+                has_launch_status_a11y(&settled, "Couldn't open Recycle Bin"),
+                "AccessKit polite live status must be emitted on bottom-dock failure"
+            );
+
+            // Scroll away, then trigger a second failure from the bottom dock: must scroll back once.
+            let scrolled_away = scroll_checklist_down(&ctx, &mut app, size, &mut t);
+            assert!(
+                !placed(&scrolled_away)
+                    .iter()
+                    .any(|p| p.text == "Couldn't open Recycle Bin"),
+                "expected launch error card to scroll off-screen when user scrolls down"
+            );
+
+            let _ = click_point(&ctx, &mut app, size, &mut t, dock_btn.rect.center());
+            assert!(app.scroll_to_launch_notice);
+            let _ = step_frame(&ctx, &mut app, size, &mut t, vec![]);
+            assert!(!app.scroll_to_launch_notice);
+            let resettled = settle(&ctx, &mut app, size, &mut t, 4);
+            assert!(
+                placed(&resettled)
+                    .iter()
+                    .any(|p| p.text == "Couldn't open Recycle Bin"
+                        && p.rect.min.y >= 0.0
+                        && p.rect.max.y <= size.y),
+                "a second launch failure while scrolled away must scroll the error card back into view"
+            );
+        }
+
+        #[test]
+        fn launch_success_and_dismissal_clear_scroll_flag() {
+            let mut app = build_scrollable_app();
+            let folder = ExplorerTarget::Folder(PathBuf::from(r"C:\Temp"));
+
+            // Explorer failure sets flag; explorer success clears both notice and flag.
+            app.launch_explorer(&folder);
+            assert!(app.launch_notice.is_some());
+            assert!(app.scroll_to_launch_notice);
+            app.show_in_explorer_fn = ok_explorer;
+            app.launch_explorer(&folder);
+            assert!(app.launch_notice.is_none());
+            assert!(
+                !app.scroll_to_launch_notice,
+                "launch_explorer success must clear scroll_to_launch_notice"
+            );
+
+            // Tool failure sets flag; tool success clears both notice and flag.
+            app.launch_tool(WinTool::RecycleBin);
+            assert!(app.launch_notice.is_some());
+            assert!(app.scroll_to_launch_notice);
+            app.open_tool_fn = ok_tool;
+            app.launch_tool(WinTool::RecycleBin);
+            assert!(app.launch_notice.is_none());
+            assert!(
+                !app.scroll_to_launch_notice,
+                "launch_tool success must clear scroll_to_launch_notice"
+            );
+
+            // Dismissal clears both notice and flag.
+            app.open_tool_fn = fail_tool;
+            app.launch_tool(WinTool::StorageSettings);
+            assert!(app.launch_notice.is_some());
+            assert!(app.scroll_to_launch_notice);
+            app.apply(Clicks {
+                dismiss_launch_notice: true,
+                ..Default::default()
+            });
+            assert!(app.launch_notice.is_none());
+            assert!(
+                !app.scroll_to_launch_notice,
+                "dismissing launch notice must clear scroll_to_launch_notice"
             );
         }
     }
