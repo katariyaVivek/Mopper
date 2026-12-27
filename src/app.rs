@@ -1570,8 +1570,13 @@ enum Stage {
     },
     /// The started uninstaller process closed while Windows still lists the
     /// app (cancelled, repaired, failed, or handed off to another window).
-    /// Non-blocking: offers *Check again* and *Close*.
-    StillListed { checked_again: bool },
+    /// Non-blocking, but Mopper goes on checking every second: many
+    /// uninstallers copy themselves elsewhere and close the first process
+    /// while their real window is still open. Offers *Check again* and *Close*.
+    StillListed {
+        checked: Instant,
+        checked_again: bool,
+    },
     /// Windows no longer lists it; Mopper looks for what it left.
     Looking {
         handle: std::thread::JoinHandle<uninstall::Left>,
@@ -2060,6 +2065,9 @@ pub struct MopperApp {
     inspected: Option<InspectedFolder>,
     /// One-shot scroll target: bring `inspected_block` into view on open.
     scroll_to_inspect: bool,
+    /// One-shot: bring the uninstall question into view after a click on
+    /// *Uninstall* (it can open below the edge of the list).
+    scroll_to_uninstall: bool,
     /// On-demand drive-wide largest files & file-type scan card (read-only).
     largest_files: LargestFilesState,
     /// Live filter query inside *Inspected folder* (in-memory subtree search).
@@ -2197,6 +2205,7 @@ impl MopperApp {
             copied: None,
             inspected: None,
             scroll_to_inspect: false,
+            scroll_to_uninstall: false,
             largest_files: LargestFilesState::default(),
             inspect_query: String::new(),
             inspect_search_all: false,
@@ -5334,6 +5343,7 @@ impl MopperApp {
             app,
             stage: Stage::Ask,
         });
+        self.scroll_to_uninstall = true;
         self.request_focus(uninstall_cancel_id());
     }
 
@@ -5375,6 +5385,7 @@ impl MopperApp {
 
     /// Moves the uninstall along. Returns how soon to look again.
     fn poll_uninstall(&mut self) -> Option<Duration> {
+        let blocked = self.uninstall_blocker().is_some();
         let mut job = self.uninstall.take()?;
         let name = job.app.name.clone();
         let mut again = None;
@@ -5417,7 +5428,10 @@ impl MopperApp {
                 let now = Instant::now();
                 let exited = exited.or_else(|| process.as_ref().is_some_and(platform::UninstallProcess::has_exited).then_some(now));
                 match (self.os.listed)(&job.app) {
-                    true if exited.is_some_and(|e| e.elapsed() >= SETTLE) => Stage::StillListed { checked_again: false },
+                    true if exited.is_some_and(|e| e.elapsed() >= SETTLE) => {
+                        again = Some(Duration::from_secs(1));
+                        Stage::StillListed { checked: now, checked_again: false }
+                    }
                     true => {
                         again = Some(Duration::from_secs(1));
                         Stage::Waiting { checked: now, gone: None, process, started, exited }
@@ -5430,6 +5444,18 @@ impl MopperApp {
                         again = Some(Duration::from_secs(1));
                         Stage::Waiting { checked: now, gone: gone.or(Some(now)), process, started, exited }
                     }
+                }
+            }
+            // The first process handed over to another window (or the app was
+            // removed some other way): follow it to the end without a click.
+            // Held back while something else runs, then picked up.
+            Stage::StillListed { checked, checked_again } if checked.elapsed() >= Duration::from_secs(1) => {
+                let now = Instant::now();
+                again = Some(Duration::from_secs(1));
+                if blocked || (self.os.listed)(&job.app) {
+                    Stage::StillListed { checked: now, checked_again }
+                } else {
+                    Stage::Waiting { checked: now, gone: Some(now), process: None, started: now, exited: None }
                 }
             }
             Stage::Looking {
@@ -5464,7 +5490,9 @@ impl MopperApp {
             stage => {
                 again = match stage {
                     Stage::Starting(_) | Stage::Looking { .. } => Some(Duration::from_millis(250)),
-                    Stage::Waiting { .. } => Some(Duration::from_secs(1)),
+                    Stage::Waiting { .. } | Stage::StillListed { .. } => {
+                        Some(Duration::from_secs(1))
+                    }
                     _ => None,
                 };
                 stage
@@ -5486,6 +5514,7 @@ impl MopperApp {
         if matches!(job.stage, Stage::StillListed { .. }) {
             job.stage = if (self.os.listed)(&job.app) {
                 Stage::StillListed {
+                    checked: Instant::now(),
                     checked_again: true,
                 }
             } else {
@@ -6188,6 +6217,7 @@ impl MopperApp {
         // Consume any one-shot scroll target drawn this frame before applying new clicks.
         self.scroll_to_row = None;
         self.scroll_to_inspect = false;
+        self.scroll_to_uninstall = false;
         self.scroll_to_launch_notice = false;
         self.apply_with_ctx(c, Some(ui.ctx()));
         if let Some(id) = self.pending_focus.take() {
@@ -11905,29 +11935,33 @@ impl MopperApp {
         let (clicked, visually_open) = {
             let ui = &mut prepared.content_ui;
             ui.set_width(ui.available_width());
+            // Under its row while that row is listed; at the top of the card
+            // when it isn't (card closed, filtered out, past the first few).
+            let row_of_job = self.uninstall.as_ref().and_then(|job| {
+                let visible = visible_open.as_ref().filter(|_| open)?;
+                visible
+                    .rows
+                    .iter()
+                    .position(|&k| self.apps_view[k].app == job.app)
+            });
+            let on_top = self.uninstall.is_some() && row_of_job.is_none();
             let uninstall_reveal_id = ui.scope_id().with("uninstall-panel");
-            let uninstall_anim_open = self.uninstall.is_some()
+            let uninstall_anim_open = on_top
                 || motion::animate_bool(
                     ui.ctx(),
                     uninstall_reveal_id.with("open"),
-                    self.uninstall.is_some(),
+                    on_top,
                     m.disclosure(),
                 ) > 0.0;
             let header_resp =
                 disclosure_header_with_extra(ui, m, open, uninstall_anim_open, &header);
             let clicked = header_resp.clicked();
-            let uninstall_visible = reveal(
-                ui,
-                uninstall_reveal_id,
-                self.uninstall.is_some(),
-                m.disclosure(),
-                |ui| {
-                    if self.uninstall.is_some() {
-                        hline(ui);
-                        self.uninstall_panel(ui, c);
-                    }
-                },
-            );
+            let uninstall_visible = reveal(ui, uninstall_reveal_id, on_top, m.disclosure(), |ui| {
+                if on_top {
+                    hline(ui);
+                    self.uninstall_panel(ui, c);
+                }
+            });
             let body_visible = reveal(
                 ui,
                 header_resp.id.with(header.title),
@@ -11951,22 +11985,36 @@ impl MopperApp {
                         && self.scans_running == 0
                         && !self.restarting;
                     let stride = 1.0 + (ROW_H + 8.0) + 2.0 * ui.spacing().item_spacing.y;
-                    cull_fixed_rows(
-                        ui,
-                        visible.rows.len(),
-                        stride,
-                        |list_scope, idx, fid| {
-                            let k = visible.rows[idx];
-                            fid == uninstall_link_id(k) || fid == app_row_id(list_scope, k)
-                        },
-                        |ui, idx| {
-                            let k = visible.rows[idx];
-                            ui.push_id(k, |ui| {
-                                hline(ui);
-                                self.app_row(ui, k, &self.apps_view[k], ready, c);
-                            });
-                        },
-                    );
+                    let list = |ui: &mut Ui, c: &mut Clicks, rows: &[usize]| {
+                        cull_fixed_rows(
+                            ui,
+                            rows.len(),
+                            stride,
+                            |list_scope, idx, fid| {
+                                let k = rows[idx];
+                                fid == uninstall_link_id(k) || fid == app_row_id(list_scope, k)
+                            },
+                            |ui, idx| {
+                                let k = rows[idx];
+                                ui.push_id(k, |ui| {
+                                    hline(ui);
+                                    self.app_row(ui, k, &self.apps_view[k], ready, c);
+                                });
+                            },
+                        );
+                    };
+                    match row_of_job {
+                        Some(at) => {
+                            let (above, below) = visible.rows.split_at(at + 1);
+                            list(ui, c, above);
+                            let panel = ui.scope(|ui| self.uninstall_panel(ui, c)).response;
+                            if self.scroll_to_uninstall {
+                                panel.scroll_to_me(None);
+                            }
+                            list(ui, c, below);
+                        }
+                        None => list(ui, c, &visible.rows),
+                    }
                     if !visible.filtering && self.apps_view.len() > APPS_SHOWN {
                         hline(ui);
                         ui.add_space(8.0);
@@ -12235,12 +12283,12 @@ impl MopperApp {
                         c.uninstall_stop = true;
                     }
                 }
-                Stage::StillListed { checked_again } => {
+                Stage::StillListed { checked_again, .. } => {
                     say(ui, &format!("The uninstaller for {name} closed, but Windows still lists it."));
                     if *checked_again {
-                        small(ui, &format!("Checked just now — Windows still lists {name}. If its uninstaller is still open in another window, finish it there and click Check again."));
+                        small(ui, &format!("Checked just now — Windows still lists {name}. If its uninstaller is still open in another window, finish it there: Mopper keeps checking."));
                     } else {
-                        small(ui, "If you cancelled or repaired it, nothing more is needed. If it opened another window to finish uninstalling, click Check again once that window closes.");
+                        small(ui, "If you cancelled or repaired it, nothing more is needed. If it opened another window, finish there: Mopper keeps checking and carries on once Windows no longer lists the app.");
                     }
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
@@ -20805,14 +20853,14 @@ mod tests {
             "clip rect below list must keep non-boundary app rows culled"
         );
 
-        // Open uninstall_panel for row 100 as a persistent banner at the top of the card.
+        // Open uninstall_panel under row 100.
         app.apply(Clicks {
             uninstall_ask: Some(100),
             ..Default::default()
         });
 
-        // Even when scrolled, the persistent uninstall_panel renders unconditionally,
-        // while off-screen app rows (including row 100) are culled normally.
+        // Wherever the list is scrolled, uninstall_panel renders, while off-screen
+        // app rows are culled normally.
         let render_at = |scroll_y: f32| -> Vec<String> {
             let mut out = ctx.run_ui(input.clone(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -20853,7 +20901,8 @@ mod tests {
         assert!(below_texts.iter().any(|t| t == "EdgeApp 160"));
         assert!(below_texts.iter().any(|t| t == "Uninstall EdgeApp 100"));
         assert!(!below_texts.iter().any(|t| t == "EdgeApp 000"));
-        assert!(!below_texts.iter().any(|t| t == "EdgeApp 100"));
+        // Row 100 ends the rows above the panel, so it stays mounted.
+        assert!(!below_texts.iter().any(|t| t == "EdgeApp 099"));
         assert!(!below_texts.iter().any(|t| t == "EdgeApp 199"));
 
         // Empty visible.rows (search filter with zero matches) must not panic.
@@ -21366,11 +21415,15 @@ mod tests {
             *checked = due();
             *exited = Some(long_ago);
         }
-        assert!(app.poll_uninstall().is_none());
+        assert!(
+            app.poll_uninstall().is_some(),
+            "goes on checking after the first process closed"
+        );
         assert!(matches!(
             app.uninstall.as_ref().unwrap().stage,
             Stage::StillListed {
-                checked_again: false
+                checked_again: false,
+                ..
             }
         ));
         assert!(!app.uninstall_busy());
@@ -21453,6 +21506,7 @@ mod tests {
             app: stub.clone(),
             stage: Stage::StillListed {
                 checked_again: false,
+                checked: Instant::now(),
             },
         });
 
@@ -21464,7 +21518,8 @@ mod tests {
         assert!(matches!(
             app.uninstall.as_ref().unwrap().stage,
             Stage::StillListed {
-                checked_again: true
+                checked_again: true,
+                ..
             }
         ));
         let rechecked = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
@@ -21515,6 +21570,119 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// Uninstallers that copy themselves elsewhere (NSIS does) close the
+    /// process Mopper started while their own window is still open. Mopper
+    /// follows such an uninstall to its end without a click: from the click
+    /// on *Uninstall*, held back while something else runs, and through a
+    /// rollback.
+    #[test]
+    fn an_uninstaller_that_hands_over_to_another_process_is_followed_to_the_end() {
+        static LISTED: AtomicBool = AtomicBool::new(true);
+        const OS: uninstall::Os = uninstall::Os {
+            // The first process closes at once.
+            start: |_| {
+                Ok(Some(platform::UninstallProcess::mock(Arc::new(
+                    AtomicBool::new(true),
+                ))))
+            },
+            listed: |_| LISTED.load(Ordering::SeqCst),
+            apps: |_| vec![],
+        };
+        let due_now = |app: &mut MopperApp| match &mut app.uninstall.as_mut().unwrap().stage {
+            Stage::Waiting {
+                checked,
+                gone,
+                exited,
+                ..
+            } => {
+                *checked = due();
+                let long_ago = due() - SETTLE;
+                *gone = gone.map(|_| long_ago);
+                *exited = exited.map(|_| long_ago);
+            }
+            Stage::StillListed { checked, .. } => *checked = due(),
+            _ => {}
+        };
+
+        let (mut app, _events) = bare_app(KnownDirs::default());
+        let stub = InstalledApp {
+            name: "ZzqStub".into(),
+            removable: true,
+            ..Default::default()
+        };
+        (
+            app.apps,
+            app.apps_loaded,
+            app.auto_done,
+            app.scans_running,
+            app.os,
+        ) = (vec![stub], true, true, 0, OS);
+        app.apply(Clicks {
+            apps_open: true,
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            uninstall_ask: Some(0),
+            ..Default::default()
+        });
+        app.apply(Clicks {
+            uninstall_go: true,
+            ..Default::default()
+        });
+        poll_until(&mut app, |s| matches!(s, Stage::Waiting { .. }));
+        for _ in 0..2 {
+            due_now(&mut app);
+            app.poll_uninstall();
+        }
+        assert!(matches!(
+            app.uninstall.as_ref().unwrap().stage,
+            Stage::StillListed { .. }
+        ));
+
+        // Its real window is still open: the note stays, and so does the watch.
+        due_now(&mut app);
+        assert!(app.poll_uninstall().is_some());
+        assert!(matches!(
+            app.uninstall.as_ref().unwrap().stage,
+            Stage::StillListed { .. }
+        ));
+        assert!(!app.uninstall_busy(), "never blocks the rest of Mopper");
+
+        // Removed while a scan runs: held back until the scan is done.
+        LISTED.store(false, Ordering::SeqCst);
+        app.scans_running = 1;
+        due_now(&mut app);
+        assert!(app.poll_uninstall().is_some());
+        assert!(matches!(
+            app.uninstall.as_ref().unwrap().stage,
+            Stage::StillListed { .. }
+        ));
+        app.scans_running = 0;
+        due_now(&mut app);
+        app.poll_uninstall();
+        assert!(matches!(
+            app.uninstall.as_ref().unwrap().stage,
+            Stage::Waiting { gone: Some(_), .. }
+        ));
+
+        // A rollback lists it again: nothing is looked for yet.
+        LISTED.store(true, Ordering::SeqCst);
+        due_now(&mut app);
+        app.poll_uninstall();
+        assert!(matches!(
+            app.uninstall.as_ref().unwrap().stage,
+            Stage::Waiting { gone: None, .. }
+        ));
+
+        LISTED.store(false, Ordering::SeqCst);
+        for _ in 0..2 {
+            due_now(&mut app);
+            app.poll_uninstall();
+        }
+        poll_until(&mut app, |s| matches!(s, Stage::Found { .. }));
+        assert!(app.apps_view[0].gone);
+    }
+
     /// *Check again* in `Stage::StillListed` is guarded by `uninstall_blocker()`
     /// in both the handler and UI across active cleanup, pending confirmation,
     /// admin retry, and active scan states, while keeping *Close* enabled.
@@ -21541,6 +21709,7 @@ mod tests {
                 app: target,
                 stage: Stage::StillListed {
                     checked_again: false,
+                    checked: Instant::now(),
                 },
             });
             app
@@ -21633,7 +21802,8 @@ mod tests {
                 matches!(
                     app.uninstall.as_ref().map(|j| &j.stage),
                     Some(Stage::StillListed {
-                        checked_again: false
+                        checked_again: false,
+                        ..
                     })
                 ),
                 "check_uninstall_again must stay in Stage::StillListed when {label}"
@@ -22288,6 +22458,7 @@ mod tests {
             "uninstall still listed",
             uninstall_showcase(Stage::StillListed {
                 checked_again: false,
+                checked: Instant::now(),
             }),
         ));
         let found = || Stage::Found {
@@ -29529,6 +29700,7 @@ mod tests {
                 app: alpha.clone(),
                 stage: Stage::StillListed {
                     checked_again: false,
+                    checked: Instant::now(),
                 },
             });
             let _ = run_wide(&mut app, vec![]);
@@ -47887,6 +48059,7 @@ mod tests {
             app: demo_app,
             stage: Stage::StillListed {
                 checked_again: false,
+                checked: Instant::now(),
             },
         });
         let uninst_tree = a11y_tree(|ui| app.uninstall_panel(ui, &mut Clicks::default()));
@@ -53732,6 +53905,7 @@ mod tests {
             Stage::Ask,
             Stage::StillListed {
                 checked_again: false,
+                checked: Instant::now(),
             },
             Stage::Found {
                 rows: vec![],
@@ -63994,6 +64168,160 @@ mod tests {
                 !app.scroll_to_launch_notice,
                 "dismissing launch notice must clear scroll_to_launch_notice"
             );
+        }
+    }
+
+    mod uninstall_question_in_view_tests {
+        use super::*;
+
+        /// Where `needle` is painted, and only if all of it is inside what
+        /// the person can see.
+        fn seen(out: &egui::FullOutput, needle: &str) -> Option<Rect> {
+            fn walk(s: &egui::Shape, needle: &str, clip: Rect) -> Option<Rect> {
+                match s {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        let r = Rect::from_min_size(t.pos, t.galley.size());
+                        clip.contains_rect(r).then_some(r)
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle, clip)),
+                    _ => None,
+                }
+            }
+            out.shapes
+                .iter()
+                .find_map(|c| walk(&c.shape, needle, c.clip_rect))
+        }
+
+        /// A mouse click on *Uninstall* far down the list must show the
+        /// question right there, under the row: it used to open at the top of
+        /// the card, out of sight, so the click only made the link vanish.
+        #[test]
+        fn a_click_far_down_the_list_shows_the_question_under_its_row() {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            app.reduced_motion = true;
+            app.drives.push(DriveState {
+                info: test_drive(Path::new(r"C:\")),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(0.5),
+                denied: vec![],
+            });
+            app.auto_done = true;
+            app.scans_running = 0;
+            tx.send(ScanEvent::InstalledApps(
+                (0..80)
+                    .map(|i| InstalledApp {
+                        name: format!("Zzq {i:02}"),
+                        publisher: "Acme".into(),
+                        removable: true,
+                        ..Default::default()
+                    })
+                    .collect(),
+            ))
+            .unwrap();
+            app.drain_events();
+            app.apply(Clicks {
+                apps_open: true,
+                ..Default::default()
+            });
+            app.apply(Clicks {
+                apps_all: true,
+                ..Default::default()
+            });
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let size = Vec2::new(1180.0, 800.0);
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let mut time = 0.0;
+            let mut frame = |app: &mut MopperApp, events: Vec<egui::Event>| {
+                time += 0.05;
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                out.textures_delta.clear();
+                out
+            };
+            for _ in 0..3 {
+                frame(&mut app, vec![]);
+            }
+
+            // Every row on show in turn, down to the lowest one: the question
+            // has to come into view even when it opens at the bottom edge.
+            let mut out = frame(&mut app, vec![]);
+            for _ in 0..400 {
+                if seen(&out, "Zzq 60").is_some() {
+                    break;
+                }
+                out = frame(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(Pos2::new(450.0, 500.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, -60.0),
+                            source: egui::MouseWheelSource::Wheel,
+                            phase: egui::TouchPhase::Move,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            for _ in 0..30 {
+                out = frame(&mut app, vec![]);
+            }
+            assert!(
+                seen(&out, "Installed apps").is_none(),
+                "scrolled past the top"
+            );
+            let (name, row) = (0..80)
+                .rev()
+                .find_map(|i| {
+                    let n = format!("Zzq {i:02}");
+                    seen(&out, &n).map(|r| (n, r))
+                })
+                .expect("a row in view");
+            let k = app
+                .apps_view
+                .iter()
+                .position(|r| r.app.name == name)
+                .unwrap();
+            let link = ctx.read_response(uninstall_link_id(k)).unwrap().rect;
+            assert!((link.center().y - row.center().y).abs() < 4.0);
+
+            let at = link.center();
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut app, vec![press(true)]);
+            frame(&mut app, vec![press(false)]);
+            assert_eq!(app.uninstall.as_ref().unwrap().app.name, name);
+            for _ in 0..30 {
+                out = frame(&mut app, vec![]);
+            }
+
+            let row = seen(&out, &name).expect("the row is still in view");
+            let go = seen(&out, &format!("Uninstall {name}")).expect("the button is in view");
+            let cancel = seen(&out, "Cancel").expect("Cancel is in view");
+            assert!(go.min.y > row.max.y && cancel.min.y > row.max.y);
+            assert!(go.min.y - row.max.y < 200.0, "right under its row");
+
+            // Its row filtered out: the question moves to the top of the card
+            // instead of disappearing.
+            app.apply(Clicks {
+                apps_query: Some("no such app".into()),
+                ..Default::default()
+            });
+            let texts = painted(|ui| app.apps_block(ui, &mut Clicks::default()));
+            assert!(texts.contains(&format!("Uninstall {name}")), "{texts:?}");
         }
     }
 

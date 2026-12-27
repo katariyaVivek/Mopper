@@ -328,7 +328,9 @@ when.
   searching) and re-sort explicitly by *Largest*, *Name A-Z*, or *Name Z-A*;
   an active uninstall stays visible regardless of filter or sort, and both
   reset when the card closes or on *Scan again*.
-- **Asking.** *Uninstall* opens, under that row: "Mopper starts the
+- **Asking.** *Uninstall* opens a panel under that row and brings it into
+  view (at the top of the card only while the row isn't listed: card closed,
+  or filtered out): "Mopper starts the
   uninstaller that came with {app}, the same one Windows Settings runs.
   Follow its steps; it decides what to remove." and that Mopper then looks
   for what it left and asks before cleaning any of it. Nothing starts until
@@ -355,9 +357,12 @@ when.
   closes while Windows still lists the app for 3 seconds (cancelled,
   repaired, failed, or a stub uninstaller that handed off to another
   window), Mopper leaves the blocking wait state, re-enables *Scan again*
-  and other *Uninstall* links, and shows a note with *Check again* (which
-  re-checks whether Windows still lists the app and looks for leftovers if
-  gone) and *Close*. If Windows didn't return a process handle or the
+  and other *Uninstall* links, and shows a note with *Check again* and
+  *Close*. Many uninstallers (NSIS ones, for example) copy themselves
+  elsewhere and close the first process at once, so while that note is open
+  Mopper goes on checking every second and looks for leftovers by itself
+  once Windows no longer lists the app; if a scan or cleanup is running
+  then, it waits for that to finish first. If Windows didn't return a process handle or the
   uninstaller stays open past 2 minutes, Mopper keeps polling with *Stop
   waiting* available and shows a reminder. *Stop waiting* ends the wait and
   says Scan again finds what it left later. Scan again isn't offered while
