@@ -11666,6 +11666,8 @@ impl MopperApp {
                         a11y::text_input(&edit_resp, "Filter apps");
                         if has_text && link(ui, "Clear", 12.0) {
                             query.clear();
+                            edit_resp.request_focus();
+                            ui.ctx().request_repaint();
                         }
                         edit_resp
                     })
@@ -11803,6 +11805,71 @@ impl MopperApp {
             });
     }
 
+    fn apps_empty_search(&self, ui: &mut Ui, c: &mut Clicks) {
+        hline(ui);
+        ui.add_space(10.0);
+        let q = self.apps_query.trim();
+        let msg = format!("No apps match \"{q}\"");
+        let clear_w = link_hit_size(
+            ui.painter()
+                .layout_no_wrap("Clear search".into(), FontId::proportional(13.0), SHALLOWS)
+                .size(),
+        )
+        .x;
+        let avail = ui.available_width();
+        let indent = RAIL_SECTION;
+        let gap = 12.0;
+        let right_pad = 16.0;
+        let max_text_w = (avail - indent - gap - clear_w - right_pad).max(0.0);
+        if max_text_w >= 120.0 {
+            let natural_w = ui
+                .painter()
+                .layout_no_wrap(msg.clone(), FontId::proportional(13.0), MIST)
+                .size()
+                .x;
+            let text_w = natural_w.min(max_text_w);
+            ui.horizontal(|ui| {
+                ui.set_min_height(MIN_TARGET);
+                ui.add_space(indent);
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(text_w);
+                        ui.add(egui::Label::new(RichText::new(&msg).size(13.0).color(MIST)).wrap());
+                    },
+                );
+                if link(ui, "Clear search", 13.0) {
+                    c.apps_query = Some(String::new());
+                    c.focus_after = Some(apps_search_id());
+                }
+            });
+        } else {
+            let text_w = (avail - indent - right_pad).max(0.0);
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(text_w);
+                        ui.add(egui::Label::new(RichText::new(&msg).size(13.0).color(MIST)).wrap());
+                    },
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.set_min_height(MIN_TARGET);
+                ui.add_space(indent);
+                if link(ui, "Clear search", 13.0) {
+                    c.apps_query = Some(String::new());
+                    c.focus_after = Some(apps_search_id());
+                }
+            });
+        }
+        ui.add_space(10.0);
+    }
+
     /// *Installed apps* (decision 27): uninstall an app with its own
     /// uninstaller, then clean what it left, all in place under its row.
     fn apps_block(&self, ui: &mut Ui, c: &mut Clicks) {
@@ -11878,80 +11945,7 @@ impl MopperApp {
                     hline(ui);
                     self.apps_toolbar(ui, visible, c);
                     if visible.filtering && visible.matches == 0 {
-                        hline(ui);
-                        ui.add_space(10.0);
-                        let q = self.apps_query.trim();
-                        let msg = format!("No apps match \"{q}\"");
-                        let clear_w = link_hit_size(
-                            ui.painter()
-                                .layout_no_wrap(
-                                    "Clear search".into(),
-                                    FontId::proportional(13.0),
-                                    SHALLOWS,
-                                )
-                                .size(),
-                        )
-                        .x;
-                        let avail = ui.available_width();
-                        let indent = RAIL_SECTION;
-                        let gap = 12.0;
-                        let right_pad = 16.0;
-                        let max_text_w = (avail - indent - gap - clear_w - right_pad).max(0.0);
-                        if max_text_w >= 120.0 {
-                            let natural_w = ui
-                                .painter()
-                                .layout_no_wrap(msg.clone(), FontId::proportional(13.0), MIST)
-                                .size()
-                                .x;
-                            let text_w = natural_w.min(max_text_w);
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(MIN_TARGET);
-                                ui.add_space(indent);
-                                ui.spacing_mut().item_spacing.x = gap;
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(text_w, 0.0),
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        ui.set_width(text_w);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&msg).size(13.0).color(MIST),
-                                            )
-                                            .wrap(),
-                                        );
-                                    },
-                                );
-                                if link(ui, "Clear search", 13.0) {
-                                    c.apps_query = Some(String::new());
-                                }
-                            });
-                        } else {
-                            let text_w = (avail - indent - right_pad).max(0.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(indent);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(text_w, 0.0),
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        ui.set_width(text_w);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&msg).size(13.0).color(MIST),
-                                            )
-                                            .wrap(),
-                                        );
-                                    },
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(MIN_TARGET);
-                                ui.add_space(indent);
-                                if link(ui, "Clear search", 13.0) {
-                                    c.apps_query = Some(String::new());
-                                }
-                            });
-                        }
-                        ui.add_space(10.0);
+                        self.apps_empty_search(ui, c);
                     }
                     let ready = (self.auto_done || self.scan_stopped)
                         && self.scans_running == 0
@@ -64000,6 +63994,507 @@ mod tests {
                 !app.scroll_to_launch_notice,
                 "dismissing launch notice must clear scroll_to_launch_notice"
             );
+        }
+    }
+
+    mod apps_search_clear_focus_tests {
+        use super::*;
+
+        fn apps_focus_app() -> MopperApp {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            app.reduced_motion = true;
+            app.drives.push(DriveState {
+                info: test_drive(Path::new(r"C:\")),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(0.5),
+                denied: vec![],
+            });
+            app.auto_done = true;
+            app.scans_running = 0;
+            tx.send(ScanEvent::InstalledApps(vec![
+                InstalledApp {
+                    name: "Alpha Studio".into(),
+                    publisher: "Acme".into(),
+                    removable: true,
+                    ..Default::default()
+                },
+                InstalledApp {
+                    name: "Beta Player".into(),
+                    publisher: "Contoso".into(),
+                    removable: true,
+                    ..Default::default()
+                },
+            ]))
+            .unwrap();
+            app.drain_events();
+            app.apply(Clicks {
+                apps_open: true,
+                ..Default::default()
+            });
+            assert!(app.apps_open);
+            app
+        }
+
+        fn make_ctx() -> egui::Context {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            ctx.enable_accesskit();
+            ctx
+        }
+
+        fn step_frame(
+            ctx: &egui::Context,
+            app: &mut MopperApp,
+            size: Vec2,
+            time: &mut f64,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            *time += 0.02;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            out
+        }
+
+        fn find_node_id(
+            out: &egui::FullOutput,
+            role: a11y::Role,
+            label: &str,
+        ) -> Option<egui::accesskit::NodeId> {
+            let tree = out.platform_output.accesskit_update.as_ref()?;
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.role() == role && n.label() == Some(label))
+                .map(|(id, _)| *id)
+        }
+
+        fn find_node_bounds(
+            out: &egui::FullOutput,
+            role: a11y::Role,
+            label: &str,
+        ) -> Option<egui::accesskit::Rect> {
+            let tree = out.platform_output.accesskit_update.as_ref()?;
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.role() == role && n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+        }
+
+        fn collect_text_rects(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    out.push((t.galley.text().to_string(), rect));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_text_rects(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn text_rect_matching(out: &egui::FullOutput, needle: &str) -> Option<Rect> {
+            let mut items = Vec::new();
+            for clipped in &out.shapes {
+                collect_text_rects(&clipped.shape, &mut items);
+            }
+            items
+                .into_iter()
+                .find(|(text, _)| text == needle)
+                .map(|(_, rect)| rect)
+        }
+
+        #[test]
+        fn inline_clear_keyboard_restores_focus_to_apps_search() {
+            let mut app = apps_focus_app();
+            let ctx = make_ctx();
+            let size = Vec2::new(1180.0, 900.0);
+            let mut time = 0.0;
+
+            for activate_key in [egui::Key::Enter, egui::Key::Space] {
+                app.apps_query = "alp".into();
+                let initial = step_frame(&ctx, &mut app, size, &mut time, vec![]);
+                let input_ak_id = find_node_id(&initial, a11y::Role::TextInput, "Filter apps")
+                    .expect("Filter apps TextInput node must exist");
+                assert_eq!(input_ak_id, apps_search_id().accesskit_id());
+
+                let mut reached_input = false;
+                for _ in 0..80 {
+                    let out = step_frame(
+                        &ctx,
+                        &mut app,
+                        size,
+                        &mut time,
+                        vec![key_event(egui::Key::Tab)],
+                    );
+                    if out
+                        .platform_output
+                        .accesskit_update
+                        .as_ref()
+                        .is_some_and(|t| t.focus == input_ak_id)
+                    {
+                        reached_input = true;
+                        break;
+                    }
+                }
+                assert!(reached_input, "Tab navigation must reach Filter apps");
+
+                let clear_focus_out = step_frame(
+                    &ctx,
+                    &mut app,
+                    size,
+                    &mut time,
+                    vec![key_event(egui::Key::Tab)],
+                );
+                let clear_tree = clear_focus_out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .expect("accesskit update");
+                let focused_clear = clear_tree
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == clear_tree.focus)
+                    .map(|(_, n)| (n.role(), n.label()));
+                assert_eq!(
+                    focused_clear,
+                    Some((a11y::Role::Link, Some("Clear"))),
+                    "Tab from Filter apps must focus inline Clear link"
+                );
+
+                let _ = step_frame(
+                    &ctx,
+                    &mut app,
+                    size,
+                    &mut time,
+                    vec![key_event(activate_key)],
+                );
+                let settled = step_frame(&ctx, &mut app, size, &mut time, vec![]);
+
+                assert!(
+                    app.apps_query.is_empty(),
+                    "activating inline Clear with {activate_key:?} must clear apps_query"
+                );
+                assert!(
+                    find_node_id(&settled, a11y::Role::Link, "Clear").is_none(),
+                    "inline Clear link must unmount after clearing apps_query"
+                );
+                assert_eq!(
+                    ctx.memory(|m| m.focused()),
+                    Some(apps_search_id()),
+                    "egui focus must return to apps_search_id()"
+                );
+                let settled_tree = settled
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .expect("accesskit update");
+                assert_eq!(
+                    settled_tree.focus, input_ak_id,
+                    "AccessKit focus must return to Filter apps TextInput"
+                );
+                let input_node = settled_tree
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == input_ak_id)
+                    .map(|(_, n)| n)
+                    .expect("Filter apps TextInput node must remain present");
+                assert_eq!(input_node.value().unwrap_or(""), "");
+                assert!(
+                    keyboard_focus_active(&ctx),
+                    "keyboard focus mode must remain active after inline Clear"
+                );
+                assert!(
+                    !focus_rings(&settled).is_empty(),
+                    "restored focus on Filter apps must paint the 2 px SHALLOWS focus ring"
+                );
+            }
+        }
+
+        #[test]
+        fn empty_search_clear_keyboard_restores_focus_in_wide_viewport() {
+            let mut app = apps_focus_app();
+            app.apps_query = "zzzz".into();
+            let ctx = make_ctx();
+            let size = Vec2::new(1180.0, 900.0);
+            let mut time = 0.0;
+
+            let initial = step_frame(&ctx, &mut app, size, &mut time, vec![]);
+            let msg_rect = text_rect_matching(&initial, "No apps match \"zzzz\"")
+                .expect("empty-search message must render");
+            let clear_rect = text_rect_matching(&initial, "Clear search")
+                .expect("wide Clear search link must render");
+            assert!(
+                clear_rect.min.x > msg_rect.min.x
+                    && (clear_rect.center().y - msg_rect.center().y).abs() < 8.0,
+                "wide viewport must place Clear search beside the message: msg={msg_rect:?}, clear={clear_rect:?}"
+            );
+
+            let input_ak_id = find_node_id(&initial, a11y::Role::TextInput, "Filter apps")
+                .expect("Filter apps TextInput node must exist");
+            let clear_ak_id = find_node_id(&initial, a11y::Role::Link, "Clear search")
+                .expect("Clear search link node must exist");
+
+            let mut reached_clear = false;
+            for _ in 0..80 {
+                let out = step_frame(
+                    &ctx,
+                    &mut app,
+                    size,
+                    &mut time,
+                    vec![key_event(egui::Key::Tab)],
+                );
+                if out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .is_some_and(|t| t.focus == clear_ak_id)
+                {
+                    reached_clear = true;
+                    break;
+                }
+            }
+            assert!(reached_clear, "Tab navigation must reach wide Clear search");
+
+            let _ = step_frame(
+                &ctx,
+                &mut app,
+                size,
+                &mut time,
+                vec![key_event(egui::Key::Space)],
+            );
+            let settled = step_frame(&ctx, &mut app, size, &mut time, vec![]);
+
+            assert!(
+                app.apps_query.is_empty(),
+                "wide Clear search must clear apps_query"
+            );
+            assert!(
+                find_node_id(&settled, a11y::Role::Link, "Clear search").is_none(),
+                "wide Clear search link must unmount after clearing apps_query"
+            );
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(apps_search_id()),
+                "egui focus must return to apps_search_id() after wide Clear search"
+            );
+            let settled_tree = settled
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            assert_eq!(
+                settled_tree.focus, input_ak_id,
+                "AccessKit focus must return to Filter apps TextInput after wide Clear search"
+            );
+            assert!(
+                keyboard_focus_active(&ctx),
+                "keyboard focus mode must remain active after wide Clear search"
+            );
+            assert!(
+                !focus_rings(&settled).is_empty(),
+                "restored focus on Filter apps must paint the 2 px SHALLOWS focus ring"
+            );
+        }
+
+        #[test]
+        fn empty_search_clear_keyboard_restores_focus_in_narrow_viewport() {
+            let mut app = apps_focus_app();
+            app.apps_query = "zzzz".into();
+            let ctx = make_ctx();
+            let size = Vec2::new(600.0, 600.0);
+            let mut time = 0.0;
+
+            let step_narrow_frame = |app: &mut MopperApp,
+                                     time: &mut f64,
+                                     events: Vec<egui::Event>|
+             -> egui::FullOutput {
+                *time += 0.02;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(*time),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    let mut c = Clicks::default();
+                    let visible = app.visible_apps_cached().into_owned();
+                    app.apps_toolbar(ui, &visible, &mut c);
+                    if visible.filtering && visible.matches == 0 {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(200.0, 200.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(200.0);
+                                app.apps_empty_search(ui, &mut c);
+                            },
+                        );
+                    }
+                    app.apply_with_ctx(c, Some(ui.ctx()));
+                    if let Some(id) = app.pending_focus.take() {
+                        ui.ctx().memory_mut(|m| m.request_focus(id));
+                        ui.ctx().request_repaint();
+                    }
+                });
+                out.textures_delta.clear();
+                out
+            };
+
+            let initial = step_narrow_frame(&mut app, &mut time, vec![]);
+            let msg_rect = text_rect_matching(&initial, "No apps match \"zzzz\"")
+                .expect("empty-search message must render in narrow viewport");
+            let clear_rect = text_rect_matching(&initial, "Clear search")
+                .expect("narrow Clear search link must render");
+            assert!(
+                clear_rect.min.y >= msg_rect.max.y - 2.0,
+                "narrow viewport must place Clear search on a second row below the message: msg={msg_rect:?}, clear={clear_rect:?}"
+            );
+
+            let input_ak_id = find_node_id(&initial, a11y::Role::TextInput, "Filter apps")
+                .expect("Filter apps TextInput node must exist");
+            let clear_ak_id = find_node_id(&initial, a11y::Role::Link, "Clear search")
+                .expect("narrow Clear search link node must exist");
+
+            let mut reached_clear = false;
+            for _ in 0..80 {
+                let out = step_narrow_frame(&mut app, &mut time, vec![key_event(egui::Key::Tab)]);
+                if out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .is_some_and(|t| t.focus == clear_ak_id)
+                {
+                    reached_clear = true;
+                    break;
+                }
+            }
+            assert!(
+                reached_clear,
+                "Tab navigation must reach narrow Clear search"
+            );
+
+            let _ = step_narrow_frame(&mut app, &mut time, vec![key_event(egui::Key::Enter)]);
+            let settled = step_narrow_frame(&mut app, &mut time, vec![]);
+
+            assert!(
+                app.apps_query.is_empty(),
+                "narrow Clear search must clear apps_query"
+            );
+            assert!(
+                find_node_id(&settled, a11y::Role::Link, "Clear search").is_none(),
+                "narrow Clear search link must unmount after clearing apps_query"
+            );
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(apps_search_id()),
+                "egui focus must return to apps_search_id() after narrow Clear search"
+            );
+            let settled_tree = settled
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            assert_eq!(
+                settled_tree.focus, input_ak_id,
+                "AccessKit focus must return to Filter apps TextInput after narrow Clear search"
+            );
+            assert!(
+                keyboard_focus_active(&ctx),
+                "keyboard focus mode must remain active after narrow Clear search"
+            );
+            assert!(
+                !focus_rings(&settled).is_empty(),
+                "restored focus on Filter apps must paint the 2 px SHALLOWS focus ring"
+            );
+        }
+
+        #[test]
+        fn pointer_click_on_apps_clear_links_focuses_input_without_keyboard_ring() {
+            let mut app = apps_focus_app();
+            let ctx = make_ctx();
+            let size = Vec2::new(1180.0, 900.0);
+            let mut time = 0.0;
+
+            for target_link in ["Clear", "Clear search"] {
+                app.apps_query = "zzzz".into();
+                let out = step_frame(&ctx, &mut app, size, &mut time, vec![]);
+                let input_ak_id = find_node_id(&out, a11y::Role::TextInput, "Filter apps")
+                    .expect("Filter apps TextInput node must exist");
+                let bounds = find_node_bounds(&out, a11y::Role::Link, target_link)
+                    .unwrap_or_else(|| panic!("{target_link} link bounds must exist"));
+                let center = Pos2::new(
+                    ((bounds.x0 + bounds.x1) * 0.5) as f32,
+                    ((bounds.y0 + bounds.y1) * 0.5) as f32,
+                );
+
+                let _ = step_frame(
+                    &ctx,
+                    &mut app,
+                    size,
+                    &mut time,
+                    vec![
+                        egui::Event::PointerMoved(center),
+                        egui::Event::PointerButton {
+                            pos: center,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+                let _ = step_frame(
+                    &ctx,
+                    &mut app,
+                    size,
+                    &mut time,
+                    vec![
+                        egui::Event::PointerMoved(center),
+                        egui::Event::PointerButton {
+                            pos: center,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+                let settled = step_frame(&ctx, &mut app, size, &mut time, vec![]);
+
+                assert!(
+                    app.apps_query.is_empty(),
+                    "pointer click on {target_link} must clear apps_query"
+                );
+                assert_eq!(
+                    ctx.memory(|m| m.focused()),
+                    Some(apps_search_id()),
+                    "pointer click on {target_link} must focus apps_search_id()"
+                );
+                let settled_tree = settled
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .expect("accesskit update");
+                assert_eq!(
+                    settled_tree.focus, input_ak_id,
+                    "pointer click on {target_link} must move AccessKit focus to Filter apps"
+                );
+                assert!(
+                    !keyboard_focus_active(&ctx),
+                    "pointer click on {target_link} must not activate keyboard focus mode"
+                );
+                assert!(
+                    focus_rings(&settled).is_empty(),
+                    "pointer click on {target_link} must not paint a keyboard-only focus ring"
+                );
+            }
         }
     }
 }
