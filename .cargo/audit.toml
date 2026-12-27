@@ -1,0 +1,10 @@
+# Advisories `cargo audit` skips, each with the reason and when to remove it.
+[advisories]
+ignore = [
+    # zbus < 6.9.0 can be cut off from D-Bus by a crafted message. Linux only: it
+    # comes in through eframe's accesskit_unix for `cargo run` on Linux, and is not
+    # in mopper.exe (`cargo tree --target x86_64-pc-windows-msvc -i zbus` prints
+    # nothing). No accesskit_unix or atspi release takes zbus 6 yet; remove this
+    # once one does and eframe uses it.
+    "RUSTSEC-2026-0724",
+]
