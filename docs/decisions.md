@@ -328,7 +328,9 @@ when.
   searching) and re-sort explicitly by *Largest*, *Name A-Z*, or *Name Z-A*;
   an active uninstall stays visible regardless of filter or sort, and both
   reset when the card closes or on *Scan again*.
-- **Asking.** *Uninstall* opens, under that row: "Mopper starts the
+- **Asking.** *Uninstall* opens a panel under that row and brings it into
+  view (at the top of the card only while the row isn't listed: card closed,
+  or filtered out): "Mopper starts the
   uninstaller that came with {app}, the same one Windows Settings runs.
   Follow its steps; it decides what to remove." and that Mopper then looks
   for what it left and asks before cleaning any of it. Nothing starts until
