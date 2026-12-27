@@ -5343,17 +5343,7 @@ impl MopperApp {
                     action: None,
                 },
                 Ok(Err(platform::NotStarted::AlreadyRemoved)) => {
-                    let mut marked_gone = false;
-                    for r in self.apps_view.iter_mut().filter(|r| r.app == job.app) {
-                        if !r.gone {
-                            r.gone = true;
-                            marked_gone = true;
-                        }
-                    }
-                    if marked_gone {
-                        self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
-                        self.visible_apps_cache = None;
-                    }
+                    self.mark_app_gone(&job.app);
                     again = Some(Duration::from_millis(250));
                     self.start_looking(&job.app)
                 }
@@ -5400,19 +5390,7 @@ impl MopperApp {
             } if handle.is_finished() => {
                 if stopping || cancel.load(Relaxed) {
                     let _ = handle.join();
-                    let mut marked_gone = false;
-                    for r in self.apps_view.iter_mut().filter(|r| r.app == job.app) {
-                        if !r.gone {
-                            r.gone = true;
-                            marked_gone = true;
-                        }
-                    }
-                    // Same invalidation as `found()`: the cached header
-                    // count and total must stop counting the uninstalled app.
-                    if marked_gone {
-                        self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
-                        self.visible_apps_cache = None;
-                    }
+                    self.mark_app_gone(&job.app);
                     Stage::Note {
                         error: crate::errors::UserError::plain(format!(
                             "Windows no longer lists {name}. Stopped looking for what it left. Scan again looks again."
@@ -5422,12 +5400,15 @@ impl MopperApp {
                 } else {
                     match handle.join() {
                         Ok(left) => self.found(&job.app, left),
-                        Err(_) => Stage::Note {
-                            error: crate::errors::UserError::plain(format!(
-                                "Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again."
-                            )),
-                            action: Some(RecoveryAction::ScanAgain),
-                        },
+                        Err(_) => {
+                            self.mark_app_gone(&job.app);
+                            Stage::Note {
+                                error: crate::errors::UserError::plain(format!(
+                                    "Windows no longer lists {name}, but Mopper stopped while looking for what it left. Scan again looks again."
+                                )),
+                                action: Some(RecoveryAction::ScanAgain),
+                            }
+                        }
                     }
                 }
             }
@@ -5473,10 +5454,40 @@ impl MopperApp {
         self.uninstall = Some(job);
     }
 
+    /// Marks matching rows in `apps_view` gone once Windows no longer lists
+    /// the app, invalidating the cached Installed apps header summary when any
+    /// row changes.
+    fn mark_app_gone(&mut self, app: &InstalledApp) {
+        let mut marked_gone = false;
+        for r in self.apps_view.iter_mut().filter(|r| r.app == *app) {
+            if !r.gone {
+                r.gone = true;
+                marked_gone = true;
+            }
+        }
+        if marked_gone {
+            self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
+            self.visible_apps_cache = None;
+        }
+    }
+
     /// Windows no longer lists the app: look for what it left, off the
     /// window's thread, only in folders on drives Mopper may read
     /// (decision 7).
-    fn start_looking(&self, app: &InstalledApp) -> Stage {
+    fn start_looking(&mut self, app: &InstalledApp) -> Stage {
+        self.start_looking_with(app, |work| {
+            std::thread::Builder::new()
+                .name("mopper-left".into())
+                .spawn(work)
+        })
+    }
+
+    fn start_looking_with<S>(&mut self, app: &InstalledApp, spawn: S) -> Stage
+    where
+        S: FnOnce(
+            Box<dyn FnOnce() -> uninstall::Left + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<uninstall::Left>>,
+    {
         let roots: Vec<PathBuf> = self
             .drives
             .iter()
@@ -5497,31 +5508,32 @@ impl MopperApp {
             .flat_map(|f| f.paths.iter().map(|p| (p.clone(), None)))
             .collect();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (app, apps_now, cancel_worker, ctx) = (
+        let (worker_app, apps_now, cancel_worker, ctx) = (
             app.clone(),
             self.os.apps,
             cancel.clone(),
             crate::UI_CTX.get().cloned(),
         );
         let name = app.name.clone();
-        match std::thread::Builder::new()
-            .name("mopper-left".into())
-            .spawn(move || {
-                let left = run_in_paced_pool("mopper-left", || {
-                    let now = apps_now(&dirs);
-                    uninstall::left_behind(&app, now, &dirs, &listed, &cancel_worker)
-                });
-                if let Some(c) = ctx {
-                    c.request_repaint();
-                }
-                left
-            }) {
+        match spawn(Box::new(move || {
+            let left = run_in_paced_pool("mopper-left", || {
+                let now = apps_now(&dirs);
+                uninstall::left_behind(&worker_app, now, &dirs, &listed, &cancel_worker)
+            });
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+            left
+        })) {
             Ok(handle) => Stage::Looking {
                 handle,
                 cancel,
                 stopping: false,
             },
-            Err(e) => start_looking_spawn_error(name, &e),
+            Err(e) => {
+                self.mark_app_gone(app);
+                start_looking_spawn_error(name, &e)
+            }
         }
     }
 
@@ -5579,17 +5591,7 @@ impl MopperApp {
         if let Some(insp) = self.inspected.as_mut() {
             insp.cache = None;
         }
-        let mut marked_gone = false;
-        for r in self.apps_view.iter_mut().filter(|r| r.app == *app) {
-            if !r.gone {
-                r.gone = true;
-                marked_gone = true;
-            }
-        }
-        if marked_gone {
-            self.apps_view_rev = self.apps_view_rev.wrapping_add(1);
-            self.visible_apps_cache = None;
-        }
+        self.mark_app_gone(app);
         self.found_unchecked.clear();
         Stage::Found {
             rows,
@@ -62761,6 +62763,275 @@ mod tests {
                 app.preview_cache.entries.is_empty(),
                 "post-uninstall leftover merge must clear preview_cache"
             );
+        }
+    }
+
+    mod lookup_failure_marks_gone_tests {
+        use super::*;
+
+        fn app_with_two_installed_apps() -> (MopperApp, InstalledApp, InstalledApp) {
+            let (mut app, _events) = bare_app(KnownDirs::default());
+            app.auto_done = true;
+            app.scans_running = 0;
+            app.apps_open = true;
+            let removed = InstalledApp {
+                name: "ZzqRemoved".into(),
+                publisher: "ZzqLabs".into(),
+                removable: true,
+                ..Default::default()
+            };
+            let kept = InstalledApp {
+                name: "ZzqKept".into(),
+                publisher: "ZzqLabs".into(),
+                removable: true,
+                ..Default::default()
+            };
+            app.apps = vec![removed.clone(), kept.clone()];
+            app.apps_view = app.app_rows();
+            for r in &mut app.apps_view {
+                r.size = if r.app == removed {
+                    Some((250_000, false))
+                } else {
+                    Some((100_000, false))
+                };
+            }
+            app.sync_visible_apps();
+            assert_eq!(app.apps_view.len(), 2);
+            assert!(app.visible_apps_cache.is_some());
+            (app, removed, kept)
+        }
+
+        fn wait_finished<T>(handle: &std::thread::JoinHandle<T>) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !handle.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker thread did not finish before timeout"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        #[test]
+        fn looking_worker_panic_marks_app_gone_and_invalidates_cache() {
+            let (mut app, removed, _kept) = app_with_two_installed_apps();
+            let rev_before = app.apps_view_rev;
+            let removed_idx = app
+                .apps_view
+                .iter()
+                .position(|r| r.app == removed)
+                .expect("removed app row must exist");
+            let kept_idx = 1 - removed_idx;
+
+            let handle = std::thread::spawn(|| -> uninstall::Left {
+                panic!("simulated leftover lookup panic");
+            });
+            wait_finished(&handle);
+
+            app.uninstall = Some(UninstallJob {
+                app: removed,
+                stage: Stage::Looking {
+                    handle,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    stopping: false,
+                },
+            });
+
+            app.poll_uninstall();
+
+            let Some(Stage::Note { error, action }) = app.uninstall.as_ref().map(|j| &j.stage)
+            else {
+                panic!("expected Stage::Note after panicking Stage::Looking worker");
+            };
+            assert!(
+                error.contains("Windows no longer lists ZzqRemoved"),
+                "{error}"
+            );
+            assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+
+            assert!(
+                app.apps_view[removed_idx].gone,
+                "panicking leftover lookup must mark matching app row gone"
+            );
+            assert!(
+                !app.apps_view[kept_idx].gone,
+                "unrelated app row must stay active"
+            );
+            assert_ne!(
+                app.apps_view_rev, rev_before,
+                "marking app gone on lookup panic must increment apps_view_rev"
+            );
+            assert!(
+                app.visible_apps_cache.is_none(),
+                "marking app gone on lookup panic must clear visible_apps_cache"
+            );
+
+            let visible = app.compute_visible_apps();
+            assert_eq!(visible.active_count, 1);
+            assert_eq!(visible.measured_bytes, 100_000);
+
+            let removed_text = painted_at(1280.0, |ui| {
+                app.app_row(
+                    ui,
+                    removed_idx,
+                    &app.apps_view[removed_idx],
+                    true,
+                    &mut Clicks::default(),
+                );
+            });
+            assert!(
+                removed_text.iter().any(|t| t == "Uninstalled"),
+                "gone app row must show Uninstalled: {removed_text:?}"
+            );
+            assert!(
+                !removed_text.iter().any(|t| t == "Uninstall"),
+                "gone app row must hide Uninstall link: {removed_text:?}"
+            );
+
+            let kept_text = painted_at(1280.0, |ui| {
+                app.app_row(
+                    ui,
+                    kept_idx,
+                    &app.apps_view[kept_idx],
+                    true,
+                    &mut Clicks::default(),
+                );
+            });
+            assert!(
+                kept_text.iter().any(|t| t == "Uninstall"),
+                "active sibling app row must keep Uninstall link: {kept_text:?}"
+            );
+        }
+
+        #[test]
+        fn start_looking_spawn_failure_marks_app_gone_and_invalidates_cache() {
+            let (mut app, removed, _kept) = app_with_two_installed_apps();
+            let rev_before = app.apps_view_rev;
+            let removed_idx = app
+                .apps_view
+                .iter()
+                .position(|r| r.app == removed)
+                .expect("removed app row must exist");
+            let kept_idx = 1 - removed_idx;
+
+            let stage = app.start_looking_with(&removed, |_| {
+                Err(std::io::Error::other("simulated spawn failure"))
+            });
+            app.uninstall = Some(UninstallJob {
+                app: removed,
+                stage,
+            });
+
+            let Some(Stage::Note { error, action }) = app.uninstall.as_ref().map(|j| &j.stage)
+            else {
+                panic!("expected Stage::Note on start_looking spawn failure");
+            };
+            assert!(
+                error.contains("Windows no longer lists ZzqRemoved"),
+                "{error}"
+            );
+            assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+
+            assert!(
+                app.apps_view[removed_idx].gone,
+                "start_looking spawn failure must mark matching app row gone"
+            );
+            assert!(
+                !app.apps_view[kept_idx].gone,
+                "unrelated app row must stay active"
+            );
+            assert_ne!(
+                app.apps_view_rev, rev_before,
+                "marking app gone on spawn failure must increment apps_view_rev"
+            );
+            assert!(
+                app.visible_apps_cache.is_none(),
+                "marking app gone on spawn failure must clear visible_apps_cache"
+            );
+
+            let visible = app.compute_visible_apps();
+            assert_eq!(visible.active_count, 1);
+            assert_eq!(visible.measured_bytes, 100_000);
+
+            let removed_text = painted_at(1280.0, |ui| {
+                app.app_row(
+                    ui,
+                    removed_idx,
+                    &app.apps_view[removed_idx],
+                    true,
+                    &mut Clicks::default(),
+                );
+            });
+            assert!(
+                removed_text.iter().any(|t| t == "Uninstalled"),
+                "gone app row must show Uninstalled: {removed_text:?}"
+            );
+            assert!(
+                !removed_text.iter().any(|t| t == "Uninstall"),
+                "gone app row must hide Uninstall link: {removed_text:?}"
+            );
+        }
+
+        #[test]
+        fn mark_app_gone_is_idempotent() {
+            let (mut app, removed, _kept) = app_with_two_installed_apps();
+            let rev_initial = app.apps_view_rev;
+
+            app.mark_app_gone(&removed);
+            let rev_after_first = app.apps_view_rev;
+            assert_eq!(rev_after_first, rev_initial.wrapping_add(1));
+            assert!(app.visible_apps_cache.is_none());
+
+            app.sync_visible_apps();
+            assert!(app.visible_apps_cache.is_some());
+
+            app.mark_app_gone(&removed);
+            assert_eq!(
+                app.apps_view_rev, rev_after_first,
+                "second mark_app_gone must not increment apps_view_rev"
+            );
+            assert!(
+                app.visible_apps_cache.is_some(),
+                "second mark_app_gone must not clear visible_apps_cache"
+            );
+        }
+
+        #[test]
+        fn declined_and_failed_start_keep_app_active() {
+            for outcome in [
+                platform::NotStarted::Declined,
+                platform::NotStarted::Failed(crate::errors::UserError::plain(
+                    "couldn't launch uninstaller",
+                )),
+            ] {
+                let (mut app, removed, _kept) = app_with_two_installed_apps();
+                let rev_before = app.apps_view_rev;
+                let removed_idx = app
+                    .apps_view
+                    .iter()
+                    .position(|r| r.app == removed)
+                    .expect("removed app row must exist");
+
+                let handle = std::thread::spawn(move || Err(outcome));
+                wait_finished(&handle);
+                app.uninstall = Some(UninstallJob {
+                    app: removed,
+                    stage: Stage::Starting(handle),
+                });
+
+                app.poll_uninstall();
+
+                assert!(matches!(
+                    app.uninstall.as_ref().map(|j| &j.stage),
+                    Some(Stage::Note { .. })
+                ));
+                assert!(
+                    !app.apps_view[removed_idx].gone,
+                    "Declined/Failed Stage::Note must keep app row active"
+                );
+                assert_eq!(app.apps_view_rev, rev_before);
+                assert!(app.visible_apps_cache.is_some());
+            }
         }
     }
 
