@@ -20,6 +20,7 @@ use crate::platform::{
 };
 use crate::preview;
 use crate::scanner::{Command, Scan};
+use crate::treemap;
 use crate::uninstall;
 use crate::walk;
 use eframe::egui::{
@@ -295,6 +296,7 @@ struct Clicks {
     reset_selection: bool,
     show_more: Option<Group>,
     checklist_query: Option<String>,
+    drive_map_toggle: bool,
     managed: bool,
     directions: Option<&'static str>,
     dismiss_directions: bool,
@@ -1388,6 +1390,146 @@ struct DriveSearchCache {
     matches: Vec<FolderMatch>,
 }
 
+/// Inputs that determine `MopperApp::drive_map_cache`.
+#[derive(Clone, PartialEq, Eq)]
+struct DriveMapCacheKey {
+    drive_sel: usize,
+    tree_rev: u64,
+    tree_bytes: u64,
+    tree_children_len: usize,
+    tree_children_ptr: usize,
+    root_files_len: usize,
+    root_files_ptr: usize,
+    width_px: u32,
+    height_px: u32,
+}
+
+struct DriveMapCache {
+    key: DriveMapCacheKey,
+    layout: Arc<treemap::TreemapLayout>,
+    #[cfg(test)]
+    recomputes: u64,
+}
+
+fn drive_map_block_id(drive_sel: usize, block: &treemap::TreemapBlock) -> egui::Id {
+    match &block.kind {
+        treemap::BlockKind::Folder { rel_path } => {
+            egui::Id::NULL.with(("mopper-drive-map-folder", drive_sel, rel_path))
+        }
+        treemap::BlockKind::RootFile => {
+            egui::Id::NULL.with(("mopper-drive-map-file", drive_sel, &block.name))
+        }
+        treemap::BlockKind::Other { .. } => {
+            egui::Id::NULL.with(("mopper-drive-map-other", drive_sel, &block.display_path))
+        }
+    }
+}
+
+/// Maps a treemap block and interaction state to WCAG-compliant Water palette
+/// `(fill, border, name_color, size_color)`.
+fn drive_map_block_colors(
+    block: &treemap::TreemapBlock,
+    hovered: bool,
+    pressed: bool,
+) -> (Color32, Color32, Color32, Color32) {
+    match &block.kind {
+        treemap::BlockKind::Folder { .. } => {
+            let tier = (block.rank + usize::from(block.depth)).min(3);
+            let (fill, uses_water) = match tier {
+                0 => {
+                    let f = if pressed {
+                        WATER_PRESSED
+                    } else if hovered {
+                        WATER_HOVER
+                    } else {
+                        WATER
+                    };
+                    (f, true)
+                }
+                1 => {
+                    let f = if pressed {
+                        WATER_PRESSED
+                    } else if hovered {
+                        WATER
+                    } else {
+                        WATER_HOVER
+                    };
+                    (f, true)
+                }
+                2 => {
+                    let f = if pressed {
+                        WATER_PRESSED
+                    } else if hovered {
+                        WATER_HOVER
+                    } else {
+                        SHORE
+                    };
+                    (f, hovered || pressed)
+                }
+                _ => {
+                    let f = if pressed {
+                        DEEP
+                    } else if hovered {
+                        SHORE
+                    } else {
+                        CURRENT
+                    };
+                    (f, false)
+                }
+            };
+            let border = if hovered { SHALLOWS } else { DEEP };
+            // On Water tones, FOAM passes WCAG AA (>= 4.83:1); MIST would fall below 4.5:1.
+            let size_color = if uses_water { FOAM } else { MIST };
+            (fill, border, FOAM, size_color)
+        }
+        treemap::BlockKind::RootFile => {
+            let fill = if hovered { SHORE } else { CURRENT };
+            let border = if hovered { OUTLINE } else { SHORE };
+            (fill, border, FOAM, MIST)
+        }
+        treemap::BlockKind::Other { .. } => {
+            let fill = if hovered { CURRENT } else { ABYSS };
+            let border = if hovered { OUTLINE } else { SHORE };
+            (fill, border, MIST, MIST)
+        }
+    }
+}
+
+fn drive_map_block_tooltip(
+    block: &treemap::TreemapBlock,
+    size_str: &str,
+    share_pct: &str,
+    letter: &str,
+) -> String {
+    let mut lines = Vec::with_capacity(4);
+    lines.push(block.display_path.clone());
+    let mut meta = format!("{size_str} · {share_pct} of {letter}");
+    if let Some(files) = block.files {
+        meta.push_str(" · ");
+        meta.push_str(&files_text(files));
+    } else if matches!(block.kind, treemap::BlockKind::RootFile) {
+        meta.push_str(&format!(" · file in {letter} root"));
+    } else if let treemap::BlockKind::Other { folded_count } = block.kind {
+        if folded_count > 0 {
+            meta.push_str(&format!(
+                " · {}",
+                plural(folded_count as u64, "smaller item", "smaller items")
+            ));
+        }
+    }
+    lines.push(meta);
+    if block.unreadable > 0 {
+        lines.push(format!(
+            "{} couldn't be read — real size may be larger.",
+            plural(u64::from(block.unreadable), "folder", "folders")
+        ));
+    }
+    if matches!(block.kind, treemap::BlockKind::Folder { .. }) {
+        lines.push("Click to inspect this folder (read-only).".to_string());
+    }
+    lines.join("\n")
+}
+
 /// Inputs that determine `MopperApp::inspect_search_cache`.
 #[derive(Clone, PartialEq, Eq)]
 struct InspectSearchKey {
@@ -1959,6 +2101,10 @@ pub struct MopperApp {
     drive_tree_rev: u64,
     /// Cached matches for `drive_query` against the active drive's `d.tree`.
     drive_search_cache: Option<DriveSearchCache>,
+    /// *Drive map* collapsible card in the checklist column.
+    drive_map_open: bool,
+    /// Cached squarified treemap layout keyed by drive tree state and canvas size.
+    drive_map_cache: std::cell::RefCell<Option<DriveMapCache>>,
     folder_children_all: std::collections::HashSet<Vec<String>>,
     /// Cached explanations for the active `open_folder` chain (up to depth 3).
     folder_explanations: std::collections::HashMap<PathBuf, knowledge::Explanation>,
@@ -2137,6 +2283,8 @@ impl MopperApp {
             drive_search_all: false,
             drive_tree_rev: 0,
             drive_search_cache: None,
+            drive_map_open: false,
+            drive_map_cache: std::cell::RefCell::new(None),
             folder_children_all: Default::default(),
             folder_explanations: std::collections::HashMap::new(),
             folder_explanations_apps_loaded: false,
@@ -6789,6 +6937,10 @@ impl MopperApp {
                 self.sync_checklist_search();
             }
         }
+        if c.drive_map_toggle {
+            self.drive_map_open = !self.drive_map_open;
+            self.history.confirm_forget = None;
+        }
         if c.managed {
             self.managed_open = !self.managed_open;
             self.history.confirm_forget = None;
@@ -9871,6 +10023,7 @@ impl MopperApp {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.set_width(ui.available_width() - 6.0);
+                    ui.add_space(2.0);
                     if self.launch_notice.is_some() {
                         self.launch_notice_card(ui, c);
                         ui.add_space(10.0);
@@ -9901,6 +10054,12 @@ impl MopperApp {
                     {
                         self.history_warning_card(ui, c);
                         ui.add_space(10.0);
+                    }
+                    if let Some(d) = self.drives.get(self.drive_sel) {
+                        if d.tree.bytes > 0 || !d.root_files.is_empty() || self.drive_map_open {
+                            self.drive_map_block(ui, c, narrow);
+                            ui.add_space(10.0);
+                        }
                     }
                     let grew = self.grew_rows();
                     if !grew.is_empty() {
@@ -11447,6 +11606,280 @@ impl MopperApp {
             msg.push_str(" Use Retry as administrator to include complete sizes.");
         }
         Some(msg)
+    }
+
+    /// *Drive map*: collapsible recessed treemap of the selected drive's
+    /// in-memory `DirNode` tree and root files. Strictly read-only: clicking
+    /// or activating any folder block opens it in *Inspected folder*.
+    fn drive_map_layout(
+        &self,
+        d: &DriveState,
+        width: f32,
+        height: f32,
+    ) -> Arc<treemap::TreemapLayout> {
+        let key = DriveMapCacheKey {
+            drive_sel: self.drive_sel,
+            tree_rev: self.drive_tree_rev,
+            tree_bytes: d.tree.bytes,
+            tree_children_len: d.tree.children.len(),
+            tree_children_ptr: d.tree.children.as_ptr() as usize,
+            root_files_len: d.root_files.len(),
+            root_files_ptr: d.root_files.as_ptr() as usize,
+            width_px: (width.max(0.0) * 2.0).round() as u32,
+            height_px: (height.max(0.0) * 2.0).round() as u32,
+        };
+        let mut slot = self.drive_map_cache.borrow_mut();
+        if let Some(cache) = slot.as_ref() {
+            if cache.key == key {
+                return Arc::clone(&cache.layout);
+            }
+        }
+        let layout = Arc::new(treemap::layout(&d.tree, &d.root_files, width, height));
+        #[cfg(test)]
+        let recomputes = slot.as_ref().map_or(0, |c| c.recomputes) + 1;
+        *slot = Some(DriveMapCache {
+            key,
+            layout: Arc::clone(&layout),
+            #[cfg(test)]
+            recomputes,
+        });
+        layout
+    }
+
+    fn drive_map_block(&self, ui: &mut Ui, c: &mut Clicks, narrow: bool) {
+        let Some(d) = self.drives.get(self.drive_sel) else {
+            return;
+        };
+        let letter = d.letter();
+        let muted = format!(" · {letter}");
+        let has_data = !matches!(
+            d.status,
+            DriveStatus::NotScanned | DriveStatus::Queued | DriveStatus::Failed(_)
+        ) && d.tree.bytes > 0;
+
+        let status_line = match &d.status {
+            DriveStatus::NotScanned => format!("Scan {letter} to see a map of its folders."),
+            DriveStatus::Queued => format!("Waiting to scan {letter}…"),
+            DriveStatus::Failed(_) => {
+                format!("Couldn't read {letter}, so there's no map to show.")
+            }
+            DriveStatus::Scanning(_) => {
+                format!("Scanning {letter}… blocks appear as folders finish.")
+            }
+            DriveStatus::Stopped => "Scan stopped before any folders were mapped.".to_string(),
+            DriveStatus::Done(_) => {
+                format!("No folders of 1 MB or more were found on {letter}.")
+            }
+        };
+
+        let subtitle = if has_data {
+            "Click any folder block to inspect what's inside · read-only".to_string()
+        } else {
+            status_line.clone()
+        };
+
+        let total_size = has_data.then(|| {
+            format!(
+                "{}{}",
+                if d.tree.unreadable > 0 {
+                    "≥\u{a0}"
+                } else {
+                    ""
+                },
+                amount(d.tree.bytes)
+            )
+        });
+        let a11y_label = match &total_size {
+            Some(sz) => format!("Drive map for {letter}, {sz}"),
+            None => format!("Drive map for {letter}, {subtitle}"),
+        };
+        let header = CardHeader {
+            title: "Drive map",
+            muted: &muted,
+            sub: &subtitle,
+            size: total_size.as_deref(),
+            a11y_label: &a11y_label,
+        };
+
+        if collapsible_card(ui, self.motion(), self.drive_map_open, &header, |ui| {
+            hline(ui);
+            ui.add_space(10.0);
+            if !has_data {
+                small_wrapped(ui, &status_line, RAIL_SECTION);
+                ui.add_space(8.0);
+                return;
+            }
+
+            let map_w = (ui.available_width() - RAIL_SECTION * 2.0).max(1.0);
+            let map_h = if narrow { 200.0 } else { 220.0 };
+            let layout = self.drive_map_layout(d, map_w, map_h);
+            if layout.blocks.is_empty() {
+                small_wrapped(
+                    ui,
+                    &format!("No folders of 1 MB or more were found on {letter}."),
+                    RAIL_SECTION,
+                );
+                ui.add_space(8.0);
+                return;
+            }
+
+            let (row_rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), map_h), Sense::hover());
+            let canvas_rect = Rect::from_min_size(
+                Pos2::new(row_rect.min.x + RAIL_SECTION, row_rect.min.y),
+                Vec2::new(map_w, map_h),
+            );
+            ui.painter().rect(
+                canvas_rect,
+                CornerRadius::same(6),
+                ABYSS,
+                Stroke::new(1.0, SHORE),
+                egui::StrokeKind::Inside,
+            );
+
+            for block in &layout.blocks {
+                let raw_rect = block.rect.translate(canvas_rect.min.to_vec2());
+                let tile_rect = if raw_rect.width() > 4.0 && raw_rect.height() > 4.0 {
+                    raw_rect.shrink(1.0)
+                } else {
+                    raw_rect
+                };
+                if tile_rect.width() < 1.0 || tile_rect.height() < 1.0 {
+                    continue;
+                }
+
+                let is_folder = matches!(block.kind, treemap::BlockKind::Folder { .. });
+                let id = drive_map_block_id(self.drive_sel, block);
+                let sense = if is_folder {
+                    Sense::click()
+                } else {
+                    Sense::focusable_noninteractive()
+                };
+                let resp = ui.interact(tile_rect, id, sense);
+                if is_folder && resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+
+                let pressed = is_folder && resp.is_pointer_button_down_on();
+                let hovered = resp.hovered() || resp.has_focus();
+                let (fill, border, name_color, size_color) =
+                    drive_map_block_colors(block, hovered, pressed);
+
+                let p = ui.painter();
+                p.rect(
+                    tile_rect,
+                    CornerRadius::same(4),
+                    fill,
+                    Stroke::new(1.0, border),
+                    egui::StrokeKind::Inside,
+                );
+
+                let size_str = format!(
+                    "{}{}",
+                    if block.unreadable > 0 {
+                        "≥\u{a0}"
+                    } else {
+                        ""
+                    },
+                    amount(block.bytes)
+                );
+
+                // Never truncate a size or push it off-screen: measure the full
+                // untruncated size string first, and omit it from blocks too
+                // narrow or short for it (still shown on hover and to screen readers).
+                let pad_x = 8.0;
+                let pad_y = 6.0;
+                let inner_w = tile_rect.width() - pad_x * 2.0;
+                let inner_h = tile_rect.height() - pad_y * 2.0;
+                if inner_w >= 28.0 && inner_h >= 14.0 {
+                    let size_galley =
+                        layout_tabular(p, &size_str, role_font(TypeRole::Caption), size_color);
+                    let size_w = size_galley.size().x;
+                    let size_h = size_galley.size().y;
+                    let name_size = if tile_rect.width() >= 140.0 && tile_rect.height() >= 52.0 {
+                        TypeRole::Body.size()
+                    } else {
+                        TypeRole::Caption.size()
+                    };
+                    let size_fits_w = size_w <= inner_w;
+
+                    let sample_name = trunc(p, &block.name, name_size, name_color, inner_w, false);
+                    let name_h = sample_name.size().y;
+
+                    let inner_min = Pos2::new(tile_rect.min.x + pad_x, tile_rect.min.y + pad_y);
+                    if size_fits_w && inner_h >= name_h + 2.0 + size_h && inner_w >= 36.0 {
+                        p.galley(inner_min, sample_name, name_color);
+                        p.galley(
+                            Pos2::new(inner_min.x, inner_min.y + name_h + 2.0),
+                            size_galley,
+                            size_color,
+                        );
+                    } else if size_fits_w
+                        && inner_h >= name_h.max(size_h)
+                        && inner_w >= size_w + 8.0 + 36.0
+                    {
+                        let name_w = inner_w - size_w - 8.0;
+                        let inline_name =
+                            trunc(p, &block.name, name_size, name_color, name_w, false);
+                        let cy = tile_rect.center().y;
+                        p.galley(
+                            Pos2::new(inner_min.x, cy - inline_name.size().y / 2.0),
+                            inline_name,
+                            name_color,
+                        );
+                        p.galley(
+                            Pos2::new(tile_rect.max.x - pad_x - size_w, cy - size_h / 2.0),
+                            size_galley,
+                            size_color,
+                        );
+                    } else if inner_h >= name_h {
+                        p.galley(
+                            Pos2::new(inner_min.x, tile_rect.center().y - name_h / 2.0),
+                            sample_name,
+                            name_color,
+                        );
+                    }
+                }
+
+                paint_focus_ring(ui, tile_rect, 4.0, &resp);
+
+                let share_pct = fmt_share_pct(block.share);
+                let a11y_block_label = format!(
+                    "{}, {}, {} of {letter}",
+                    block.display_path, size_str, share_pct
+                );
+                if is_folder {
+                    a11y::button(&resp, &a11y_block_label, true, None);
+                } else {
+                    a11y::static_text(&resp, &a11y_block_label);
+                }
+
+                let tip = drive_map_block_tooltip(block, &size_str, &share_pct, &letter);
+                accessible_tooltip(&resp, &tip);
+
+                if let treemap::BlockKind::Folder { rel_path } = &block.kind {
+                    if resp.clicked() {
+                        let mut path = d.info.root.clone();
+                        for seg in rel_path {
+                            path.push(seg);
+                        }
+                        c.inspect = Some(path);
+                        c.inspect_trigger = Some(resp.id);
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
+            let note = if d.tree.unreadable > 0 {
+                "Sizes marked ≥ are lower bounds because some folders couldn't be read. Read-only — clicking a folder inspects it without changing anything."
+            } else {
+                "Read-only — clicking any folder opens it in Inspected folder without changing anything."
+            };
+            small_wrapped(ui, note, RAIL_SECTION);
+            ui.add_space(8.0);
+        }) {
+            c.drive_map_toggle = true;
+        }
     }
 
     /// *What grew* (decision 19): growth since earlier days, from the
@@ -23155,7 +23588,7 @@ mod tests {
             for &(w, h) in &sizes {
                 for &ppp in &scales {
                     let at = format!("found_panel({stop_label}) at {w}x{h} @ {:.0}%", ppp * 100.0);
-                    let scroll_y = if h <= 560.0 { 420.0 } else { 0.0 };
+                    let scroll_y = if h <= 560.0 { 600.0 } else { 0.0 };
                     let out = render_settled(&mut app, w, h, ppp, false, scroll_y);
                     let texts = placed(&out);
                     let status = texts.iter().find(|t| t.text.starts_with("Recycling what "));
@@ -23259,7 +23692,7 @@ mod tests {
             for &(w, h) in &sizes {
                 for &ppp in &scales {
                     let at = format!("empty_search({case_name}) at {w}x{h} @ {:.0}%", ppp * 100.0);
-                    let scroll_y = if h <= 560.0 { 260.0 } else { 0.0 };
+                    let scroll_y = if h <= 560.0 { 450.0 } else { 0.0 };
                     let out = render_settled(&mut app, w, h, ppp, false, scroll_y);
                     let texts = placed(&out);
                     let msg = texts.iter().find(|t| t.text.starts_with("No apps match "));
@@ -66037,6 +66470,559 @@ mod tests {
                 },
             );
             assert_polite_atomic_stable(&stopping, "Stopping", None);
+        }
+    }
+
+    mod drive_map_tests {
+        use super::*;
+
+        fn make_dir(
+            name: &str,
+            bytes: u64,
+            files: u64,
+            unreadable: u32,
+            children: Vec<DirNode>,
+        ) -> DirNode {
+            let child_sum: u64 = children.iter().map(|c| c.bytes).sum();
+            DirNode {
+                name: name.to_string(),
+                bytes,
+                files,
+                unreadable,
+                other_bytes: bytes.saturating_sub(child_sum),
+                children,
+                ..Default::default()
+            }
+        }
+
+        fn scanned_app(
+            root: &Path,
+            children: Vec<DirNode>,
+            root_files: Vec<(String, u64)>,
+        ) -> (MopperApp, std::sync::mpsc::Sender<ScanEvent>) {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            app.reduced_motion = true;
+            let mut drive = test_drive(root);
+            drive.total = 500 << 30;
+            drive.free = 200 << 30;
+            tx.send(ScanEvent::Drives(vec![drive])).unwrap();
+            for child in children {
+                tx.send(ScanEvent::DriveChild {
+                    drive: 0,
+                    node: child,
+                })
+                .unwrap();
+            }
+            if !root_files.is_empty() {
+                let bytes: u64 = root_files.iter().map(|(_, b)| *b).sum();
+                tx.send(ScanEvent::DriveRootFiles {
+                    drive: 0,
+                    files: root_files,
+                    bytes,
+                })
+                .unwrap();
+            }
+            tx.send(ScanEvent::DriveDone {
+                drive: 0,
+                seconds: 1.0,
+                files: 1_000,
+                dirs: 50,
+                bytes: 0,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+            app.drain_events();
+            (app, tx)
+        }
+
+        fn run_frame(
+            ctx: &egui::Context,
+            width: f32,
+            height: f32,
+            time: f64,
+            events: Vec<egui::Event>,
+            draw: impl FnMut(&mut Ui),
+        ) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, draw);
+            out.textures_delta.clear();
+            out
+        }
+
+        #[test]
+        fn layout_cache_reuses_unchanged_frames_and_invalidates_on_data_resize_or_drive_switch() {
+            let root_c = PathBuf::from("/c");
+            let root_d = PathBuf::from("/d");
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            app.reduced_motion = true;
+            app.drive_map_open = true;
+
+            let mut dc = test_drive(&root_c);
+            dc.total = 500 << 30;
+            dc.free = 200 << 30;
+            let mut dd = test_drive(&root_d);
+            dd.total = 500 << 30;
+            dd.free = 300 << 30;
+            tx.send(ScanEvent::Drives(vec![dc, dd])).unwrap();
+            tx.send(ScanEvent::DriveChild {
+                drive: 0,
+                node: make_dir("Users", 80 << 30, 500, 0, vec![]),
+            })
+            .unwrap();
+            tx.send(ScanEvent::DriveChild {
+                drive: 0,
+                node: make_dir("Windows", 40 << 30, 300, 0, vec![]),
+            })
+            .unwrap();
+            tx.send(ScanEvent::DriveChild {
+                drive: 1,
+                node: make_dir("Games", 100 << 30, 800, 0, vec![]),
+            })
+            .unwrap();
+            tx.send(ScanEvent::DriveDone {
+                drive: 0,
+                seconds: 1.0,
+                files: 800,
+                dirs: 20,
+                bytes: 120 << 30,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+            tx.send(ScanEvent::DriveDone {
+                drive: 1,
+                seconds: 1.0,
+                files: 800,
+                dirs: 10,
+                bytes: 100 << 30,
+                unreadable: 0,
+                denied: vec![],
+            })
+            .unwrap();
+            app.drain_events();
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+
+            // Frame 1: computes layout once.
+            run_frame(&ctx, 1180.0, 760.0, 0.0, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+            let c1 = app
+                .drive_map_cache
+                .borrow()
+                .as_ref()
+                .expect("cache populated")
+                .recomputes;
+            assert_eq!(c1, 1);
+
+            // Frames 2 & 3 with identical data and size: zero recomputes.
+            run_frame(&ctx, 1180.0, 760.0, 0.5, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+            run_frame(&ctx, 1180.0, 760.0, 1.0, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+            assert_eq!(app.drive_map_cache.borrow().as_ref().unwrap().recomputes, 1);
+
+            // Resize triggers exactly one recompute.
+            run_frame(&ctx, 900.0, 760.0, 1.5, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), true);
+            });
+            assert_eq!(app.drive_map_cache.borrow().as_ref().unwrap().recomputes, 2);
+
+            // New folder arrival bumps tree_rev -> recomputes once.
+            tx.send(ScanEvent::DriveChild {
+                drive: 0,
+                node: make_dir("Program Files", 30 << 30, 200, 0, vec![]),
+            })
+            .unwrap();
+            app.drain_events();
+            run_frame(&ctx, 900.0, 760.0, 2.0, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), true);
+            });
+            assert_eq!(app.drive_map_cache.borrow().as_ref().unwrap().recomputes, 3);
+
+            // Switching drive invalidates cache -> recomputes once.
+            app.drive_sel = 1;
+            run_frame(&ctx, 900.0, 760.0, 2.5, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), true);
+            });
+            assert_eq!(app.drive_map_cache.borrow().as_ref().unwrap().recomputes, 4);
+            std::mem::forget(tx);
+        }
+
+        #[test]
+        fn card_expands_and_collapses_respecting_reduced_motion_and_zero_idle_repaints() {
+            let (mut app, tx) = scanned_app(
+                Path::new("/c"),
+                vec![
+                    make_dir("Users", 80 << 30, 500, 0, vec![]),
+                    make_dir("Windows", 40 << 30, 300, 0, vec![]),
+                ],
+                vec![],
+            );
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            // Warm up egui's 2 initial zero-delay frames.
+            run_frame(&ctx, 1180.0, 760.0, 0.0, vec![], |_| {});
+            run_frame(&ctx, 1180.0, 760.0, 0.016, vec![], |_| {});
+
+            // Reduced motion: toggling open settles immediately with zero idle repaints.
+            app.reduced_motion = true;
+            assert!(!app.drive_map_open);
+            run_frame(&ctx, 1180.0, 760.0, 1.0, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+            app.drive_map_open = true;
+            let _ = run_frame(&ctx, 1180.0, 760.0, 1.1, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+            let settled = run_frame(&ctx, 1180.0, 760.0, 1.2, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+            assert_eq!(
+                settled.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX,
+                "reduced-motion open card must settle with zero idle repaints"
+            );
+
+            // Standard motion: toggling closed animates over Motion::disclosure(), then settles to idle.
+            app.reduced_motion = false;
+            app.drive_map_open = false;
+            let mid = run_frame(&ctx, 1180.0, 760.0, 1.25, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+            assert!(
+                mid.viewport_output[&egui::ViewportId::ROOT]
+                    .repaint_delay
+                    .is_zero(),
+                "standard-motion disclosure collapse should animate"
+            );
+            let _ = run_frame(&ctx, 1180.0, 760.0, 1.6, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+            let done = run_frame(&ctx, 1180.0, 760.0, 1.8, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+            assert_eq!(
+                done.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX,
+                "standard-motion disclosure must settle to zero idle repaints"
+            );
+            std::mem::forget(tx);
+        }
+
+        #[test]
+        fn click_and_keyboard_activation_open_inspected_folder_with_cached_preview_and_restore_focus(
+        ) {
+            struct TempDirGuard(PathBuf);
+            impl Drop for TempDirGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let tmp_path =
+                std::env::temp_dir().join(format!("mopper-drive-map-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_path);
+            let users_dir = tmp_path.join("Users");
+            std::fs::create_dir_all(&users_dir).unwrap();
+            let _guard = TempDirGuard(tmp_path.clone());
+
+            let (mut app, tx) = scanned_app(
+                &tmp_path,
+                vec![
+                    make_dir("Users", 80 << 30, 500, 0, vec![]),
+                    make_dir("Windows", 40 << 30, 300, 0, vec![]),
+                ],
+                vec![],
+            );
+            app.drive_map_open = true;
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+
+            // Render once so layout is computed and we can find the Users block's exact id.
+            run_frame(&ctx, 1180.0, 760.0, 0.0, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+            let layout = Arc::clone(&app.drive_map_cache.borrow().as_ref().unwrap().layout);
+            let users_block = layout
+                .blocks
+                .iter()
+                .find(|b| b.name == "Users")
+                .expect("Users block must exist");
+            let expected_id = drive_map_block_id(0, users_block);
+
+            // Focus the Users block via keyboard and activate with Enter.
+            ctx.memory_mut(|m| m.request_focus(expected_id));
+            let mut clicks = Clicks::default();
+            run_frame(
+                &ctx,
+                1180.0,
+                760.0,
+                0.5,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                |ui| {
+                    update_keyboard_focus_mode(ui.ctx());
+                    app.checklist(ui, &mut clicks, false);
+                },
+            );
+
+            assert_eq!(clicks.inspect, Some(users_dir.clone()));
+            assert_eq!(clicks.inspect_trigger, Some(expected_id));
+
+            // Apply clicks: opens Inspected folder with instant cached_preview.
+            app.apply(clicks);
+            let insp = app
+                .inspected
+                .as_ref()
+                .expect("Inspected folder must open after activating block");
+            assert_eq!(insp.root_path, platform::normalize_inspect_path(&users_dir));
+            assert_eq!(app.inspect_return_focus, Some(expected_id));
+            if let InspectStage::Measuring { preview, .. } = &insp.stage {
+                assert!(
+                    preview.is_some(),
+                    "opening a >1 MB folder from Drive map must provide an instant cached_preview"
+                );
+            }
+
+            // Close Inspected folder: restores focus to the triggering treemap block.
+            app.apply(Clicks {
+                inspect_close: true,
+                ..Default::default()
+            });
+            assert!(app.inspected.is_none());
+            assert_eq!(app.pending_focus, Some(expected_id));
+            std::mem::forget(tx);
+        }
+
+        #[test]
+        fn hover_tooltip_and_accesskit_expose_name_size_share_files_and_unreadable_prefix() {
+            let (mut app, tx) = scanned_app(
+                Path::new("/c"),
+                vec![
+                    make_dir("Users", 120 << 30, 1_234, 0, vec![]),
+                    make_dir("Windows", 60 << 30, 456, 2, vec![]),
+                ],
+                vec![("pagefile.sys".into(), 20 << 30)],
+            );
+            app.drive_map_open = true;
+
+            let update = a11y_tree(|ui| {
+                app.checklist(ui, &mut Clicks::default(), false);
+            });
+
+            // Header disclosure triangle.
+            let header = update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| {
+                    (n.role() == a11y::Role::DisclosureTriangle
+                        && n.label().is_some_and(|l| l.starts_with("Drive map for")))
+                    .then_some(n)
+                })
+                .expect("Drive map disclosure header must exist in AccessKit tree");
+            assert_eq!(header.is_expanded(), Some(true));
+            assert!(
+                header.label().unwrap().contains('≥'),
+                "unreadable drive total must include ≥ prefix"
+            );
+
+            // Folder button nodes with name, size, share, and tooltip description with file count.
+            let users_node = update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| {
+                    (n.role() == a11y::Role::Button
+                        && n.label().is_some_and(|l| l.starts_with("Users,")))
+                    .then_some(n)
+                })
+                .expect("Users block must expose Role::Button");
+            assert!(users_node.label().unwrap().contains("60%"));
+            let users_desc = users_node
+                .description()
+                .expect("Users block must expose tooltip description");
+            assert!(users_desc.contains("1,234 files"));
+
+            let win_node = update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| {
+                    (n.role() == a11y::Role::Button
+                        && n.label().is_some_and(|l| l.starts_with("Windows,")))
+                    .then_some(n)
+                })
+                .expect("Windows block must expose Role::Button");
+            assert!(win_node.label().unwrap().contains('≥'));
+            assert!(win_node.label().unwrap().contains("30%"));
+            let win_desc = win_node.description().unwrap();
+            assert!(win_desc.contains("456 files"));
+            assert!(win_desc.contains("2 folders couldn't be read"));
+
+            // Root file is non-clickable Role::Label and omits file count in tooltip.
+            let pf_node = update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| {
+                    (n.role() == a11y::Role::Label
+                        && n.label().is_some_and(|l| l.starts_with("pagefile.sys,")))
+                    .then_some(n)
+                })
+                .expect("pagefile.sys block must expose Role::Label");
+            let pf_desc = pf_node.description().unwrap();
+            assert!(pf_desc.contains("10%"));
+            assert!(
+                !pf_desc.contains("files"),
+                "root file tooltip must omit unknown file count: {pf_desc}"
+            );
+            std::mem::forget(tx);
+        }
+
+        #[test]
+        fn small_blocks_omit_size_instead_of_truncating_while_tooltip_and_a11y_keep_it() {
+            // 1 huge folder + 1 small folder that meets MIN_TARGET (~34 px wide
+            // on a ~480 px narrow canvas) but is too narrow for its full size
+            // string ("70.0 GB") + horizontal padding.
+            let (mut app, tx) = scanned_app(
+                Path::new("/c"),
+                vec![
+                    make_dir("Big", 930 << 30, 500, 0, vec![]),
+                    make_dir("Smallish", 70 << 30, 50, 0, vec![]),
+                ],
+                vec![],
+            );
+            app.drive_map_open = true;
+
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            ctx.enable_accesskit();
+
+            let out = run_frame(&ctx, 520.0, 760.0, 0.0, vec![], |ui| {
+                app.checklist(ui, &mut Clicks::default(), true);
+            });
+            let shapes = flatten_shapes(&out);
+            let mut saw_smallish_size_painted = false;
+            // Verify no painted text galley containing a size unit inside the map is elided.
+            for shape in &shapes {
+                if let egui::Shape::Text(t) = shape {
+                    let txt = t.galley.job.text.replace('\u{a0}', " ");
+                    if txt.contains("70.0 GB") {
+                        saw_smallish_size_painted = true;
+                    }
+                    if txt.ends_with(" GB") || txt.ends_with(" MB") || txt.ends_with(" TB") {
+                        assert!(
+                            !t.galley.elided,
+                            "size text must never be truncated/elided: {txt:?}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                !saw_smallish_size_painted,
+                "size must be omitted from a block too narrow for it instead of truncating"
+            );
+            // Verify Smallish still has its full size in AccessKit and tooltip description.
+            let a11y = out.platform_output.accesskit_update.unwrap();
+            let small_node = a11y
+                .nodes
+                .iter()
+                .find_map(|(_, n)| n.label().filter(|l| l.starts_with("Smallish,")).map(|_| n))
+                .expect("Smallish must appear in AccessKit");
+            assert!(small_node.label().unwrap().contains("70.0"));
+            assert!(small_node.description().unwrap().contains("70.0"));
+            std::mem::forget(tx);
+        }
+
+        #[test]
+        fn narrow_layout_and_non_scanned_drive_states_render_cleanly() {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            app.reduced_motion = true;
+            app.drive_map_open = true;
+            let mut d = test_drive(Path::new("/e"));
+            d.kind = DriveKind::Removable;
+            tx.send(ScanEvent::Drives(vec![d])).unwrap();
+            app.drain_events();
+
+            for status in [
+                DriveStatus::NotScanned,
+                DriveStatus::Queued,
+                DriveStatus::Failed(crate::errors::UserError::plain("Drive unplugged")),
+            ] {
+                app.drives[0].status = status;
+                let texts = painted(|ui| {
+                    ui.set_width(480.0);
+                    app.checklist(ui, &mut Clicks::default(), true);
+                });
+                assert!(
+                    texts.iter().any(|t| t.contains("Drive map")),
+                    "Drive map card should render cleanly in narrow layout for non-scanned state"
+                );
+            }
+            std::mem::forget(tx);
+        }
+
+        #[test]
+        fn all_block_palette_combinations_meet_wcag_contrast() {
+            let kinds = [
+                treemap::BlockKind::Folder {
+                    rel_path: vec!["Users".into()],
+                },
+                treemap::BlockKind::RootFile,
+                treemap::BlockKind::Other { folded_count: 5 },
+            ];
+            for kind in kinds {
+                for rank in 0..=4 {
+                    for depth in 0..=2u8 {
+                        for hovered in [false, true] {
+                            for pressed in [false, true] {
+                                let block = treemap::TreemapBlock {
+                                    name: "Test".into(),
+                                    display_path: "Test".into(),
+                                    kind: kind.clone(),
+                                    bytes: 1024,
+                                    files: Some(1),
+                                    unreadable: 0,
+                                    depth,
+                                    rank,
+                                    share: 0.5,
+                                    rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 60.0)),
+                                };
+                                let (fill, _border, name_c, size_c) =
+                                    drive_map_block_colors(&block, hovered, pressed);
+                                let name_cr = contrast_ratio(name_c, fill);
+                                let size_cr = contrast_ratio(size_c, fill);
+                                let focus_cr = contrast_ratio(SHALLOWS, fill);
+                                assert!(
+                                    name_cr >= 4.5,
+                                    "name contrast {name_cr:.2}:1 < 4.5 for kind={kind:?} rank={rank} depth={depth} hovered={hovered} pressed={pressed}"
+                                );
+                                assert!(
+                                    size_cr >= 4.5,
+                                    "size contrast {size_cr:.2}:1 < 4.5 for kind={kind:?} rank={rank} depth={depth} hovered={hovered} pressed={pressed}"
+                                );
+                                assert!(
+                                    focus_cr >= 3.0,
+                                    "focus ring contrast {focus_cr:.2}:1 < 3.0 for fill={fill:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

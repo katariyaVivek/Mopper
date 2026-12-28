@@ -25,7 +25,7 @@ cannot recur.
 |---|---|---|
 | Header | 48 | Mopper, *Scan again* (a link, once nothing is being scanned or cleaned), per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans only when you confirm* (*Cleans the thumbnail cache only* with decision 25 off) |
 | Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks, then *Not counted* (Caution) naming any known folder that is on no listed drive, e.g. AppData on a `\\server\share` path |
-| Checklist | 830 wide | *What grew* (with history), *Windows-managed storage* line, live *Filter checklist* search bar (when the drive has findings or an active query), the two fixed groups, then *Installed apps* and *History* |
+| Checklist | 830 wide | *Drive map* (collapsible proportional treemap of the selected drive), *What grew* (with history), *Windows-managed storage* line, live *Filter checklist* search bar (when the drive has findings or an active query), the two fixed groups, then *Installed apps* and *History* |
 | Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". It is enabled for what this build cleans (decisions 24 and 25): *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:" with *Scan again* beside the button. With recycling (decision 25): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest", with *Open Recycle Bin* (decision 18) beside *Scan again* when anything was recycled (omitted on narrow windows so amounts are never cut). Parts that don't fit are dropped whole; amounts are never cut. |
 
 Below about 1100 px wide the left column collapses into a strip above the
@@ -99,7 +99,7 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   drives, restarting a scan, or jumping to a hidden row via *Open details*.
 - **Cards and rails:** the two cleanup groups are the raised cards (Deep,
   1 px Shoreline border, rounded, a 4 px inset stripe in the group color).
-  Everything else in the checklist (*Installed apps*, *What grew*,
+  Everything else in the checklist (*Drive map*, *Installed apps*, *What grew*,
   *Inspected folder*, prompts, history) is recessed on Abyss, turning Deep
   when a collapsible one is open. Rows with a checkbox start their text at
   50 px, all others at 16 px, and every size ends 40 px from the right edge.
@@ -155,6 +155,27 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   No checkboxes; never changes *Free now*. Links are refused without
   reading their target; folders on unscanned external or network drives show an
   inline *Measure this folder* confirmation before reading.
+- **Drive map.** A collapsed recessed card at the top of the checklist (built
+  like *What grew* and *Windows-managed storage*: Abyss turning Deep when open,
+  1 px Shoreline border, fixed 112 px size column for scanned total with `≥`
+  when folders were unreadable, animated with `Motion::disclosure` and
+  `Motion::chevron`, `a11y::disclosure` header). Open, it draws a read-only
+  squarified treemap (`src/treemap.rs`) from the selected drive's in-memory
+  `DirNode` tree and root files with zero extra disk reads, cached by data
+  revision and canvas size. Blocks are shaded with WCAG-checked Water palette
+  tokens (`Water`, `Water hover`, `Shoreline`, `Current`, `Abyss`); small items
+  fold into a single non-clickable *Other* block so every clickable folder
+  meets the 24 px minimum target size. Sizes are never truncated inside a
+  block: if a block is too small for its full size, the size is omitted inside
+  the tile and shown on hover and to screen readers. Hovering or focusing any
+  block shows a tooltip with folder path, formatted size, drive share
+  percentage, and file count (omitted on root files and *Other*). Clicking a
+  folder block or activating it with Enter/Space (2 px Shallows focus ring,
+  `a11y::button`) opens it in *Inspected folder* with an instant cached
+  preview; closing *Inspected folder* restores keyboard focus to the block that
+  opened it. In narrow layout (`< 1100 px`), the card spans the full checklist
+  width cleanly. While a drive is `NotScanned`, `Queued`, or `Failed`, the card
+  stays collapsed or shows a plain status line without blocking the checklist.
 - **What grew** (decision 19; only with history on, and only when something
   on the selected drive grew by 100 MB or more since an earlier day). A
   collapsed card above Windows-managed storage, built like it: "What grew ·
