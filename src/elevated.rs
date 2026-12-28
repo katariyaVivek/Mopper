@@ -1279,6 +1279,17 @@ mod win {
         }
     }
 
+    /// Disconnects and closes the server pipe handle before waiting for the
+    /// helper process to exit, so a starting helper cannot still connect to an
+    /// open pipe and block in `read_jobs` until the wait times out.
+    fn close_server_before_wait(server: Server, wait_for_helper: impl FnOnce()) {
+        unsafe {
+            DisconnectNamedPipe(server.pipe.0);
+        }
+        drop(server);
+        wait_for_helper();
+    }
+
     pub(super) fn retry_streaming(
         jobs: &[Job],
         elevate: bool,
@@ -1371,10 +1382,9 @@ mod win {
             }
             Ok(completed)
         })();
-        unsafe {
-            DisconnectNamedPipe(server.pipe.0);
+        close_server_before_wait(server, || unsafe {
             WaitForSingleObject(helper.0, 5_000);
-        }
+        });
         if let Some(mut c) = child {
             let _ = c.wait();
         }
@@ -1431,6 +1441,34 @@ mod win {
             assert_eq!(received, CANCEL_BYTE);
 
             unsafe { DisconnectNamedPipe(server.pipe.0) };
+        }
+
+        #[test]
+        fn close_server_before_wait_prevents_connect_after_accept_cancel() {
+            let name = pipe_name();
+            let server = Server::create(&name).unwrap();
+            let pid = std::process::id();
+            let self_handle = Owned(unsafe {
+                windows_sys::Win32::System::Threading::OpenProcess(
+                    windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            });
+            assert!(!self_handle.0.is_null());
+
+            let cancel = RetryCancel::new();
+            cancel.cancel();
+            let accept_err = server.accept(self_handle.0, &cancel, 5_000).unwrap_err();
+            assert_eq!(accept_err.kind(), io::ErrorKind::Interrupted);
+
+            let mut waited = false;
+            close_server_before_wait(server, || {
+                waited = true;
+                let err = connect(&name, pid).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            });
+            assert!(waited);
         }
     }
 }
