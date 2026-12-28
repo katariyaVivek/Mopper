@@ -5025,15 +5025,25 @@ impl MopperApp {
         });
     }
 
-    /// Cancels a failed *Forget history* attempt: clears the delete error,
-    /// keeps the reloaded history state, and records the finished scan if
-    /// history is still on.
+    /// Cancels a failed *Forget history* attempt or dismisses a failed
+    /// *Turn on history* error while history is off: clears the error and
+    /// note, collapses stale technical-details disclosures, keeps the
+    /// reloaded history state, and records the finished scan if history is
+    /// still on.
     fn cancel_forget_history(&mut self) {
-        if self.history.forget_in_flight() || !self.history.has_delete_error() {
+        let can_dismiss = self.history.has_delete_error()
+            || matches!(
+                (&self.history.state, &self.history.error),
+                (history::Loaded::Off, Some(HistoryError::Save(_)))
+            );
+        if self.history.forget_in_flight() || !can_dismiss {
             return;
         }
         self.history.error = None;
         self.history.note = None;
+        self.open_tech_details.remove("history-warning");
+        self.open_tech_details.remove("history-warning-secondary");
+        self.open_tech_details.remove("history-block-error");
         if matches!(self.history.state, history::Loaded::On(_)) {
             self.remember();
         }
@@ -11190,7 +11200,6 @@ impl MopperApp {
     /// `history.txt` can't be read, saved, or forgotten.
     fn history_warning_card(&self, ui: &mut Ui, c: &mut Clicks) {
         enum ThirdAction {
-            None,
             Forget,
             KeepHistory,
             Dismiss,
@@ -11247,7 +11256,7 @@ impl MopperApp {
                     if matches!(self.history.state, history::Loaded::On(_)) {
                         ThirdAction::Forget
                     } else {
-                        ThirdAction::None
+                        ThirdAction::Dismiss
                     },
                     None,
                     3,
@@ -11316,7 +11325,6 @@ impl MopperApp {
                         c.history_retry = true;
                     }
                     match third_action {
-                        ThirdAction::None => {}
                         ThirdAction::Forget => {
                             if !self.history.forget_in_flight() && !confirming_forget {
                                 // Visually separate destructive Forget history from recovery actions.
@@ -64823,6 +64831,201 @@ mod tests {
                     "pointer click on {target_link} must not paint a keyboard-only focus ring"
                 );
             }
+        }
+    }
+
+    mod dismiss_history_turn_on_error_tests {
+        use super::*;
+
+        #[test]
+        fn failed_turn_on_save_supports_dismiss_preserving_scan_and_selections() {
+            let (base, dirs, ex) = setup("history-turn-on-dismiss");
+            let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+            let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+            f.bytes = 190 * MB_;
+            let mut app = app_with(dirs, base.clone(), f);
+            (app.clock, app.cal, app.auto_done, app.scans_running) =
+                (|| 1_765_000_000, history::utc_date, true, 0);
+
+            // Tick the finding before attempting to turn history on.
+            assert_eq!(app.findings.len(), 1);
+            app.checked[0] = true;
+            let findings_before = app.findings.len();
+            let checked_before = app.checked.clone();
+
+            // Put a plain file where the Mopper directory would be so turning history on fails.
+            std::fs::write(&mopper, b"blocker").unwrap();
+
+            app.turn_history_on();
+            app.flush_history();
+            let saves_after_fail = app.history.worker.save_count();
+
+            assert!(matches!(app.history.state, history::Loaded::Off));
+            assert!(matches!(
+                &app.history.error,
+                Some(HistoryError::Save(e)) if e.message().starts_with("Mopper couldn't turn history on:")
+            ));
+            app.history.note = Some("stale note".into());
+            app.open_tech_details.insert("history-warning".into());
+            app.open_tech_details
+                .insert("history-warning-secondary".into());
+            app.open_tech_details.insert("history-block-error".into());
+
+            let card =
+                painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+            assert!(card.contains("History · couldn't be saved"), "{card}");
+            assert!(
+                card.contains("Open folder")
+                    && card.contains("Try again")
+                    && card.contains("Dismiss"),
+                "{card}"
+            );
+            assert!(!card.contains("Keep history"), "{card}");
+            assert!(!card.contains("Forget history"), "{card}");
+
+            let block_before =
+                painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+            assert!(
+                block_before.contains("Mopper couldn't turn history on:"),
+                "{block_before}"
+            );
+
+            // Clicking Dismiss in the warning card must wire to history_cancel_forget.
+            let dismiss_clicks = click_text(760.0, "Dismiss", |ui, c| {
+                app.history_warning_card(ui, c);
+            });
+            assert!(
+                dismiss_clicks.history_cancel_forget,
+                "Dismiss link on history_warning_card must set history_cancel_forget"
+            );
+
+            // Applying Dismiss clears the error, note, and stale tech-details keys while keeping
+            // history off, scan findings and ticked selections intact, and writing nothing to disk.
+            app.apply(dismiss_clicks);
+            app.flush_history();
+
+            assert!(app.history.error.is_none());
+            assert!(app.history.note.is_none());
+            assert!(matches!(app.history.state, history::Loaded::Off));
+            assert!(!app.open_tech_details.contains("history-warning"));
+            assert!(!app.open_tech_details.contains("history-warning-secondary"));
+            assert!(!app.open_tech_details.contains("history-block-error"));
+            assert_eq!(app.findings.len(), findings_before);
+            assert_eq!(app.checked, checked_before);
+            assert_eq!(
+                app.history.worker.save_count(),
+                saves_after_fail,
+                "dismissing a turn-on error must not trigger any history save"
+            );
+            assert!(!mopper.join(history::FILE).exists());
+
+            let card_after =
+                painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+            assert!(
+                !card_after.contains("History · couldn't be saved"),
+                "{card_after}"
+            );
+            let block_after =
+                painted(|ui| app.history_block(ui, &mut Clicks::default())).join("\n");
+            assert!(
+                !block_after.contains("Mopper couldn't turn history on:"),
+                "{block_after}"
+            );
+
+            // Removing the blocker and clicking Turn on history later succeeds.
+            std::fs::remove_file(&mopper).unwrap();
+            app.apply(Clicks {
+                history_on: true,
+                ..Default::default()
+            });
+            app.flush_history();
+
+            assert!(app.history.error.is_none());
+            assert!(matches!(app.history.state, history::Loaded::On(_)));
+            assert!(mopper.join(history::FILE).is_file());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn cancel_forget_history_does_not_dismiss_save_error_when_history_is_on_or_unreadable() {
+            let (base, dirs, ex) = setup("history-save-error-guards");
+            let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+            f.bytes = 180 * MB_;
+            let mut app = app_with(dirs, base.clone(), f);
+            (app.clock, app.cal, app.auto_done, app.scans_running) =
+                (|| 1_765_000_000, history::utc_date, true, 0);
+
+            // When history is On with a Save error, warning card shows Forget history (not Dismiss)
+            // and cancel_forget_history does not clear the error.
+            app.turn_history_on();
+            app.flush_history();
+            assert!(matches!(app.history.state, history::Loaded::On(_)));
+            app.history.error = Some(HistoryError::Save("disk full".into()));
+
+            let on_card =
+                painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+            assert!(on_card.contains("Forget history"), "{on_card}");
+            assert!(!on_card.contains("Dismiss"), "{on_card}");
+
+            app.apply(Clicks {
+                history_cancel_forget: true,
+                ..Default::default()
+            });
+            assert!(matches!(app.history.error, Some(HistoryError::Save(_))));
+
+            // When history is Unreadable with a Save error, warning card still shows Forget history
+            // (not Dismiss) and cancel_forget_history does not clear the error.
+            app.history.state = history::Loaded::Unreadable("bad header".into());
+            app.history.error = Some(HistoryError::Save("disk full".into()));
+
+            let unreadable_card =
+                painted(|ui| app.history_warning_card(ui, &mut Clicks::default())).join("\n");
+            assert!(
+                unreadable_card.contains("Forget history"),
+                "{unreadable_card}"
+            );
+            assert!(!unreadable_card.contains("Dismiss"), "{unreadable_card}");
+
+            app.apply(Clicks {
+                history_cancel_forget: true,
+                ..Default::default()
+            });
+            assert!(matches!(app.history.error, Some(HistoryError::Save(_))));
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn dismissing_turn_on_error_while_retry_load_in_flight_keeps_history_off() {
+            let (base, dirs, ex) = setup("history-turn-on-dismiss-inflight");
+            let mopper = dirs.local_appdata.clone().unwrap().join("Mopper");
+            let mut f = crate::clean::tests::finding_for(vec![ex], "thumbnails");
+            f.bytes = 170 * MB_;
+            let mut app = app_with(dirs, base.clone(), f);
+            (app.clock, app.cal, app.auto_done, app.scans_running) =
+                (|| 1_765_000_000, history::utc_date, true, 0);
+
+            // Simulate a failed turn-on save with a retry load in flight.
+            app.history.state = history::Loaded::Off;
+            app.history.error = Some(HistoryError::Save(
+                "Mopper couldn't turn history on: blocked.".into(),
+            ));
+            app.retry_history();
+            assert!(matches!(app.history.pending, Some(PendingOp::Load { .. })));
+
+            // Dismiss before the retry load result is polled.
+            app.apply(Clicks {
+                history_cancel_forget: true,
+                ..Default::default()
+            });
+            assert!(app.history.error.is_none());
+
+            // When Loaded::Off arrives, poll_history must not call turn_history_on().
+            app.flush_history();
+            assert!(matches!(app.history.state, history::Loaded::Off));
+            assert!(app.history.error.is_none());
+            assert_eq!(app.history.worker.save_count(), 0);
+            assert!(!mopper.join(history::FILE).exists());
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }
