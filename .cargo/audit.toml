@@ -1,9 +1,0 @@
-[advisories]
-ignore = [
-    # zbus 5.19.0 is a Unix-only transitive dependency via
-    # eframe (0.38.1) -> egui-winit (0.38.1) -> accesskit_winit (0.34.3) -> accesskit_unix (0.24.2).
-    # It is not compiled into the shipped Windows mopper.exe binary, and no upstream
-    # accesskit_unix / eframe release supports zbus >= 6.9.0 yet.
-    # Remove this entry once upstream upgrades to zbus >= 6.9.0.
-    "RUSTSEC-2026-0724",
-]
