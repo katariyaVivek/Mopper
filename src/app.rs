@@ -7027,8 +7027,19 @@ impl MopperApp {
             self.go_uninstall();
         }
         if c.uninstall_stop {
+            let mut mark_gone = None;
             if let Some(job) = self.uninstall.as_mut() {
                 match &mut job.stage {
+                    Stage::Waiting { gone, .. } if gone.is_some() => {
+                        let name = &job.app.name;
+                        job.stage = Stage::Note {
+                            error: crate::errors::UserError::plain(format!(
+                                "Windows no longer lists {name}. Stopped before looking for what it left. Scan again looks again."
+                            )),
+                            action: Some(RecoveryAction::ScanAgain),
+                        };
+                        mark_gone = Some(job.app.clone());
+                    }
                     Stage::Waiting { .. } => {
                         job.stage = Stage::Note {
                             error: crate::errors::UserError::plain(format!(
@@ -7046,6 +7057,9 @@ impl MopperApp {
                     }
                     _ => {}
                 }
+            }
+            if let Some(app) = mark_gone {
+                self.mark_app_gone(&app);
             }
         }
         if c.uninstall_check {
@@ -12296,13 +12310,42 @@ impl MopperApp {
                     say(ui, &format!("Starting the uninstaller for {name}…"));
                     small(ui, "If Windows asks for permission, answer there.");
                 }
-                Stage::Waiting { process, started, .. } => {
-                    say(ui, &format!("Waiting for {name} to be uninstalled."));
-                    small(ui, &format!("Follow its steps in its own window. Once Windows no longer lists {name}, Mopper looks for what it left."));
-                    if process.is_none() {
-                        small_status(ui, "Windows didn't tell Mopper which process started, so Mopper can't tell if you close it. Click Stop waiting if you cancelled or repaired it.");
-                    } else if started.elapsed() >= WAIT_REMINDER {
-                        small_status(ui, "Still waiting. If you cancelled, repaired, or already closed its window, click Stop waiting.");
+                Stage::Waiting {
+                    gone,
+                    process,
+                    started,
+                    ..
+                } => {
+                    if gone.is_some() {
+                        say(
+                            ui,
+                            &format!(
+                                "Windows no longer lists {name}. Waiting a moment before looking for what it left…"
+                            ),
+                        );
+                        small(
+                            ui,
+                            "Mopper waits a few seconds in case the uninstaller is still finishing or rolls back, then looks for what it left.",
+                        );
+                    } else {
+                        say(ui, &format!("Waiting for {name} to be uninstalled."));
+                        small(
+                            ui,
+                            &format!(
+                                "Follow its steps in its own window. Once Windows no longer lists {name}, Mopper looks for what it left."
+                            ),
+                        );
+                        if process.is_none() {
+                            small_status(
+                                ui,
+                                "Windows didn't tell Mopper which process started, so Mopper can't tell if you close it. Click Stop waiting if you cancelled or repaired it.",
+                            );
+                        } else if started.elapsed() >= WAIT_REMINDER {
+                            small_status(
+                                ui,
+                                "Still waiting. If you cancelled, repaired, or already closed its window, click Stop waiting.",
+                            );
+                        }
                     }
                     ui.add_space(2.0);
                     if link(ui, "Stop waiting", 13.0) {
@@ -21354,6 +21397,200 @@ mod tests {
         };
         assert_eq!(*t, "Stopped waiting while Windows still lists Zzq. If you uninstall it later, Scan again finds what it left.");
         assert!(!app.uninstall_busy());
+    }
+
+    mod uninstall_waiting_gone_tests {
+        use super::*;
+
+        fn app_with_listed_app(app_entry: InstalledApp, stage: Stage) -> MopperApp {
+            let (mut app, _events) = bare_app(KnownDirs::default());
+            app.auto_done = true;
+            app.scans_running = 0;
+            app.apps_open = true;
+            app.apps_loaded = true;
+            app.apps = vec![app_entry.clone()];
+            app.apps_view = app.app_rows();
+            app.sync_visible_apps();
+            app.uninstall = Some(UninstallJob {
+                app: app_entry,
+                stage,
+            });
+            app
+        }
+
+        #[test]
+        fn waiting_with_gone_some_shows_settle_copy_without_missing_process_or_reminder_warnings() {
+            let name = "ZzqSettling";
+            let old = Instant::now()
+                .checked_sub(WAIT_REMINDER + Duration::from_secs(5))
+                .unwrap();
+            let app = app_with_listed_app(
+                InstalledApp {
+                    name: name.into(),
+                    removable: true,
+                    ..Default::default()
+                },
+                Stage::Waiting {
+                    checked: Instant::now(),
+                    gone: Some(Instant::now()),
+                    process: None,
+                    started: old,
+                    exited: None,
+                },
+            );
+
+            let tree = a11y_tree(|ui| app.uninstall_panel(ui, &mut Clicks::default()));
+            let expected_status = format!(
+                "Windows no longer lists {name}. Waiting a moment before looking for what it left…"
+            );
+            let expected_help = "Mopper waits a few seconds in case the uninstaller is still finishing or rolls back, then looks for what it left.";
+
+            let status_nodes: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == a11y::Role::Status)
+                .collect();
+            assert_eq!(
+                status_nodes.len(),
+                1,
+                "settle window should expose only the primary status line as Role::Status"
+            );
+            let (_, status) = status_nodes[0];
+            assert_eq!(status.label(), Some(expected_status.as_str()));
+            assert_eq!(status.live(), Some(a11y::Live::Polite));
+            assert!(status.is_live_atomic());
+
+            let help_node = find_a11y(&tree, |n| n.value() == Some(expected_help));
+            assert_ne!(help_node.role(), a11y::Role::Status);
+            assert_eq!(help_node.live(), None);
+
+            let all_texts: Vec<&str> = tree
+                .nodes
+                .iter()
+                .flat_map(|(_, n)| n.label().into_iter().chain(n.value()))
+                .collect();
+            assert!(
+                !all_texts.iter().any(|t| t.contains("Waiting for")),
+                "settle window must not show active-wait heading: {all_texts:?}"
+            );
+            assert!(
+                !all_texts
+                    .iter()
+                    .any(|t| t.contains("which process started")),
+                "settle window must not show missing-process warning: {all_texts:?}"
+            );
+            assert!(
+                !all_texts.iter().any(|t| t.contains("Still waiting.")),
+                "settle window must not show WAIT_REMINDER warning: {all_texts:?}"
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some("Stop waiting")),
+                "Stop waiting link must remain available during settle: {all_texts:?}"
+            );
+        }
+
+        #[test]
+        fn stop_waiting_during_settle_sets_unlisted_note_and_marks_app_gone() {
+            let entry = InstalledApp {
+                name: "ZzqSettling".into(),
+                removable: true,
+                ..Default::default()
+            };
+            let mut app = app_with_listed_app(
+                entry.clone(),
+                Stage::Waiting {
+                    checked: Instant::now(),
+                    gone: Some(Instant::now()),
+                    process: None,
+                    started: Instant::now(),
+                    exited: None,
+                },
+            );
+            let rev_before = app.apps_view_rev;
+            assert!(app.visible_apps_cache.is_some());
+            assert!(!app.apps_view[0].gone);
+            assert_eq!(app.apps.len(), 1);
+
+            app.apply(Clicks {
+                uninstall_stop: true,
+                ..Default::default()
+            });
+
+            let Some(Stage::Note { error, action }) = app.uninstall.as_ref().map(|j| &j.stage)
+            else {
+                panic!("expected Stage::Note after Stop waiting during settle");
+            };
+            assert_eq!(
+                *error,
+                "Windows no longer lists ZzqSettling. Stopped before looking for what it left. Scan again looks again."
+            );
+            assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+            assert!(!app.uninstall_busy());
+            assert!(
+                app.apps_view[0].gone,
+                "apps_view row must be marked gone when stopping during settle"
+            );
+            assert!(
+                app.apps.is_empty(),
+                "self.apps must remove the unlisted app via mark_app_gone"
+            );
+            assert!(
+                app.visible_apps_cache.is_none(),
+                "visible_apps_cache must be invalidated by mark_app_gone"
+            );
+            assert_ne!(
+                app.apps_view_rev, rev_before,
+                "apps_view_rev must advance when marking the row gone"
+            );
+        }
+
+        #[test]
+        fn stop_waiting_while_still_listed_keeps_still_listed_note_and_row_active() {
+            let entry = InstalledApp {
+                name: "ZzqStillHere".into(),
+                removable: true,
+                ..Default::default()
+            };
+            let mut app = app_with_listed_app(
+                entry,
+                Stage::Waiting {
+                    checked: Instant::now(),
+                    gone: None,
+                    process: None,
+                    started: Instant::now(),
+                    exited: None,
+                },
+            );
+            let rev_before = app.apps_view_rev;
+
+            app.apply(Clicks {
+                uninstall_stop: true,
+                ..Default::default()
+            });
+
+            let Some(Stage::Note { error, action }) = app.uninstall.as_ref().map(|j| &j.stage)
+            else {
+                panic!("expected Stage::Note after Stop waiting");
+            };
+            assert_eq!(
+                *error,
+                "Stopped waiting while Windows still lists ZzqStillHere. If you uninstall it later, Scan again finds what it left."
+            );
+            assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+            assert!(!app.uninstall_busy());
+            assert!(
+                !app.apps_view[0].gone,
+                "apps_view row must remain active when gone is None"
+            );
+            assert_eq!(
+                app.apps.len(),
+                1,
+                "self.apps must still list the app when gone is None"
+            );
+            assert_eq!(app.apps_view_rev, rev_before);
+        }
     }
 
     /// When the tracked uninstaller process exits while Windows still lists
