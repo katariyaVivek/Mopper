@@ -20,6 +20,7 @@ mod preview;
 mod report;
 mod rules;
 mod scanner;
+mod treemap;
 mod uninstall;
 mod walk;
 
