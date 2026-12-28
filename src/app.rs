@@ -400,7 +400,7 @@ impl Drop for InspectWalk {
 
 /// A running `mopper-largest-files` thread. Dropping it cancels the walk.
 struct LargestFilesWalk {
-    handle: Option<std::thread::JoinHandle<walk::LargestFilesScan>>,
+    handle: Option<std::thread::JoinHandle<std::io::Result<walk::LargestFilesScan>>>,
     cancel: Arc<AtomicBool>,
     counters: Arc<walk::Counters>,
 }
@@ -2838,9 +2838,14 @@ impl MopperApp {
         if finished {
             let old = std::mem::replace(&mut self.largest_files.stage, LargestFilesStage::Idle);
             if let LargestFilesStage::Scanning(mut walk) = old {
+                let cancelled = walk.cancel.load(Relaxed);
                 self.largest_files.stage = match walk.handle.take().map(|h| h.join()) {
-                    Some(Ok(res)) if res.cancelled => LargestFilesStage::Idle,
-                    Some(Ok(res)) => LargestFilesStage::Ready(res),
+                    _ if cancelled => LargestFilesStage::Idle,
+                    Some(Ok(Ok(res))) if res.cancelled => LargestFilesStage::Idle,
+                    Some(Ok(Ok(res))) => LargestFilesStage::Ready(res),
+                    Some(Ok(Err(err))) => LargestFilesStage::Error(
+                        crate::errors::classify_io_error(&err, crate::errors::IoContext::DriveRead),
+                    ),
                     _ => LargestFilesStage::Error(crate::errors::UserError::with_next_step(
                         "Scanning largest files stopped unexpectedly.",
                         "Try scanning again.",
@@ -52509,10 +52514,10 @@ mod tests {
                 while !c_worker.load(Relaxed) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                walk::LargestFilesScan {
+                Ok(walk::LargestFilesScan {
                     cancelled: true,
                     ..Default::default()
-                }
+                })
             });
             (
                 cancel.clone(),
@@ -52583,10 +52588,10 @@ mod tests {
             while !c_worker.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            walk::LargestFilesScan {
+            Ok(walk::LargestFilesScan {
                 cancelled: true,
                 ..Default::default()
-            }
+            })
         });
         app.largest_files.open = true;
         app.largest_files.drive_root = Some(PathBuf::from("/c"));
@@ -53219,10 +53224,10 @@ mod tests {
             while !c_worker.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            walk::LargestFilesScan {
+            Ok(walk::LargestFilesScan {
                 cancelled: true,
                 ..Default::default()
-            }
+            })
         });
         app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
             handle: Some(handle),
@@ -53379,10 +53384,10 @@ mod tests {
             while !c_worker.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            walk::LargestFilesScan {
+            Ok(walk::LargestFilesScan {
                 cancelled: true,
                 ..Default::default()
-            }
+            })
         });
         app.details_open = true;
         app.largest_files.open = true;
@@ -53441,10 +53446,10 @@ mod tests {
             while !c_worker.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            walk::LargestFilesScan {
+            Ok(walk::LargestFilesScan {
                 cancelled: true,
                 ..Default::default()
-            }
+            })
         });
         app.largest_files.open = true;
         app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
@@ -53507,10 +53512,10 @@ mod tests {
             while !c_worker.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            walk::LargestFilesScan {
+            Ok(walk::LargestFilesScan {
                 cancelled: true,
                 ..Default::default()
-            }
+            })
         });
         let counters = Arc::new(walk::Counters::default());
         counters.files.store(42, Relaxed);
@@ -64823,6 +64828,176 @@ mod tests {
                     "pointer click on {target_link} must not paint a keyboard-only focus ring"
                 );
             }
+        }
+    }
+
+    mod largest_files_root_errors {
+        use super::*;
+
+        fn wait_for_largest_files_poll(app: &mut MopperApp) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.poll_largest_files().is_some() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for largest-files worker thread to finish"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        #[test]
+        fn missing_root_scan_enters_drive_read_error_and_renders_alert_with_technical_details() {
+            let missing = std::env::temp_dir().join(format!(
+                "mopper-app-largest-missing-root-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&missing);
+
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            tx.send(ScanEvent::Drives(vec![test_drive(&missing)]))
+                .unwrap();
+            tx.send(ScanEvent::Done).unwrap();
+            app.drain_events();
+
+            app.start_largest_files_scan(true);
+            assert!(app.largest_files_running());
+            wait_for_largest_files_poll(&mut app);
+
+            let expected = crate::errors::classify_io_error(
+                &std::io::Error::from(std::io::ErrorKind::NotFound),
+                crate::errors::IoContext::DriveRead,
+            );
+            let (msg, tech) = match &app.largest_files.stage {
+                LargestFilesStage::Error(err) => (
+                    err.message(),
+                    err.technical()
+                        .expect("drive read error must retain technical details")
+                        .to_owned(),
+                ),
+                other => panic!(
+                    "expected LargestFilesStage::Error for missing root, got {:?}",
+                    std::mem::discriminant(other)
+                ),
+            };
+            assert_eq!(msg, expected.message());
+            assert!(!tech.is_empty());
+
+            // Verify card renders caution alert, collapsed technical details, and retry link,
+            // instead of an empty Ready state.
+            let texts = painted(|ui| {
+                ui.set_width(360.0);
+                app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+            });
+            assert!(
+                texts.iter().any(|t| t == &msg),
+                "expected plain-English DriveRead alert in largest_files_card: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == "▸ Technical details"),
+                "expected collapsed Technical details disclosure: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains(&tech)),
+                "raw technical details must stay collapsed initially: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == "Scan largest files & types"),
+                "expected retry link in error state: {texts:?}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|t| t.contains("No local files of 50 MiB or more were found.")),
+                "unreadable root must not render empty Ready copy: {texts:?}"
+            );
+
+            let tree = a11y_tree(|ui| {
+                ui.set_width(360.0);
+                app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+            });
+            assert!(
+                tree.nodes.iter().any(|(_, n)| {
+                    n.role() == a11y::Role::Alert
+                        && n.live() == Some(egui::accesskit::Live::Assertive)
+                        && n.label() == Some(msg.as_str())
+                }),
+                "expected assertive Role::Alert for root read error"
+            );
+        }
+
+        #[test]
+        fn poll_largest_files_classifies_permission_denied_via_drive_read_with_technical_details() {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+                .unwrap();
+            tx.send(ScanEvent::Done).unwrap();
+            app.drain_events();
+
+            let raw_detail = "os error 5: Access is denied (drive root)";
+            let handle = std::thread::spawn(move || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    raw_detail,
+                ))
+            });
+            app.largest_files.open = true;
+            app.largest_files.drive_root = Some(PathBuf::from("/c"));
+            app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+                handle: Some(handle),
+                cancel: Arc::new(AtomicBool::new(false)),
+                counters: Arc::new(walk::Counters::default()),
+            });
+
+            wait_for_largest_files_poll(&mut app);
+
+            let expected = crate::errors::classify_io_error(
+                &std::io::Error::new(std::io::ErrorKind::PermissionDenied, raw_detail),
+                crate::errors::IoContext::DriveRead,
+            );
+            match &app.largest_files.stage {
+                LargestFilesStage::Error(err) => {
+                    assert_eq!(err.message(), expected.message());
+                    assert!(
+                        err.technical().is_some_and(|t| t.contains(raw_detail)),
+                        "expected technical details to contain raw error, got {:?}",
+                        err.technical()
+                    );
+                }
+                other => panic!(
+                    "expected LargestFilesStage::Error, got {:?}",
+                    std::mem::discriminant(other)
+                ),
+            }
+        }
+
+        #[test]
+        fn poll_largest_files_cancelled_root_error_returns_idle_without_error() {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            tx.send(ScanEvent::Drives(vec![test_drive(Path::new("/c"))]))
+                .unwrap();
+            tx.send(ScanEvent::Done).unwrap();
+            app.drain_events();
+
+            let handle = std::thread::spawn(|| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied after cancel",
+                ))
+            });
+            app.largest_files.open = true;
+            app.largest_files.drive_root = Some(PathBuf::from("/c"));
+            app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+                handle: Some(handle),
+                cancel: Arc::new(AtomicBool::new(true)),
+                counters: Arc::new(walk::Counters::default()),
+            });
+
+            wait_for_largest_files_poll(&mut app);
+
+            assert!(
+                matches!(app.largest_files.stage, LargestFilesStage::Idle),
+                "cancelled scan encountering a root error must return to Idle, not Error"
+            );
         }
     }
 }

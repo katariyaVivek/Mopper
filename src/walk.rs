@@ -1096,10 +1096,52 @@ pub fn scan_largest_files_and_types(
     max_files: usize,
     cancel: &AtomicBool,
     counters: &Counters,
-) -> LargestFilesScan {
+) -> std::io::Result<LargestFilesScan> {
     let collectors = WorkerCollectors::new(min_file_bytes, max_files);
-    walk_largest_dir(root, &collectors, cancel, counters);
-    collectors.into_merged().into_result(cancel.load(Relaxed))
+    if cancel.load(Relaxed) {
+        return Ok(collectors.into_merged().into_result(true));
+    }
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut dir_files = 0u64;
+    let mut dir_bytes = 0u64;
+    let root_res = collectors.with_local(|collector| {
+        list_dir(root, &mut |e| {
+            if e.is_link {
+                return;
+            }
+            if e.is_dir {
+                subdirs.push(e.join_to(root));
+                return;
+            }
+            if !e.cloud {
+                dir_files += 1;
+                dir_bytes += e.size;
+            }
+            collector.consider_entry(root, &e);
+        })
+    });
+    if let Err(err) = root_res {
+        if cancel.load(Relaxed) {
+            return Ok(collectors.into_merged().into_result(true));
+        }
+        return Err(err);
+    }
+    counters.files.fetch_add(dir_files, Relaxed);
+    counters.bytes.fetch_add(dir_bytes, Relaxed);
+    counters.dirs.fetch_add(1, Relaxed);
+
+    if !cancel.load(Relaxed) && !subdirs.is_empty() {
+        if subdirs.len() == 1 {
+            let sub = subdirs.pop().unwrap();
+            drop(subdirs);
+            walk_largest_dir(&sub, &collectors, cancel, counters);
+        } else {
+            subdirs
+                .into_par_iter()
+                .for_each(|sub| walk_largest_dir(&sub, &collectors, cancel, counters));
+        }
+    }
+    Ok(collectors.into_merged().into_result(cancel.load(Relaxed)))
 }
 
 #[cfg(test)]
@@ -1992,7 +2034,7 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
-        let res = scan_largest_files_and_types(&dir, 500, 3, &cancel, &counters);
+        let res = scan_largest_files_and_types(&dir, 500, 3, &cancel, &counters).unwrap();
         fs::remove_dir_all(&dir).unwrap();
 
         assert!(!res.cancelled);
@@ -2022,7 +2064,7 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
-        let res = scan_largest_files_and_types(&dir, 5_000, 50, &cancel, &counters);
+        let res = scan_largest_files_and_types(&dir, 5_000, 50, &cancel, &counters).unwrap();
         fs::remove_dir_all(&dir).unwrap();
 
         assert!(res.files.is_empty(), "none met 5000-byte threshold");
@@ -2132,7 +2174,7 @@ mod tests {
 
         let cancel = AtomicBool::new(true);
         let counters = Counters::default();
-        let res = scan_largest_files_and_types(&dir, 100, 50, &cancel, &counters);
+        let res = scan_largest_files_and_types(&dir, 100, 50, &cancel, &counters).unwrap();
         fs::remove_dir_all(&dir).unwrap();
 
         assert!(res.cancelled);
@@ -2244,8 +2286,9 @@ mod tests {
             .unwrap();
         let cancel = AtomicBool::new(false);
         let counters = Counters::default();
-        let parallel =
-            pool.install(|| scan_largest_files_and_types(&dir, 500, 3, &cancel, &counters));
+        let parallel = pool
+            .install(|| scan_largest_files_and_types(&dir, 500, 3, &cancel, &counters))
+            .unwrap();
 
         #[cfg(unix)]
         {
@@ -2342,7 +2385,9 @@ mod tests {
             .num_threads(4)
             .build()
             .unwrap();
-        let res = pool.install(|| scan_largest_files_and_types(&dir, 100, 10, &cancel, &counters));
+        let res = pool
+            .install(|| scan_largest_files_and_types(&dir, 100, 10, &cancel, &counters))
+            .unwrap();
         fs::remove_dir_all(&dir).unwrap();
 
         assert!(res.cancelled);
@@ -2421,8 +2466,9 @@ mod tests {
 
         // 2. Public entry point inside pool.install matches serial reference.
         let counters_pool = Counters::default();
-        let res_in_pool =
-            pool.install(|| scan_largest_files_and_types(&dir, 500, 10, &cancel, &counters_pool));
+        let res_in_pool = pool
+            .install(|| scan_largest_files_and_types(&dir, 500, 10, &cancel, &counters_pool))
+            .unwrap();
         assert_eq!(res_in_pool, serial);
         assert_eq!(counters_pool.files.load(Relaxed), serial.total_files);
         assert_eq!(counters_pool.bytes.load(Relaxed), serial.total_bytes);
@@ -2431,7 +2477,7 @@ mod tests {
         // root and global pool slots for parallel branches) also matches serial.
         let counters_non_rayon = Counters::default();
         let res_non_rayon =
-            scan_largest_files_and_types(&dir, 500, 10, &cancel, &counters_non_rayon);
+            scan_largest_files_and_types(&dir, 500, 10, &cancel, &counters_non_rayon).unwrap();
         assert_eq!(res_non_rayon, serial);
         assert_eq!(counters_non_rayon.files.load(Relaxed), serial.total_files);
         assert_eq!(counters_non_rayon.bytes.load(Relaxed), serial.total_bytes);
@@ -2609,5 +2655,101 @@ mod tests {
         assert_eq!(inspect_parent.bytes, 0);
         assert_eq!(inspect_parent.cloud_files, 5);
         assert_eq!(inspect_parent.cloud_bytes, 1_200_000_000);
+    }
+
+    mod largest_files_root_errors {
+        use super::*;
+
+        #[test]
+        fn missing_root_returns_not_found_error() {
+            let missing = std::env::temp_dir().join(format!(
+                "mopper-largest-missing-root-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&missing);
+
+            let cancel = AtomicBool::new(false);
+            let counters = Counters::default();
+            let err = scan_largest_files_and_types(&missing, 100, 10, &cancel, &counters)
+                .expect_err("missing root must return an io::Error");
+
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(counters.dirs.load(Relaxed), 0);
+            assert_eq!(counters.denied.load(Relaxed), 0);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn unreadable_root_returns_permission_denied_error() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = std::env::temp_dir().join(format!(
+                "mopper-largest-unreadable-root-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let cancel = AtomicBool::new(false);
+            let counters = Counters::default();
+            let res = scan_largest_files_and_types(&dir, 100, 10, &cancel, &counters);
+
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+
+            let err = res.expect_err("unreadable root must return an io::Error");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(counters.dirs.load(Relaxed), 0);
+            assert_eq!(counters.denied.load(Relaxed), 0);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn unreadable_nested_subfolder_stays_counted_and_returns_ok() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = std::env::temp_dir().join(format!(
+                "mopper-largest-unreadable-nested-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let locked = dir.join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            fs::write(dir.join("visible.bin"), vec![0u8; 256]).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let cancel = AtomicBool::new(false);
+            let counters = Counters::default();
+            let res = scan_largest_files_and_types(&dir, 100, 10, &cancel, &counters);
+
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+
+            let scan = res.expect("readable root with unreadable subfolder must succeed");
+            assert!(!scan.cancelled);
+            assert_eq!(scan.total_files, 1);
+            assert_eq!(scan.total_bytes, 256);
+            assert_eq!(scan.unreadable_dirs, 1);
+            assert_eq!(counters.denied.load(Relaxed), 1);
+        }
+
+        #[test]
+        fn cancelled_missing_root_returns_ok_cancelled_without_error() {
+            let missing = std::env::temp_dir().join(format!(
+                "mopper-largest-cancelled-missing-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&missing);
+
+            let cancel = AtomicBool::new(true);
+            let counters = Counters::default();
+            let scan = scan_largest_files_and_types(&missing, 100, 10, &cancel, &counters)
+                .expect("cancelled scan must not return a root read error");
+
+            assert!(scan.cancelled);
+            assert_eq!(scan.total_files, 0);
+            assert_eq!(counters.dirs.load(Relaxed), 0);
+        }
     }
 }
