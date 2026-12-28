@@ -11755,7 +11755,9 @@ impl MopperApp {
                 } else {
                     Sense::focusable_noninteractive()
                 };
-                let resp = ui.interact(tile_rect, id, sense);
+                // The whole block answers a click, not just the painted tile, so
+                // the smallest one keeps its full MIN_TARGET size.
+                let resp = ui.interact(raw_rect, id, sense);
                 if is_folder && resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -23588,9 +23590,30 @@ mod tests {
             for &(w, h) in &sizes {
                 for &ppp in &scales {
                     let at = format!("found_panel({stop_label}) at {w}x{h} @ {:.0}%", ppp * 100.0);
-                    let scroll_y = if h <= 560.0 { 600.0 } else { 0.0 };
-                    let out = render_settled(&mut app, w, h, ppp, false, scroll_y);
-                    let texts = placed(&out);
+                    // How far down the panel sits depends on the platform's fonts, so
+                    // on a short window try each offset until both are on screen.
+                    let offsets: &[f32] = if h <= 560.0 {
+                        &[700.0, 780.0, 860.0, 620.0]
+                    } else {
+                        &[0.0]
+                    };
+                    let mut texts = Vec::new();
+                    for &scroll_y in offsets {
+                        let out = render_settled(&mut app, w, h, ppp, false, scroll_y);
+                        texts = placed(&out);
+                        let in_view = |t: &Placed| {
+                            t.rect.min.y >= t.clip.min.y && t.rect.max.y <= t.clip.max.y
+                        };
+                        if texts
+                            .iter()
+                            .any(|t| t.text.starts_with("Recycling what ") && in_view(t))
+                            && texts.iter().any(|t| {
+                                t.text == stop_label && in_view(t) && t.clip.min.y < h - 68.5
+                            })
+                        {
+                            break;
+                        }
+                    }
                     let status = texts.iter().find(|t| t.text.starts_with("Recycling what "));
                     let stop_btn = texts.iter().find(|t| {
                         t.text == stop_label && t.clip.min.y < h - 68.5 && t.clip.max.y > 48.5
@@ -66944,6 +66967,15 @@ mod tests {
                 .expect("Smallish must appear in AccessKit");
             assert!(small_node.label().unwrap().contains("70.0"));
             assert!(small_node.description().unwrap().contains("70.0"));
+            // The click area is the whole block, not the smaller painted tile, so
+            // no folder drops below the minimum target size.
+            let layout = Arc::clone(&app.drive_map_cache.borrow().as_ref().unwrap().layout);
+            for block in &layout.blocks {
+                let resp = ctx.read_response(drive_map_block_id(0, block)).unwrap();
+                assert!((resp.rect.size() - block.rect.size()).length() < 0.5);
+                assert!(resp.rect.width() >= treemap::MIN_TARGET);
+                assert!(resp.rect.height() >= treemap::MIN_TARGET);
+            }
             std::mem::forget(tx);
         }
 
