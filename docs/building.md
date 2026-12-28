@@ -361,6 +361,10 @@ cargo install cargo-audit --locked
 cargo audit
 ```
 
+`.cargo/audit.toml` lists the advisories the check skips, each with its reason
+and when to remove it. Only skip one that can't affect `mopper.exe` and has no
+upgrade available.
+
 ## Developing on Linux
 
 `cargo run` opens the UI against your Linux filesystem. To simulate a Windows
