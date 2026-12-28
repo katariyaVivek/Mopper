@@ -5532,10 +5532,19 @@ impl MopperApp {
         self.uninstall = Some(job);
     }
 
-    /// Marks matching rows in `apps_view` gone once Windows no longer lists
-    /// the app, invalidating the cached Installed apps header summary when any
-    /// row changes.
+    /// Marks matching rows in `apps_view` gone and removes matching entries
+    /// from `apps` once Windows no longer lists the app, invalidating cached
+    /// folder explanations, inspected folder cache, and the Installed apps
+    /// header summary when anything changes.
     fn mark_app_gone(&mut self, app: &InstalledApp) {
+        let apps_before = self.apps.len();
+        self.apps.retain(|a| a != app);
+        if self.apps.len() != apps_before {
+            self.folder_explanations.clear();
+            if let Some(insp) = self.inspected.as_mut() {
+                insp.cache = None;
+            }
+        }
         let mut marked_gone = false;
         for r in self.apps_view.iter_mut().filter(|r| r.app == *app) {
             if !r.gone {
@@ -64823,6 +64832,351 @@ mod tests {
                     "pointer click on {target_link} must not paint a keyboard-only focus ring"
                 );
             }
+        }
+    }
+
+    mod mark_app_gone_sync_tests {
+        use super::*;
+
+        fn app_with_cached_state(apps: Vec<InstalledApp>) -> MopperApp {
+            let (mut app, _events) = bare_app(KnownDirs::default());
+            app.auto_done = true;
+            app.scans_running = 0;
+            app.apps_open = true;
+            app.apps_loaded = true;
+            app.folder_explanations_apps_loaded = true;
+            app.apps = apps;
+            app.apps_view = app.app_rows();
+            for (i, r) in app.apps_view.iter_mut().enumerate() {
+                r.size = Some((250_000_u64.saturating_sub(i as u64 * 50_000), false));
+            }
+            app.sync_visible_apps();
+            populate_folder_caches(&mut app);
+            app
+        }
+
+        fn populate_folder_caches(app: &mut MopperApp) {
+            let sample_path = PathBuf::from(r"C:\Program Files\ZzqRemoved");
+            let cx = knowledge::Context {
+                dirs: &app.dirs,
+                apps: &app.apps,
+                apps_loaded: app.apps_loaded,
+            };
+            app.folder_explanations.insert(
+                sample_path.clone(),
+                knowledge::explain(&sample_path, false, &cx),
+            );
+            app.inspected = Some(InspectedFolder {
+                root_path: sample_path.clone(),
+                rel_path: vec![],
+                show_all: false,
+                sort: FolderSort::Largest,
+                stage: InspectStage::Ready {
+                    root_node: DirNode::default(),
+                    big_files: vec![],
+                },
+                cache: Some(InspectedCache {
+                    path: sample_path.clone(),
+                    is_file: false,
+                    apps_loaded: app.apps_loaded,
+                    explanation: knowledge::explain(&sample_path, false, &cx),
+                    crumbs: vec![],
+                    child_order_key: None,
+                    child_order: None,
+                    drive_tree_rev: app.drive_tree_rev,
+                    owning_drive_idx: None,
+                }),
+                big_files_gen: 0,
+                big_files_refresh: None,
+            });
+        }
+
+        fn two_apps() -> (InstalledApp, InstalledApp) {
+            let removed = InstalledApp {
+                name: "ZzqRemoved".into(),
+                publisher: "ZzqLabs".into(),
+                removable: true,
+                ..Default::default()
+            };
+            let kept = InstalledApp {
+                name: "ZzqKept".into(),
+                publisher: "ZzqLabs".into(),
+                removable: true,
+                ..Default::default()
+            };
+            (removed, kept)
+        }
+
+        fn wait_finished<T>(handle: &std::thread::JoinHandle<T>) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !handle.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker thread did not finish before timeout"
+                );
+                std::thread::yield_now();
+            }
+        }
+
+        fn toggle_apps_open(app: &mut MopperApp) {
+            app.apply(Clicks {
+                apps_open: true,
+                ..Default::default()
+            });
+        }
+
+        fn assert_synced_across_collapse_and_reopen(
+            app: &mut MopperApp,
+            removed: &InstalledApp,
+            kept: &InstalledApp,
+            removed_idx_before: usize,
+            expected_note_fragment: &str,
+        ) {
+            // While Installed apps stays open, rows must not shift: removed row stays in place with gone=true.
+            assert_eq!(app.apps_view.len(), 2, "rows must not shift while open");
+            assert_eq!(app.apps_view[removed_idx_before].app, *removed);
+            assert!(app.apps_view[removed_idx_before].gone);
+            assert!(!app.apps_view[1 - removed_idx_before].gone);
+
+            // self.apps and folder caches must already be synchronized.
+            assert!(
+                !app.apps.contains(removed),
+                "self.apps must drop removed app immediately"
+            );
+            assert!(
+                app.apps.contains(kept),
+                "unrelated app must remain in self.apps"
+            );
+            assert!(
+                app.folder_explanations.is_empty(),
+                "folder_explanations must be cleared when self.apps loses an app"
+            );
+            assert!(
+                app.inspected.as_ref().unwrap().cache.is_none(),
+                "inspected.cache must be cleared when self.apps loses an app"
+            );
+            assert_eq!(app.apps_count(), 1);
+
+            // Collapse Installed apps: apps_count() now reads self.apps and must stay 1.
+            toggle_apps_open(app);
+            assert!(!app.apps_open);
+            assert_eq!(
+                app.apps_count(),
+                1,
+                "collapsed apps_count() must stay accurate without removed app"
+            );
+
+            // Reopen Installed apps: apps_view is rebuilt from self.apps and must not resurrect removed app.
+            toggle_apps_open(app);
+            assert!(app.apps_open);
+            assert_eq!(app.apps_view.len(), 1);
+            assert_eq!(app.apps_view[0].app, *kept);
+            assert!(!app.apps_view[0].gone);
+            assert_eq!(app.apps_count(), 1);
+
+            let Some(Stage::Note { error, action }) = app.uninstall.as_ref().map(|j| &j.stage)
+            else {
+                panic!("Stage::Note must remain intact across collapse and reopen");
+            };
+            assert!(error.contains(expected_note_fragment), "{error}");
+            assert_eq!(*action, Some(RecoveryAction::ScanAgain));
+        }
+
+        #[test]
+        fn stopped_lookup_stays_removed_across_collapse_and_reopen() {
+            let (removed, kept) = two_apps();
+            let mut app = app_with_cached_state(vec![removed.clone(), kept.clone()]);
+            let removed_idx = app
+                .apps_view
+                .iter()
+                .position(|r| r.app == removed)
+                .expect("removed row");
+
+            let handle = std::thread::spawn(uninstall::Left::default);
+            wait_finished(&handle);
+            app.uninstall = Some(UninstallJob {
+                app: removed.clone(),
+                stage: Stage::Looking {
+                    handle,
+                    cancel: Arc::new(AtomicBool::new(true)),
+                    stopping: true,
+                },
+            });
+
+            app.poll_uninstall();
+
+            assert_synced_across_collapse_and_reopen(
+                &mut app,
+                &removed,
+                &kept,
+                removed_idx,
+                "Windows no longer lists ZzqRemoved. Stopped looking",
+            );
+        }
+
+        #[test]
+        fn panicking_lookup_stays_removed_across_collapse_and_reopen() {
+            let (removed, kept) = two_apps();
+            let mut app = app_with_cached_state(vec![removed.clone(), kept.clone()]);
+            let removed_idx = app
+                .apps_view
+                .iter()
+                .position(|r| r.app == removed)
+                .expect("removed row");
+
+            let handle = std::thread::spawn(|| -> uninstall::Left {
+                panic!("simulated lookup panic");
+            });
+            wait_finished(&handle);
+            app.uninstall = Some(UninstallJob {
+                app: removed.clone(),
+                stage: Stage::Looking {
+                    handle,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    stopping: false,
+                },
+            });
+
+            app.poll_uninstall();
+
+            assert_synced_across_collapse_and_reopen(
+                &mut app,
+                &removed,
+                &kept,
+                removed_idx,
+                "Windows no longer lists ZzqRemoved, but Mopper stopped",
+            );
+        }
+
+        #[test]
+        fn spawn_failure_stays_removed_across_collapse_and_reopen() {
+            let (removed, kept) = two_apps();
+            let mut app = app_with_cached_state(vec![removed.clone(), kept.clone()]);
+            let removed_idx = app
+                .apps_view
+                .iter()
+                .position(|r| r.app == removed)
+                .expect("removed row");
+
+            let stage = app.start_looking_with(&removed, |_| {
+                Err(std::io::Error::other("simulated spawn failure"))
+            });
+            app.uninstall = Some(UninstallJob {
+                app: removed.clone(),
+                stage,
+            });
+
+            assert_synced_across_collapse_and_reopen(
+                &mut app,
+                &removed,
+                &kept,
+                removed_idx,
+                "Windows no longer lists ZzqRemoved",
+            );
+        }
+
+        #[test]
+        fn collapsed_before_lookup_finishes_still_drops_removed_app() {
+            let (removed, kept) = two_apps();
+            let mut app = app_with_cached_state(vec![removed.clone(), kept.clone()]);
+
+            // User collapses Installed apps while lookup is still running.
+            toggle_apps_open(&mut app);
+            assert!(!app.apps_open);
+            assert_eq!(app.apps_count(), 2);
+
+            let handle = std::thread::spawn(uninstall::Left::default);
+            wait_finished(&handle);
+            app.uninstall = Some(UninstallJob {
+                app: removed.clone(),
+                stage: Stage::Looking {
+                    handle,
+                    cancel: Arc::new(AtomicBool::new(true)),
+                    stopping: true,
+                },
+            });
+
+            app.poll_uninstall();
+
+            assert!(!app.apps.contains(&removed));
+            assert!(app.apps.contains(&kept));
+            assert_eq!(app.apps_count(), 1);
+            assert!(app.folder_explanations.is_empty());
+            assert!(app.inspected.as_ref().unwrap().cache.is_none());
+
+            toggle_apps_open(&mut app);
+            assert_eq!(app.apps_view.len(), 1);
+            assert_eq!(app.apps_view[0].app, kept);
+        }
+
+        #[test]
+        fn removing_last_app_shows_stage_note_at_top_of_card_after_reopen() {
+            let (removed, _kept) = two_apps();
+            let mut app = app_with_cached_state(vec![removed.clone()]);
+
+            let stage = app.start_looking_with(&removed, |_| {
+                Err(std::io::Error::other("simulated spawn failure"))
+            });
+            app.uninstall = Some(UninstallJob {
+                app: removed.clone(),
+                stage,
+            });
+
+            assert!(app.apps.is_empty());
+            assert_eq!(app.apps_count(), 0);
+            assert_eq!(app.apps_view.len(), 1);
+            assert!(app.apps_view[0].gone);
+
+            // Collapse and reopen: apps_view is now empty, so row_of_job is None and Stage::Note renders at the top of the card.
+            toggle_apps_open(&mut app);
+            assert_eq!(app.apps_count(), 0);
+            toggle_apps_open(&mut app);
+            assert!(app.apps_view.is_empty());
+
+            let painted = painted_at(1280.0, |ui| {
+                app.apps_block(ui, &mut Clicks::default());
+            });
+            assert!(
+                painted
+                    .iter()
+                    .any(|t| t.contains("Windows no longer lists ZzqRemoved")),
+                "Stage::Note must render at the top of the card when the last app is gone: {painted:?}"
+            );
+        }
+
+        #[test]
+        fn mark_app_gone_is_idempotent_for_apps_and_caches() {
+            let (removed, kept) = two_apps();
+            let mut app = app_with_cached_state(vec![removed.clone(), kept.clone()]);
+            let rev_initial = app.apps_view_rev;
+
+            app.mark_app_gone(&removed);
+            let rev_after_first = app.apps_view_rev;
+            assert_eq!(rev_after_first, rev_initial.wrapping_add(1));
+            assert!(!app.apps.contains(&removed));
+            assert!(app.apps.contains(&kept));
+            assert!(app.visible_apps_cache.is_none());
+            assert!(app.folder_explanations.is_empty());
+            assert!(app.inspected.as_ref().unwrap().cache.is_none());
+
+            // Repopulate caches and call mark_app_gone again: must be a complete no-op.
+            app.sync_visible_apps();
+            populate_folder_caches(&mut app);
+            assert!(app.visible_apps_cache.is_some());
+            assert!(!app.folder_explanations.is_empty());
+            assert!(app.inspected.as_ref().unwrap().cache.is_some());
+
+            app.mark_app_gone(&removed);
+            assert_eq!(app.apps_view_rev, rev_after_first);
+            assert!(app.visible_apps_cache.is_some());
+            assert!(
+                !app.folder_explanations.is_empty(),
+                "second mark_app_gone must not clear folder_explanations"
+            );
+            assert!(
+                app.inspected.as_ref().unwrap().cache.is_some(),
+                "second mark_app_gone must not clear inspected.cache"
+            );
         }
     }
 }
