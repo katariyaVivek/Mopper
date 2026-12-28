@@ -12205,6 +12205,10 @@ impl MopperApp {
                 let r = ui.add(egui::Label::new(RichText::new(t).size(15.0).color(FOAM)).wrap());
                 a11y::live_status(&r, t);
             };
+            let small_status = |ui: &mut Ui, t: &str| {
+                let r = small(ui, t);
+                a11y::live_status(&r, t);
+            };
             match &job.stage {
                 Stage::Ask => {
                     say(ui, &format!("Mopper starts the uninstaller that came with {name}, the same one Windows Settings runs. Follow its steps; it decides what to remove."));
@@ -12274,9 +12278,9 @@ impl MopperApp {
                     say(ui, &format!("Waiting for {name} to be uninstalled."));
                     small(ui, &format!("Follow its steps in its own window. Once Windows no longer lists {name}, Mopper looks for what it left."));
                     if process.is_none() {
-                        small(ui, "Windows didn't tell Mopper which process started, so Mopper can't tell if you close it. Click Stop waiting if you cancelled or repaired it.");
+                        small_status(ui, "Windows didn't tell Mopper which process started, so Mopper can't tell if you close it. Click Stop waiting if you cancelled or repaired it.");
                     } else if started.elapsed() >= WAIT_REMINDER {
-                        small(ui, "Still waiting. If you cancelled, repaired, or already closed its window, click Stop waiting.");
+                        small_status(ui, "Still waiting. If you cancelled, repaired, or already closed its window, click Stop waiting.");
                     }
                     ui.add_space(2.0);
                     if link(ui, "Stop waiting", 13.0) {
@@ -12286,7 +12290,7 @@ impl MopperApp {
                 Stage::StillListed { checked_again, .. } => {
                     say(ui, &format!("The uninstaller for {name} closed, but Windows still lists it."));
                     if *checked_again {
-                        small(ui, &format!("Checked just now — Windows still lists {name}. If its uninstaller is still open in another window, finish it there: Mopper keeps checking."));
+                        small_status(ui, &format!("Checked just now — Windows still lists {name}. If its uninstaller is still open in another window, finish it there: Mopper keeps checking."));
                     } else {
                         small(ui, "If you cancelled or repaired it, nothing more is needed. If it opened another window, finish there: Mopper keeps checking and carries on once Windows no longer lists the app.");
                     }
@@ -12311,7 +12315,7 @@ impl MopperApp {
                     say(ui, &format!("Windows no longer lists {name}. Looking for what it left…"));
                     ui.add_space(2.0);
                     if *stopping {
-                        small(ui, "Stopping");
+                        small_status(ui, "Stopping");
                     } else if link(ui, "Stop looking", 13.0) {
                         c.uninstall_stop = true;
                     }
@@ -17557,8 +17561,8 @@ fn small_wrapped_tooltip(
     r
 }
 
-fn small(ui: &mut Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MIST)).wrap());
+fn small(ui: &mut Ui, text: &str) -> egui::Response {
+    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MIST)).wrap())
 }
 
 /// Shared interaction state read from `egui::Response` before painting.
@@ -64823,6 +64827,247 @@ mod tests {
                     "pointer click on {target_link} must not paint a keyboard-only focus ring"
                 );
             }
+        }
+    }
+
+    mod uninstall_secondary_live_status_tests {
+        use super::*;
+
+        fn app_with_stage(name: &str, stage: Stage) -> MopperApp {
+            let (mut app, _events) = bare_app(KnownDirs::default());
+            app.uninstall = Some(UninstallJob {
+                app: InstalledApp {
+                    name: name.into(),
+                    removable: true,
+                    ..Default::default()
+                },
+                stage,
+            });
+            app
+        }
+
+        fn find_status_entry<'a>(
+            tree: &'a egui::accesskit::TreeUpdate,
+            expected: &str,
+        ) -> (egui::accesskit::NodeId, &'a egui::accesskit::Node) {
+            tree.nodes
+                .iter()
+                .find_map(|(id, n)| {
+                    (n.role() == a11y::Role::Status && n.label() == Some(expected))
+                        .then_some((*id, n))
+                })
+                .unwrap_or_else(|| {
+                    let summary: Vec<_> = tree
+                        .nodes
+                        .iter()
+                        .map(|(id, n)| (id, n.role(), n.live(), n.is_live_atomic(), n.label()))
+                        .collect();
+                    panic!(
+                        "expected polite live status node with label {expected:?}; saw {summary:?}"
+                    );
+                })
+        }
+
+        fn assert_plain_help_not_live(tree: &egui::accesskit::TreeUpdate, help: &str) {
+            let plain = find_a11y(tree, |n| n.value() == Some(help));
+            assert_ne!(
+                plain.role(),
+                a11y::Role::Status,
+                "static help text must not be Role::Status: {help:?}"
+            );
+            assert_eq!(
+                plain.live(),
+                None,
+                "static help text must not set live-region metadata: {help:?}"
+            );
+            assert!(
+                !tree.nodes.iter().any(|(_, n)| {
+                    (n.role() == a11y::Role::Status || n.live().is_some())
+                        && (n.label() == Some(help) || n.value() == Some(help))
+                }),
+                "static help text must never be exposed as a live status region: {help:?}"
+            );
+        }
+
+        fn assert_polite_atomic_stable(
+            app: &MopperApp,
+            expected_status: &str,
+            plain_help: Option<&str>,
+        ) {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+
+            let t0 = a11y_tree_at(&ctx, 0.0, |ui| {
+                app.uninstall_panel(ui, &mut Clicks::default());
+            });
+            let (id0, n0) = find_status_entry(&t0, expected_status);
+            assert_eq!(n0.live(), Some(a11y::Live::Polite));
+            assert!(n0.is_live_atomic());
+
+            // A subsequent frame with unchanged state must keep the same NodeId and label
+            // so assistive technologies do not re-announce the status on every frame.
+            let t1 = a11y_tree_at(&ctx, 1.0, |ui| {
+                app.uninstall_panel(ui, &mut Clicks::default());
+            });
+            let (id1, n1) = find_status_entry(&t1, expected_status);
+            assert_eq!(
+                id1, id0,
+                "secondary status NodeId must stay stable across frames"
+            );
+            assert_eq!(n1.label(), Some(expected_status));
+            assert_eq!(n1.live(), Some(a11y::Live::Polite));
+            assert!(n1.is_live_atomic());
+
+            if let Some(help) = plain_help {
+                assert_plain_help_not_live(&t0, help);
+            }
+        }
+
+        #[test]
+        fn waiting_null_process_reminder_exposes_polite_live_status() {
+            let name = "ZzqNoHandle";
+            let app = app_with_stage(
+                name,
+                Stage::Waiting {
+                    checked: Instant::now(),
+                    gone: None,
+                    process: None,
+                    started: Instant::now(),
+                    exited: None,
+                },
+            );
+            let help = format!(
+                "Follow its steps in its own window. Once Windows no longer lists {name}, Mopper looks for what it left."
+            );
+            assert_polite_atomic_stable(
+                &app,
+                "Windows didn't tell Mopper which process started, so Mopper can't tell if you close it. Click Stop waiting if you cancelled or repaired it.",
+                Some(&help),
+            );
+        }
+
+        #[test]
+        fn waiting_past_reminder_exposes_polite_live_status() {
+            let name = "ZzqLongWait";
+            let running = Arc::new(AtomicBool::new(false));
+            let help = format!(
+                "Follow its steps in its own window. Once Windows no longer lists {name}, Mopper looks for what it left."
+            );
+
+            // Before WAIT_REMINDER, only the primary status line is Role::Status.
+            let fresh = app_with_stage(
+                name,
+                Stage::Waiting {
+                    checked: Instant::now(),
+                    gone: None,
+                    process: Some(platform::UninstallProcess::mock(Arc::clone(&running))),
+                    started: Instant::now(),
+                    exited: None,
+                },
+            );
+            let fresh_tree = a11y_tree(|ui| fresh.uninstall_panel(ui, &mut Clicks::default()));
+            let status_labels: Vec<_> = fresh_tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == a11y::Role::Status)
+                .filter_map(|(_, n)| n.label())
+                .collect();
+            assert_eq!(
+                status_labels,
+                vec![format!("Waiting for {name} to be uninstalled.")],
+                "before WAIT_REMINDER only the primary status line should be Role::Status"
+            );
+
+            // Past WAIT_REMINDER, the secondary reminder exposes polite atomic live status.
+            let old = Instant::now()
+                .checked_sub(WAIT_REMINDER + Duration::from_secs(5))
+                .unwrap();
+            let overdue = app_with_stage(
+                name,
+                Stage::Waiting {
+                    checked: Instant::now(),
+                    gone: None,
+                    process: Some(platform::UninstallProcess::mock(running)),
+                    started: old,
+                    exited: None,
+                },
+            );
+            assert_polite_atomic_stable(
+                &overdue,
+                "Still waiting. If you cancelled, repaired, or already closed its window, click Stop waiting.",
+                Some(&help),
+            );
+        }
+
+        #[test]
+        fn still_listed_checked_again_exposes_polite_live_status_while_initial_help_stays_plain() {
+            let name = "ZzqStub";
+            let initial_help = "If you cancelled or repaired it, nothing more is needed. If it opened another window, finish there: Mopper keeps checking and carries on once Windows no longer lists the app.";
+            let initial = app_with_stage(
+                name,
+                Stage::StillListed {
+                    checked: Instant::now(),
+                    checked_again: false,
+                },
+            );
+            let initial_tree = a11y_tree(|ui| initial.uninstall_panel(ui, &mut Clicks::default()));
+            assert_plain_help_not_live(&initial_tree, initial_help);
+            let initial_statuses: Vec<_> = initial_tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == a11y::Role::Status)
+                .filter_map(|(_, n)| n.label())
+                .collect();
+            assert_eq!(
+                initial_statuses,
+                vec![format!(
+                    "The uninstaller for {name} closed, but Windows still lists it."
+                )],
+                "initial Stage::StillListed must expose only the primary status line as Role::Status"
+            );
+
+            let rechecked = app_with_stage(
+                name,
+                Stage::StillListed {
+                    checked: Instant::now(),
+                    checked_again: true,
+                },
+            );
+            let expected = format!(
+                "Checked just now — Windows still lists {name}. If its uninstaller is still open in another window, finish it there: Mopper keeps checking."
+            );
+            assert_polite_atomic_stable(&rechecked, &expected, None);
+        }
+
+        #[test]
+        fn looking_stopping_exposes_polite_live_status() {
+            let name = "ZzqLooking";
+            let running = app_with_stage(
+                name,
+                Stage::Looking {
+                    handle: std::thread::spawn(uninstall::Left::default),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    stopping: false,
+                },
+            );
+            let running_tree = a11y_tree(|ui| running.uninstall_panel(ui, &mut Clicks::default()));
+            assert!(
+                !running_tree
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some("Stopping")),
+                "Stopping label must not render when stopping is false"
+            );
+
+            let stopping = app_with_stage(
+                name,
+                Stage::Looking {
+                    handle: std::thread::spawn(uninstall::Left::default),
+                    cancel: Arc::new(AtomicBool::new(true)),
+                    stopping: true,
+                },
+            );
+            assert_polite_atomic_stable(&stopping, "Stopping", None);
         }
     }
 }
