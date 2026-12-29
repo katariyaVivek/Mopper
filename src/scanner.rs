@@ -530,9 +530,20 @@ const WHOLE_FOLDER: Measure = Measure {
     },
 };
 
+/// Unix timestamp cutoff for `scope` anchored to `measured_at`.
+/// Never returns `0` when `scope.min_age_days > 0`, because `rules::covers`
+/// treats `0` as "no age limit".
+fn anchored_cutoff(scope: Scope, measured_at: u64) -> u64 {
+    if scope.min_age_days == 0 {
+        0
+    } else {
+        scope.cutoff_at(measured_at).max(1)
+    }
+}
+
 /// Count only the named files directly inside each folder (e.g. Explorer's
 /// thumbcache_*.db), never the rest of the folder.
-pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
+pub(crate) fn size_files(paths: &[PathBuf], scope: Scope, measured_at: u64) -> Sized {
     let mut s = Sized {
         bytes: 0,
         files: 0,
@@ -544,7 +555,7 @@ pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
         unreadable: 0,
         denied: Vec::new(),
     };
-    let cutoff = scope.cutoff();
+    let cutoff = anchored_cutoff(scope, measured_at);
     for p in paths {
         let mut here = 0;
         let listed = list_dir(p, &mut |e| {
@@ -574,8 +585,8 @@ pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
 }
 
 /// Size a set of folders in parallel and summarise what's inside.
-fn size_paths(cx: &Ctx, paths: &[PathBuf], m: Measure) -> Sized {
-    measure_paths(paths, m.scope, &cx.cancel)
+fn size_paths(cx: &Ctx, paths: &[PathBuf], m: Measure, measured_at: u64) -> Sized {
+    measure_paths_at(paths, m.scope, measured_at, &cx.cancel)
 }
 
 /// Maximum `DirNode` child depth needed by `measure_paths`: depth 1 for
@@ -592,13 +603,25 @@ fn measure_paths_max_depth(path_count: usize) -> usize {
 /// How the scan measures a rule's folders: only the named files directly
 /// inside (`only_files`), or everything below, within the rule's age limit.
 /// Cleanup's tests measure with this same function.
+#[cfg(test)]
 pub(crate) fn measure_paths(
     paths: &[PathBuf],
     scope: Scope,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Sized {
+    measure_paths_at(paths, scope, now_unix(), cancel)
+}
+
+/// Like [`measure_paths`], anchored to an explicit `measured_at` timestamp so
+/// the scan's age cutoff matches the `Finding::measured_at` it records.
+pub(crate) fn measure_paths_at(
+    paths: &[PathBuf],
+    scope: Scope,
+    measured_at: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Sized {
     if !scope.only_files.is_empty() {
-        return size_files(paths, scope);
+        return size_files(paths, scope, measured_at);
     }
     let scratch = Counters::default();
     let denied = Mutex::new(Vec::new());
@@ -607,7 +630,7 @@ pub(crate) fn measure_paths(
         counters: &scratch,
         keep_min: MB,
         max_depth: measure_paths_max_depth(paths.len()),
-        older_than: scope.cutoff(),
+        older_than: anchored_cutoff(scope, measured_at),
         denied: Some(&denied),
     };
     let nodes: Vec<DirNode> = paths
@@ -747,7 +770,7 @@ fn run_cache_tasks(cx: &Ctx, tasks: Vec<CacheTask>) -> Claimed {
                 return Vec::new();
             }
             let measured_at = now_unix();
-            let s = size_paths(cx, &task.paths, task.kind.m);
+            let s = size_paths(cx, &task.paths, task.kind.m, measured_at);
             if cx.cancelled() {
                 return Vec::new();
             }
@@ -4072,6 +4095,130 @@ pub(crate) mod tests {
                 "root matching a None cache must not be listed: {:?}",
                 listed_root
             );
+
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    mod anchored_age_cutoff_tests {
+        use super::*;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        fn set_mtime(path: &Path, unix_secs: u64) {
+            let when = UNIX_EPOCH + Duration::from_secs(unix_secs);
+            let times = fs::FileTimes::new().set_modified(when);
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let base = std::env::temp_dir().join(format!(
+                "mopper-scanner-anchored-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&base).unwrap();
+            base
+        }
+
+        #[test]
+        fn measure_paths_at_anchors_directory_walk_to_measured_at() {
+            let base = temp_dir("dir-walk");
+            let old = base.join("old.tmp");
+            let crossed = base.join("crossed.tmp");
+            fs::write(&old, vec![b'a'; 100]).unwrap();
+            fs::write(&crossed, vec![b'b'; 200]).unwrap();
+
+            let base_mtime = crate::model::unix_secs(fs::metadata(&old).unwrap().modified());
+            set_mtime(&crossed, base_mtime + 2 * 86_400);
+
+            let scope = Scope {
+                min_age_days: 7,
+                only_files: &[],
+            };
+            let cancel = AtomicBool::new(false);
+
+            // At base_mtime + 8d, cutoff is base_mtime + 1d: only `old.tmp` qualifies.
+            let at_t0 = measure_paths_at(
+                std::slice::from_ref(&base),
+                scope,
+                base_mtime + 8 * 86_400,
+                &cancel,
+            );
+            assert_eq!(at_t0.files, 1);
+            assert_eq!(at_t0.bytes, 100);
+            assert_eq!(at_t0.too_new, 200);
+
+            // At base_mtime + 10d, cutoff is base_mtime + 3d: both files qualify.
+            let at_t1 = measure_paths_at(
+                std::slice::from_ref(&base),
+                scope,
+                base_mtime + 10 * 86_400,
+                &cancel,
+            );
+            assert_eq!(at_t1.files, 2);
+            assert_eq!(at_t1.bytes, 300);
+            assert_eq!(at_t1.too_new, 0);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn measure_paths_at_anchors_only_files_to_measured_at() {
+            let base = temp_dir("only-files");
+            let old = base.join("thumbcache_old.db");
+            let crossed = base.join("thumbcache_crossed.db");
+            fs::write(&old, vec![b'a'; 100]).unwrap();
+            fs::write(&crossed, vec![b'b'; 200]).unwrap();
+
+            let base_mtime = crate::model::unix_secs(fs::metadata(&old).unwrap().modified());
+            set_mtime(&crossed, base_mtime + 2 * 86_400);
+
+            let scope = Scope {
+                min_age_days: 7,
+                only_files: &["thumbcache_"],
+            };
+            let cancel = AtomicBool::new(false);
+
+            let at_t0 = measure_paths_at(
+                std::slice::from_ref(&base),
+                scope,
+                base_mtime + 8 * 86_400,
+                &cancel,
+            );
+            assert_eq!(at_t0.files, 1);
+            assert_eq!(at_t0.bytes, 100);
+            assert_eq!(at_t0.seen, vec![("thumbcache_old.db".into(), 100)]);
+
+            let at_t1 = measure_paths_at(
+                std::slice::from_ref(&base),
+                scope,
+                base_mtime + 10 * 86_400,
+                &cancel,
+            );
+            assert_eq!(at_t1.files, 2);
+            assert_eq!(at_t1.bytes, 300);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn measure_paths_at_small_measured_at_never_disables_age_filter() {
+            let base = temp_dir("small-ts");
+            fs::write(base.join("sample.tmp"), vec![b'x'; 64]).unwrap();
+
+            let scope = Scope {
+                min_age_days: 7,
+                only_files: &[],
+            };
+            let cancel = AtomicBool::new(false);
+            let sized = measure_paths_at(std::slice::from_ref(&base), scope, 100, &cancel);
+            assert_eq!(sized.files, 0);
+            assert_eq!(sized.bytes, 0);
 
             let _ = fs::remove_dir_all(&base);
         }

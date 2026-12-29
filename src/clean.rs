@@ -57,7 +57,7 @@
 //! done.
 
 use crate::leftovers;
-use crate::model::{unix_secs, Action, Finding, Group};
+use crate::model::{now_unix, unix_secs, Action, Finding, Group, Scope};
 use crate::platform::{
     self, check_chain, is_reparse, is_within, norm, pin, ChainError, Held, KnownDirs, PinError,
 };
@@ -465,7 +465,11 @@ impl CleanBatch {
                 ..Default::default()
             },
             budget: f.reclaimable(),
-            cutoff: f.scope.cutoff(),
+            cutoff: if f.measured_at != 0 {
+                anchored_cutoff(f.scope, f.measured_at, now_unix())
+            } else {
+                f.scope.cutoff()
+            },
             log,
             cancel,
             #[cfg(test)]
@@ -639,6 +643,22 @@ fn not_running(f: &Finding, rule: &Rule, batch: &mut CleanBatch) -> Result<Vec<P
 /// A leftover with nothing inside to keep is recycled as one folder.
 fn recycles_whole(f: &Finding) -> bool {
     f.rule == Some("leftover") && f.personal.is_empty() && f.exclude.is_empty()
+}
+
+/// Age cutoff for `scope` anchored to `measured_at` when present, never looser
+/// than `now`, and never `0` when `scope.min_age_days > 0` (since
+/// `rules::covers` treats `0` as "no age limit").
+fn anchored_cutoff(scope: Scope, measured_at: u64, now: u64) -> u64 {
+    if scope.min_age_days == 0 {
+        0
+    } else {
+        let anchor = if measured_at != 0 {
+            measured_at.min(now)
+        } else {
+            now
+        };
+        scope.cutoff_at(anchor).max(1)
+    }
 }
 
 /// One finding being cleaned.
@@ -7590,6 +7610,189 @@ pub(crate) mod tests {
             );
             assert!(lo.exists());
             assert!(lo.join("cloud.bin").exists());
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
+
+    mod anchored_age_cutoff_tests {
+        use super::*;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        fn set_age_days(p: &Path, now: u64, days: u64) {
+            let then = UNIX_EPOCH + Duration::from_secs(now.saturating_sub(days * 86_400));
+            let times = fs::FileTimes::new().set_modified(then);
+            #[cfg(windows)]
+            let times = std::os::windows::fs::FileTimesExt::set_created(times, then);
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+
+        #[test]
+        fn clean_anchors_age_cutoff_to_measured_at_and_preserves_budget() {
+            let (base, mut dirs, _) = leftover_setup("anchored-age-cutoff");
+            let temp = base.join("Temp");
+            dirs.temp = Some(temp.clone());
+            let old = temp.join("old.tmp");
+            let crossed = temp.join("crossed.tmp");
+            write(&old, 100);
+            write(&crossed, 100);
+
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            // `old` was 8 days old at measured_at (now - 2d); `crossed` was only
+            // 6 days old at measured_at, so it crossed min_age_days (7d) after
+            // scan time while still having mtime < measured_at.
+            set_age_days(&old, now, 10);
+            set_age_days(&crossed, now, 8);
+            let ages_settable = cfg!(windows) || !birth_known(&old);
+
+            let mut f = finding(vec![temp.clone()], "user-temp");
+            f.measured_at = now.saturating_sub(2 * 86_400);
+            let cancel = AtomicBool::new(false);
+            let s = crate::scanner::measure_paths_at(&f.paths, f.scope, f.measured_at, &cancel);
+            f.bytes = s.bytes;
+            f.files = s.files;
+            f.seen = s.seen;
+
+            let r = clean(&f, &dirs, &base).unwrap();
+            if ages_settable {
+                assert_eq!((f.files, f.bytes), (1, 100));
+                assert!(r.problems.is_empty(), "{:?}", r.problems);
+                assert!(
+                    r.changed.is_empty(),
+                    "crossed file must be excluded by age, not hit the budget guard: {:?}",
+                    r.changed
+                );
+                assert_eq!((r.recycled.files, r.recycled.bytes), (1, 100));
+                assert!(
+                    !old.exists(),
+                    "file old enough at measured_at must be recycled"
+                );
+                assert!(
+                    crossed.exists(),
+                    "file crossing min_age_days after measured_at must be left alone"
+                );
+            } else {
+                assert_eq!((f.files, f.bytes), (0, 0));
+                assert!(r.recycled.is_empty());
+                assert!(old.exists());
+                assert!(crossed.exists());
+            }
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        fn set_mtime(p: &Path, unix_secs: u64) {
+            let when = UNIX_EPOCH + Duration::from_secs(unix_secs);
+            let times = fs::FileTimes::new().set_modified(when);
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+
+        #[test]
+        fn anchored_cutoff_anchors_to_measured_at_and_never_loosens() {
+            let day = 86_400u64;
+            let aged = Scope {
+                min_age_days: 7,
+                only_files: &[],
+            };
+            let unaged = Scope {
+                min_age_days: 0,
+                only_files: &[],
+            };
+            let now = 1_700_000_000u64;
+
+            // Unaged rules always have cutoff 0.
+            assert_eq!(anchored_cutoff(unaged, now - 2 * day, now), 0);
+            assert_eq!(anchored_cutoff(unaged, 0, now), 0);
+
+            // Synthetic unmeasured findings (measured_at == 0) fall back to now.
+            assert_eq!(anchored_cutoff(aged, 0, now), aged.cutoff_at(now));
+
+            // Normal case: measured_at < now -> strictly tighter cutoff anchored to measured_at.
+            let measured = now - 2 * day;
+            assert_eq!(
+                anchored_cutoff(aged, measured, now),
+                aged.cutoff_at(measured)
+            );
+            assert!(anchored_cutoff(aged, measured, now) < aged.cutoff_at(now));
+
+            // Clock moved backwards (measured_at > now): never looser than now.
+            assert_eq!(
+                anchored_cutoff(aged, now + 2 * day, now),
+                aged.cutoff_at(now)
+            );
+
+            // Small measured_at that would saturate cutoff_at to 0 never disables age filtering.
+            assert_eq!(anchored_cutoff(aged, 100, now), 1);
+            assert_eq!(anchored_cutoff(aged, 7 * day, now), 1);
+        }
+
+        #[test]
+        fn run_with_anchored_cutoff_leaves_files_crossing_age_after_measured_at() {
+            let (base, _dirs, _) = leftover_setup("anchored-run-cutoff");
+            let temp = base.join("Temp");
+            let old = temp.join("old.tmp");
+            let crossed = temp.join("crossed.tmp");
+            write(&old, 100);
+            write(&crossed, 100);
+
+            let base_mtime = crate::model::unix_secs(fs::metadata(&old).unwrap().modified());
+            // `old` is 8d old at measured_at; `crossed` is 6d old at measured_at
+            // and 8d old at sim_now, while still having mtime < measured_at.
+            set_mtime(&crossed, base_mtime + 2 * 86_400);
+
+            let mut f = finding(vec![temp.clone()], "user-temp");
+            f.measured_at = base_mtime + 8 * 86_400;
+            let sim_now = base_mtime + 10 * 86_400;
+            let cancel = AtomicBool::new(false);
+            let s = crate::scanner::measure_paths_at(&f.paths, f.scope, f.measured_at, &cancel);
+            f.bytes = s.bytes;
+            f.files = s.files;
+            f.seen = s.seen;
+            assert_eq!((f.files, f.bytes), (1, 100));
+
+            let log = Mutex::new(Log::default());
+            let mut run = Run {
+                f: &f,
+                r: Receipt {
+                    measured: f.bytes,
+                    ..Default::default()
+                },
+                budget: f.reclaimable(),
+                cutoff: anchored_cutoff(f.scope, f.measured_at, sim_now),
+                log: &log,
+                cancel: &cancel,
+                at: temp.clone(),
+                busy: Vec::new(),
+                recycler: None,
+            };
+            run.recycle();
+
+            assert!(run.r.problems.is_empty(), "{:?}", run.r.problems);
+            assert!(
+                run.r.changed.is_empty(),
+                "crossed file must be excluded by age without hitting budget: {:?}",
+                run.r.changed
+            );
+            assert_eq!((run.r.recycled.files, run.r.recycled.bytes), (1, 100));
+            assert!(
+                !old.exists(),
+                "file old enough at measured_at must be recycled"
+            );
+            assert!(
+                crossed.exists(),
+                "file crossing min_age_days after measured_at must stay on disk"
+            );
             fs::remove_dir_all(&base).unwrap();
         }
     }
