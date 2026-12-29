@@ -205,7 +205,16 @@ pub fn preview_finding(
         return from_seen(f);
     }
 
-    let cutoff = f.scope.cutoff_at(now_unix);
+    let cutoff = if f.scope.min_age_days == 0 {
+        0
+    } else {
+        let anchor = if f.measured_at != 0 {
+            f.measured_at.min(now_unix)
+        } else {
+            now_unix
+        };
+        f.scope.cutoff_at(anchor).max(1)
+    };
     let multi_root = f.paths.len() > 1;
     let kept_personal_norm: Vec<String> = kept_personal.iter().map(|p| norm(p)).collect();
     let exclude_norm: Vec<String> = f.exclude.iter().map(|p| norm(p)).collect();
@@ -1111,5 +1120,100 @@ mod tests {
         assert_eq!(res.total_bytes, 256);
         assert_eq!(res.items.len(), 1);
         assert_eq!(res.items[0].rel_path, "alive-root/cache.bin");
+    }
+
+    mod anchored_age_cutoff_tests {
+        use super::*;
+        use std::time::Duration;
+
+        fn set_mtime(path: &Path, unix_secs: u64) {
+            let when = UNIX_EPOCH + Duration::from_secs(unix_secs);
+            let times = fs::FileTimes::new().set_modified(when);
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+
+        #[test]
+        fn preview_anchors_age_cutoff_to_measured_at() {
+            let tmp = TempDir::new("anchored-cutoff");
+            let old = tmp.path().join("old.tmp");
+            let crossed = tmp.path().join("crossed.tmp");
+            fs::write(&old, vec![b'a'; 100]).unwrap();
+            fs::write(&crossed, vec![b'b'; 200]).unwrap();
+
+            let base_mtime = crate::model::unix_secs(fs::metadata(&old).unwrap().modified());
+            // `old` is 8 days old at `measured_at`; `crossed` is 6 days old at
+            // `measured_at` (excluded at scan time) and 8 days old at `now_unix`.
+            set_mtime(&crossed, base_mtime + 2 * 86_400);
+
+            let mut f = make_finding(vec![tmp.path().to_path_buf()]);
+            f.scope = Scope {
+                min_age_days: 7,
+                only_files: &[],
+            };
+            f.measured_at = base_mtime + 8 * 86_400;
+
+            let cancel = AtomicBool::new(false);
+            let res = preview_finding(&f, &[], base_mtime + 10 * 86_400, &cancel);
+            assert_eq!(res.total_matched, 1);
+            assert_eq!(res.total_bytes, 100);
+            assert_eq!(res.excluded_by_age, 1);
+            assert_eq!(res.excluded_changed, 0);
+            assert_eq!(res.items.len(), 1);
+            assert_eq!(res.items[0].rel_path, "old.tmp");
+        }
+
+        #[test]
+        fn preview_cutoff_never_looser_than_now_when_measured_at_is_in_future() {
+            let tmp = TempDir::new("anchored-future");
+            let old = tmp.path().join("old.tmp");
+            let newer = tmp.path().join("newer.tmp");
+            fs::write(&old, vec![b'a'; 100]).unwrap();
+            fs::write(&newer, vec![b'b'; 200]).unwrap();
+
+            let base_mtime = crate::model::unix_secs(fs::metadata(&old).unwrap().modified());
+            set_mtime(&newer, base_mtime + 2 * 86_400);
+
+            let mut f = make_finding(vec![tmp.path().to_path_buf()]);
+            f.scope = Scope {
+                min_age_days: 7,
+                only_files: &[],
+            };
+            // Clock moved backwards after scan: measured_at > now_unix.
+            f.measured_at = base_mtime + 12 * 86_400;
+
+            let cancel = AtomicBool::new(false);
+            let res = preview_finding(&f, &[], base_mtime + 8 * 86_400, &cancel);
+            assert_eq!(res.total_matched, 1);
+            assert_eq!(res.total_bytes, 100);
+            assert_eq!(res.excluded_by_age, 1);
+            assert_eq!(res.items.len(), 1);
+            assert_eq!(res.items[0].rel_path, "old.tmp");
+        }
+
+        #[test]
+        fn preview_small_measured_at_never_disables_age_filter() {
+            let tmp = TempDir::new("anchored-small");
+            let sample = tmp.path().join("sample.tmp");
+            fs::write(&sample, vec![b'x'; 64]).unwrap();
+            let base_mtime = crate::model::unix_secs(fs::metadata(&sample).unwrap().modified());
+
+            let mut f = make_finding(vec![tmp.path().to_path_buf()]);
+            f.scope = Scope {
+                min_age_days: 7,
+                only_files: &[],
+            };
+            f.measured_at = 100;
+
+            let cancel = AtomicBool::new(false);
+            let res = preview_finding(&f, &[], base_mtime + 10 * 86_400, &cancel);
+            assert_eq!(res.total_matched, 0);
+            assert_eq!(res.excluded_by_age, 1);
+            assert_eq!(res.excluded_changed, 0);
+        }
     }
 }
