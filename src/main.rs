@@ -15,6 +15,7 @@ mod leftovers;
 mod model;
 mod motion;
 mod pace;
+mod planner;
 mod platform;
 mod preview;
 mod report;
