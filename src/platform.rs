@@ -527,8 +527,11 @@ fn exe_dir(cmd: &str) -> Option<PathBuf> {
     let exe = if let Some(rest) = cmd.strip_prefix('"') {
         rest.split('"').next()?
     } else {
-        let lower = cmd.to_lowercase();
-        let end = lower.find(".exe").map(|i| i + 4).unwrap_or(cmd.len());
+        let end = cmd
+            .as_bytes()
+            .windows(4)
+            .position(|w| w.eq_ignore_ascii_case(b".exe"))
+            .map_or(cmd.len(), |i| i + 4);
         &cmd[..end]
     };
     let exe = exe.split(',').next()?;
@@ -5596,6 +5599,130 @@ mod tests {
         });
         assert_eq!(loc, None);
         assert_eq!(icon_reads, 1);
+    }
+
+    mod exe_dir_ascii_case_tests {
+        use super::*;
+
+        #[test]
+        fn expanding_letter_before_exe_does_not_panic_or_corrupt() {
+            // 'İ' (U+0130) is 2 UTF-8 bytes and lowercases to "i\u{0307}" (3 bytes).
+            assert_eq!(
+                exe_dir("C:\\Program Files\\\u{0130}stanbul\\app.exe"),
+                Some(PathBuf::from("C:\\Program Files\\\u{0130}stanbul"))
+            );
+            assert_eq!(
+                exe_dir("C:\\Program Files\\\u{0130}stanbul\\APP.EXE"),
+                Some(PathBuf::from("C:\\Program Files\\\u{0130}stanbul"))
+            );
+            // Multiple 'İ's push a lowercased offset past trailing arguments and ",0".
+            assert_eq!(
+                exe_dir("C:\\\u{0130}\u{0130}\u{0130}\u{0130}\\App\\uninst.EXE /S"),
+                Some(PathBuf::from("C:\\\u{0130}\u{0130}\u{0130}\u{0130}\\App"))
+            );
+            assert_eq!(
+                exe_dir("C:\\\u{0130}\u{0130}\u{0130}\\App\\icon.EXE,0"),
+                Some(PathBuf::from("C:\\\u{0130}\u{0130}\u{0130}\\App"))
+            );
+        }
+
+        #[test]
+        fn shrinking_kelvin_sign_before_exe_does_not_panic_or_truncate_dir() {
+            // Kelvin sign 'K' (U+212A) is 3 UTF-8 bytes and lowercases to "k" (1 byte).
+            // Slicing cmd with lower's offset can land inside a multi-byte char or drop a dir.
+            assert_eq!(
+                exe_dir("C:\\\u{212A}\u{212A}\\\u{212A}.EXE"),
+                Some(PathBuf::from("C:\\\u{212A}\u{212A}"))
+            );
+            assert_eq!(
+                exe_dir("C:\\\u{212A}\u{212A}\u{212A}\\Sub\\a.EXE /quiet"),
+                Some(PathBuf::from("C:\\\u{212A}\u{212A}\u{212A}\\Sub"))
+            );
+            assert_eq!(
+                exe_dir("C:\\\u{212A}\u{212A}\u{212A}\\Sub\\a.exe,0"),
+                Some(PathBuf::from("C:\\\u{212A}\u{212A}\u{212A}\\Sub"))
+            );
+        }
+
+        #[test]
+        fn resolve_install_location_handles_case_length_changes_via_uninstall_and_display_icon() {
+            // Through UninstallString with expanding 'İ', uppercase .EXE, and trailing args.
+            let mut icon_reads = 0usize;
+            let loc = resolve_install_location(
+                "",
+                "C:\\\u{0130}\u{0130}\u{0130}\u{0130}\\App\\uninst.EXE /S",
+                || {
+                    icon_reads += 1;
+                    String::new()
+                },
+            );
+            assert_eq!(
+                loc,
+                Some(PathBuf::from("C:\\\u{0130}\u{0130}\u{0130}\u{0130}\\App"))
+            );
+            assert_eq!(icon_reads, 0);
+
+            // Through UninstallString with shrinking Kelvin sign 'K' and trailing args.
+            let mut icon_reads = 0usize;
+            let loc = resolve_install_location(
+                "",
+                "C:\\\u{212A}\u{212A}\u{212A}\\Sub\\uninst.EXE /S",
+                || {
+                    icon_reads += 1;
+                    String::new()
+                },
+            );
+            assert_eq!(
+                loc,
+                Some(PathBuf::from("C:\\\u{212A}\u{212A}\u{212A}\\Sub"))
+            );
+            assert_eq!(icon_reads, 0);
+
+            // Through DisplayIcon fallback with expanding 'İ', uppercase .EXE, and ",0".
+            let mut icon_reads = 0usize;
+            let loc =
+                resolve_install_location("", r"C:\Windows\System32\msiexec.exe /X{1}", || {
+                    icon_reads += 1;
+                    "C:\\\u{0130}\u{0130}\u{0130}\\App\\app.EXE,0".into()
+                });
+            assert_eq!(
+                loc,
+                Some(PathBuf::from("C:\\\u{0130}\u{0130}\u{0130}\\App"))
+            );
+            assert_eq!(icon_reads, 1);
+
+            // Through DisplayIcon fallback with shrinking Kelvin sign 'K' and ",0".
+            let mut icon_reads = 0usize;
+            let loc = resolve_install_location("", r"MsiExec.exe /X{2}", || {
+                icon_reads += 1;
+                "C:\\\u{212A}\u{212A}\u{212A}\\Sub\\a.EXE,0".into()
+            });
+            assert_eq!(
+                loc,
+                Some(PathBuf::from("C:\\\u{212A}\u{212A}\u{212A}\\Sub"))
+            );
+            assert_eq!(icon_reads, 1);
+        }
+
+        #[test]
+        fn preserves_quoted_windows_drive_root_and_comma_handling() {
+            // Quoted path with non-ASCII chars and trailing args.
+            assert_eq!(
+                exe_dir("\"C:\\\u{0130}App\\\u{212A}elvin\\uninst.EXE\" /S"),
+                Some(PathBuf::from("C:\\\u{0130}App\\\u{212A}elvin"))
+            );
+            // \windows\ entries remain filtered out.
+            assert_eq!(exe_dir(r"C:\Windows\System32\msiexec.exe /X{1}"), None);
+            // Drive-root executables remain filtered out (dir.len() <= 3).
+            assert_eq!(exe_dir(r"C:\app.exe /S"), None);
+            // Non-.exe paths keep full slice before comma splitting (e.g. .dll,0).
+            assert_eq!(
+                exe_dir("C:\\\u{0130}App\\icon.dll,0"),
+                Some(PathBuf::from("C:\\\u{0130}App"))
+            );
+            // Short inputs (< 4 bytes) do not panic.
+            assert_eq!(exe_dir("a"), None);
+        }
     }
 
     #[test]
