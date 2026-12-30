@@ -8,6 +8,9 @@ Mopper is a single portable Windows 11 desktop executable (`mopper.exe`, written
 
 - **Windows 11 focused**: Single portable OpenGL `.exe` (`< 10 MB`) using only DLLs already present on Windows 11.
 - **Clear overview on one screen**: Scans internal drives on startup and groups findings into *Caches & temporary files* and *App leftovers*. External drives (USB, SD, Thunderbolt/USB4, network, and unidentified buses) wait until you click *Scan*.
+- **Drive map**: Shows the selected drive as blocks sized by the space they take. Click one to open it in the folder inspector.
+- **Free up space**: Say how much space you need (for example, 20 GB) and Mopper lists what would free it, safest first, with what each choice means. It never ticks anything uncertain.
+- **Open on a folder**: Run `mopper.exe <path>`, or drop a folder onto `mopper.exe`, to open it in the read-only inspector while the normal scan runs.
 - **Two-step cleanup**: Verified rebuildable caches (such as File Explorer's thumbnail/icon cache, GPU shader caches, Steam, Firefox, Opera, Store apps, and known Chromium app caches) are deleted immediately after confirmation. Temporary files older than 7 days, crash dumps, error reports, unverified caches, and app leftovers go to the Recycle Bin.
 - **Installed app uninstall & leftovers**: Starts an app's own uninstaller (the same one Windows Settings runs—never quiet or forced, and never touching the registry) and then offers to recycle what the app left behind.
 - **Opt-in local history**: Optionally records sizes per category, standard folder, and drive in `%LOCALAPPDATA%\Mopper\history.txt` (never file or folder names) to show *What grew* over time, with *Forget history* to remove it.
@@ -47,4 +50,4 @@ Because `mopper.exe` is not code-signed yet, Windows SmartScreen may warn that i
 
 ## License
 
-MIT — see [`Cargo.toml`](Cargo.toml).
+MIT — see [`LICENSE`](LICENSE).
