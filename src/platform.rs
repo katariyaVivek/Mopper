@@ -3653,12 +3653,12 @@ impl HardLinkTracker {
     }
 }
 
-enum FileAllocation {
+pub enum FileAllocation {
     Measured {
         allocated: u64,
         link: Option<(u64, u64, u32)>,
     },
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     CloudOnly,
     SkipLink,
     Unreadable,
@@ -3706,12 +3706,12 @@ unsafe fn query_file_allocation_wide(wide_path: *const u16) -> FileAllocation {
         CloseHandle, GetLastError, INVALID_HANDLE_VALUE, NO_ERROR,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FileCompressionInfo, GetCompressedFileSizeW, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_COMPRESSION_INFO,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, INVALID_FILE_SIZE, OPEN_EXISTING,
+        CreateFileW, FileAttributeTagInfo, FileCompressionInfo, GetCompressedFileSizeW,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_COMPRESSION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_SIZE, OPEN_EXISTING,
     };
 
     // Open with FILE_READ_ATTRIBUTES + FILE_FLAG_OPEN_REPARSE_POINT so we
@@ -3749,7 +3749,17 @@ unsafe fn query_file_allocation_wide(wide_path: *const u16) -> FileAllocation {
     }
 
     let allocated = if attr & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        let mut tag_info: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
+        let tag_ok = GetFileInformationByHandleEx(
+            h,
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        ) != 0;
         CloseHandle(h);
+        if !tag_ok || (tag_info.ReparseTag & 0x2000_0000) != 0 {
+            return FileAllocation::SkipLink;
+        }
         let mut high = 0u32;
         let low = GetCompressedFileSizeW(wide_path, &mut high);
         if low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR {
@@ -3785,8 +3795,31 @@ unsafe fn query_file_allocation_wide(wide_path: *const u16) -> FileAllocation {
     }
 }
 
+#[cfg(windows)]
+pub fn query_file_allocation(path: &Path) -> FileAllocation {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide = Vec::with_capacity(268);
+    let mut it = path.as_os_str().encode_wide();
+    let first = it.next();
+    let second = it.next();
+    let has_prefix = first == Some(b'\\' as u16) && second == Some(b'\\' as u16);
+    if !has_prefix {
+        wide.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+    }
+    if let Some(c) = first {
+        wide.push(c);
+    }
+    if let Some(c) = second {
+        wide.push(c);
+    }
+    wide.extend(it);
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated immediately above.
+    unsafe { query_file_allocation_wide(wide.as_ptr()) }
+}
+
 #[cfg(not(windows))]
-fn query_file_allocation(path: &Path) -> FileAllocation {
+pub fn query_file_allocation(path: &Path) -> FileAllocation {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return FileAllocation::Unreadable;
     };
@@ -3969,7 +4002,7 @@ fn walk_disk_space_dir(
                 FileAllocation::Measured { allocated, link } => {
                     tracker.record_file(e.size, allocated, link);
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows, test))]
                 FileAllocation::CloudOnly => {
                     tracker.sample.cloud_files_skipped =
                         tracker.sample.cloud_files_skipped.saturating_add(1);

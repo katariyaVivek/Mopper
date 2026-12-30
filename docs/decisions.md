@@ -433,3 +433,14 @@ caches were invisible in Mopper's checklist.
   symlinks/junctions) and `rules::covers`, and refuses cleanup while a
   toolchain executable in `close_first` (`node.exe`, `python.exe`, `cargo.exe`,
   `rustc.exe`, `dotnet.exe`, `msbuild.exe`, `java.exe`, `uv.exe`) is running.
+
+## Duplicate large files, as built (decision 29)
+
+*Duplicate large files* is the first feature in Mopper that reads what is
+inside files. It does so only when the user explicitly clicks to scan the
+selected drive (and after drive consent on unscanned removable or network
+drives), strictly read-only, without opening cloud-only placeholders or
+following links, and it keeps and sends nothing: file contents are compared
+in memory with reusable buffers and discarded immediately, nothing is written
+to disk or history, and no delete or recycle action is offered.
+

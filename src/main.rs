@@ -4,6 +4,7 @@
 mod a11y;
 mod app;
 mod clean;
+mod duplicates;
 mod elevated;
 mod errors;
 mod export;
