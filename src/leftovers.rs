@@ -251,11 +251,24 @@ pub struct OwnerIndex<'a> {
 
 impl<'a> OwnerIndex<'a> {
     pub fn new(apps: &'a [InstalledApp]) -> Self {
+        Self::build(apps, |app| app.location.as_deref().map(norm))
+    }
+
+    /// Like [`OwnerIndex::new`], but ignores overly broad `InstallLocation`
+    /// entries (such as `C:\Program Files` or `C:\Users\<user>`) via
+    /// [`crate::uninstall::own_folder`].
+    pub fn with_dirs(apps: &'a [InstalledApp], dirs: &KnownDirs) -> Self {
+        Self::build(apps, |app| {
+            crate::uninstall::own_folder(app, dirs).map(|l| norm(&l))
+        })
+    }
+
+    fn build(apps: &'a [InstalledApp], location: impl Fn(&InstalledApp) -> Option<String>) -> Self {
         let apps = apps
             .iter()
             .map(|app| IndexedApp {
                 app,
-                location: app.location.as_deref().map(norm),
+                location: location(app),
                 name_sq: squash(&app.name),
                 publisher_sq: squash(&app.publisher),
                 name_first: first_word(&app.name).filter(|w| w.len() >= 4),
@@ -1425,5 +1438,225 @@ mod tests {
         assert!(known_apps_cancellable(&dirs, &cancel).is_empty());
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    mod owner_index_with_dirs_tests {
+        use super::*;
+
+        fn sample_dirs() -> KnownDirs {
+            KnownDirs {
+                appdata: Some(PathBuf::from(r"C:\Users\alice\AppData\Roaming")),
+                local_appdata: Some(PathBuf::from(r"C:\Users\alice\AppData\Local")),
+                programdata: Some(PathBuf::from(r"C:\ProgramData")),
+                program_files: Some(PathBuf::from(r"C:\Program Files")),
+                program_files_x86: Some(PathBuf::from(r"C:\Program Files (x86)")),
+                userprofile: Some(PathBuf::from(r"C:\Users\alice")),
+                windir: Some(PathBuf::from(r"C:\Windows")),
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn broad_roots_do_not_own_unrelated_folders_but_keep_name_and_publisher_matching() {
+            let dirs = sample_dirs();
+            let apps = vec![
+                app("BroadPF", "BroadPFCorp", Some(r"C:\Program Files")),
+                app(
+                    "BroadPF86",
+                    "BroadPF86Corp",
+                    Some(r"C:\Program Files (x86)"),
+                ),
+                app("BroadPD", "BroadPDCorp", Some(r"C:\ProgramData")),
+                app(
+                    "BroadRoam",
+                    "BroadRoamCorp",
+                    Some(r"C:\Users\alice\AppData\Roaming"),
+                ),
+                app(
+                    "BroadLocal",
+                    "BroadLocalCorp",
+                    Some(r"C:\Users\alice\AppData\Local"),
+                ),
+                app(
+                    "BroadPerUser",
+                    "BroadPerUserCorp",
+                    Some(r"C:\Users\alice\AppData\Local\Programs"),
+                ),
+                app("BroadUser", "BroadUserCorp", Some(r"C:\Users\alice")),
+                app("BroadUsers", "BroadUsersCorp", Some(r"C:\Users")),
+                app("BroadWin", "BroadWinCorp", Some(r"C:\Windows\System32")),
+            ];
+            let index = OwnerIndex::with_dirs(&apps, &dirs);
+
+            // Unrelated folders under every broad root must not be owned.
+            for (path, name) in [
+                (r"C:\Program Files\OrphanTool", "OrphanTool"),
+                (r"C:\Program Files (x86)\OrphanOld", "OrphanOld"),
+                (r"C:\ProgramData\OrphanData", "OrphanData"),
+                (r"C:\Users\alice\AppData\Roaming\OrphanRoam", "OrphanRoam"),
+                (r"C:\Users\alice\AppData\Local\OrphanLocal", "OrphanLocal"),
+                (
+                    r"C:\Users\alice\AppData\Local\Programs\OrphanPerUser",
+                    "OrphanPerUser",
+                ),
+                (r"C:\Windows\System32\OrphanWin", "OrphanWin"),
+            ] {
+                let p = PathBuf::from(path);
+                assert!(
+                    index.owner(&p, name).is_none(),
+                    "broad root should not own unrelated folder ({path}, {name})"
+                );
+            }
+
+            // Apps whose broad location was dropped still match by name and publisher.
+            assert_eq!(
+                index
+                    .owner(&PathBuf::from(r"C:\Program Files\BroadPF"), "BroadPF")
+                    .map(|a| a.name.as_str()),
+                Some("BroadPF")
+            );
+            assert_eq!(
+                index
+                    .owner(
+                        &PathBuf::from(r"C:\Users\alice\AppData\Roaming\BroadPFCorp"),
+                        "BroadPFCorp"
+                    )
+                    .map(|a| a.name.as_str()),
+                Some("BroadPF")
+            );
+            assert_eq!(
+                index
+                    .owner(&PathBuf::from(r"C:\ProgramData\BroadUser"), "BroadUser")
+                    .map(|a| a.name.as_str()),
+                Some("BroadUser")
+            );
+        }
+
+        #[test]
+        fn specific_install_folders_and_other_drives_remain_owned() {
+            let dirs = sample_dirs();
+            let apps = vec![
+                app("BroadApp", "BroadCorp", Some(r"C:\Program Files")),
+                app(
+                    "SpecificTool",
+                    "SpecificCorp",
+                    Some(r"C:\Program Files\SpecificVendor"),
+                ),
+                app(
+                    "CustomDriveGame",
+                    "CustomDriveCorp",
+                    Some(r"D:\Games\StarVault"),
+                ),
+            ];
+            let index = OwnerIndex::with_dirs(&apps, &dirs);
+
+            assert_eq!(
+                index
+                    .owner(
+                        &PathBuf::from(r"C:\Program Files\SpecificVendor"),
+                        "SpecificVendor"
+                    )
+                    .map(|a| a.name.as_str()),
+                Some("SpecificTool")
+            );
+            assert_eq!(
+                index
+                    .owner(&PathBuf::from(r"D:\Games\StarVault"), "StarVault")
+                    .map(|a| a.name.as_str()),
+                Some("CustomDriveGame")
+            );
+            assert_eq!(
+                index
+                    .owner(&PathBuf::from(r"D:\Games\StarVault\Mods"), "Mods")
+                    .map(|a| a.name.as_str()),
+                Some("CustomDriveGame")
+            );
+            assert!(index
+                .owner(
+                    &PathBuf::from(r"C:\Program Files\UnrelatedApp"),
+                    "UnrelatedApp"
+                )
+                .is_none());
+        }
+
+        #[test]
+        fn with_dirs_matches_owner_with_dirs_parity() {
+            let dirs = sample_dirs();
+            let apps = vec![
+                app("BroadRootApp", "BroadRootCorp", Some(r"C:\Program Files")),
+                app("BroadUserApp", "BroadUserCorp", Some(r"C:\Users\alice")),
+                app(
+                    "WindowsApp",
+                    "WinVendor",
+                    Some(r"C:\Windows\SystemApps\Something"),
+                ),
+                app(
+                    "SpecificApp",
+                    "SpecificVendor",
+                    Some(r"C:\Program Files\SpecificDir"),
+                ),
+                app("DriveApp", "DriveVendor", Some(r"E:\CustomTools\DriveDir")),
+                app("NameOnlyApp", "NameOnlyPub", None),
+            ];
+            let index = OwnerIndex::with_dirs(&apps, &dirs);
+
+            let cases = [
+                (r"C:\Program Files\Unrelated", "Unrelated"),
+                (r"C:\Program Files\SpecificDir", "SpecificDir"),
+                (r"C:\Program Files\SpecificDir\Sub", "Sub"),
+                (r"C:\Program Files\BroadRootApp", "BroadRootApp"),
+                (
+                    r"C:\Users\alice\AppData\Roaming\BroadRootCorp",
+                    "BroadRootCorp",
+                ),
+                (
+                    r"C:\Users\alice\AppData\Local\UnrelatedLocal",
+                    "UnrelatedLocal",
+                ),
+                (r"C:\Windows\SystemApps\Something", "Something"),
+                (r"E:\CustomTools\DriveDir", "DriveDir"),
+                (r"E:\CustomTools\OtherDir", "OtherDir"),
+                (r"C:\ProgramData\NameOnlyApp", "NameOnlyApp"),
+                (r"C:\ProgramData\NameOnlyPub", "NameOnlyPub"),
+            ];
+
+            for (path, name) in cases {
+                let p = PathBuf::from(path);
+                let expected = owner_with_dirs(&p, name, &apps, &dirs).map(|a| a.name.as_str());
+                let actual = index.owner(&p, name).map(|a| a.name.as_str());
+                assert_eq!(
+                    actual, expected,
+                    "OwnerIndex::with_dirs mismatch for ({path}, {name})"
+                );
+            }
+
+            // Empty apps slice parity.
+            let empty: Vec<InstalledApp> = Vec::new();
+            let empty_index = OwnerIndex::with_dirs(&empty, &dirs);
+            let p = PathBuf::from(r"C:\Program Files\SpecificDir");
+            assert_eq!(
+                empty_index
+                    .owner(&p, "SpecificDir")
+                    .map(|a| a.name.as_str()),
+                owner_with_dirs(&p, "SpecificDir", &empty, &dirs).map(|a| a.name.as_str())
+            );
+
+            // Partial KnownDirs (None fields) parity.
+            let partial_dirs = KnownDirs {
+                program_files: Some(PathBuf::from(r"C:\Program Files")),
+                ..Default::default()
+            };
+            let partial_index = OwnerIndex::with_dirs(&apps, &partial_dirs);
+            for (path, name) in cases {
+                let p = PathBuf::from(path);
+                let expected =
+                    owner_with_dirs(&p, name, &apps, &partial_dirs).map(|a| a.name.as_str());
+                let actual = partial_index.owner(&p, name).map(|a| a.name.as_str());
+                assert_eq!(
+                    actual, expected,
+                    "partial KnownDirs parity mismatch for ({path}, {name})"
+                );
+            }
+        }
     }
 }
