@@ -20,7 +20,7 @@
 //!    so the same bytes are never counted twice.
 
 use crate::model::{amount, Action, Confidence, DirNode, Finding};
-use crate::platform::{is_within, WinTool};
+use crate::platform::{is_within, is_within_norm, norm, WinTool};
 use std::path::{Path, PathBuf};
 
 /// Plain-English hint returned when a target size string cannot be parsed.
@@ -442,8 +442,13 @@ pub fn build_plan(input: &PlanInput<'_>) -> SpacePlan {
         let mut folder_candidates = collect_folder_candidates(input.drive_root, input.tree);
         let mut plan_folders: Vec<PlanItem> = Vec::new();
         for cand in folder_candidates.drain(..) {
-            let Some(net_bytes) = deduct_covered_bytes(&cand.full_path, cand.bytes, &covered_paths)
-            else {
+            let Some(net_bytes) = deduct_covered_bytes(
+                input.drive_root,
+                input.tree,
+                &cand.full_path,
+                cand.bytes,
+                &covered_paths,
+            ) else {
                 continue;
             };
             if net_bytes == 0 {
@@ -524,9 +529,10 @@ struct FolderCandidate {
 }
 
 /// Collects large top-level folders and user profile subfolders from `tree`,
-/// skipping `Windows` and `Windows.old` (handled elsewhere) and expanding
-/// `Users\<profile>\*` (excluding `AppData`) so users see actionable folders
-/// like `Users\Alice\Videos` instead of one opaque `Users` total.
+/// skipping `Windows`, `Windows.old`, and `$Recycle.Bin` (handled elsewhere)
+/// and expanding `Users\<profile>\*` (excluding `AppData`) so users see
+/// actionable folders like `Users\Alice\Videos` instead of one opaque `Users`
+/// total.
 fn collect_folder_candidates(drive_root: &Path, tree: &DirNode) -> Vec<FolderCandidate> {
     let mut out = Vec::new();
     let sep = std::path::MAIN_SEPARATOR_STR;
@@ -537,6 +543,7 @@ fn collect_folder_candidates(drive_root: &Path, tree: &DirNode) -> Vec<FolderCan
         }
         if child.name.eq_ignore_ascii_case("Windows")
             || child.name.eq_ignore_ascii_case("Windows.old")
+            || child.name.eq_ignore_ascii_case("$Recycle.Bin")
         {
             continue;
         }
@@ -588,24 +595,182 @@ fn collect_folder_candidates(drive_root: &Path, tree: &DirNode) -> Vec<FolderCan
     out
 }
 
+/// Looks up the measured byte size of `path` inside the scanned `tree` rooted
+/// at `drive_root`, matching path components case-insensitively. Returns `None`
+/// if `path` is outside `drive_root` or absent from `tree`.
+fn tree_node_bytes(drive_root: &Path, tree: &DirNode, path: &Path) -> Option<u64> {
+    if !is_within(path, drive_root) {
+        return None;
+    }
+    let root_str = drive_root.to_string_lossy();
+    let path_str = path.to_string_lossy();
+    let root_count = root_str
+        .split(['\\', '/'])
+        .filter(|seg| !seg.is_empty())
+        .count();
+    let mut segs = path_str.split(['\\', '/']).filter(|seg| !seg.is_empty());
+    for _ in 0..root_count {
+        segs.next()?;
+    }
+    let mut node = tree;
+    for seg in segs {
+        node = node.child(seg)?;
+    }
+    Some(node.bytes)
+}
+
+/// Deduplicates equal paths and drops any path strictly inside another path in
+/// the same entry.
+fn collapse_nested_paths(paths: &[PathBuf]) -> Vec<(&Path, String)> {
+    let mut unique: Vec<(&Path, String)> = Vec::with_capacity(paths.len());
+    for p in paths {
+        let n = norm(p);
+        if !unique.iter().any(|(_, existing)| *existing == n) {
+            unique.push((p.as_path(), n));
+        }
+    }
+    let all_norms: Vec<String> = unique.iter().map(|(_, n)| n.clone()).collect();
+    unique
+        .into_iter()
+        .filter(|(_, n)| {
+            !all_norms
+                .iter()
+                .any(|other| other != n && is_within_norm(n, other))
+        })
+        .collect()
+}
+
+/// Merges equal normalized paths by maximum bytes and drops paths strictly
+/// inside another path in `entries`.
+fn dedup_path_deductions(entries: &mut Vec<(String, u64)>) {
+    let mut merged: Vec<(String, u64)> = Vec::with_capacity(entries.len());
+    for (path, bytes) in entries.drain(..) {
+        if let Some((_, existing)) = merged.iter_mut().find(|(p, _)| *p == path) {
+            *existing = (*existing).max(bytes);
+        } else {
+            merged.push((path, bytes));
+        }
+    }
+    let paths_snapshot: Vec<String> = merged.iter().map(|(p, _)| p.clone()).collect();
+    merged.retain(|(p, _)| {
+        !paths_snapshot
+            .iter()
+            .any(|other| other != p && is_within_norm(p, other))
+    });
+    *entries = merged;
+}
+
 /// Deducts bytes of any already-planned items inside `folder_path` so the same
 /// bytes are never counted twice. Returns `None` if `folder_path` is itself
 /// equal to or inside an already-planned path.
 fn deduct_covered_bytes(
+    drive_root: &Path,
+    tree: &DirNode,
     folder_path: &Path,
     folder_bytes: u64,
     covered: &[(Vec<PathBuf>, u64)],
 ) -> Option<u64> {
-    let mut remaining = folder_bytes;
+    let folder_norm = norm(folder_path);
+    let mut path_deductions: Vec<(String, u64)> = Vec::new();
+    let mut multi_entries: Vec<(Vec<(&Path, String)>, u64)> = Vec::new();
+
     for (paths, bytes) in covered {
-        if paths.iter().any(|p| is_within(folder_path, p)) {
+        if paths.iter().any(|p| is_within_norm(&folder_norm, &norm(p))) {
             return None;
         }
-        if paths.iter().any(|p| is_within(p, folder_path)) {
-            remaining = remaining.saturating_sub(*bytes);
+        if *bytes == 0 || paths.is_empty() {
+            continue;
+        }
+
+        let collapsed = collapse_nested_paths(paths);
+        let total_collapsed = collapsed.len();
+        let inside: Vec<(&Path, String)> = collapsed
+            .into_iter()
+            .filter(|(_, n)| is_within_norm(n, &folder_norm))
+            .collect();
+        if inside.is_empty() {
+            continue;
+        }
+
+        if inside.len() == total_collapsed {
+            if inside.len() == 1 {
+                path_deductions.push((inside[0].1.clone(), *bytes));
+            } else {
+                multi_entries.push((inside, *bytes));
+            }
+        } else {
+            let mut remaining_cap = *bytes;
+            for (p, norm_p) in inside {
+                if remaining_cap == 0 {
+                    break;
+                }
+                if let Some(node_bytes) = tree_node_bytes(drive_root, tree, p) {
+                    let take = node_bytes.min(remaining_cap);
+                    if take > 0 {
+                        remaining_cap = remaining_cap.saturating_sub(take);
+                        path_deductions.push((norm_p, take));
+                    }
+                }
+            }
         }
     }
-    Some(remaining)
+
+    dedup_path_deductions(&mut path_deductions);
+
+    let mut accepted_multi: Vec<(Vec<String>, u64)> = Vec::new();
+    if !multi_entries.is_empty() {
+        multi_entries.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (m_paths, m_bytes) in multi_entries {
+            let uncovered: Vec<(&Path, String)> = m_paths
+                .iter()
+                .filter(|(_, n)| {
+                    !path_deductions.iter().any(|(d, _)| is_within_norm(n, d))
+                        && !accepted_multi
+                            .iter()
+                            .any(|(mp, _)| mp.iter().any(|d| is_within_norm(n, d)))
+                })
+                .cloned()
+                .collect();
+
+            if uncovered.is_empty() {
+                continue;
+            }
+            if uncovered.len() == m_paths.len() {
+                let m_norms: Vec<String> = m_paths.into_iter().map(|(_, n)| n).collect();
+                path_deductions.retain(|(d, _)| !m_norms.iter().any(|m| is_within_norm(d, m)));
+                accepted_multi.push((m_norms, m_bytes));
+            } else {
+                let mut remaining_cap = m_bytes;
+                let mut added = false;
+                for (p, norm_p) in uncovered {
+                    if remaining_cap == 0 {
+                        break;
+                    }
+                    if let Some(node_bytes) = tree_node_bytes(drive_root, tree, p) {
+                        let take = node_bytes.min(remaining_cap);
+                        if take > 0 {
+                            remaining_cap = remaining_cap.saturating_sub(take);
+                            path_deductions.push((norm_p, take));
+                            added = true;
+                        }
+                    }
+                }
+                if added {
+                    dedup_path_deductions(&mut path_deductions);
+                }
+            }
+        }
+    }
+
+    let mut total_deducted: u64 = 0;
+    for (_, b) in path_deductions {
+        total_deducted = total_deducted.saturating_add(b);
+    }
+    for (_, b) in accepted_multi {
+        total_deducted = total_deducted.saturating_add(b);
+    }
+
+    Some(folder_bytes.saturating_sub(total_deducted))
 }
 
 #[cfg(test)]
@@ -1104,5 +1269,383 @@ mod tests {
         assert!(summary.contains("1.00\u{a0}GB to the Recycle Bin"));
         assert!(summary.contains("empty the Bin"));
         assert!(summary.contains("7.00\u{a0}GB short"));
+    }
+
+    mod recycle_bin_filtering {
+        use super::*;
+
+        #[test]
+        fn recycle_bin_folder_is_not_listed_beside_managed_recycle_bin() {
+            let tree = DirNode {
+                name: "/c".into(),
+                bytes: 11 * GIB,
+                children: vec![
+                    DirNode {
+                        name: "$Recycle.Bin".into(),
+                        bytes: 4 * GIB,
+                        ..Default::default()
+                    },
+                    DirNode {
+                        name: "$recycle.bin".into(),
+                        bytes: GIB,
+                        ..Default::default()
+                    },
+                    DirNode {
+                        name: "Games".into(),
+                        bytes: 6 * GIB,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let managed = [ManagedInput {
+                name: "Recycle Bin",
+                consequence: "Emptying the Recycle Bin permanently removes files already in it.",
+                bytes: 4 * GIB,
+                path: None,
+                action: PlanAction::OpenManagedTool(WinTool::RecycleBin),
+            }];
+
+            let plan = build_plan(&PlanInput {
+                target_bytes: 20 * GIB,
+                drive_root: Path::new("/c"),
+                findings: &[],
+                managed: &managed,
+                apps: &[],
+                tree: &tree,
+            });
+
+            let recycle_rows: Vec<&PlanItem> = plan
+                .items
+                .iter()
+                .filter(|it| it.title.eq_ignore_ascii_case("Recycle Bin"))
+                .collect();
+            assert_eq!(recycle_rows.len(), 1);
+            assert_eq!(recycle_rows[0].badge, "Windows");
+            assert_eq!(recycle_rows[0].bytes, 4 * GIB);
+
+            assert!(
+                !plan
+                    .items
+                    .iter()
+                    .any(|it| it.title.eq_ignore_ascii_case("$Recycle.Bin")),
+                "$Recycle.Bin should never be listed alongside Recycle Bin: {:?}",
+                plan.items
+                    .iter()
+                    .map(|it| (&it.title, it.badge, it.bytes))
+                    .collect::<Vec<_>>()
+            );
+
+            let folders: Vec<(&str, u64)> = plan
+                .items
+                .iter()
+                .filter(|it| it.badge == "Large folder")
+                .map(|it| (it.title.as_str(), it.bytes))
+                .collect();
+            assert_eq!(folders, vec![("Games", 6 * GIB)]);
+        }
+    }
+
+    mod overlap_deduction {
+        use super::*;
+
+        #[test]
+        fn nested_app_and_cache_deducted_once_regardless_of_order() {
+            // Order 1: cache finding (Tier 1, added to covered_paths first) sits inside
+            // installed app (Tier 3c, added to covered_paths second).
+            let f_cache = make_finding(
+                "Steam shader cache",
+                "/c/Program Files (x86)/Steam/shadercache",
+                4 * GIB,
+                Confidence::Verified,
+                Action::DeleteNow,
+                true,
+                Some("steam-shaders"),
+            );
+            let findings_cache_first = [FindingInput {
+                index: 0,
+                finding: &f_cache,
+                selectable: true,
+                already_cleaned: false,
+            }];
+            let apps_outer = [AppInput {
+                name: "Steam".into(),
+                install_folder: PathBuf::from("/c/Program Files (x86)/Steam"),
+                bytes: 20 * GIB,
+                unreadable: false,
+            }];
+            let tree = DirNode {
+                name: "/c".into(),
+                bytes: 30 * GIB,
+                children: vec![DirNode {
+                    name: "Program Files (x86)".into(),
+                    bytes: 30 * GIB,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+
+            let plan_cache_first = build_plan(&PlanInput {
+                target_bytes: 50 * GIB,
+                drive_root: Path::new("/c"),
+                findings: &findings_cache_first,
+                managed: &[],
+                apps: &apps_outer,
+                tree: &tree,
+            });
+            let folders_cache_first: Vec<(&str, u64)> = plan_cache_first
+                .items
+                .iter()
+                .filter(|it| it.badge == "Large folder")
+                .map(|it| (it.title.as_str(), it.bytes))
+                .collect();
+            assert_eq!(
+                folders_cache_first,
+                vec![("Program Files (x86)", 10 * GIB)],
+                "cache inside app must not be subtracted twice when cache comes first"
+            );
+
+            // Order 2: outer path (Tier 1 finding, added first) contains inner path
+            // (Tier 3c app, added second).
+            let f_outer = make_finding(
+                "Steam folder",
+                "/c/Program Files (x86)/Steam",
+                20 * GIB,
+                Confidence::Verified,
+                Action::DeleteNow,
+                true,
+                Some("steam-shaders"),
+            );
+            let findings_outer_first = [FindingInput {
+                index: 0,
+                finding: &f_outer,
+                selectable: true,
+                already_cleaned: false,
+            }];
+            let apps_inner = [AppInput {
+                name: "Steam Subtool".into(),
+                install_folder: PathBuf::from("/c/Program Files (x86)/Steam/shadercache"),
+                bytes: 4 * GIB,
+                unreadable: false,
+            }];
+
+            let plan_outer_first = build_plan(&PlanInput {
+                target_bytes: 50 * GIB,
+                drive_root: Path::new("/c"),
+                findings: &findings_outer_first,
+                managed: &[],
+                apps: &apps_inner,
+                tree: &tree,
+            });
+            let folders_outer_first: Vec<(&str, u64)> = plan_outer_first
+                .items
+                .iter()
+                .filter(|it| it.badge == "Large folder")
+                .map(|it| (it.title.as_str(), it.bytes))
+                .collect();
+            assert_eq!(
+                folders_outer_first,
+                vec![("Program Files (x86)", 10 * GIB)],
+                "inner path must not be subtracted twice when outer path comes first"
+            );
+        }
+
+        #[test]
+        fn multi_path_item_spanning_two_folders_deducts_only_each_folders_part() {
+            let mut f_shared = make_finding(
+                "Shared cache",
+                "/c/Games/SharedCache",
+                5 * GIB,
+                Confidence::Verified,
+                Action::DeleteNow,
+                true,
+                Some("steam-shaders"),
+            );
+            f_shared.paths.push(PathBuf::from("/c/Work/SharedCache"));
+
+            let findings = [FindingInput {
+                index: 0,
+                finding: &f_shared,
+                selectable: true,
+                already_cleaned: false,
+            }];
+            let tree = DirNode {
+                name: "/c".into(),
+                bytes: 20 * GIB,
+                children: vec![
+                    DirNode {
+                        name: "Games".into(),
+                        bytes: 10 * GIB,
+                        children: vec![DirNode {
+                            name: "SharedCache".into(),
+                            bytes: 2 * GIB,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    DirNode {
+                        name: "Work".into(),
+                        bytes: 10 * GIB,
+                        children: vec![DirNode {
+                            name: "SharedCache".into(),
+                            bytes: 3 * GIB,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+
+            let plan = build_plan(&PlanInput {
+                target_bytes: 30 * GIB,
+                drive_root: Path::new("/c"),
+                findings: &findings,
+                managed: &[],
+                apps: &[],
+                tree: &tree,
+            });
+
+            let folders: Vec<(&str, u64)> = plan
+                .items
+                .iter()
+                .filter(|it| it.badge == "Large folder")
+                .map(|it| (it.title.as_str(), it.bytes))
+                .collect();
+            assert_eq!(folders, vec![("Games", 8 * GIB), ("Work", 7 * GIB)]);
+        }
+
+        #[test]
+        fn sibling_folders_with_common_prefix_stay_apart() {
+            let mut f_multi = make_finding(
+                "Prefix cache",
+                "/c/Foo/Cache",
+                5 * GIB,
+                Confidence::Verified,
+                Action::DeleteNow,
+                true,
+                Some("steam-shaders"),
+            );
+            f_multi.paths.push(PathBuf::from("/c/Foobar/Cache"));
+
+            let findings = [FindingInput {
+                index: 0,
+                finding: &f_multi,
+                selectable: true,
+                already_cleaned: false,
+            }];
+            let apps = [AppInput {
+                name: "FoobarApp".into(),
+                install_folder: PathBuf::from("/c/Foobar"),
+                bytes: 12 * GIB,
+                unreadable: false,
+            }];
+            let tree = DirNode {
+                name: "/c".into(),
+                bytes: 22 * GIB,
+                children: vec![
+                    DirNode {
+                        name: "Foo".into(),
+                        bytes: 10 * GIB,
+                        children: vec![DirNode {
+                            name: "Cache".into(),
+                            bytes: 2 * GIB,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    DirNode {
+                        name: "Foobar".into(),
+                        bytes: 12 * GIB,
+                        children: vec![DirNode {
+                            name: "Cache".into(),
+                            bytes: 3 * GIB,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+
+            let plan = build_plan(&PlanInput {
+                target_bytes: 30 * GIB,
+                drive_root: Path::new("/c"),
+                findings: &findings,
+                managed: &[],
+                apps: &apps,
+                tree: &tree,
+            });
+
+            let folders: Vec<(&str, u64)> = plan
+                .items
+                .iter()
+                .filter(|it| it.badge == "Large folder")
+                .map(|it| (it.title.as_str(), it.bytes))
+                .collect();
+            // Foobar is fully covered by FoobarApp; Foo only deducts its own 2 GB Cache.
+            assert_eq!(folders, vec![("Foo", 8 * GIB)]);
+        }
+
+        #[test]
+        fn missing_tree_node_on_partial_multi_path_overlap_subtracts_nothing() {
+            let mut f_shared = make_finding(
+                "Cross-folder cache",
+                "/c/Games/MissingNode",
+                5 * GIB,
+                Confidence::Verified,
+                Action::DeleteNow,
+                true,
+                Some("steam-shaders"),
+            );
+            f_shared.paths.push(PathBuf::from("/c/Work/PresentNode"));
+
+            let findings = [FindingInput {
+                index: 0,
+                finding: &f_shared,
+                selectable: true,
+                already_cleaned: false,
+            }];
+            let tree = DirNode {
+                name: "/c".into(),
+                bytes: 20 * GIB,
+                children: vec![
+                    DirNode {
+                        name: "Games".into(),
+                        bytes: 10 * GIB,
+                        // MissingNode intentionally absent from the scanned tree.
+                        ..Default::default()
+                    },
+                    DirNode {
+                        name: "Work".into(),
+                        bytes: 10 * GIB,
+                        children: vec![DirNode {
+                            name: "PresentNode".into(),
+                            bytes: 3 * GIB,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+
+            let plan = build_plan(&PlanInput {
+                target_bytes: 30 * GIB,
+                drive_root: Path::new("/c"),
+                findings: &findings,
+                managed: &[],
+                apps: &[],
+                tree: &tree,
+            });
+
+            let folders: Vec<(&str, u64)> = plan
+                .items
+                .iter()
+                .filter(|it| it.badge == "Large folder")
+                .map(|it| (it.title.as_str(), it.bytes))
+                .collect();
+            assert_eq!(folders, vec![("Games", 10 * GIB), ("Work", 7 * GIB)]);
+        }
     }
 }
