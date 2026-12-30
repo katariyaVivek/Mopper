@@ -76,6 +76,19 @@ Double-click `mopper.exe`. It starts scanning immediately and stops when you
 close it. It changes nothing on your drives unless you tick rows and confirm
 cleaning them in the dock (decisions 24 and 25).
 
+To open a specific folder or drive directly in the read-only *Inspected folder*
+card while the normal scan runs, pass its path on the command line or drag and
+drop a folder onto `mopper.exe`:
+
+```powershell
+mopper.exe "C:\Users\Alex\Downloads"
+mopper.exe D:
+```
+
+If several items are dropped onto `mopper.exe`, Mopper opens the first and
+ignores the rest. Paths on unscanned external, network, or UNC locations ask for
+confirmation before reading the disk (decision 7).
+
 Running as administrator is not required. Without it, a few system folders
 (such as `System Volume Information`) can't be read; Mopper says so in the
 inspector.

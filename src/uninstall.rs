@@ -110,7 +110,7 @@ pub fn left_behind(
         if squash(&c.name).len() < 3 || mine_index.owner(&c.path, &c.name).is_none() {
             continue;
         }
-        let now_index = now_index.get_or_insert_with(|| OwnerIndex::new(&now));
+        let now_index = now_index.get_or_insert_with(|| OwnerIndex::with_dirs(&now, dirs));
         if let Some(other) = now_index.owner(&c.path, &c.name) {
             // A shortcut the uninstaller left behind is matched by name only.
             let why = match other.source {
@@ -380,5 +380,66 @@ mod tests {
         assert!(left.shared.is_empty(), "{:?}", left.shared);
         assert!(left.elsewhere.is_none(), "{:?}", left.elsewhere);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    mod broad_install_location_left_behind_tests {
+        use super::*;
+
+        #[test]
+        fn remaining_broad_install_location_app_does_not_mark_leftover_as_shared() {
+            let base = std::env::temp_dir()
+                .join(format!("mopper-uninstall-broad-loc-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+
+            let pf = base.join("Program Files");
+            let roaming = base.join("Roaming");
+            let uninstalled_dir = pf.join("ZzqRemovedApp");
+            let shared_dir = roaming.join("ZzqSharedPub");
+            fs::create_dir_all(&uninstalled_dir).unwrap();
+            fs::create_dir_all(&shared_dir).unwrap();
+            fs::write(uninstalled_dir.join("app.bin"), vec![1u8; 2048]).unwrap();
+            fs::write(shared_dir.join("shared.cfg"), vec![1u8; 512]).unwrap();
+
+            let dirs = KnownDirs {
+                program_files: Some(pf.clone()),
+                appdata: Some(roaming.clone()),
+                userprofile: Some(base.clone()),
+                ..Default::default()
+            };
+
+            let removed = app("ZzqRemovedApp", "ZzqSharedPub", Some(&uninstalled_dir));
+            let remaining_broad = app("ZzqBroadTool", "ZzqOtherCorp", Some(&pf));
+            let remaining_sibling = app("ZzqSiblingApp", "ZzqSharedPub", None);
+
+            let left = left_behind(
+                &removed,
+                vec![remaining_broad, remaining_sibling],
+                &dirs,
+                &[],
+                &AtomicBool::new(false),
+            );
+
+            let leftover = left
+                .findings
+                .iter()
+                .find(|f| f.paths[0] == uninstalled_dir)
+                .expect("uninstalled app folder must be offered as leftover");
+            assert_eq!(leftover.group, crate::model::Group::Leftovers);
+            assert_eq!(leftover.confidence, crate::model::Confidence::Possible);
+            assert!(!leftover.default_selected());
+            assert_eq!(leftover.left_by.as_deref(), Some("ZzqRemovedApp"));
+
+            assert!(
+                !left.shared.iter().any(|(p, _)| p == &uninstalled_dir),
+                "broad-root remaining app must not claim uninstalled app folder as shared: {:?}",
+                left.shared
+            );
+            assert_eq!(
+                left.shared,
+                vec![(shared_dir, "ZzqSiblingApp still uses it".to_string())]
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

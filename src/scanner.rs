@@ -530,9 +530,20 @@ const WHOLE_FOLDER: Measure = Measure {
     },
 };
 
+/// Unix timestamp cutoff for `scope` anchored to `measured_at`.
+/// Never returns `0` when `scope.min_age_days > 0`, because `rules::covers`
+/// treats `0` as "no age limit".
+fn anchored_cutoff(scope: Scope, measured_at: u64) -> u64 {
+    if scope.min_age_days == 0 {
+        0
+    } else {
+        scope.cutoff_at(measured_at).max(1)
+    }
+}
+
 /// Count only the named files directly inside each folder (e.g. Explorer's
 /// thumbcache_*.db), never the rest of the folder.
-pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
+pub(crate) fn size_files(paths: &[PathBuf], scope: Scope, measured_at: u64) -> Sized {
     let mut s = Sized {
         bytes: 0,
         files: 0,
@@ -544,7 +555,7 @@ pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
         unreadable: 0,
         denied: Vec::new(),
     };
-    let cutoff = scope.cutoff();
+    let cutoff = anchored_cutoff(scope, measured_at);
     for p in paths {
         let mut here = 0;
         let listed = list_dir(p, &mut |e| {
@@ -574,8 +585,8 @@ pub(crate) fn size_files(paths: &[PathBuf], scope: Scope) -> Sized {
 }
 
 /// Size a set of folders in parallel and summarise what's inside.
-fn size_paths(cx: &Ctx, paths: &[PathBuf], m: Measure) -> Sized {
-    measure_paths(paths, m.scope, &cx.cancel)
+fn size_paths(cx: &Ctx, paths: &[PathBuf], m: Measure, measured_at: u64) -> Sized {
+    measure_paths_at(paths, m.scope, measured_at, &cx.cancel)
 }
 
 /// Maximum `DirNode` child depth needed by `measure_paths`: depth 1 for
@@ -592,13 +603,25 @@ fn measure_paths_max_depth(path_count: usize) -> usize {
 /// How the scan measures a rule's folders: only the named files directly
 /// inside (`only_files`), or everything below, within the rule's age limit.
 /// Cleanup's tests measure with this same function.
+#[cfg(test)]
 pub(crate) fn measure_paths(
     paths: &[PathBuf],
     scope: Scope,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Sized {
+    measure_paths_at(paths, scope, now_unix(), cancel)
+}
+
+/// Like [`measure_paths`], anchored to an explicit `measured_at` timestamp so
+/// the scan's age cutoff matches the `Finding::measured_at` it records.
+pub(crate) fn measure_paths_at(
+    paths: &[PathBuf],
+    scope: Scope,
+    measured_at: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Sized {
     if !scope.only_files.is_empty() {
-        return size_files(paths, scope);
+        return size_files(paths, scope, measured_at);
     }
     let scratch = Counters::default();
     let denied = Mutex::new(Vec::new());
@@ -607,7 +630,7 @@ pub(crate) fn measure_paths(
         counters: &scratch,
         keep_min: MB,
         max_depth: measure_paths_max_depth(paths.len()),
-        older_than: scope.cutoff(),
+        older_than: anchored_cutoff(scope, measured_at),
         denied: Some(&denied),
     };
     let nodes: Vec<DirNode> = paths
@@ -747,7 +770,7 @@ fn run_cache_tasks(cx: &Ctx, tasks: Vec<CacheTask>) -> Claimed {
                 return Vec::new();
             }
             let measured_at = now_unix();
-            let s = size_paths(cx, &task.paths, task.kind.m);
+            let s = size_paths(cx, &task.paths, task.kind.m, measured_at);
             if cx.cancelled() {
                 return Vec::new();
             }
@@ -943,7 +966,7 @@ fn app_leftovers_from(
     apps: Vec<platform::InstalledApp>,
     raw_candidates: Vec<leftovers::Candidate>,
 ) {
-    let index = OwnerIndex::new(&apps);
+    let index = OwnerIndex::with_dirs(&apps, &cx.dirs);
     let candidates: Vec<_> = raw_candidates
         .into_iter()
         .filter(|c| squash(&c.name).len() >= 3 && index.owner(&c.path, &c.name).is_none())
@@ -993,45 +1016,56 @@ pub(crate) fn leftover_finding(
         .iter()
         .filter(|(p, _)| is_within(p, &c.path))
         .collect();
-    let skip: HashSet<String> = inside
-        .iter()
-        .filter_map(|(p, b)| b.map(|_| norm(p)))
-        .collect();
-    let max_depth = inside
-        .iter()
-        .filter(|(_, b)| b.is_none())
-        .map(|(p, _)| platform::rel_comps(p, &c.path).len())
-        .max()
-        .unwrap_or(0)
-        .max(4);
+    let skip: HashSet<String> = inside.iter().map(|(p, _)| norm(p)).collect();
     let w = Walker {
         cancel,
         counters: &scratch,
         keep_min: 1,
-        max_depth,
+        max_depth: 4,
         older_than: 0,
         denied: Some(&denied),
     };
     let measured_at = now_unix();
     let tree = w.walk_excluding(&c.path, c.name.clone(), &skip);
-    let mut measured_caches = 0u64;
-    let mut unmeasured_caches = 0u64;
-    for (p, b) in &inside {
-        if let Some(bytes) = b {
-            measured_caches = measured_caches.saturating_add(*bytes);
-        } else {
-            let mut node = Some(&tree);
-            for part in platform::rel_comps(p, &c.path) {
-                node = node.and_then(|n| n.child(&part));
-            }
-            unmeasured_caches = unmeasured_caches.saturating_add(node.map_or(0, |n| n.bytes));
-        }
-    }
-    let in_caches = measured_caches.saturating_add(unmeasured_caches);
-    let bytes = tree.bytes.saturating_sub(unmeasured_caches);
+    let bytes = tree.bytes;
     if bytes < min_bytes.max(1) {
         return None;
     }
+    let mut measured_caches = 0u64;
+    let mut some_skip = HashSet::new();
+    for (p, b) in &inside {
+        if let Some(b) = b {
+            measured_caches = measured_caches.saturating_add(*b);
+            some_skip.insert(norm(p));
+        }
+    }
+    let mut unmeasured_caches = 0u64;
+    let mut seen_unmeasured = HashSet::new();
+    let cache_walker = Walker {
+        cancel,
+        counters: &scratch,
+        keep_min: u64::MAX,
+        max_depth: 0,
+        older_than: 0,
+        denied: None,
+    };
+    for (p, b) in &inside {
+        if b.is_some() {
+            continue;
+        }
+        let n = norm(p);
+        if some_skip.contains(&n)
+            || !seen_unmeasured.insert(n.clone())
+            || skip
+                .iter()
+                .any(|other| other != &n && platform::is_within_norm(&n, other))
+        {
+            continue;
+        }
+        let cache_node = cache_walker.walk_excluding(p, String::new(), &some_skip);
+        unmeasured_caches = unmeasured_caches.saturating_add(cache_node.bytes);
+    }
+    let in_caches = measured_caches.saturating_add(unmeasured_caches);
     let mut personal = Vec::new();
     find_personal(&tree, &c.path, 0, &mut personal);
 
@@ -2267,7 +2301,7 @@ pub(crate) mod tests {
 
         // Total on disk is 100 + 1,500 + 500 + 4,000 = 6,100 B; minus 4,000 B deep cache = 2,100 B.
         assert_eq!(f.bytes, 2_100);
-        assert_eq!(f.files, 4);
+        assert_eq!(f.files, 3);
         assert_eq!(f.exclude, vec![deep_cache]);
         assert_eq!(
             f.personal.len(),
@@ -2373,8 +2407,8 @@ pub(crate) mod tests {
 
         // Non-cache bytes: 200 (app.bin) + 300 (Data/state.bin) + 1_000 (User Data/profile.db) = 1_500.
         assert_eq!(f.bytes, 1_500);
-        // Walked files: app.bin, Data/state.bin, User Data/profile.db, FreshCache/live.bin = 4.
-        assert_eq!(f.files, 4);
+        // Walked non-cache files: app.bin, Data/state.bin, User Data/profile.db = 3.
+        assert_eq!(f.files, 3);
         assert_eq!(
             f.exclude,
             vec![
@@ -3839,5 +3873,425 @@ pub(crate) mod tests {
         drop(commands);
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    mod unmeasured_cache_leftover_tests {
+        use super::*;
+
+        #[test]
+        fn unmeasured_cache_inside_user_data_does_not_inflate_personal_or_block_recycle() {
+            let base = std::env::temp_dir().join(format!(
+                "mopper-leftover-unmeasured-userdata-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&base);
+            #[cfg(not(windows))]
+            fs::create_dir_all(base.join(platform::TEST_BIN)).unwrap();
+            let local = base.join("Local");
+            let app = local.join("ZzqBrowserLeftover");
+
+            // Non-personal leftovers that cleanup should recycle.
+            let data = app.join("Data");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(app.join("app.bin"), vec![0u8; 400]).unwrap();
+            fs::write(data.join("state.bin"), vec![0u8; 600]).unwrap();
+
+            // Personal folder (`User Data`) containing real profile data plus an
+            // unmeasured (`None`) cache much larger than the non-personal leftovers.
+            let user_data = app.join("User Data");
+            let nested_cache = user_data.join("Default").join("Cache");
+            fs::create_dir_all(&nested_cache).unwrap();
+            fs::write(user_data.join("profile.db"), vec![0u8; 1_000]).unwrap();
+            fs::write(nested_cache.join("chunk.bin"), vec![0u8; 5_000]).unwrap();
+
+            let dirs = KnownDirs {
+                local_appdata: Some(local),
+                ..Default::default()
+            };
+            let cand = leftovers::Candidate {
+                name: "ZzqBrowserLeftover".into(),
+                path: app.clone(),
+                place: "AppData\\Local",
+            };
+            let cancel = AtomicBool::new(false);
+            let mut f = leftover_finding(
+                &cand,
+                &[],
+                &[(nested_cache.clone(), None)],
+                &dirs,
+                &cancel,
+                0,
+            )
+            .expect("leftover finding");
+
+            // Non-cache bytes: 400 (app.bin) + 600 (Data/state.bin) + 1_000 (User Data/profile.db) = 2_000.
+            assert_eq!(f.bytes, 2_000);
+            assert_eq!(f.files, 3);
+            assert_eq!(f.exclude, vec![nested_cache.clone()]);
+            assert_eq!(f.personal.len(), 1, "personal: {:?}", f.personal);
+            assert_eq!(f.personal[0].path, user_data);
+            assert_eq!(f.personal[0].bytes, 1_000);
+            assert_eq!(f.reclaimable(), 1_000);
+            assert!(
+                f.inside
+                    .iter()
+                    .any(|(name, bytes)| name == "User Data" && *bytes == 1_000),
+                "User Data size in inside must exclude unmeasured cache: {:?}",
+                f.inside
+            );
+            assert!(
+                f.inside
+                    .iter()
+                    .any(|(name, bytes)| name == "Data" && *bytes == 600),
+                "{:?}",
+                f.inside
+            );
+            assert!(
+                f.inside
+                    .iter()
+                    .any(|(name, bytes)| name == "Files" && *bytes == 400),
+                "{:?}",
+                f.inside
+            );
+            let expected_cache_note = amount(5_000);
+            assert!(
+                f.evidence
+                    .iter()
+                    .any(|e| e.contains(&expected_cache_note)
+                        && e.contains("Caches & temporary files")),
+                "evidence should report unmeasured cache size ({}): {:?}",
+                expected_cache_note,
+                f.evidence
+            );
+
+            // Advance measured_at past freshly created files without sleeping so
+            // CleanBatch::clean_logged treats them as unchanged and tests the budget guard.
+            f.measured_at = f.measured_at.saturating_add(60);
+            let log = Mutex::new(crate::clean::Log::default());
+            let receipt = crate::clean::CleanBatch::new()
+                .clean_logged(&f, &dirs, &base, &log, &cancel)
+                .expect("clean_logged should succeed");
+
+            assert!(
+                receipt.changed.is_empty(),
+                "non-personal leftovers must not be skipped by budget guard: {:?}",
+                receipt.changed
+            );
+            assert_eq!(
+                receipt.recycled.bytes, 1_000,
+                "expected 1_000 B of non-personal leftovers recycled, got: {:?}",
+                receipt
+            );
+            assert!(!app.join("app.bin").exists());
+            assert!(!data.join("state.bin").exists());
+            assert!(
+                user_data.join("profile.db").exists(),
+                "personal data must stay kept"
+            );
+            assert!(
+                nested_cache.join("chunk.bin").exists(),
+                "excluded cache must stay untouched"
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn unmeasured_cache_inside_profiles_and_edge_cases() {
+            let base = std::env::temp_dir().join(format!(
+                "mopper-leftover-unmeasured-edges-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&base);
+            let local = base.join("Local");
+            let app = local.join("ZzqProfileEdgeApp");
+
+            let profiles = app.join("Profiles");
+            let outer_cache = profiles.join("p1").join("cache2");
+            let nested_none_cache = outer_cache.join("entries");
+            let nested_some_cache = outer_cache.join("gpu");
+            fs::create_dir_all(&nested_none_cache).unwrap();
+            fs::create_dir_all(&nested_some_cache).unwrap();
+            fs::write(app.join("top.bin"), vec![0u8; 300]).unwrap();
+            fs::write(profiles.join("prefs.js"), vec![0u8; 700]).unwrap();
+            fs::write(outer_cache.join("index.bin"), vec![0u8; 1_000]).unwrap();
+            fs::write(nested_none_cache.join("a.dat"), vec![0u8; 2_000]).unwrap();
+            fs::write(nested_some_cache.join("shader.bin"), vec![0u8; 4_000]).unwrap();
+
+            let dirs = KnownDirs {
+                local_appdata: Some(local),
+                ..Default::default()
+            };
+            let cand = leftovers::Candidate {
+                name: "ZzqProfileEdgeApp".into(),
+                path: app.clone(),
+                place: "AppData\\Local",
+            };
+            let cancel = AtomicBool::new(false);
+
+            // Duplicate None cache, nested None-in-None, and Some-in-None:
+            // in_caches must count each cache once: 1_000 + 2_000 (outer excl gpu) + 4_000 (gpu) = 7_000.
+            let listed = vec![
+                (outer_cache.clone(), None),
+                (outer_cache.clone(), None),
+                (nested_none_cache.clone(), None),
+                (nested_some_cache.clone(), Some(4_000)),
+            ];
+            let f =
+                leftover_finding(&cand, &[], &listed, &dirs, &cancel, 0).expect("leftover finding");
+
+            assert_eq!(f.bytes, 1_000);
+            assert_eq!(f.files, 2);
+            assert_eq!(f.personal.len(), 1);
+            assert_eq!(f.personal[0].path, profiles);
+            assert_eq!(f.personal[0].bytes, 700);
+            assert_eq!(f.reclaimable(), 300);
+            let expected_cache_note = amount(7_000);
+            assert!(
+                f.evidence
+                    .iter()
+                    .any(|e| e.contains(&expected_cache_note)
+                        && e.contains("Caches & temporary files")),
+                "deduplicated cache total ({}) expected in evidence: {:?}",
+                expected_cache_note,
+                f.evidence
+            );
+
+            // Below min_bytes: returns None without walking the None cache.
+            let listed_below_start = crate::walk::LISTED.lock().unwrap().len();
+            let below = leftover_finding(
+                &cand,
+                &[],
+                &[(outer_cache.clone(), None)],
+                &dirs,
+                &cancel,
+                10_000,
+            );
+            let listed_below: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()
+                [listed_below_start..]
+                .iter()
+                .filter(|p| is_within(p, &outer_cache))
+                .cloned()
+                .collect();
+            assert!(below.is_none());
+            assert!(
+                listed_below.is_empty(),
+                "below-min_bytes leftover must not walk None caches: {:?}",
+                listed_below
+            );
+
+            // Candidate root matching a None cache: returns None without listing c.path.
+            let listed_root_start = crate::walk::LISTED.lock().unwrap().len();
+            let root_none = leftover_finding(&cand, &[], &[(app.clone(), None)], &dirs, &cancel, 0);
+            let listed_root: Vec<PathBuf> = crate::walk::LISTED.lock().unwrap()
+                [listed_root_start..]
+                .iter()
+                .filter(|p| is_within(p, &app))
+                .cloned()
+                .collect();
+            assert!(root_none.is_none());
+            assert!(
+                listed_root.is_empty(),
+                "root matching a None cache must not be listed: {:?}",
+                listed_root
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    mod anchored_age_cutoff_tests {
+        use super::*;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        fn set_mtime(path: &Path, unix_secs: u64) {
+            let when = UNIX_EPOCH + Duration::from_secs(unix_secs);
+            let times = fs::FileTimes::new().set_modified(when);
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let base = std::env::temp_dir().join(format!(
+                "mopper-scanner-anchored-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&base).unwrap();
+            base
+        }
+
+        #[test]
+        fn measure_paths_at_anchors_directory_walk_to_measured_at() {
+            let base = temp_dir("dir-walk");
+            let old = base.join("old.tmp");
+            let crossed = base.join("crossed.tmp");
+            fs::write(&old, vec![b'a'; 100]).unwrap();
+            fs::write(&crossed, vec![b'b'; 200]).unwrap();
+
+            let base_mtime = crate::model::unix_secs(fs::metadata(&old).unwrap().modified());
+            set_mtime(&crossed, base_mtime + 2 * 86_400);
+
+            let scope = Scope {
+                min_age_days: 7,
+                only_files: &[],
+            };
+            let cancel = AtomicBool::new(false);
+
+            // At base_mtime + 8d, cutoff is base_mtime + 1d: only `old.tmp` qualifies.
+            let at_t0 = measure_paths_at(
+                std::slice::from_ref(&base),
+                scope,
+                base_mtime + 8 * 86_400,
+                &cancel,
+            );
+            assert_eq!(at_t0.files, 1);
+            assert_eq!(at_t0.bytes, 100);
+            assert_eq!(at_t0.too_new, 200);
+
+            // At base_mtime + 10d, cutoff is base_mtime + 3d: both files qualify.
+            let at_t1 = measure_paths_at(
+                std::slice::from_ref(&base),
+                scope,
+                base_mtime + 10 * 86_400,
+                &cancel,
+            );
+            assert_eq!(at_t1.files, 2);
+            assert_eq!(at_t1.bytes, 300);
+            assert_eq!(at_t1.too_new, 0);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn measure_paths_at_anchors_only_files_to_measured_at() {
+            let base = temp_dir("only-files");
+            let old = base.join("thumbcache_old.db");
+            let crossed = base.join("thumbcache_crossed.db");
+            fs::write(&old, vec![b'a'; 100]).unwrap();
+            fs::write(&crossed, vec![b'b'; 200]).unwrap();
+
+            let base_mtime = crate::model::unix_secs(fs::metadata(&old).unwrap().modified());
+            set_mtime(&crossed, base_mtime + 2 * 86_400);
+
+            let scope = Scope {
+                min_age_days: 7,
+                only_files: &["thumbcache_"],
+            };
+            let cancel = AtomicBool::new(false);
+
+            let at_t0 = measure_paths_at(
+                std::slice::from_ref(&base),
+                scope,
+                base_mtime + 8 * 86_400,
+                &cancel,
+            );
+            assert_eq!(at_t0.files, 1);
+            assert_eq!(at_t0.bytes, 100);
+            assert_eq!(at_t0.seen, vec![("thumbcache_old.db".into(), 100)]);
+
+            let at_t1 = measure_paths_at(
+                std::slice::from_ref(&base),
+                scope,
+                base_mtime + 10 * 86_400,
+                &cancel,
+            );
+            assert_eq!(at_t1.files, 2);
+            assert_eq!(at_t1.bytes, 300);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn measure_paths_at_small_measured_at_never_disables_age_filter() {
+            let base = temp_dir("small-ts");
+            fs::write(base.join("sample.tmp"), vec![b'x'; 64]).unwrap();
+
+            let scope = Scope {
+                min_age_days: 7,
+                only_files: &[],
+            };
+            let cancel = AtomicBool::new(false);
+            let sized = measure_paths_at(std::slice::from_ref(&base), scope, 100, &cancel);
+            assert_eq!(sized.files, 0);
+            assert_eq!(sized.bytes, 0);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    mod broad_install_location_leftovers_tests {
+        use super::*;
+
+        #[test]
+        fn broad_install_location_app_does_not_hide_unrelated_leftover_in_scan() {
+            let base = std::env::temp_dir()
+                .join(format!("mopper-scanner-broad-loc-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+
+            let pf = base.join("Program Files");
+            let orphan = pf.join("ZzqOrphanApp");
+            let broad_own = pf.join("ZzqBroadSuite");
+            let specific_own = pf.join("ZzqSpecificApp");
+            for d in [&orphan, &broad_own, &specific_own] {
+                fs::create_dir_all(d).unwrap();
+                fs::write(d.join("payload.bin"), vec![0u8; MB as usize + 1024]).unwrap();
+            }
+
+            let dirs = KnownDirs {
+                program_files: Some(pf.clone()),
+                userprofile: Some(base.clone()),
+                ..Default::default()
+            };
+            let apps = vec![
+                platform::InstalledApp {
+                    name: "ZzqBroadSuite".into(),
+                    publisher: "ZzqBroadCorp".into(),
+                    location: Some(pf.clone()),
+                    ..Default::default()
+                },
+                platform::InstalledApp {
+                    name: "ZzqSpecificTool".into(),
+                    publisher: "ZzqSpecificCorp".into(),
+                    location: Some(specific_own.clone()),
+                    ..Default::default()
+                },
+            ];
+            let raw_candidates = leftovers::candidates(&dirs);
+            let (cx, rx) = ctx(dirs);
+            app_leftovers_from(&cx, &[], apps, raw_candidates);
+            drop(cx);
+
+            let findings: Vec<Finding> = rx
+                .try_iter()
+                .filter_map(|e| match e {
+                    ScanEvent::Finding(f) => Some(*f),
+                    _ => None,
+                })
+                .collect();
+
+            let orphan_finding = findings
+                .iter()
+                .find(|f| f.paths[0] == orphan)
+                .expect("unrelated leftover must appear despite broad InstallLocation app");
+            assert_eq!(orphan_finding.group, Group::Leftovers);
+            assert_eq!(orphan_finding.confidence, Confidence::Possible);
+            assert!(!orphan_finding.default_selected());
+
+            assert!(
+                !findings.iter().any(|f| f.paths[0] == broad_own),
+                "broad-root app's own folder must still be owned by name"
+            );
+            assert!(
+                !findings.iter().any(|f| f.paths[0] == specific_own),
+                "specific-location app's folder must still be owned by location"
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }
