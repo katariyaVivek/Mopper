@@ -25,6 +25,8 @@ mod treemap;
 mod uninstall;
 mod walk;
 
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -38,7 +40,7 @@ fn main() -> eframe::Result<()> {
     platform::harden_process_search_paths();
     #[cfg(feature = "heap-stats")]
     heapstats::start_logger();
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<OsString> = std::env::args_os().collect();
     if is_version_flag(&args) {
         platform::attach_parent_console();
         println!("{}", version_string());
@@ -47,8 +49,12 @@ fn main() -> eframe::Result<()> {
     // The read-only helper Retry as administrator starts (src/elevated.rs):
     // it measures what it is asked over the pipe, answers and exits. No
     // window, no scan.
-    if args.get(1).map(String::as_str) == Some("--measure-as-admin") {
-        std::process::exit(elevated::helper_main(&args[2..]));
+    if is_measure_as_admin(&args) {
+        let helper_args: Vec<String> = args[2..]
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        std::process::exit(elevated::helper_main(&helper_args));
     }
     if let Some(parsed) = parse_report_args(&args) {
         platform::attach_parent_console();
@@ -72,6 +78,7 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    let initial_inspect = parse_launch_path(&args, std::env::current_dir().ok().as_deref());
     // Start scanning before the window is even created: the first findings
     // are often ready by the time the first frame is drawn (decision 6A).
     let scan = scanner::start(app::repaint_window());
@@ -91,7 +98,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Mopper",
         options,
-        Box::new(move |cc| Ok(Box::new(app::MopperApp::new(cc, scan)))),
+        Box::new(move |cc| Ok(Box::new(app::MopperApp::new(cc, scan, initial_inspect)))),
     )
 }
 
@@ -103,24 +110,29 @@ struct ReportArgs {
     include_paths: bool,
 }
 
-fn parse_report_args(args: &[String]) -> Option<Result<ReportArgs, String>> {
-    let rest = match (
-        args.get(1).map(String::as_str),
-        args.get(2).map(String::as_str),
-    ) {
+fn parse_report_args<S: AsRef<OsStr>>(args: &[S]) -> Option<Result<ReportArgs, String>> {
+    let first = args.get(1).and_then(|a| a.as_ref().to_str());
+    let second = args.get(2).and_then(|a| a.as_ref().to_str());
+    let rest = match (first, second) {
         (Some("--report"), _) => &args[2..],
         (Some("--include-paths"), Some("--report")) => &args[3..],
         _ => return None,
     };
-    let mut include_paths = args.get(1).map(String::as_str) == Some("--include-paths");
+    let mut include_paths = first == Some("--include-paths");
     let mut out_path: Option<String> = None;
-    for arg in rest {
+    for raw in rest {
+        let Some(arg) = raw.as_ref().to_str() else {
+            return Some(Err(format!(
+                "Invalid UTF-8 argument for --report: {}",
+                raw.as_ref().to_string_lossy()
+            )));
+        };
         if arg == "--include-paths" {
             include_paths = true;
         } else if arg.starts_with('-') {
             return Some(Err(format!("Unknown option for --report: {arg}")));
         } else if out_path.is_none() {
-            out_path = Some(arg.clone());
+            out_path = Some(arg.to_string());
         } else {
             return Some(Err(format!(
                 "Unexpected extra argument for --report: {arg}"
@@ -133,8 +145,94 @@ fn parse_report_args(args: &[String]) -> Option<Result<ReportArgs, String>> {
     }))
 }
 
-fn is_version_flag(args: &[String]) -> bool {
-    matches!(args.get(1).map(String::as_str), Some("--version" | "-V"))
+fn is_version_flag(args: &[OsString]) -> bool {
+    matches!(
+        args.get(1).and_then(|a| a.to_str()),
+        Some("--version" | "-V")
+    )
+}
+
+fn is_measure_as_admin(args: &[OsString]) -> bool {
+    args.get(1).and_then(|a| a.to_str()) == Some("--measure-as-admin")
+}
+
+/// Extract and normalize the first positional folder/drive launch path without
+/// touching the filesystem or following links. Existing flag modes and unknown
+/// `-` arguments are never treated as paths; extra positional items are ignored.
+fn parse_launch_path(args: &[OsString], cwd: Option<&Path>) -> Option<PathBuf> {
+    if is_version_flag(args) || is_measure_as_admin(args) || parse_report_args(args).is_some() {
+        return None;
+    }
+    let raw = args.iter().skip(1).find_map(|os| {
+        if os.is_empty() || os.as_encoded_bytes().starts_with(b"-") {
+            return None;
+        }
+        // Windows argv parses `"C:\Users\"` as `C:\Users"` and `"D:\"` as `D:"`.
+        // Strip matching/trailing ASCII quotes on valid UTF-8 strings without
+        // touching non-UTF-8 OS paths.
+        if let Some(s) = os.to_str() {
+            let trimmed = s.trim_matches('"');
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(OsString::from(trimmed))
+        } else {
+            Some(os.clone())
+        }
+    })?;
+
+    let resolved = resolve_launch_path(&raw, cwd);
+    Some(platform::normalize_inspect_path(&resolved))
+}
+
+fn resolve_launch_path(raw: &OsStr, cwd: Option<&Path>) -> PathBuf {
+    if let Some(s) = raw.to_str() {
+        let bytes = s.as_bytes();
+        // Bare drive such as `D:` -> normalize_inspect_path turns it into `D:\`.
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(s);
+        }
+        // Windows drive-rooted (`C:\...`, `C:/...`) or UNC/extended (`\\...`).
+        let is_win_rooted = (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
+            || s.starts_with(r"\\");
+        if is_win_rooted {
+            return PathBuf::from(s);
+        }
+        if s == "." {
+            return cwd.map_or_else(|| PathBuf::from(s), Path::to_path_buf);
+        }
+        let mut stripped = s;
+        while let Some(rest) = stripped
+            .strip_prefix("./")
+            .or_else(|| stripped.strip_prefix(r".\"))
+        {
+            stripped = rest;
+        }
+        if stripped.is_empty() {
+            return cwd.map_or_else(|| PathBuf::from(s), Path::to_path_buf);
+        }
+        let p = Path::new(stripped);
+        if p.is_absolute() {
+            return p.to_path_buf();
+        }
+        return match cwd {
+            Some(dir) => dir.join(p),
+            None => p.to_path_buf(),
+        };
+    }
+
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        match cwd {
+            Some(dir) => dir.join(p),
+            None => p.to_path_buf(),
+        }
+    }
 }
 
 fn version_string() -> String {
@@ -360,5 +458,196 @@ mod tests {
     fn decode_ico_dib_rejects_invalid_bytes() {
         assert!(decode_ico_dib(&[]).is_none());
         assert!(decode_ico_dib(b"not an ico").is_none());
+    }
+
+    mod launch_path_tests {
+        use super::super::{
+            is_measure_as_admin, is_version_flag, parse_launch_path, parse_report_args,
+        };
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+
+        fn os(xs: &[&str]) -> Vec<OsString> {
+            xs.iter().map(OsString::from).collect()
+        }
+
+        #[test]
+        fn existing_flags_never_produce_launch_path() {
+            let cwd = Path::new("/work");
+            assert_eq!(parse_launch_path(&os(&["mopper"]), Some(cwd)), None);
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", "--version"]), Some(cwd)),
+                None
+            );
+            assert_eq!(parse_launch_path(&os(&["mopper", "-V"]), Some(cwd)), None);
+            assert_eq!(
+                parse_launch_path(
+                    &os(&["mopper", "--measure-as-admin", "pipe-1", "42"]),
+                    Some(cwd)
+                ),
+                None
+            );
+            assert!(is_measure_as_admin(&os(&[
+                "mopper",
+                "--measure-as-admin",
+                "pipe-1",
+                "42"
+            ])));
+            assert!(is_version_flag(&os(&["mopper", "--version"])));
+            assert!(is_version_flag(&os(&["mopper", "-V"])));
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", "--report"]), Some(cwd)),
+                None
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", "--report", "out.txt"]), Some(cwd)),
+                None
+            );
+            assert_eq!(
+                parse_launch_path(
+                    &os(&["mopper", "--report", "--include-paths", "out.txt"]),
+                    Some(cwd)
+                ),
+                None
+            );
+            assert_eq!(
+                parse_launch_path(
+                    &os(&["mopper", "--include-paths", "--report", "out.txt"]),
+                    Some(cwd)
+                ),
+                None
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", "--include-paths"]), Some(cwd)),
+                None
+            );
+            assert!(parse_report_args(&os(&["mopper", "--report", "out.txt"])).is_some());
+        }
+
+        #[test]
+        fn unknown_flags_and_empty_args_are_ignored() {
+            let cwd = Path::new("/work");
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", "--unknown"]), Some(cwd)),
+                None
+            );
+            assert_eq!(parse_launch_path(&os(&["mopper", "-x"]), Some(cwd)), None);
+            assert_eq!(parse_launch_path(&os(&["mopper", ""]), Some(cwd)), None);
+            assert_eq!(parse_launch_path(&os(&["mopper", "\"\""]), Some(cwd)), None);
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", "--unknown", r"C:\Users"]), Some(cwd)),
+                Some(PathBuf::from(r"C:\Users"))
+            );
+        }
+
+        #[test]
+        fn drive_roots_and_trailing_backslashes_normalize() {
+            let cwd = Path::new("/work");
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", "D:"]), Some(cwd)),
+                Some(PathBuf::from(r"D:\"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", r"D:\"]), Some(cwd)),
+                Some(PathBuf::from(r"D:\"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", "D:/"]), Some(cwd)),
+                Some(PathBuf::from(r"D:\"))
+            );
+            // Windows argv turns `"D:\"` into `D:"` and `"C:\Users\"` into `C:\Users"`.
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", r#"D:""#]), Some(cwd)),
+                Some(PathBuf::from(r"D:\"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", r#"C:\Users""#]), Some(cwd)),
+                Some(PathBuf::from(r"C:\Users"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", r#""C:\Users\""#]), Some(cwd)),
+                Some(PathBuf::from(r"C:\Users"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", r"C:\Users\"]), Some(cwd)),
+                Some(PathBuf::from(r"C:\Users"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", r"C:\Users\\"]), Some(cwd)),
+                Some(PathBuf::from(r"C:\Users"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", r"\\?\C:\Users\"]), Some(cwd)),
+                Some(PathBuf::from(r"C:\Users"))
+            );
+        }
+
+        #[test]
+        fn unc_paths_normalize_without_joining_cwd() {
+            let cwd = Path::new("/work");
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", r"\\server\share"]), Some(cwd)),
+                Some(PathBuf::from(r"\\server\share"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", r"\\server\share\"]), Some(cwd)),
+                Some(PathBuf::from(r"\\server\share"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", r"\\server\share\dir\"]), Some(cwd)),
+                Some(PathBuf::from(r"\\server\share\dir"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", r"\\?\UNC\server\share\"]), Some(cwd)),
+                Some(PathBuf::from(r"\\server\share"))
+            );
+        }
+
+        #[test]
+        fn relative_paths_resolve_against_cwd_without_canonicalizing() {
+            let cwd = Path::new("/work/base");
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", "."]), Some(cwd)),
+                Some(PathBuf::from("/work/base"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", "sub/folder/"]), Some(cwd)),
+                Some(PathBuf::from("/work/base/sub/folder"))
+            );
+            assert_eq!(
+                parse_launch_path(&os(&["mopper", "./sub/folder"]), Some(cwd)),
+                Some(PathBuf::from("/work/base/sub/folder"))
+            );
+            // `..` is preserved so the inspector's own validation rejects it honestly.
+            let parent = parse_launch_path(&os(&["mopper", "../other"]), Some(cwd))
+                .expect("relative parent path should resolve");
+            assert!(
+                parent
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+                "parent traversal must be preserved for inspector validation: {parent:?}"
+            );
+        }
+
+        #[test]
+        fn multiple_dropped_items_open_first_and_ignore_rest() {
+            let cwd = Path::new("/work");
+            assert_eq!(
+                parse_launch_path(
+                    &os(&["mopper", r"C:\First\", r"C:\Second", r"D:\Third"]),
+                    Some(cwd)
+                ),
+                Some(PathBuf::from(r"C:\First"))
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn non_utf8_os_argument_does_not_panic() {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = OsString::from(std::ffi::OsStr::from_bytes(b"/tmp/dir-\xff-name"));
+            let args = vec![OsString::from("mopper"), bad];
+            assert!(parse_launch_path(&args, Some(Path::new("/work"))).is_some());
+        }
     }
 }

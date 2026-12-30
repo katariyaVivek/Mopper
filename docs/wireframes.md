@@ -131,7 +131,8 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   (disabled while another clean or administrator retry is active) so the
   user can close the program and review and confirm that single row in the dock.
 - **Inspected folder** (opened in place at the top of the checklist when you
-  drop a folder/file onto the window, pick one with *Choose folder…* under
+  launch `mopper.exe <path>`, drop a folder onto `mopper.exe`, drop a
+  folder/file onto the window, pick one with *Choose folder…* under
   *Largest on C:* or *Drive details*, or click *Inspect* on a folder row).
   Built as an information-only card on Abyss with a Shoreline border and *Close*
   link: clickable ancestor breadcrumbs, folder name + verdict badge with a
