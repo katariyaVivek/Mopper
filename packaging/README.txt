@@ -14,6 +14,14 @@ GitHub Actions release or CI workflow before choosing "More info > Run anyway":
   summary):
     Get-FileHash .\mopper.exe -Algorithm SHA256
 
+Opening a folder
+----------------
+Double-click mopper.exe to scan. To look inside one folder straight away,
+drop it onto mopper.exe, or run:
+    mopper.exe "C:\Users\Alex\Downloads"
+This only reads. Folders on USB, network and other drives Mopper has not
+scanned ask first. Not yet tried on a real PC.
+
 What this build can delete
 --------------------------
 Only rows you tick, and only after you click the button at the bottom of
