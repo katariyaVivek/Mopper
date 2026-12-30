@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-28
+## [0.1.0] - 2026-12-30
 
 The first release. Builds are unsigned, and what has and has not been tried on a real Windows 11 PC is listed in [`packaging/README.txt`](packaging/README.txt).
 
@@ -25,6 +25,9 @@ The first release. Builds are unsigned, and what has and has not been tried on a
 - **Headless scan report**: `mopper --report <file>` writes scan timings, counts, and per-group totals without overwriting existing files, omitting individual findings and personal paths by default; pass `--include-paths` to opt in to full local paths with a privacy warning banner.
 - **Build verification**: CI and release workflows publish `SHA256SUMS.txt` checksums and GitHub build provenance attestations verifiable via `gh attestation verify` and PowerShell `Get-FileHash`.
 - **Largest files and folders**: An on-demand *Largest files & types* card (#164), an inspector for any folder with share bars and sorting (#174), search in *Largest folders*, the inspected folder and the checklist (#128, #151), and *Refresh* for one folder or one drive without scanning everything again (#197).
+- **Drive map**: A map of the selected drive where bigger blocks take more space; click one to open it in the folder inspector (#246).
+- **Free up space**: Say how much space you need and Mopper lists what would free it, safest first, with what each choice means (#249, #252).
+- **Open on a folder**: Run `mopper.exe <path>`, or drop a folder onto `mopper.exe`, to open it in the inspector while the normal scan runs (#250).
 - **See the files before you clean**: A read-only preview of the files inside a cleanup row or an app's leftovers, and a checkbox for each leftover folder (#217).
 - **Copy, never write**: Copy a drive's scan, an inspected folder, a cleanup receipt or a path to the clipboard (#163, #202).
 - **Errors in plain English**: What went wrong and what to do next, with the technical details folded away (#132, #206, #207, #215).
