@@ -2245,6 +2245,9 @@ pub struct MopperApp {
     reduced_motion: bool,
     /// On-demand folder inspector card (read-only, unlimited depth).
     inspected: Option<InspectedFolder>,
+    /// Launch-time folder/drive path waiting for `ScanEvent::Drives` so
+    /// Decision 7 consent can identify internal vs external/network drives.
+    pending_inspect: Option<PathBuf>,
     /// One-shot scroll target: bring `inspected_block` into view on open.
     scroll_to_inspect: bool,
     /// One-shot: bring the uninstall question into view after a click on
@@ -2283,13 +2286,22 @@ pub fn repaint_window() -> std::sync::Arc<dyn Fn() + Send + Sync> {
 }
 
 impl MopperApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, scan: Scan) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        scan: Scan,
+        initial_inspect: Option<PathBuf>,
+    ) -> Self {
         setup_style(&cc.egui_ctx);
         let _ = crate::UI_CTX.set(cc.egui_ctx.clone());
-        Self::with(scan, KnownDirs::from_env_vars())
+        Self::with_inspect(scan, KnownDirs::from_env_vars(), initial_inspect)
     }
 
+    #[cfg(test)]
     fn with(scan: Scan, dirs: KnownDirs) -> Self {
+        Self::with_inspect(scan, dirs, None)
+    }
+
+    fn with_inspect(scan: Scan, dirs: KnownDirs, initial_inspect: Option<PathBuf>) -> Self {
         let history_dir = history::folder(&dirs);
         let mut app = MopperApp {
             scan,
@@ -2391,6 +2403,7 @@ impl MopperApp {
             reduced_motion: platform::reduced_motion(),
             copied: None,
             inspected: None,
+            pending_inspect: initial_inspect,
             scroll_to_inspect: false,
             scroll_to_uninstall: false,
             largest_files: LargestFilesState::default(),
@@ -2557,6 +2570,7 @@ impl MopperApp {
     }
 
     fn start_inspect(&mut self, raw_path: PathBuf, confirmed: bool, use_preview: bool) {
+        self.pending_inspect = None;
         drop_inspected_off_ui(self.inspected.take());
         self.inspect_query.clear();
         self.inspect_search_all = false;
@@ -3910,6 +3924,13 @@ impl MopperApp {
                     self.visible_apps_cache = None;
                     self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
                     self.drive_search_cache = None;
+                    if let Some(raw_path) = self.pending_inspect.take() {
+                        let path = platform::normalize_inspect_path(&raw_path);
+                        if let Some(idx) = self.owning_drive_index(&path) {
+                            self.drive_sel = idx;
+                        }
+                        self.open_inspect(path, false);
+                    }
                 }
                 ScanEvent::Phase(p) => self.phase = p,
                 ScanEvent::Finding(f) => {
@@ -68155,6 +68176,290 @@ mod tests {
             assert!(app.apps_open);
             assert_eq!(app.apps_query, "BigGame");
             std::mem::forget(tx);
+        }
+    }
+
+    mod launch_inspect_tests {
+        use super::*;
+
+        fn app_with_launch_path(
+            initial: Option<PathBuf>,
+        ) -> (MopperApp, std::sync::mpsc::Sender<ScanEvent>) {
+            let (events_tx, events) = std::sync::mpsc::channel();
+            let (commands, _commands_rx) = std::sync::mpsc::channel();
+            let scan = Scan {
+                events,
+                commands,
+                cancel: Arc::new(AtomicBool::new(false)),
+                shutdown: Arc::new(AtomicBool::new(false)),
+                progress: Arc::new(Progress::default()),
+            };
+            let mut app = MopperApp::with_inspect(scan, KnownDirs::default(), initial);
+            app.flush_history();
+            (app, events_tx)
+        }
+
+        fn drive_with_kind(root: &Path, label: &str, kind: DriveKind) -> Drive {
+            Drive {
+                root: root.into(),
+                label: label.into(),
+                kind,
+                total: 1 << 30,
+                free: 1 << 20,
+                recycle_bin: 0,
+                bus: None,
+                hotplug: None,
+            }
+        }
+
+        #[test]
+        fn internal_drive_launch_waits_for_drives_selects_drive_and_opens() {
+            let base =
+                std::env::temp_dir().join(format!("mopper-launch-internal-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let other = base.join("drive-c");
+            let target_drive = base.join("drive-d");
+            let target_folder = target_drive.join("Projects");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::create_dir_all(&target_folder).unwrap();
+            std::fs::write(target_folder.join("notes.bin"), vec![0u8; 2048]).unwrap();
+
+            let (mut app, tx) = app_with_launch_path(Some(target_folder.clone()));
+            // Nothing opens before ScanEvent::Drives arrives.
+            assert!(app.inspected.is_none());
+            assert_eq!(
+                app.pending_inspect.as_deref(),
+                Some(target_folder.as_path())
+            );
+
+            tx.send(ScanEvent::Drives(vec![
+                drive_with_kind(&other, "System", DriveKind::Internal),
+                drive_with_kind(&target_drive, "Data", DriveKind::Internal),
+            ]))
+            .unwrap();
+            app.drain_events();
+
+            assert!(app.pending_inspect.is_none());
+            assert_eq!(app.drive_sel, 1, "should select the owning drive");
+            assert!(
+                app.scroll_to_inspect,
+                "opening from launch path should scroll the inspector into view"
+            );
+            assert!(app.inspected.is_some());
+
+            wait_inspect(&mut app);
+            match app.inspected.as_ref().map(|i| &i.stage) {
+                Some(InspectStage::Ready { root_node, .. }) => {
+                    assert_eq!(root_node.files, 1);
+                    assert_eq!(root_node.bytes, 2048);
+                }
+                _ => panic!("expected Ready inspect stage"),
+            }
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn removable_usb_drive_requires_consent_before_reading_disk() {
+            let usb_root = PathBuf::from("/mnt/usb-drive");
+            let usb_folder = usb_root.join("Backups");
+
+            let (mut app, tx) = app_with_launch_path(Some(usb_folder.clone()));
+            tx.send(ScanEvent::Drives(vec![
+                drive_with_kind(Path::new("/c"), "System", DriveKind::Internal),
+                drive_with_kind(&usb_root, "Backup USB", DriveKind::Removable),
+            ]))
+            .unwrap();
+            app.drain_events();
+
+            assert!(app.pending_inspect.is_none());
+            assert_eq!(app.drive_sel, 1);
+            assert!(app.scroll_to_inspect);
+            let insp = app.inspected.as_ref().expect("inspector should open");
+            assert_eq!(insp.root_path, usb_folder);
+            assert!(
+                matches!(
+                    insp.stage,
+                    InspectStage::NeedConsent {
+                        drive_kind: Some(DriveKind::Removable),
+                        ..
+                    }
+                ),
+                "USB drive must ask for consent before reading disk"
+            );
+        }
+
+        #[test]
+        fn network_drive_requires_consent_before_reading_disk() {
+            let net_root = PathBuf::from("/mnt/nas");
+            let net_folder = net_root.join("Media");
+
+            let (mut app, tx) = app_with_launch_path(Some(net_folder.clone()));
+            tx.send(ScanEvent::Drives(vec![
+                drive_with_kind(Path::new("/c"), "System", DriveKind::Internal),
+                drive_with_kind(&net_root, "Office NAS", DriveKind::Network),
+            ]))
+            .unwrap();
+            app.drain_events();
+
+            assert!(app.pending_inspect.is_none());
+            assert_eq!(app.drive_sel, 1);
+            assert!(app.scroll_to_inspect);
+            let insp = app.inspected.as_ref().expect("inspector should open");
+            assert_eq!(insp.root_path, net_folder);
+            assert!(
+                matches!(
+                    insp.stage,
+                    InspectStage::NeedConsent {
+                        drive_kind: Some(DriveKind::Network),
+                        ..
+                    }
+                ),
+                "network drive must ask for consent before reading disk"
+            );
+        }
+
+        #[test]
+        fn unc_path_requires_consent_before_reading_disk() {
+            let unc = PathBuf::from(r"\\fileserver\share\archive");
+
+            let (mut app, tx) = app_with_launch_path(Some(unc.clone()));
+            tx.send(ScanEvent::Drives(vec![drive_with_kind(
+                Path::new(r"C:\"),
+                "System",
+                DriveKind::Internal,
+            )]))
+            .unwrap();
+            app.drain_events();
+
+            assert!(app.pending_inspect.is_none());
+            assert_eq!(app.drive_sel, 0);
+            assert!(app.scroll_to_inspect);
+            let insp = app.inspected.as_ref().expect("inspector should open");
+            assert_eq!(insp.root_path, unc);
+            assert!(
+                matches!(
+                    insp.stage,
+                    InspectStage::NeedConsent {
+                        drive_label: None,
+                        drive_kind: None,
+                    }
+                ),
+                "UNC path must ask for consent before reading disk"
+            );
+        }
+
+        #[test]
+        fn manual_choice_before_drives_arrive_wins_and_drops_launch_path() {
+            let launch_path = PathBuf::from("/c/FromLaunch");
+            let manual_path = PathBuf::from("/c/FromManual");
+
+            let (mut app, tx) = app_with_launch_path(Some(launch_path));
+            assert!(app.pending_inspect.is_some());
+
+            // User picks another folder before ScanEvent::Drives arrives.
+            app.open_inspect(manual_path.clone(), false);
+            assert!(
+                app.pending_inspect.is_none(),
+                "manual inspect must drop pending launch path"
+            );
+            assert_eq!(
+                app.inspected.as_ref().map(|i| i.root_path.as_path()),
+                Some(manual_path.as_path())
+            );
+
+            // Drives arrive later: manual choice must remain untouched.
+            tx.send(ScanEvent::Drives(vec![drive_with_kind(
+                Path::new("/c"),
+                "System",
+                DriveKind::Internal,
+            )]))
+            .unwrap();
+            app.drain_events();
+
+            assert_eq!(
+                app.inspected.as_ref().map(|i| i.root_path.as_path()),
+                Some(manual_path.as_path())
+            );
+        }
+
+        #[test]
+        fn parent_traversal_missing_file_and_link_use_honest_inspector_states() {
+            let base =
+                std::env::temp_dir().join(format!("mopper-launch-edge-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let real_dir = base.join("real");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            let file_path = real_dir.join("single.bin");
+            std::fs::write(&file_path, vec![0u8; 512]).unwrap();
+            let missing_path = base.join("does-not-exist");
+            let traversal_path = base.join("real").join("..").join("real");
+
+            // 1. Parent traversal (`..`) rejected without touching disk.
+            let (mut app, tx) = app_with_launch_path(Some(traversal_path));
+            tx.send(ScanEvent::Drives(vec![drive_with_kind(
+                &base,
+                "Test",
+                DriveKind::Internal,
+            )]))
+            .unwrap();
+            app.drain_events();
+            assert!(matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Error(_))
+            ));
+
+            // 2. Missing path reports NotFound error.
+            let (mut app, tx) = app_with_launch_path(Some(missing_path));
+            tx.send(ScanEvent::Drives(vec![drive_with_kind(
+                &base,
+                "Test",
+                DriveKind::Internal,
+            )]))
+            .unwrap();
+            app.drain_events();
+            wait_inspect(&mut app);
+            assert!(matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::Error(_))
+            ));
+
+            // 3. File path opens InspectStage::File.
+            let (mut app, tx) = app_with_launch_path(Some(file_path));
+            tx.send(ScanEvent::Drives(vec![drive_with_kind(
+                &base,
+                "Test",
+                DriveKind::Internal,
+            )]))
+            .unwrap();
+            app.drain_events();
+            wait_inspect(&mut app);
+            assert!(matches!(
+                app.inspected.as_ref().map(|i| &i.stage),
+                Some(InspectStage::File { size: 512 })
+            ));
+
+            // 4. Symlink refuses without following link.
+            #[cfg(unix)]
+            {
+                let link_path = base.join("link-to-real");
+                std::os::unix::fs::symlink(&real_dir, &link_path).unwrap();
+                let (mut app, tx) = app_with_launch_path(Some(link_path));
+                tx.send(ScanEvent::Drives(vec![drive_with_kind(
+                    &base,
+                    "Test",
+                    DriveKind::Internal,
+                )]))
+                .unwrap();
+                app.drain_events();
+                wait_inspect(&mut app);
+                assert!(matches!(
+                    app.inspected.as_ref().map(|i| &i.stage),
+                    Some(InspectStage::Link)
+                ));
+            }
+
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }

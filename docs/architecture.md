@@ -25,7 +25,8 @@ copy rules are in `docs/wireframes.md`. In code, `app.rs` draws:
   folders, plus inline *Copy summary* and *Copy CSV* links once scanned),
   *Choose folder…* ("or drag any folder here") beneath it, and other drives as
   small tanks.
-- **Checklist**: *Inspected folder* (when open via drag-and-drop, *Choose
+- **Checklist**: *Inspected folder* (when open via `mopper.exe <path>`,
+  dropping a folder onto `mopper.exe`, window drag-and-drop, *Choose
   folder…*, *Inspect*, or clicking a *Drive map* block; information only, no
   checkboxes, unlimited depth), *Drive map* (collapsible recessed squarified
   treemap rendered from the in-memory `DirNode` tree and root files via
@@ -72,7 +73,7 @@ the frame, so drawing code only reads state.
 
 | File | Role |
 |------|------|
-| `main.rs` | Window setup, fonts (uses Windows' own Segoe UI when present). `mopper --measure-as-admin <pipe> <pid>` runs only the *Retry as administrator* helper (`elevated.rs`) and exits: no window, no scan. |
+| `main.rs` | Window setup, fonts (uses Windows' own Segoe UI when present), and `args_os` launch-path parsing (passes an optional positional folder/drive path to `MopperApp::new`, which waits for `ScanEvent::Drives` before opening through `open_inspect(..., false)`). `mopper --version` / `-V` prints the version; `mopper --measure-as-admin <pipe> <pid>` runs only the *Retry as administrator* helper (`elevated.rs`) and exits: no window, no scan; `mopper --report` runs the headless report (`report.rs`). |
 | `app.rs` | The whole UI: one screen (header, layered gradient tank and largest folders, managed storage, the two groups, *Installed apps*, history, dock), cubic-eased clipped disclosures, rotated chevrons, and active progress sweeps. |
 | `motion.rs` | Shared motion tokens (cubic ease-out durations for tank levels, projection fades, disclosures, chevrons, and active progress sweeps) that collapse to `0.0` when OS reduced motion is active, settling to exact terminal states with zero idle repaints. |
 | `a11y.rs` | Shared AccessKit and `WidgetInfo` helpers for custom-painted controls (buttons, toggle buttons, links, tri-state checkboxes, disclosure rows, and throttled live status/alert regions). |
