@@ -966,7 +966,7 @@ fn app_leftovers_from(
     apps: Vec<platform::InstalledApp>,
     raw_candidates: Vec<leftovers::Candidate>,
 ) {
-    let index = OwnerIndex::new(&apps);
+    let index = OwnerIndex::with_dirs(&apps, &cx.dirs);
     let candidates: Vec<_> = raw_candidates
         .into_iter()
         .filter(|c| squash(&c.name).len() >= 3 && index.owner(&c.path, &c.name).is_none())
@@ -4219,6 +4219,77 @@ pub(crate) mod tests {
             let sized = measure_paths_at(std::slice::from_ref(&base), scope, 100, &cancel);
             assert_eq!(sized.files, 0);
             assert_eq!(sized.bytes, 0);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    mod broad_install_location_leftovers_tests {
+        use super::*;
+
+        #[test]
+        fn broad_install_location_app_does_not_hide_unrelated_leftover_in_scan() {
+            let base = std::env::temp_dir()
+                .join(format!("mopper-scanner-broad-loc-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+
+            let pf = base.join("Program Files");
+            let orphan = pf.join("ZzqOrphanApp");
+            let broad_own = pf.join("ZzqBroadSuite");
+            let specific_own = pf.join("ZzqSpecificApp");
+            for d in [&orphan, &broad_own, &specific_own] {
+                fs::create_dir_all(d).unwrap();
+                fs::write(d.join("payload.bin"), vec![0u8; MB as usize + 1024]).unwrap();
+            }
+
+            let dirs = KnownDirs {
+                program_files: Some(pf.clone()),
+                userprofile: Some(base.clone()),
+                ..Default::default()
+            };
+            let apps = vec![
+                platform::InstalledApp {
+                    name: "ZzqBroadSuite".into(),
+                    publisher: "ZzqBroadCorp".into(),
+                    location: Some(pf.clone()),
+                    ..Default::default()
+                },
+                platform::InstalledApp {
+                    name: "ZzqSpecificTool".into(),
+                    publisher: "ZzqSpecificCorp".into(),
+                    location: Some(specific_own.clone()),
+                    ..Default::default()
+                },
+            ];
+            let raw_candidates = leftovers::candidates(&dirs);
+            let (cx, rx) = ctx(dirs);
+            app_leftovers_from(&cx, &[], apps, raw_candidates);
+            drop(cx);
+
+            let findings: Vec<Finding> = rx
+                .try_iter()
+                .filter_map(|e| match e {
+                    ScanEvent::Finding(f) => Some(*f),
+                    _ => None,
+                })
+                .collect();
+
+            let orphan_finding = findings
+                .iter()
+                .find(|f| f.paths[0] == orphan)
+                .expect("unrelated leftover must appear despite broad InstallLocation app");
+            assert_eq!(orphan_finding.group, Group::Leftovers);
+            assert_eq!(orphan_finding.confidence, Confidence::Possible);
+            assert!(!orphan_finding.default_selected());
+
+            assert!(
+                !findings.iter().any(|f| f.paths[0] == broad_own),
+                "broad-root app's own folder must still be owned by name"
+            );
+            assert!(
+                !findings.iter().any(|f| f.paths[0] == specific_own),
+                "specific-location app's folder must still be owned by location"
+            );
 
             let _ = fs::remove_dir_all(&base);
         }
