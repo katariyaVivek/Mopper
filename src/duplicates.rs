@@ -446,7 +446,9 @@ pub fn scan_duplicates(
 }
 
 /// Deduplicates `paths` by `(volume_id, file_id)` using `query_alloc`.
-/// Hard links to the same underlying file keep only the first path.
+/// Hard links (`nlink > 1`) to the same underlying file keep only the first path;
+/// single-link files (`nlink <= 1`) bypass `seen_ids` so drives that report file
+/// index `0` for every file do not collapse distinct files into one.
 /// Files whose identity is unavailable (`link: None`) are excluded and counted in
 /// `unreadable_files` so Mopper never claims extra space for an unverified pair.
 fn deduplicate_by_identity(
@@ -467,10 +469,10 @@ fn deduplicate_by_identity(
         pace::obey();
         match query_alloc(&path) {
             FileAllocation::Measured {
-                link: Some((vol, id, _)),
+                link: Some((vol, id, nlink)),
                 ..
             } => {
-                if seen_ids.insert((vol, id), ()).is_none() {
+                if nlink <= 1 || seen_ids.insert((vol, id), ()).is_none() {
                     kept.push(path);
                 }
             }
@@ -958,6 +960,94 @@ mod tests {
             assert!(kept.is_empty());
             assert_eq!(unreadable, 2);
             assert_eq!(cloud, 1);
+        }
+
+        #[test]
+        fn zero_file_id_single_link_files_are_all_kept() {
+            let cancel = AtomicBool::new(false);
+            let mut unreadable = 0;
+            let mut cloud = 0;
+            let paths = vec![
+                PathBuf::from("/net/a.bin"),
+                PathBuf::from("/net/b.bin"),
+                PathBuf::from("/net/c.bin"),
+            ];
+            let kept = deduplicate_by_identity(
+                paths.clone(),
+                &cancel,
+                &mut unreadable,
+                &mut cloud,
+                |_| FileAllocation::Measured {
+                    allocated: 4096,
+                    link: Some((7, 0, 1)),
+                },
+            );
+            assert_eq!(kept, paths);
+            assert_eq!(unreadable, 0);
+            assert_eq!(cloud, 0);
+        }
+
+        #[test]
+        fn hard_links_with_nlink_above_one_keep_first_path() {
+            let cancel = AtomicBool::new(false);
+            let mut unreadable = 0;
+            let mut cloud = 0;
+            let paths = vec![
+                PathBuf::from("/vol/link1.bin"),
+                PathBuf::from("/vol/link2.bin"),
+                PathBuf::from("/vol/link3.bin"),
+            ];
+            let kept = deduplicate_by_identity(paths, &cancel, &mut unreadable, &mut cloud, |_| {
+                FileAllocation::Measured {
+                    allocated: 4096,
+                    link: Some((1, 42, 3)),
+                }
+            });
+            assert_eq!(kept, vec![PathBuf::from("/vol/link1.bin")]);
+            assert_eq!(unreadable, 0);
+            assert_eq!(cloud, 0);
+        }
+
+        #[test]
+        fn mixed_zero_id_single_links_and_hard_links_deduplicate_only_hard_links() {
+            let cancel = AtomicBool::new(false);
+            let mut unreadable = 0;
+            let mut cloud = 0;
+            let paths = vec![
+                PathBuf::from("/mix/net1.bin"),
+                PathBuf::from("/mix/hl_a1.bin"),
+                PathBuf::from("/mix/net2.bin"),
+                PathBuf::from("/mix/hl_a2.bin"),
+                PathBuf::from("/mix/hl_b1.bin"),
+                PathBuf::from("/mix/no_id.bin"),
+                PathBuf::from("/mix/hl_b2.bin"),
+                PathBuf::from("/mix/net3.bin"),
+            ];
+            let kept = deduplicate_by_identity(paths, &cancel, &mut unreadable, &mut cloud, |p| {
+                let link = match p.file_name().and_then(|n| n.to_str()) {
+                    Some("net1.bin" | "net2.bin" | "net3.bin") => Some((9, 0, 1)),
+                    Some("hl_a1.bin" | "hl_a2.bin") => Some((9, 100, 2)),
+                    Some("hl_b1.bin" | "hl_b2.bin") => Some((9, 200, 2)),
+                    Some("no_id.bin") => None,
+                    other => panic!("unexpected path: {other:?}"),
+                };
+                FileAllocation::Measured {
+                    allocated: 4096,
+                    link,
+                }
+            });
+            assert_eq!(
+                kept,
+                vec![
+                    PathBuf::from("/mix/net1.bin"),
+                    PathBuf::from("/mix/hl_a1.bin"),
+                    PathBuf::from("/mix/net2.bin"),
+                    PathBuf::from("/mix/hl_b1.bin"),
+                    PathBuf::from("/mix/net3.bin"),
+                ]
+            );
+            assert_eq!(unreadable, 1);
+            assert_eq!(cloud, 0);
         }
 
         #[cfg(unix)]
