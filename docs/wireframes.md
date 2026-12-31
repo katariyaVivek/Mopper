@@ -25,7 +25,7 @@ cannot recur.
 |---|---|---|
 | Header | 48 | Mopper, *Scan again* (a link, once nothing is being scanned or cleaned), per-drive scan status ("C: · 938,255 files · 62 s"), *Cleans only when you confirm* (*Cleans the thumbnail cache only* with decision 25 off) |
 | Left column | 300 wide | Free space (28 px), "about N GB after cleaning", the tank (88 × 320) with *Largest on C:* (198 wide) beside it, legend, other drives as small tanks, then *Not counted* (Caution) naming any known folder that is on no listed drive, e.g. AppData on a `\\server\share` path |
-| Checklist | 830 wide | *Drive map* (collapsible proportional treemap of the selected drive), *Free up space* (collapsible target-size planner), *What grew* (with history), *Windows-managed storage* line, live *Filter checklist* search bar (when the drive has findings or an active query), the two fixed groups, then *Installed apps* and *History* |
+| Checklist | 830 wide | *Drive map* (collapsible proportional treemap of the selected drive), *Free up space* (collapsible target-size planner), *Duplicate large files* (collapsible on-demand, strictly read-only duplicate finder for files over 50 MiB), *What grew* (with history), *Windows-managed storage* line, live *Filter checklist* search bar (when the drive has findings or an active query), the two fixed groups, then *Installed apps* and *History* |
 | Dock | 68 | Selection and projected free space on the left; the button names the disposition: "Free ~8.6 GB now · Recycle 1.12 GB". It is enabled for what this build cleans (decisions 24 and 25): *Clean 452 MB now*, then *Cancel* · *Delete 452 MB for good* with "Can't be undone…" in Caution on the second line, then "Freed 440 MB on C:" with *Scan again* beside the button. With recycling (decision 25): *Recycle 1.2 GB* → "You can restore it from the Recycle Bin · a full Bin deletes its oldest items" → "Moved 1.2 GB to the Recycle Bin · … empty the Bin to free the rest", with *Open Recycle Bin* (decision 18) beside *Scan again* when anything was recycled (omitted on narrow windows so amounts are never cut). Parts that don't fit are dropped whole; amounts are never cut. |
 
 Below about 1100 px wide the left column collapses into a strip above the
@@ -203,6 +203,51 @@ The tank was narrowed from the canvas's 104 px to 88 px in the real build so
   `NotScanned`, `Queued`, or `Failed` drives, the card shows a plain status
   line without blocking the checklist; malformed input shows a plain-English
   hint (`Enter a size like 20 GB or 500 MB`) and changes no selections.
+- **Duplicate large files.** A collapsed recessed card below *Free up space*
+  (built like *Drive map* and *Free up space*: Abyss turning Deep when open,
+  1 px Shoreline border, fixed right-aligned tabular size column, animated
+  with `Motion::disclosure`, `a11y::disclosure` header). Strictly read-only
+  and strictly on-demand: never starts automatically on startup or drive
+  switch, has zero checkboxes, zero delete/recycle buttons, never changes
+  *Free now*, and never suggests which copy to remove. Unscanned removable or
+  network drives ask for consent before reading (`drive_needs_consent`). While
+  scanning, the card shows live stage progress with *Stop* (and stops on
+  rescan, drive switch, Escape, or collapse; a stopped scan explicitly states
+  it stopped before finishing and never reads as "no duplicates"). When
+  finished, any unreadable or changed files/folders and skipped cloud-only
+  files are counted openly, and groups of byte-for-byte identical files over
+  50 MiB are sorted by extra space descending with each copy's filename, full
+  path (plus keyboard-focusable/Escape-dismissible tooltip), and *Show in
+  Explorer* link:
+
+  ```text
+  Collapsed:
+  ┌──────────────────────────────────────────────────────────────────────┐
+  │ ▸ Duplicate large files · C:                                         │
+  │   Find identical files over 50 MiB on demand · read-only             │
+  └──────────────────────────────────────────────────────────────────────┘
+
+  Expanded (results):
+  ┌──────────────────────────────────────────────────────────────────────┐
+  │ ▾ Duplicate large files · C:                                 120 MB  │
+  │   1 group · 120 MB extra · read-only                                 │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ 1 group of identical files over 50 MiB (120 MB extra space).         │
+  │ Programs may need their own copy; Mopper does not suggest which      │
+  │ copy to remove and changes nothing.                                  │
+  │                                                                      │
+  │ ┌──────────────────────────────────────────────────────────────────┐ │
+  │ │ 2 copies · 120 MB each                              120 MB extra │ │
+  │ │ clip-copy-1.mp4                                                  │ │
+  │ │ C:\Videos\clip-copy-1.mp4                                        │ │
+  │ │ Show in Explorer                                                 │ │
+  │ │ clip-copy-2.mp4                                                  │ │
+  │ │ C:\Backups\clip-copy-2.mp4                                       │ │
+  │ │ Show in Explorer                                                 │ │
+  │ └──────────────────────────────────────────────────────────────────┘ │
+  │ Scan duplicate large files                                           │
+  └──────────────────────────────────────────────────────────────────────┘
+  ```
 - **What grew** (decision 19; only with history on, and only when something
   on the selected drive grew by 100 MB or more since an earlier day). A
   collapsed card above Windows-managed storage, built like it: "What grew ·

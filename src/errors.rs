@@ -147,6 +147,8 @@ pub enum IoContext {
     StartInspectThread,
     /// Starting the background largest-files scan thread.
     StartLargestFilesThread,
+    /// Starting the background duplicate-files scan thread.
+    StartDuplicatesThread,
     /// Starting the background file-preview thread.
     StartPreviewThread,
     /// Starting the elevated measuring helper (`ShellExecuteExW` / process spawn).
@@ -291,6 +293,10 @@ fn classify_parts(
         ),
         IoContext::StartLargestFilesThread => UserError::with_next_step(
             "Mopper couldn't start scanning this drive for largest files.",
+            "Close other busy apps and try again.",
+        ),
+        IoContext::StartDuplicatesThread => UserError::with_next_step(
+            "Mopper couldn't start scanning this drive for duplicate files.",
             "Close other busy apps and try again.",
         ),
         IoContext::StartPreviewThread => UserError::with_next_step(

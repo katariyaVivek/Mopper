@@ -8,6 +8,7 @@
 
 use crate::a11y;
 use crate::clean::{self, Receipt};
+use crate::duplicates;
 use crate::elevated;
 use crate::errors::UserError;
 use crate::export;
@@ -374,6 +375,11 @@ struct Clicks {
     largest_files_confirm: bool,
     largest_files_cancel: bool,
     largest_files_show_all: bool,
+    duplicates_toggle: bool,
+    duplicates_scan: bool,
+    duplicates_confirm: bool,
+    duplicates_stop: bool,
+    duplicates_show_all: bool,
     close_guard: Option<CloseGuardClick>,
     focus_after: Option<egui::Id>,
 }
@@ -453,6 +459,69 @@ impl Default for LargestFilesState {
 impl LargestFilesState {
     fn is_scanning(&self) -> bool {
         matches!(self.stage, LargestFilesStage::Scanning(_))
+    }
+}
+
+/// Result message sent from a `mopper-duplicates` worker thread.
+struct DuplicatesMsg {
+    scan_id: u64,
+    result: std::io::Result<duplicates::DuplicateScanResult>,
+}
+
+/// A running `mopper-duplicates` thread. Dropping it signals cancellation.
+struct DuplicatesWalk {
+    scan_id: u64,
+    rx: std::sync::mpsc::Receiver<DuplicatesMsg>,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<duplicates::DuplicateProgress>,
+}
+
+impl Drop for DuplicatesWalk {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+enum DuplicatesStage {
+    Idle,
+    /// Unscanned removable or network drive: wait for explicit consent before
+    /// reading any folders or files (decision 7).
+    NeedConsent {
+        drive_label: Option<String>,
+        drive_kind: Option<DriveKind>,
+    },
+    Scanning(DuplicatesWalk),
+    /// User stopped the scan before it finished; never shown as "no duplicates".
+    Stopped,
+    Ready(duplicates::DuplicateScanResult),
+    Error(crate::errors::UserError),
+}
+
+struct DuplicatesState {
+    open: bool,
+    show_all: bool,
+    next_scan_id: u64,
+    active_scan_id: u64,
+    drive_root: Option<PathBuf>,
+    stage: DuplicatesStage,
+}
+
+impl Default for DuplicatesState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            show_all: false,
+            next_scan_id: 1,
+            active_scan_id: 0,
+            drive_root: None,
+            stage: DuplicatesStage::Idle,
+        }
+    }
+}
+
+impl DuplicatesState {
+    fn is_scanning(&self) -> bool {
+        matches!(self.stage, DuplicatesStage::Scanning(_))
     }
 }
 
@@ -2255,6 +2324,10 @@ pub struct MopperApp {
     scroll_to_uninstall: bool,
     /// On-demand drive-wide largest files & file-type scan card (read-only).
     largest_files: LargestFilesState,
+    /// On-demand drive-wide duplicate large files scan card (strictly read-only).
+    duplicates: DuplicatesState,
+    /// Minimum size threshold for duplicate scans (`DUPLICATE_MIN_BYTES`; tests may lower it).
+    duplicates_min_bytes: u64,
     /// Live filter query inside *Inspected folder* (in-memory subtree search).
     inspect_query: String,
     inspect_search_all: bool,
@@ -2407,6 +2480,8 @@ impl MopperApp {
             scroll_to_inspect: false,
             scroll_to_uninstall: false,
             largest_files: LargestFilesState::default(),
+            duplicates: DuplicatesState::default(),
+            duplicates_min_bytes: duplicates::DUPLICATE_MIN_BYTES,
             inspect_query: String::new(),
             inspect_search_all: false,
             inspect_search_cache: None,
@@ -2948,6 +3023,8 @@ impl MopperApp {
             Some("Available once the cleaning that's running finishes.")
         } else if self.retry.is_some() {
             Some("Available once measuring as administrator finishes.")
+        } else if self.duplicates_running() {
+            Some("Available once the duplicate-files scan finishes.")
         } else if self.uninstall_busy() {
             Some("Available once the app being uninstalled is done.")
         } else {
@@ -3055,6 +3132,166 @@ impl MopperApp {
             }
         }
         if self.largest_files_running() {
+            Some(Duration::from_millis(250))
+        } else {
+            None
+        }
+    }
+
+    fn duplicates_running(&self) -> bool {
+        self.duplicates.is_scanning()
+    }
+
+    fn duplicates_cancellable(&self) -> bool {
+        self.duplicates_running()
+            || matches!(self.duplicates.stage, DuplicatesStage::NeedConsent { .. })
+    }
+
+    /// Why an on-demand duplicate large files scan is currently unavailable.
+    fn duplicates_blocker(&self) -> Option<&'static str> {
+        if self.restarting || self.scans_running > 0 {
+            Some("Available once the scan that's running finishes.")
+        } else if matches!(self.clean_state, CleanState::Running { .. }) {
+            Some("Available once the cleaning that's running finishes.")
+        } else if self.retry.is_some() {
+            Some("Available once measuring as administrator finishes.")
+        } else if self.largest_files_running() {
+            Some("Available once the largest-files scan finishes.")
+        } else if self.uninstall_busy() {
+            Some("Available once the app being uninstalled is done.")
+        } else {
+            None
+        }
+    }
+
+    fn start_duplicates_scan(&mut self, confirmed: bool) {
+        if self.duplicates_running() || self.duplicates_blocker().is_some() {
+            return;
+        }
+        let Some(d) = self.drives.get(self.drive_sel) else {
+            return;
+        };
+        let root = d.info.root.clone();
+        self.duplicates.open = true;
+        self.duplicates.show_all = false;
+        self.duplicates.drive_root = Some(root.clone());
+
+        if !confirmed {
+            if let Some((drive_label, drive_kind)) = self.drive_needs_consent(&root) {
+                self.duplicates.stage = DuplicatesStage::NeedConsent {
+                    drive_label,
+                    drive_kind,
+                };
+                return;
+            }
+        }
+
+        let scan_id = self.duplicates.next_scan_id;
+        self.duplicates.next_scan_id = self.duplicates.next_scan_id.wrapping_add(1).max(1);
+        self.duplicates.active_scan_id = scan_id;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(duplicates::DuplicateProgress::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c_flag = cancel.clone();
+        let c_prog = progress.clone();
+        let min_bytes = self.duplicates_min_bytes;
+        let walk_root = root;
+        let repaint = repaint_window();
+        match std::thread::Builder::new()
+            .name("mopper-duplicates".into())
+            .spawn(move || {
+                let result = run_in_paced_pool("mopper-dupes", || {
+                    duplicates::scan_duplicates(&walk_root, min_bytes, &c_flag, &c_prog)
+                });
+                let _ = tx.send(DuplicatesMsg { scan_id, result });
+                repaint();
+            }) {
+            Ok(_) => {
+                self.duplicates.stage = DuplicatesStage::Scanning(DuplicatesWalk {
+                    scan_id,
+                    rx,
+                    cancel,
+                    progress,
+                });
+            }
+            Err(e) => {
+                self.duplicates.stage = DuplicatesStage::Error(crate::errors::classify_io_error(
+                    &e,
+                    crate::errors::IoContext::StartDuplicatesThread,
+                ));
+            }
+        }
+    }
+
+    fn stop_duplicates_scan(&mut self) {
+        self.duplicates.active_scan_id = 0;
+        self.duplicates.show_all = false;
+        let was_scanning = self.duplicates_running();
+        // Dropping `DuplicatesWalk` signals `cancel` immediately.
+        self.duplicates.stage = if was_scanning {
+            DuplicatesStage::Stopped
+        } else {
+            DuplicatesStage::Idle
+        };
+    }
+
+    fn reset_duplicates(&mut self) {
+        self.duplicates.active_scan_id = 0;
+        self.duplicates.open = false;
+        self.duplicates.show_all = false;
+        self.duplicates.drive_root = None;
+        self.duplicates.stage = DuplicatesStage::Idle;
+    }
+
+    fn apply_duplicates_msg(&mut self, msg: DuplicatesMsg) {
+        let active = matches!(
+            &self.duplicates.stage,
+            DuplicatesStage::Scanning(walk)
+                if walk.scan_id == self.duplicates.active_scan_id
+                    && walk.scan_id == msg.scan_id
+                    && !walk.cancel.load(Relaxed)
+        );
+        if !active {
+            return;
+        }
+        self.duplicates.stage = match msg.result {
+            Ok(res) if res.cancelled => DuplicatesStage::Stopped,
+            Ok(res) => DuplicatesStage::Ready(res),
+            Err(err) => DuplicatesStage::Error(crate::errors::classify_io_error(
+                &err,
+                crate::errors::IoContext::DriveRead,
+            )),
+        };
+    }
+
+    /// Poll the `mopper-duplicates` worker thread. Returns `Some(Duration)`
+    /// only while scanning so idle repaints stay at zero once settled.
+    fn poll_duplicates(&mut self) -> Option<Duration> {
+        let received = match &self.duplicates.stage {
+            DuplicatesStage::Scanning(walk) => match walk.rx.try_recv() {
+                Ok(msg) => Some(Ok(msg)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(walk.cancel.load(Relaxed)))
+                }
+            },
+            _ => return None,
+        };
+        if let Some(outcome) = received {
+            match outcome {
+                Ok(msg) => self.apply_duplicates_msg(msg),
+                Err(true) => self.duplicates.stage = DuplicatesStage::Stopped,
+                Err(false) => {
+                    self.duplicates.stage =
+                        DuplicatesStage::Error(crate::errors::UserError::with_next_step(
+                            "Scanning for duplicate files stopped unexpectedly.",
+                            "Try scanning again.",
+                        ));
+                }
+            }
+        }
+        if self.duplicates_running() {
             Some(Duration::from_millis(250))
         } else {
             None
@@ -3214,6 +3451,7 @@ impl MopperApp {
                 .as_ref()
                 .is_some_and(InspectedFolder::is_measuring)
             || self.largest_files_running()
+            || self.duplicates_running()
             || self.uninstall_busy()
     }
 
@@ -3230,6 +3468,7 @@ impl MopperApp {
                 .as_ref()
                 .is_some_and(InspectedFolder::is_measuring)
             || self.largest_files_running()
+            || self.duplicates_running()
             || matches!(
                 self.uninstall.as_ref().map(|j| &j.stage),
                 Some(Stage::Starting(_) | Stage::Looking { .. })
@@ -3285,6 +3524,8 @@ impl MopperApp {
             Some("Available once measuring as administrator finishes.")
         } else if self.largest_files_running() {
             Some("Available once the largest-files scan finishes.")
+        } else if self.duplicates_running() {
+            Some("Available once the duplicate-files scan finishes.")
         } else if self.uninstall_busy() {
             Some("Available once the app being uninstalled is done.")
         } else {
@@ -3308,6 +3549,8 @@ impl MopperApp {
             Some("Available once measuring as administrator finishes.")
         } else if self.largest_files_running() {
             Some("Available once the largest-files scan finishes.")
+        } else if self.duplicates_running() {
+            Some("Available once the duplicate-files scan finishes.")
         } else if self.uninstall_busy() {
             Some("Available once the app being uninstalled is done.")
         } else {
@@ -3323,6 +3566,8 @@ impl MopperApp {
             Some("Available once measuring as administrator finishes.")
         } else if self.largest_files_running() {
             Some("Available once the largest-files scan finishes.")
+        } else if self.duplicates_running() {
+            Some("Available once the duplicate-files scan finishes.")
         } else if self.uninstall_busy() {
             Some("Available once the app being uninstalled is done.")
         } else {
@@ -3342,6 +3587,8 @@ impl MopperApp {
             Some("Available once measuring as administrator finishes.")
         } else if self.largest_files_running() {
             Some("Available once the largest-files scan finishes.")
+        } else if self.duplicates_running() {
+            Some("Available once the duplicate-files scan finishes.")
         } else if self.uninstall_busy() {
             Some("Available once the app being uninstalled is done.")
         } else if !(self.auto_done || self.scan_stopped)
@@ -3498,6 +3745,7 @@ impl MopperApp {
         self.can_elevate
             && self.retry.is_none()
             && !self.largest_files_running()
+            && !self.duplicates_running()
             && self.scans_running == 0
             && !self.restarting
             && matches!(self.clean_state, CleanState::Idle)
@@ -3802,6 +4050,7 @@ impl MopperApp {
         self.open_folder.clear();
         self.largest_all = false;
         self.reset_largest_files();
+        self.reset_duplicates();
         self.drive_query.clear();
         self.drive_search_all = false;
         self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
@@ -4774,6 +5023,16 @@ impl MopperApp {
                     .is_some_and(|root| cleaned_paths.iter().any(|p| is_within(p, root)))
             {
                 self.cancel_largest_files();
+            }
+            if matches!(self.duplicates.stage, DuplicatesStage::Ready(_))
+                && self
+                    .duplicates
+                    .drive_root
+                    .as_ref()
+                    .is_some_and(|root| cleaned_paths.iter().any(|p| is_within(p, root)))
+            {
+                self.duplicates.stage = DuplicatesStage::Idle;
+                self.duplicates.show_all = false;
             }
             let preview_overlaps = self
                 .preview
@@ -6194,6 +6453,9 @@ impl MopperApp {
         if let Some(after) = self.poll_largest_files() {
             ui.ctx().request_repaint_after(after);
         }
+        if let Some(after) = self.poll_duplicates() {
+            ui.ctx().request_repaint_after(after);
+        }
         if let Some(after) = self.poll_preview() {
             ui.ctx().request_repaint_after(after);
         }
@@ -6400,6 +6662,7 @@ impl MopperApp {
             drop_overlay_alpha(ui.ctx(), drop_alpha);
         }
         let largest_files_cancellable = self.largest_files_cancellable();
+        let duplicates_cancellable = self.duplicates_cancellable();
         // Let open context menus and visible tooltips consume Escape before
         // dismissing the underlying panel.
         let can_escape = !modal_open
@@ -6410,7 +6673,8 @@ impl MopperApp {
                 || self.directions.is_some()
                 || !self.open_folder.is_empty()
                 || self.inspected.is_some()
-                || largest_files_cancellable);
+                || largest_files_cancellable
+                || duplicates_cancellable);
         if !modal_open && popup_open_before_frame {
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 ui.ctx().request_repaint();
@@ -6444,6 +6708,8 @@ impl MopperApp {
                 c.inspect_close = true;
             } else if largest_files_cancellable {
                 c.largest_files_cancel = true;
+            } else if duplicates_cancellable {
+                c.duplicates_stop = true;
             }
             ui.ctx().request_repaint();
         }
@@ -7096,6 +7362,7 @@ impl MopperApp {
                 }
                 self.largest_all = false;
                 self.reset_largest_files();
+                self.reset_duplicates();
                 self.drive_query.clear();
                 self.drive_search_all = false;
                 self.drive_search_cache = None;
@@ -7156,6 +7423,9 @@ impl MopperApp {
                                 .invalidate_paths(std::slice::from_ref(&root));
                             if self.largest_files.drive_root.as_ref() == Some(&root) {
                                 self.reset_largest_files();
+                            }
+                            if self.duplicates.drive_root.as_ref() == Some(&root) {
+                                self.reset_duplicates();
                             }
                             if !is_rescan {
                                 self.clear_drive_findings(d);
@@ -7457,6 +7727,28 @@ impl MopperApp {
         }
         if c.largest_files_show_all {
             self.largest_files.show_all = !self.largest_files.show_all;
+        }
+        if c.duplicates_toggle {
+            if self.duplicates.open {
+                self.duplicates.open = false;
+                if self.duplicates_cancellable() {
+                    self.stop_duplicates_scan();
+                }
+            } else {
+                self.duplicates.open = true;
+            }
+        }
+        if c.duplicates_scan {
+            self.start_duplicates_scan(false);
+        }
+        if c.duplicates_confirm {
+            self.start_duplicates_scan(true);
+        }
+        if c.duplicates_stop {
+            self.stop_duplicates_scan();
+        }
+        if c.duplicates_show_all {
+            self.duplicates.show_all = !self.duplicates.show_all;
         }
         if let Some(id) = c.focus_after {
             self.request_focus(id);
@@ -10180,6 +10472,15 @@ impl MopperApp {
                             self.free_up_space_block(ui, c, narrow);
                             ui.add_space(10.0);
                         }
+                        if d.tree.bytes > 0
+                            || !d.root_files.is_empty()
+                            || matches!(d.status, DriveStatus::NotScanned)
+                            || self.duplicates.open
+                            || !matches!(self.duplicates.stage, DuplicatesStage::Idle)
+                        {
+                            self.duplicate_files_block(ui, d, c, narrow);
+                            ui.add_space(10.0);
+                        }
                     }
                     let grew = self.grew_rows();
                     if !grew.is_empty() {
@@ -12521,6 +12822,458 @@ impl MopperApp {
                     c.inspect_trigger = Some(link_id);
                 }
             }
+        }
+    }
+
+    /// *Duplicate large files*: on-demand, strictly read-only checklist card
+    /// showing byte-for-byte identical files over 50 MiB on the selected drive.
+    /// Zero checkboxes, zero destructive actions, zero changes to *Free now*.
+    fn duplicate_files_block(&self, ui: &mut Ui, d: &DriveState, c: &mut Clicks, narrow: bool) {
+        const INITIAL_GROUPS_SHOWN: usize = 10;
+        let letter = d.letter();
+        let muted = format!(" · {letter}");
+        let open = self.duplicates.open;
+        let same_drive = self.duplicates.drive_root.as_ref() == Some(&d.info.root);
+
+        let sub = match &self.duplicates.stage {
+            DuplicatesStage::Scanning(w) => match w.progress.stage() {
+                duplicates::DuplicateStage::Walking => format!(
+                    "Looking for files over 50 MiB… {}",
+                    files_text(w.progress.scanned_files.load(Relaxed))
+                ),
+                duplicates::DuplicateStage::CheckingLinks => {
+                    "Checking file links and identities…".to_string()
+                }
+                duplicates::DuplicateStage::Comparing => format!(
+                    "Comparing file contents… {}",
+                    files_text(w.progress.compared_files.load(Relaxed))
+                ),
+            },
+            DuplicatesStage::NeedConsent { .. } => {
+                "Confirm before reading this drive · read-only".to_string()
+            }
+            DuplicatesStage::Stopped => "Scan stopped before finishing · read-only".to_string(),
+            DuplicatesStage::Ready(res) if same_drive => {
+                if res.groups.is_empty() {
+                    "No duplicate files over 50 MiB found · read-only".to_string()
+                } else {
+                    format!(
+                        "{} · {} extra · read-only",
+                        plural(res.groups.len() as u64, "group", "groups"),
+                        amount(res.total_extra_bytes())
+                    )
+                }
+            }
+            DuplicatesStage::Error(_) => "Couldn't finish checking for duplicate files".to_string(),
+            _ => "Find identical files over 50 MiB on demand · read-only".to_string(),
+        };
+
+        let header_size = match &self.duplicates.stage {
+            DuplicatesStage::Ready(res) if same_drive && !res.groups.is_empty() => {
+                Some(amount(res.total_extra_bytes()))
+            }
+            _ => None,
+        };
+        let a11y_label = match &header_size {
+            Some(sz) => format!("Duplicate large files on {letter}, {sz} extra"),
+            None => format!("Duplicate large files on {letter}, {sub}"),
+        };
+        let header = CardHeader {
+            title: "Duplicate large files",
+            muted: &muted,
+            sub: &sub,
+            size: header_size.as_deref(),
+            a11y_label: &a11y_label,
+        };
+
+        let pad_x = if narrow { 12 } else { RAIL_SECTION as i8 };
+        if collapsible_card(ui, self.motion(), open, &header, |ui| {
+            hline(ui);
+            Frame::new()
+                .inner_margin(Margin::symmetric(pad_x, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    let blocker = self.duplicates_blocker();
+
+                    match &self.duplicates.stage {
+                        DuplicatesStage::Idle => {
+                            small_wrapped(
+                                ui,
+                                &format!(
+                                    "Find identical files over 50 MiB on {letter} by comparing their contents. Read-only: Mopper changes nothing, does not suggest which copy to remove, and programs may need their own copy."
+                                ),
+                                0.0,
+                            );
+                            if link_with_blocker(
+                                ui,
+                                ui.scope_id().with("duplicates-scan"),
+                                "Scan duplicate large files",
+                                13.0,
+                                blocker,
+                            ) {
+                                c.duplicates_scan = true;
+                            }
+                        }
+                        DuplicatesStage::NeedConsent {
+                            drive_label,
+                            drive_kind,
+                        } => {
+                            let where_text = match (drive_label, drive_kind) {
+                                (Some(lbl), Some(DriveKind::Network)) => {
+                                    format!("network drive {lbl}")
+                                }
+                                (Some(lbl), Some(DriveKind::Removable)) => {
+                                    format!("removable drive {lbl}")
+                                }
+                                (Some(lbl), _) => format!("drive {lbl}"),
+                                (None, _) => format!("drive {letter}"),
+                            };
+                            small_wrapped(
+                                ui,
+                                &format!(
+                                    "Mopper hasn't read any folders on {where_text} yet. Confirm to scan for duplicate files over 50 MiB (read-only)."
+                                ),
+                                0.0,
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                if button(
+                                    ui,
+                                    "Scan this drive",
+                                    ButtonTone::Standard,
+                                    blocker.is_none(),
+                                ) {
+                                    c.duplicates_confirm = true;
+                                }
+                                if link(ui, "Cancel", 12.0) {
+                                    c.duplicates_stop = true;
+                                }
+                            });
+                        }
+                        DuplicatesStage::Scanning(walk) => {
+                            let status = match walk.progress.stage() {
+                                duplicates::DuplicateStage::Walking => format!(
+                                    "Looking for files over 50 MiB on {letter}… {}",
+                                    files_text(walk.progress.scanned_files.load(Relaxed))
+                                ),
+                                duplicates::DuplicateStage::CheckingLinks => {
+                                    format!("Checking file links and identities on {letter}…")
+                                }
+                                duplicates::DuplicateStage::Comparing => format!(
+                                    "Comparing file contents on {letter}… {}",
+                                    files_text(walk.progress.compared_files.load(Relaxed))
+                                ),
+                            };
+                            let r = tabular_label_wrapped(ui, &status, TypeRole::Caption, FOAM);
+                            a11y::live_status(&r, &status);
+                            match (self.pace_reason)() {
+                                crate::pace::INPUT => {
+                                    small_wrapped(
+                                        ui,
+                                        "Going slower while you use the PC.",
+                                        0.0,
+                                    );
+                                }
+                                crate::pace::DISK => {
+                                    small_wrapped(
+                                        ui,
+                                        "Going slower while another app writes to disk.",
+                                        0.0,
+                                    );
+                                }
+                                _ => {}
+                            }
+                            if link(ui, "Stop", 13.0) {
+                                c.duplicates_stop = true;
+                            }
+                        }
+                        DuplicatesStage::Stopped => {
+                            small_wrapped(
+                                ui,
+                                &format!(
+                                    "Scan stopped before finishing. Mopper did not finish checking {letter}, so duplicate files may still exist."
+                                ),
+                                0.0,
+                            );
+                            if link_with_blocker(
+                                ui,
+                                ui.scope_id().with("duplicates-restart"),
+                                "Scan duplicate large files",
+                                13.0,
+                                blocker,
+                            ) {
+                                c.duplicates_scan = true;
+                            }
+                        }
+                        DuplicatesStage::Error(err) => {
+                            let msg = err.message();
+                            let resp = ui.add(
+                                egui::Label::new(RichText::new(&msg).size(12.5).color(CAUTION))
+                                    .wrap(),
+                            );
+                            a11y::live_alert(&resp, &msg);
+                            if let Some(tech) = err.technical() {
+                                ui.add_space(2.0);
+                                let key = format!("duplicates-error:{}", d.info.root.display());
+                                technical_details_disclosure(
+                                    ui,
+                                    &key,
+                                    tech,
+                                    &self.open_tech_details,
+                                    self.copied_key(),
+                                    c,
+                                );
+                            }
+                            if link_with_blocker(
+                                ui,
+                                ui.scope_id().with("duplicates-retry"),
+                                "Scan duplicate large files",
+                                12.5,
+                                blocker,
+                            ) {
+                                c.duplicates_scan = true;
+                            }
+                        }
+                        DuplicatesStage::Ready(res) if !same_drive => {
+                            small_wrapped(
+                                ui,
+                                &format!(
+                                    "Find identical files over 50 MiB on {letter} by comparing their contents. Read-only: Mopper changes nothing, does not suggest which copy to remove, and programs may need their own copy."
+                                ),
+                                0.0,
+                            );
+                            if link_with_blocker(
+                                ui,
+                                ui.scope_id().with("duplicates-scan-other"),
+                                "Scan duplicate large files",
+                                13.0,
+                                blocker,
+                            ) {
+                                c.duplicates_scan = true;
+                            }
+                        }
+                        DuplicatesStage::Ready(res) => {
+                            let summary = if res.groups.is_empty() {
+                                format!(
+                                    "No identical files over 50 MiB were found on {letter}. Read-only: Mopper changes nothing."
+                                )
+                            } else {
+                                format!(
+                                    "{} of identical files over 50 MiB ({} extra space). Programs may need their own copy; Mopper does not suggest which copy to remove and changes nothing.",
+                                    plural(res.groups.len() as u64, "group", "groups"),
+                                    amount(res.total_extra_bytes()),
+                                )
+                            };
+                            tabular_label_wrapped(ui, &summary, TypeRole::Caption, MIST);
+
+                            if res.unreadable_files > 0 || res.unreadable_dirs > 0 {
+                                let unchecked = match (res.unreadable_files, res.unreadable_dirs) {
+                                    (f, d_cnt) if f > 0 && d_cnt > 0 => format!(
+                                        "{} and {} could not be checked (unreadable or changed during the scan).",
+                                        plural(f, "file", "files"),
+                                        plural(d_cnt, "folder", "folders"),
+                                    ),
+                                    (f, _) if f > 0 => format!(
+                                        "{} could not be checked (unreadable or changed during the scan).",
+                                        plural(f, "file", "files"),
+                                    ),
+                                    (_, d_cnt) => format!(
+                                        "{} could not be checked (permission denied or unreadable).",
+                                        plural(d_cnt, "folder", "folders"),
+                                    ),
+                                };
+                                small_wrapped(ui, &unchecked, 0.0);
+                            }
+                            if res.cloud_files_skipped > 0 {
+                                small_wrapped(
+                                    ui,
+                                    &format!(
+                                        "{} cloud-only {} skipped without downloading.",
+                                        res.cloud_files_skipped,
+                                        if res.cloud_files_skipped == 1 {
+                                            "file was"
+                                        } else {
+                                            "files were"
+                                        },
+                                    ),
+                                    0.0,
+                                );
+                            }
+
+                            if !res.groups.is_empty() {
+                                let shown = if self.duplicates.show_all {
+                                    res.groups.len()
+                                } else {
+                                    res.groups.len().min(INITIAL_GROUPS_SHOWN)
+                                };
+                                for (g_idx, group) in res.groups[..shown].iter().enumerate() {
+                                    ui.push_id(g_idx, |ui| {
+                                        Frame::new()
+                                            .fill(ABYSS)
+                                            .stroke(Stroke::new(1.0, SHORE))
+                                            .corner_radius(6.0)
+                                            .inner_margin(Margin::symmetric(10, 8))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.spacing_mut().item_spacing.y = 6.0;
+
+                                                // Group header: copy count & per-file size on left,
+                                                // unclipped extra space on right.
+                                                let extra_txt =
+                                                    format!("{} extra", amount(group.extra_bytes()));
+                                                let title_txt = format!(
+                                                    "{} · {} each",
+                                                    plural(
+                                                        group.paths.len() as u64,
+                                                        "copy",
+                                                        "copies"
+                                                    ),
+                                                    amount(group.size),
+                                                );
+                                                let row_w = ui.available_width();
+                                                let (sg, tg) = {
+                                                    let p = ui.painter();
+                                                    let sg = layout_tabular(
+                                                        p,
+                                                        &extra_txt,
+                                                        FontId::new(12.5, semi()),
+                                                        FOAM,
+                                                    );
+                                                    let left_w =
+                                                        (row_w - sg.size().x - 10.0).max(40.0);
+                                                    let tg = trunc(
+                                                        p,
+                                                        &title_txt,
+                                                        12.5,
+                                                        FOAM,
+                                                        left_w,
+                                                        true,
+                                                    );
+                                                    (sg, tg)
+                                                };
+                                                let row_h =
+                                                    tg.size().y.max(sg.size().y).max(18.0);
+                                                let (g_rect, g_resp) = ui.allocate_exact_size(
+                                                    Vec2::new(row_w, row_h),
+                                                    Sense::hover(),
+                                                );
+                                                let p = ui.painter();
+                                                p.galley(
+                                                    Pos2::new(
+                                                        g_rect.min.x,
+                                                        g_rect.center().y - tg.size().y / 2.0,
+                                                    ),
+                                                    tg,
+                                                    FOAM,
+                                                );
+                                                let s_rect = Align2::RIGHT_CENTER.anchor_size(
+                                                    Pos2::new(g_rect.max.x, g_rect.center().y),
+                                                    sg.size(),
+                                                );
+                                                p.galley(s_rect.min, sg, FOAM);
+                                                a11y::heading(
+                                                    &g_resp,
+                                                    &format!("{title_txt}, {extra_txt}"),
+                                                    4,
+                                                );
+
+                                                for (p_idx, path) in group.paths.iter().enumerate() {
+                                                    ui.push_id(p_idx, |ui| {
+                                                        let fname = path
+                                                            .file_name()
+                                                            .map(|n| n.to_string_lossy().into_owned())
+                                                            .unwrap_or_else(|| {
+                                                                path.display().to_string()
+                                                            });
+                                                        let full_path = path.display().to_string();
+                                                        let copy_w = ui.available_width();
+                                                        let ng = {
+                                                            let p = ui.painter();
+                                                            trunc(
+                                                                p,
+                                                                &fname,
+                                                                12.5,
+                                                                FOAM,
+                                                                copy_w.max(40.0),
+                                                                false,
+                                                            )
+                                                        };
+                                                        let fh = ng.size().y.max(16.0);
+                                                        let (r_rect, r_resp) = ui
+                                                            .allocate_exact_size(
+                                                                Vec2::new(copy_w, fh),
+                                                                Sense::focusable_noninteractive(),
+                                                            );
+                                                        ui.painter().galley(
+                                                            Pos2::new(
+                                                                r_rect.min.x,
+                                                                r_rect.center().y
+                                                                    - ng.size().y / 2.0,
+                                                            ),
+                                                            ng,
+                                                            FOAM,
+                                                        );
+                                                        paint_focus_ring(ui, r_rect, 4.0, &r_resp);
+                                                        a11y::static_text(&r_resp, &fname);
+                                                        accessible_tooltip(&r_resp, &full_path);
+
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&full_path)
+                                                                    .size(11.5)
+                                                                    .color(MIST),
+                                                            )
+                                                            .wrap(),
+                                                        );
+
+                                                        if link_labeled(
+                                                            ui,
+                                                            "Show in Explorer",
+                                                            &format!("Show in Explorer: {fname}"),
+                                                            12.0,
+                                                        ) {
+                                                            c.explorer = Some(ExplorerTarget::File(
+                                                                path.clone(),
+                                                            ));
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                    });
+                                }
+
+                                if res.groups.len() > INITIAL_GROUPS_SHOWN {
+                                    let toggle_txt = if self.duplicates.show_all {
+                                        "Show fewer".to_string()
+                                    } else {
+                                        format!("Show all {} groups", res.groups.len())
+                                    };
+                                    if link_labeled(
+                                        ui,
+                                        &toggle_txt,
+                                        &format!("{toggle_txt}: Duplicate large files on {letter}"),
+                                        12.0,
+                                    ) {
+                                        c.duplicates_show_all = true;
+                                    }
+                                }
+                            }
+
+                            if link_with_blocker(
+                                ui,
+                                ui.scope_id().with("duplicates-rescan"),
+                                "Scan duplicate large files",
+                                12.0,
+                                blocker,
+                            ) {
+                                c.duplicates_scan = true;
+                            }
+                        }
+                    }
+                });
+        }) {
+            c.duplicates_toggle = true;
         }
     }
 
@@ -24233,9 +24986,9 @@ mod tests {
                     // How far down the panel sits depends on the platform's fonts, so
                     // on a short window try each offset until both are on screen.
                     let offsets: &[f32] = if h <= 560.0 {
-                        &[780.0, 860.0, 940.0, 700.0, 620.0]
+                        &[940.0, 1020.0, 1100.0, 1180.0, 860.0, 780.0, 700.0, 620.0]
                     } else {
-                        &[0.0, 120.0]
+                        &[0.0, 120.0, 200.0]
                     };
                     let mut texts = Vec::new();
                     for &scroll_y in offsets {
@@ -24356,9 +25109,9 @@ mod tests {
                 for &ppp in &scales {
                     let at = format!("empty_search({case_name}) at {w}x{h} @ {:.0}%", ppp * 100.0);
                     let offsets: &[f32] = if h <= 560.0 {
-                        &[540.0, 620.0, 700.0, 450.0]
+                        &[620.0, 700.0, 780.0, 860.0, 940.0, 1020.0, 540.0, 450.0]
                     } else {
-                        &[0.0, 120.0]
+                        &[0.0, 120.0, 200.0]
                     };
                     let mut texts = Vec::new();
                     for &scroll_y in offsets {
@@ -24428,9 +25181,9 @@ mod tests {
                 for &ppp in &scales {
                     let at = format!("opened_personal at {w}x{h} @ {:.0}%", ppp * 100.0);
                     let offsets: &[f32] = if h <= 560.0 {
-                        &[900.0, 980.0, 1060.0, 800.0]
+                        &[980.0, 1060.0, 1140.0, 900.0, 800.0]
                     } else {
-                        &[120.0, 200.0, 0.0]
+                        &[120.0, 200.0, 280.0, 360.0, 440.0, 520.0, 0.0]
                     };
                     let mut texts = Vec::new();
                     for &scroll_y in offsets {
@@ -68460,6 +69213,403 @@ mod tests {
             }
 
             let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    mod duplicate_files_tests {
+        use super::*;
+        use std::sync::atomic::AtomicU64;
+
+        fn temp_drive_dir(label: &str) -> PathBuf {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let n = NEXT.fetch_add(1, Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "mopper-app-dupes-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn drive_state_for(root: PathBuf, kind: DriveKind, status: DriveStatus) -> DriveState {
+            let mut info = Drive {
+                root: root.clone(),
+                label: "Test".into(),
+                total: 100 << 30,
+                free: 50 << 30,
+                kind,
+                bus: None,
+                hotplug: None,
+                recycle_bin: 0,
+            };
+            if kind == DriveKind::Removable {
+                info.label = "USB".into();
+            }
+            DriveState {
+                info,
+                status,
+                tree: DirNode {
+                    name: root.display().to_string(),
+                    ..Default::default()
+                },
+                root_files: vec![],
+                denied: vec![],
+            }
+        }
+
+        fn wait_for_duplicates_poll(app: &mut MopperApp) {
+            while app.poll_duplicates().is_some() {
+                std::thread::yield_now();
+            }
+        }
+
+        fn render_duplicate_card(
+            app: &MopperApp,
+            width: f32,
+            narrow: bool,
+        ) -> (egui::FullOutput, Clicks) {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            ctx.enable_accesskit();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
+                ..Default::default()
+            };
+            let mut clicks = Clicks::default();
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.set_width(width);
+                app.duplicate_files_block(ui, &app.drives[app.drive_sel], &mut clicks, narrow);
+            });
+            out.textures_delta.clear();
+            (out, clicks)
+        }
+
+        #[test]
+        fn never_starts_automatically_and_idle_to_ready_settles_with_zero_repaints() {
+            let dir = temp_drive_dir("lifecycle");
+            let data = vec![b'D'; 2048];
+            std::fs::write(dir.join("copy1.bin"), &data).unwrap();
+            std::fs::write(dir.join("copy2.bin"), &data).unwrap();
+
+            let mut app = app_with(
+                KnownDirs::default(),
+                dir.clone(),
+                crate::clean::tests::finding_for(vec![dir.join("cache")], "thumbnails"),
+            );
+            app.scans_running = 0;
+            app.auto_done = true;
+            app.duplicates_min_bytes = 512;
+
+            // Default state: collapsed, Idle, zero idle repaints.
+            assert!(!app.duplicates.open);
+            assert!(matches!(app.duplicates.stage, DuplicatesStage::Idle));
+            assert!(app.poll_duplicates().is_none());
+
+            // Explicit user click starts the background scan.
+            app.start_duplicates_scan(false);
+            assert!(app.duplicates.open);
+            assert!(app.duplicates_running());
+            wait_for_duplicates_poll(&mut app);
+
+            // Settled in Ready with expected group and zero idle repaints.
+            match &app.duplicates.stage {
+                DuplicatesStage::Ready(res) => {
+                    assert_eq!(res.groups.len(), 1);
+                    assert_eq!(res.groups[0].paths.len(), 2);
+                    assert_eq!(res.groups[0].extra_bytes(), 2048);
+                }
+                _ => panic!("expected DuplicatesStage::Ready"),
+            }
+            assert!(app.poll_duplicates().is_none());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn stopping_scan_sets_stopped_state_and_never_reads_as_no_duplicates() {
+            let dir = temp_drive_dir("stop");
+            let mut app = app_with(
+                KnownDirs::default(),
+                dir.clone(),
+                crate::clean::tests::finding_for(vec![dir.join("cache")], "thumbnails"),
+            );
+            app.scans_running = 0;
+            app.auto_done = true;
+            app.duplicates.open = true;
+            app.duplicates.drive_root = Some(dir.clone());
+
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.duplicates.active_scan_id = 7;
+            app.duplicates.stage = DuplicatesStage::Scanning(DuplicatesWalk {
+                scan_id: 7,
+                rx,
+                cancel: cancel.clone(),
+                progress: Arc::new(duplicates::DuplicateProgress::default()),
+            });
+
+            app.stop_duplicates_scan();
+            assert!(cancel.load(Relaxed));
+            assert!(matches!(app.duplicates.stage, DuplicatesStage::Stopped));
+            assert!(app.poll_duplicates().is_none());
+
+            let (out, _) = render_duplicate_card(&app, 780.0, false);
+            let texts: Vec<String> = placed(&out).into_iter().map(|p| p.text).collect();
+            let joined = texts.join(" ");
+            assert!(
+                joined.contains("Scan stopped before finishing"),
+                "expected stopped message, got: {joined}"
+            );
+            assert!(
+                !joined.to_lowercase().contains("no duplicate")
+                    && !joined.to_lowercase().contains("no identical"),
+                "stopped scan must never read as no duplicates: {joined}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn stale_result_from_stopped_or_replaced_scan_is_ignored() {
+            let dir = temp_drive_dir("stale");
+            let mut app = app_with(
+                KnownDirs::default(),
+                dir.clone(),
+                crate::clean::tests::finding_for(vec![dir.join("cache")], "thumbnails"),
+            );
+            app.scans_running = 0;
+            app.auto_done = true;
+            app.duplicates.open = true;
+            app.duplicates.drive_root = Some(dir.clone());
+
+            let (_tx, rx) = std::sync::mpsc::channel();
+            app.duplicates.active_scan_id = 2;
+            app.duplicates.stage = DuplicatesStage::Scanning(DuplicatesWalk {
+                scan_id: 2,
+                rx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress: Arc::new(duplicates::DuplicateProgress::default()),
+            });
+
+            // Stale message from scan_id 1 must be ignored.
+            app.apply_duplicates_msg(DuplicatesMsg {
+                scan_id: 1,
+                result: Ok(duplicates::DuplicateScanResult::default()),
+            });
+            assert!(app.duplicates_running());
+
+            // After stopping, a late message for scan_id 2 must also be ignored.
+            app.stop_duplicates_scan();
+            app.apply_duplicates_msg(DuplicatesMsg {
+                scan_id: 2,
+                result: Ok(duplicates::DuplicateScanResult::default()),
+            });
+            assert!(matches!(app.duplicates.stage, DuplicatesStage::Stopped));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn drive_change_while_scanning_stops_and_resets_duplicate_scan() {
+            let dir_c = temp_drive_dir("drive-c");
+            let dir_d = temp_drive_dir("drive-d");
+            let mut app = app_with(
+                KnownDirs::default(),
+                dir_c.clone(),
+                crate::clean::tests::finding_for(vec![dir_c.join("cache")], "thumbnails"),
+            );
+            app.drives = vec![
+                drive_state_for(dir_c.clone(), DriveKind::Internal, DriveStatus::Done(0.0)),
+                drive_state_for(dir_d.clone(), DriveKind::Internal, DriveStatus::Done(0.0)),
+            ];
+            app.scans_running = 0;
+            app.auto_done = true;
+            app.duplicates.open = true;
+            app.duplicates.drive_root = Some(dir_c.clone());
+
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            app.duplicates.active_scan_id = 3;
+            app.duplicates.stage = DuplicatesStage::Scanning(DuplicatesWalk {
+                scan_id: 3,
+                rx,
+                cancel: cancel.clone(),
+                progress: Arc::new(duplicates::DuplicateProgress::default()),
+            });
+
+            app.apply(Clicks {
+                drive: Some(1),
+                ..Default::default()
+            });
+            assert!(cancel.load(Relaxed));
+            assert!(!app.duplicates.open);
+            assert!(matches!(app.duplicates.stage, DuplicatesStage::Idle));
+            assert!(app.duplicates.drive_root.is_none());
+
+            let _ = std::fs::remove_dir_all(&dir_c);
+            let _ = std::fs::remove_dir_all(&dir_d);
+        }
+
+        #[test]
+        fn unscanned_removable_drive_requires_consent_before_scanning() {
+            let dir = temp_drive_dir("usb-consent");
+            let mut app = app_with(
+                KnownDirs::default(),
+                dir.clone(),
+                crate::clean::tests::finding_for(vec![dir.join("cache")], "thumbnails"),
+            );
+            app.drives = vec![drive_state_for(
+                dir.clone(),
+                DriveKind::Removable,
+                DriveStatus::NotScanned,
+            )];
+            app.scans_running = 0;
+            app.auto_done = true;
+
+            app.start_duplicates_scan(false);
+            assert!(matches!(
+                app.duplicates.stage,
+                DuplicatesStage::NeedConsent {
+                    drive_kind: Some(DriveKind::Removable),
+                    ..
+                }
+            ));
+            assert!(app.poll_duplicates().is_none());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn card_renders_grouped_results_read_only_explorer_and_narrow_layout() {
+            use egui::accesskit::{Live, Role};
+
+            let dir = PathBuf::from("/c");
+            let f = crate::clean::tests::finding_for(vec![dir.join("cache")], "thumbnails");
+            let mut app = app_with(KnownDirs::default(), dir.clone(), f);
+            app.scans_running = 0;
+            app.auto_done = true;
+            let checked_before = app.checked.clone();
+
+            let p1 = PathBuf::from("/c/Videos/clip-copy-1.mp4");
+            let p2 = PathBuf::from("/c/Backups/clip-copy-2.mp4");
+            app.duplicates.open = true;
+            app.duplicates.drive_root = Some(dir.clone());
+            app.duplicates.stage = DuplicatesStage::Ready(duplicates::DuplicateScanResult {
+                groups: vec![duplicates::DuplicateGroup {
+                    size: 120 * 1024 * 1024,
+                    paths: vec![p1.clone(), p2.clone()],
+                }],
+                scanned_files: 42,
+                compared_files: 2,
+                unreadable_dirs: 1,
+                unreadable_files: 2,
+                cloud_files_skipped: 1,
+                cancelled: false,
+            });
+
+            // Wide layout check (reuse the same ctx for click_at so widget rects match).
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            ctx.enable_accesskit();
+            let size = Vec2::new(780.0, 900.0);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.set_width(780.0);
+                app.duplicate_files_block(ui, &app.drives[0], &mut Clicks::default(), false);
+            });
+            out.textures_delta.clear();
+            let placed_wide = placed(&out);
+            let joined_wide: String = placed_wide
+                .iter()
+                .map(|p| p.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(joined_wide.contains("Duplicate large files"));
+            assert!(joined_wide.contains("Programs may need their own copy"));
+            assert!(joined_wide.contains("2 files and 1 folder could not be checked"));
+            assert!(joined_wide.contains("1 cloud-only file was skipped"));
+            assert!(joined_wide.contains(&p1.display().to_string()));
+            assert!(joined_wide.contains(&p2.display().to_string()));
+            assert!(joined_wide.contains("Show in Explorer"));
+            // Strict read-only: no checkboxes in AccessKit tree and no change to checked state.
+            let ak = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            assert!(
+                !ak.nodes.iter().any(|(_, n)| n.role() == Role::CheckBox),
+                "Duplicate large files card must contain zero checkboxes"
+            );
+            assert_eq!(app.checked, checked_before);
+
+            // Narrow layout check: sizes must never clip or exceed the card width.
+            let narrow_w = 340.0;
+            let (out_narrow, _) = render_duplicate_card(&app, narrow_w, true);
+            for p in placed(&out_narrow) {
+                if p.text.contains("extra") && p.text.contains("MB") {
+                    assert!(
+                        !p.text.contains('…'),
+                        "size text must never be truncated in narrow layout: {:?}",
+                        p.text
+                    );
+                    assert!(
+                        p.rect.max.x <= narrow_w + 1.0,
+                        "size text must not be pushed off-screen: rect={:?}, width={narrow_w}",
+                        p.rect
+                    );
+                }
+            }
+
+            // Clicking Show in Explorer dispatches ExplorerTarget::File(p1).
+            let first_explorer_pos = placed_wide
+                .iter()
+                .find(|p| p.text == "Show in Explorer")
+                .expect("expected Show in Explorer link")
+                .rect
+                .center();
+            let mut clicked = Clicks::default();
+            let _ = click_at(&ctx, size, first_explorer_pos, &mut |ui| {
+                ui.set_width(780.0);
+                app.duplicate_files_block(ui, &app.drives[0], &mut clicked, false);
+            });
+            assert_eq!(clicked.explorer, Some(ExplorerTarget::File(p1)));
+
+            // Empty Ready state shows honest empty message.
+            app.duplicates.stage =
+                DuplicatesStage::Ready(duplicates::DuplicateScanResult::default());
+            let (out_empty, _) = render_duplicate_card(&app, 780.0, false);
+            let joined_empty: String = placed(&out_empty)
+                .into_iter()
+                .map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                joined_empty.contains("No identical files over 50 MiB were found"),
+                "expected empty state copy, got: {joined_empty}"
+            );
+
+            // Error state emits assertive live alert.
+            app.duplicates.stage = DuplicatesStage::Error(UserError::plain(
+                "Couldn't read this drive for duplicate files.",
+            ));
+            let (out_err, _) = render_duplicate_card(&app, 780.0, false);
+            let ak_err = out_err
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit update");
+            assert!(
+                ak_err
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.live() == Some(Live::Assertive)),
+                "error state must emit an assertive live alert"
+            );
         }
     }
 }
