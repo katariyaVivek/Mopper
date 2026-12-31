@@ -7130,6 +7130,8 @@ impl MopperApp {
                     if d != self.drive_sel {
                         self.drive_sel = d;
                         self.open_folder.clear();
+                        self.reset_largest_files();
+                        self.reset_duplicates();
                         self.checklist_query.clear();
                         self.checklist_search_cache = None;
                     } else if !self.checklist_query.trim().is_empty() && !matches_filter {
@@ -9316,15 +9318,14 @@ impl MopperApp {
         const INITIAL_FILES_SHOWN: usize = 10;
         let letter = d.letter();
         let open = self.largest_files.open;
+        let same_drive = self.largest_files.drive_root.as_ref() == Some(&d.info.root);
         let m = self.motion();
-        let sub = match &self.largest_files.stage {
-            LargestFilesStage::Scanning(w) => {
+        let sub = match (&self.largest_files.stage, same_drive) {
+            (LargestFilesStage::Scanning(w), true) => {
                 let files = w.counters.files.load(Relaxed);
                 format!("Scanning {}…", files_text(files))
             }
-            LargestFilesStage::Ready(res)
-                if self.largest_files.drive_root.as_ref() == Some(&d.info.root) =>
-            {
+            (LargestFilesStage::Ready(res), true) => {
                 let prefix = if res.unreadable_dirs > 0 {
                     "≥\u{a0}"
                 } else {
@@ -9392,8 +9393,8 @@ impl MopperApp {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 6.0;
                             let blocker = self.largest_files_blocker();
-                            match &self.largest_files.stage {
-                                LargestFilesStage::Idle => {
+                            match (&self.largest_files.stage, same_drive) {
+                                (LargestFilesStage::Idle, _) | (_, false) => {
                                     small_wrapped(
                                         ui,
                                         &format!(
@@ -9411,10 +9412,13 @@ impl MopperApp {
                                         c.largest_files_scan = true;
                                     }
                                 }
-                                LargestFilesStage::NeedConsent {
-                                    drive_label,
-                                    drive_kind,
-                                } => {
+                                (
+                                    LargestFilesStage::NeedConsent {
+                                        drive_label,
+                                        drive_kind,
+                                    },
+                                    true,
+                                ) => {
                                     let where_text = match (drive_label, drive_kind) {
                                         (Some(lbl), Some(DriveKind::Network)) => {
                                             format!("network drive {lbl}")
@@ -9448,7 +9452,7 @@ impl MopperApp {
                                         }
                                     });
                                 }
-                                LargestFilesStage::Scanning(walk) => {
+                                (LargestFilesStage::Scanning(walk), true) => {
                                     let files = walk.counters.files.load(Relaxed);
                                     let bytes = walk.counters.bytes.load(Relaxed);
                                     let status = format!(
@@ -9479,7 +9483,7 @@ impl MopperApp {
                                         c.largest_files_cancel = true;
                                     }
                                 }
-                                LargestFilesStage::Error(err) => {
+                                (LargestFilesStage::Error(err), true) => {
                                     let msg = err.message();
                                     let resp = ui.add(
                                         egui::Label::new(
@@ -9511,7 +9515,7 @@ impl MopperApp {
                                         c.largest_files_scan = true;
                                     }
                                 }
-                                LargestFilesStage::Ready(res) => {
+                                (LargestFilesStage::Ready(res), true) => {
                                     let partial = res.unreadable_dirs > 0;
                                     let prefix = if partial { "≥\u{a0}" } else { "" };
                                     let summary = if partial {
@@ -12835,8 +12839,8 @@ impl MopperApp {
         let open = self.duplicates.open;
         let same_drive = self.duplicates.drive_root.as_ref() == Some(&d.info.root);
 
-        let sub = match &self.duplicates.stage {
-            DuplicatesStage::Scanning(w) => match w.progress.stage() {
+        let sub = match (&self.duplicates.stage, same_drive) {
+            (DuplicatesStage::Scanning(w), true) => match w.progress.stage() {
                 duplicates::DuplicateStage::Walking => format!(
                     "Looking for files over 50 MiB… {}",
                     files_text(w.progress.scanned_files.load(Relaxed))
@@ -12849,11 +12853,13 @@ impl MopperApp {
                     files_text(w.progress.compared_files.load(Relaxed))
                 ),
             },
-            DuplicatesStage::NeedConsent { .. } => {
+            (DuplicatesStage::NeedConsent { .. }, true) => {
                 "Confirm before reading this drive · read-only".to_string()
             }
-            DuplicatesStage::Stopped => "Scan stopped before finishing · read-only".to_string(),
-            DuplicatesStage::Ready(res) if same_drive => {
+            (DuplicatesStage::Stopped, true) => {
+                "Scan stopped before finishing · read-only".to_string()
+            }
+            (DuplicatesStage::Ready(res), true) => {
                 if res.groups.is_empty() {
                     "No duplicate files over 50 MiB found · read-only".to_string()
                 } else {
@@ -12864,8 +12870,12 @@ impl MopperApp {
                     )
                 }
             }
-            DuplicatesStage::Error(_) => "Couldn't finish checking for duplicate files".to_string(),
-            _ => "Find identical files over 50 MiB on demand · read-only".to_string(),
+            (DuplicatesStage::Error(_), true) => {
+                "Couldn't finish checking for duplicate files".to_string()
+            }
+            (DuplicatesStage::Idle, _) | (_, false) => {
+                "Find identical files over 50 MiB on demand · read-only".to_string()
+            }
         };
 
         let header_size = match &self.duplicates.stage {
@@ -12896,8 +12906,8 @@ impl MopperApp {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     let blocker = self.duplicates_blocker();
 
-                    match &self.duplicates.stage {
-                        DuplicatesStage::Idle => {
+                    match (&self.duplicates.stage, same_drive) {
+                        (DuplicatesStage::Idle, _) | (_, false) => {
                             small_wrapped(
                                 ui,
                                 &format!(
@@ -12915,10 +12925,13 @@ impl MopperApp {
                                 c.duplicates_scan = true;
                             }
                         }
-                        DuplicatesStage::NeedConsent {
-                            drive_label,
-                            drive_kind,
-                        } => {
+                        (
+                            DuplicatesStage::NeedConsent {
+                                drive_label,
+                                drive_kind,
+                            },
+                            true,
+                        ) => {
                             let where_text = match (drive_label, drive_kind) {
                                 (Some(lbl), Some(DriveKind::Network)) => {
                                     format!("network drive {lbl}")
@@ -12951,7 +12964,7 @@ impl MopperApp {
                                 }
                             });
                         }
-                        DuplicatesStage::Scanning(walk) => {
+                        (DuplicatesStage::Scanning(walk), true) => {
                             let status = match walk.progress.stage() {
                                 duplicates::DuplicateStage::Walking => format!(
                                     "Looking for files over 50 MiB on {letter}… {}",
@@ -12988,7 +13001,7 @@ impl MopperApp {
                                 c.duplicates_stop = true;
                             }
                         }
-                        DuplicatesStage::Stopped => {
+                        (DuplicatesStage::Stopped, true) => {
                             small_wrapped(
                                 ui,
                                 &format!(
@@ -13006,7 +13019,7 @@ impl MopperApp {
                                 c.duplicates_scan = true;
                             }
                         }
-                        DuplicatesStage::Error(err) => {
+                        (DuplicatesStage::Error(err), true) => {
                             let msg = err.message();
                             let resp = ui.add(
                                 egui::Label::new(RichText::new(&msg).size(12.5).color(CAUTION))
@@ -13035,25 +13048,7 @@ impl MopperApp {
                                 c.duplicates_scan = true;
                             }
                         }
-                        DuplicatesStage::Ready(res) if !same_drive => {
-                            small_wrapped(
-                                ui,
-                                &format!(
-                                    "Find identical files over 50 MiB on {letter} by comparing their contents. Read-only: Mopper changes nothing, does not suggest which copy to remove, and programs may need their own copy."
-                                ),
-                                0.0,
-                            );
-                            if link_with_blocker(
-                                ui,
-                                ui.scope_id().with("duplicates-scan-other"),
-                                "Scan duplicate large files",
-                                13.0,
-                                blocker,
-                            ) {
-                                c.duplicates_scan = true;
-                            }
-                        }
-                        DuplicatesStage::Ready(res) => {
+                        (DuplicatesStage::Ready(res), true) => {
                             let summary = if res.groups.is_empty() {
                                 format!(
                                     "No identical files over 50 MiB were found on {letter}. Read-only: Mopper changes nothing."
@@ -51321,6 +51316,472 @@ mod tests {
         app.checklist_query = "alpha".into();
         app.scan_again();
         assert!(app.checklist_query.is_empty());
+    }
+
+    mod open_details_drive_card_reset_tests {
+        use super::*;
+
+        fn two_drive_app() -> MopperApp {
+            let (mut app, _tx) = bare_app(KnownDirs::default());
+            app.drives.push(DriveState {
+                info: test_drive(Path::new(r"C:\")),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(0.5),
+                denied: vec![],
+            });
+            app.drives.push(DriveState {
+                info: test_drive(Path::new(r"D:\")),
+                tree: DirNode::default(),
+                root_files: vec![],
+                status: DriveStatus::Done(0.5),
+                denied: vec![],
+            });
+            app.scans_running = 0;
+            app.auto_done = true;
+
+            let f_c0 = test_finding(
+                "Alpha cache",
+                "Rebuilt.",
+                Some("thumbnails"),
+                200 << 20,
+                r"C:\alpha",
+            );
+            let f_c1 = test_finding(
+                "Beta cache",
+                "Rebuilt.",
+                Some("thumbnails"),
+                200 << 20,
+                r"C:\beta",
+            );
+            let f_d0 = test_finding(
+                "Gamma on D",
+                "Rebuilt.",
+                Some("thumbnails"),
+                200 << 20,
+                r"D:\gamma",
+            );
+            for f in [f_c0, f_c1, f_d0] {
+                let i = app.findings.len();
+                let d = app.drive_of(&f);
+                app.order[f.group as usize].push(i);
+                app.checked.push(false);
+                app.outcome.push(None);
+                app.finding_drive.push(d);
+                app.findings.push(f);
+            }
+            app
+        }
+
+        fn sample_largest_files_scan(root: &str) -> walk::LargestFilesScan {
+            walk::LargestFilesScan {
+                files: vec![walk::LargeFile {
+                    path: PathBuf::from(format!(r"{root}Videos\stale_clip.mp4")),
+                    size: 120 << 20,
+                }],
+                categories: vec![walk::CategoryTotal {
+                    category: walk::FileCategory::Videos,
+                    bytes: 120 << 20,
+                    files: 1,
+                }],
+                extensions: vec![walk::ExtensionTotal {
+                    ext: "mp4".into(),
+                    bytes: 120 << 20,
+                    files: 1,
+                }],
+                total_bytes: 120 << 20,
+                total_files: 1,
+                unreadable_dirs: 0,
+                cloud_files_skipped: 0,
+                cancelled: false,
+            }
+        }
+
+        fn sample_duplicates_scan(root: &str) -> duplicates::DuplicateScanResult {
+            duplicates::DuplicateScanResult {
+                groups: vec![duplicates::DuplicateGroup {
+                    size: 120 << 20,
+                    paths: vec![
+                        PathBuf::from(format!(r"{root}Videos\dup_a.mp4")),
+                        PathBuf::from(format!(r"{root}Backups\dup_b.mp4")),
+                    ],
+                }],
+                scanned_files: 12,
+                compared_files: 2,
+                unreadable_dirs: 0,
+                unreadable_files: 0,
+                cloud_files_skipped: 0,
+                cancelled: false,
+            }
+        }
+
+        #[test]
+        fn cross_drive_scroll_to_open_resets_ready_cards_and_keeps_row_open_and_other_state() {
+            let mut app = two_drive_app();
+
+            app.largest_files.open = true;
+            app.largest_files.show_all = true;
+            app.largest_files.drive_root = Some(PathBuf::from(r"C:\"));
+            app.largest_files.stage = LargestFilesStage::Ready(sample_largest_files_scan(r"C:\"));
+
+            app.duplicates.open = true;
+            app.duplicates.show_all = true;
+            app.duplicates.active_scan_id = 7;
+            app.duplicates.drive_root = Some(PathBuf::from(r"C:\"));
+            app.duplicates.stage = DuplicatesStage::Ready(sample_duplicates_scan(r"C:\"));
+
+            // State that clicking the drive strip resets, which scroll_to_open must leave alone.
+            app.largest_all = true;
+            app.drive_query = "keep".into();
+            app.drive_search_all = true;
+            app.folder_children_all.insert(vec!["Users".into()]);
+
+            app.apply(Clicks {
+                toggle_open: Some(2),
+                scroll_to_open: true,
+                ..Default::default()
+            });
+
+            assert_eq!(app.drive_sel, 1);
+            assert_eq!(app.open_row, Some(2));
+            assert_eq!(app.scroll_to_row, Some(2));
+
+            assert!(!app.largest_files.open);
+            assert!(!app.largest_files.show_all);
+            assert!(app.largest_files.drive_root.is_none());
+            assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+
+            assert!(!app.duplicates.open);
+            assert!(!app.duplicates.show_all);
+            assert_eq!(app.duplicates.active_scan_id, 0);
+            assert!(app.duplicates.drive_root.is_none());
+            assert!(matches!(app.duplicates.stage, DuplicatesStage::Idle));
+
+            assert!(app.largest_all);
+            assert_eq!(app.drive_query, "keep");
+            assert!(app.drive_search_all);
+            assert!(app.folder_children_all.contains(&vec!["Users".into()]));
+        }
+
+        #[test]
+        fn cross_drive_scroll_to_open_cancels_scanning_cards_and_ignores_late_results() {
+            let mut app = two_drive_app();
+
+            let lf_cancel = Arc::new(AtomicBool::new(false));
+            let lf_counters = Arc::new(walk::Counters::default());
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let lf_handle = std::thread::spawn(move || {
+                let _ = release_rx.recv();
+                let res = Ok(sample_largest_files_scan(r"C:\"));
+                let _ = done_tx.send(());
+                res
+            });
+            app.largest_files.open = true;
+            app.largest_files.show_all = true;
+            app.largest_files.drive_root = Some(PathBuf::from(r"C:\"));
+            app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+                handle: Some(lf_handle),
+                cancel: lf_cancel.clone(),
+                counters: lf_counters,
+            });
+
+            let dup_cancel = Arc::new(AtomicBool::new(false));
+            let dup_progress = Arc::new(duplicates::DuplicateProgress::default());
+            let (dup_tx, dup_rx) = std::sync::mpsc::channel::<DuplicatesMsg>();
+            app.duplicates.open = true;
+            app.duplicates.show_all = true;
+            app.duplicates.active_scan_id = 3;
+            app.duplicates.next_scan_id = 4;
+            app.duplicates.drive_root = Some(PathBuf::from(r"C:\"));
+            app.duplicates.stage = DuplicatesStage::Scanning(DuplicatesWalk {
+                scan_id: 3,
+                rx: dup_rx,
+                cancel: dup_cancel.clone(),
+                progress: dup_progress,
+            });
+
+            app.apply(Clicks {
+                toggle_open: Some(2),
+                scroll_to_open: true,
+                ..Default::default()
+            });
+
+            assert_eq!(app.drive_sel, 1);
+            assert_eq!(app.open_row, Some(2));
+            assert_eq!(app.scroll_to_row, Some(2));
+            assert!(
+                lf_cancel.load(Relaxed),
+                "cross-drive scroll_to_open must cancel running largest-files scan"
+            );
+            assert!(
+                dup_cancel.load(Relaxed),
+                "cross-drive scroll_to_open must cancel running duplicates scan"
+            );
+            assert!(!app.largest_files.open);
+            assert!(app.largest_files.drive_root.is_none());
+            assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+            assert!(!app.duplicates.open);
+            assert_eq!(app.duplicates.active_scan_id, 0);
+            assert!(app.duplicates.drive_root.is_none());
+            assert!(matches!(app.duplicates.stage, DuplicatesStage::Idle));
+
+            // Late results arriving after the reset must be ignored.
+            let _ = release_tx.send(());
+            let _ = done_rx.recv();
+            assert!(app.poll_largest_files().is_none());
+            assert!(matches!(app.largest_files.stage, LargestFilesStage::Idle));
+            assert!(app.largest_files.drive_root.is_none());
+
+            let late_msg = DuplicatesMsg {
+                scan_id: 3,
+                result: Ok(sample_duplicates_scan(r"C:\")),
+            };
+            assert!(
+                dup_tx
+                    .send(DuplicatesMsg {
+                        scan_id: 3,
+                        result: Ok(sample_duplicates_scan(r"C:\")),
+                    })
+                    .is_err(),
+                "dropped DuplicatesWalk receiver should reject late worker send"
+            );
+            app.apply_duplicates_msg(late_msg);
+            assert!(app.poll_duplicates().is_none());
+            assert!(matches!(app.duplicates.stage, DuplicatesStage::Idle));
+            assert!(app.duplicates.drive_root.is_none());
+        }
+
+        #[test]
+        fn same_drive_scroll_to_open_preserves_ready_and_scanning_cards() {
+            let mut app = two_drive_app();
+
+            // Ready cards on C:\ stay intact when jumping to another finding on C:\.
+            app.largest_files.open = true;
+            app.largest_files.show_all = true;
+            app.largest_files.drive_root = Some(PathBuf::from(r"C:\"));
+            app.largest_files.stage = LargestFilesStage::Ready(sample_largest_files_scan(r"C:\"));
+
+            app.duplicates.open = true;
+            app.duplicates.show_all = true;
+            app.duplicates.active_scan_id = 4;
+            app.duplicates.drive_root = Some(PathBuf::from(r"C:\"));
+            app.duplicates.stage = DuplicatesStage::Ready(sample_duplicates_scan(r"C:\"));
+
+            app.apply(Clicks {
+                toggle_open: Some(1),
+                scroll_to_open: true,
+                ..Default::default()
+            });
+
+            assert_eq!(app.drive_sel, 0);
+            assert_eq!(app.open_row, Some(1));
+            assert_eq!(app.scroll_to_row, Some(1));
+            assert!(app.largest_files.open);
+            assert!(app.largest_files.show_all);
+            assert_eq!(app.largest_files.drive_root, Some(PathBuf::from(r"C:\")));
+            assert!(matches!(
+                app.largest_files.stage,
+                LargestFilesStage::Ready(_)
+            ));
+            assert!(app.duplicates.open);
+            assert!(app.duplicates.show_all);
+            assert_eq!(app.duplicates.active_scan_id, 4);
+            assert_eq!(app.duplicates.drive_root, Some(PathBuf::from(r"C:\")));
+            assert!(matches!(app.duplicates.stage, DuplicatesStage::Ready(_)));
+
+            // Scanning cards on C:\ stay running and uncancelled on same-drive jump.
+            let lf_cancel = Arc::new(AtomicBool::new(false));
+            let lf_counters = Arc::new(walk::Counters::default());
+            app.largest_files.stage = LargestFilesStage::Scanning(LargestFilesWalk {
+                handle: None,
+                cancel: lf_cancel.clone(),
+                counters: lf_counters,
+            });
+
+            let dup_cancel = Arc::new(AtomicBool::new(false));
+            let dup_progress = Arc::new(duplicates::DuplicateProgress::default());
+            let (_dup_tx, dup_rx) = std::sync::mpsc::channel::<DuplicatesMsg>();
+            app.duplicates.active_scan_id = 5;
+            app.duplicates.stage = DuplicatesStage::Scanning(DuplicatesWalk {
+                scan_id: 5,
+                rx: dup_rx,
+                cancel: dup_cancel.clone(),
+                progress: dup_progress,
+            });
+
+            app.apply(Clicks {
+                toggle_open: Some(0),
+                scroll_to_open: true,
+                ..Default::default()
+            });
+
+            assert_eq!(app.drive_sel, 0);
+            assert_eq!(app.open_row, Some(0));
+            assert_eq!(app.scroll_to_row, Some(0));
+            assert!(!lf_cancel.load(Relaxed));
+            assert!(!dup_cancel.load(Relaxed));
+            assert!(app.largest_files.open);
+            assert_eq!(app.largest_files.drive_root, Some(PathBuf::from(r"C:\")));
+            assert!(matches!(
+                app.largest_files.stage,
+                LargestFilesStage::Scanning(_)
+            ));
+            assert!(app.duplicates.open);
+            assert_eq!(app.duplicates.active_scan_id, 5);
+            assert_eq!(app.duplicates.drive_root, Some(PathBuf::from(r"C:\")));
+            assert!(matches!(app.duplicates.stage, DuplicatesStage::Scanning(_)));
+        }
+
+        #[test]
+        fn largest_files_card_mismatched_drive_root_shows_idle_at_every_stage() {
+            let mut app = two_drive_app();
+            let c_letter = app.drives[0].letter();
+            app.largest_files.open = true;
+            app.largest_files.drive_root = Some(PathBuf::from(r"D:\"));
+
+            let counters = Arc::new(walk::Counters::default());
+            counters.files.store(42, Relaxed);
+            counters.bytes.store(128 << 20, Relaxed);
+
+            let stages: [(&str, LargestFilesStage); 4] = [
+                (
+                    "NeedConsent",
+                    LargestFilesStage::NeedConsent {
+                        drive_label: Some("D:".into()),
+                        drive_kind: Some(DriveKind::Removable),
+                    },
+                ),
+                (
+                    "Scanning",
+                    LargestFilesStage::Scanning(LargestFilesWalk {
+                        handle: None,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        counters,
+                    }),
+                ),
+                (
+                    "Ready",
+                    LargestFilesStage::Ready(sample_largest_files_scan(r"D:\")),
+                ),
+                (
+                    "Error",
+                    LargestFilesStage::Error(crate::errors::UserError::plain(
+                        "Stale D: read failure",
+                    )),
+                ),
+            ];
+
+            let expected_sub = format!("On-demand scan of {c_letter}");
+            let expected_prompt = format!(
+                "Find up to 50 files of 50 MiB or more and see space by file type on {c_letter}."
+            );
+            for (name, stage) in stages {
+                app.largest_files.stage = stage;
+                let texts = painted(|ui| {
+                    ui.set_width(360.0);
+                    app.largest_files_card(ui, &app.drives[0], &mut Clicks::default());
+                });
+                let joined = texts.join(" ");
+                assert!(
+                    joined.contains(&expected_sub),
+                    "{name}: header should show idle subtitle '{expected_sub}', got: {texts:?}"
+                );
+                assert!(
+                    joined.contains(&expected_prompt),
+                    "{name}: body should show idle prompt for {c_letter}, got: {texts:?}"
+                );
+                assert!(
+                    joined.contains("Scan largest files & types"),
+                    "{name}: body should show idle scan action, got: {texts:?}"
+                );
+                assert!(
+                    !joined.contains("Measure this drive")
+                        && !joined.contains("Scanning 42")
+                        && !joined.contains("stale_clip.mp4")
+                        && !joined.contains("Stale D: read failure"),
+                    "{name}: mismatched drive_root must not render stale stage text: {texts:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn duplicate_files_block_mismatched_drive_root_shows_idle_at_every_stage() {
+            let mut app = two_drive_app();
+            let c_letter = app.drives[0].letter();
+            app.duplicates.open = true;
+            app.duplicates.drive_root = Some(PathBuf::from(r"D:\"));
+
+            let progress = Arc::new(duplicates::DuplicateProgress::default());
+            progress.scanned_files.store(42, Relaxed);
+            let (_tx, rx) = std::sync::mpsc::channel::<DuplicatesMsg>();
+
+            let stages: [(&str, DuplicatesStage); 5] = [
+                (
+                    "NeedConsent",
+                    DuplicatesStage::NeedConsent {
+                        drive_label: Some("D:".into()),
+                        drive_kind: Some(DriveKind::Removable),
+                    },
+                ),
+                (
+                    "Scanning",
+                    DuplicatesStage::Scanning(DuplicatesWalk {
+                        scan_id: 9,
+                        rx,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        progress,
+                    }),
+                ),
+                ("Stopped", DuplicatesStage::Stopped),
+                (
+                    "Ready",
+                    DuplicatesStage::Ready(sample_duplicates_scan(r"D:\")),
+                ),
+                (
+                    "Error",
+                    DuplicatesStage::Error(crate::errors::UserError::plain(
+                        "Stale D: duplicate failure",
+                    )),
+                ),
+            ];
+
+            let expected_sub = "Find identical files over 50 MiB on demand · read-only";
+            let expected_prompt = format!(
+                "Find identical files over 50 MiB on {c_letter} by comparing their contents."
+            );
+            for (name, stage) in stages {
+                app.duplicates.stage = stage;
+                let texts = painted(|ui| {
+                    ui.set_width(780.0);
+                    app.duplicate_files_block(ui, &app.drives[0], &mut Clicks::default(), false);
+                });
+                let joined = texts.join(" ");
+                assert!(
+                    joined.contains(expected_sub),
+                    "{name}: header should show idle subtitle '{expected_sub}', got: {texts:?}"
+                );
+                assert!(
+                    joined.contains(&expected_prompt),
+                    "{name}: body should show idle prompt for {c_letter}, got: {texts:?}"
+                );
+                assert!(
+                    joined.contains("Scan duplicate large files"),
+                    "{name}: body should show idle scan action, got: {texts:?}"
+                );
+                assert!(
+                    !joined.contains("Confirm before reading this drive")
+                        && !joined.contains("Scan this drive")
+                        && !joined.contains("Looking for files over 50 MiB")
+                        && !joined.contains("Scan stopped before finishing")
+                        && !joined.contains("dup_a.mp4")
+                        && !joined.contains("1 group")
+                        && !joined.contains("Couldn't finish checking for duplicate files")
+                        && !joined.contains("Stale D: duplicate failure"),
+                    "{name}: mismatched drive_root must not render stale stage text: {texts:?}"
+                );
+            }
+        }
     }
 
     #[test]
