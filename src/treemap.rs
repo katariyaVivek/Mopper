@@ -120,11 +120,15 @@ pub fn layout(
 
     let mut items: Vec<Item<'_>> =
         Vec::with_capacity(tree.children.len().saturating_add(root_files.len()));
+    let mut included_unreadable = 0u32;
+    let mut skipped_zero_unreadable = 0u32;
 
     for child in &tree.children {
         if child.bytes == 0 {
+            skipped_zero_unreadable = skipped_zero_unreadable.saturating_add(child.unreadable);
             continue;
         }
+        included_unreadable = included_unreadable.saturating_add(child.unreadable);
         items.push(Item {
             name: child.name.clone(),
             display_path: child.name.clone(),
@@ -156,13 +160,17 @@ pub fn layout(
     }
 
     let base_other_bytes = total_bytes.saturating_sub(known_sum);
+    let base_other_unreadable = tree
+        .unreadable
+        .saturating_sub(included_unreadable)
+        .max(skipped_zero_unreadable);
     let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
 
     let laid_out = layout_level(
         items,
         LevelParams {
             other_bytes: base_other_bytes,
-            other_unreadable: 0,
+            other_unreadable: base_other_unreadable,
             other_name: "Other",
             other_display_path: "Other",
             bounds,
@@ -244,13 +252,17 @@ fn try_subdivide_folder<'a>(
 ) -> Option<Vec<(Item<'a>, Rect)>> {
     let mut children: Vec<Item<'a>> = Vec::with_capacity(node.children.len());
     let mut children_sum = 0u64;
+    let mut included_unreadable = 0u32;
+    let mut skipped_zero_unreadable = 0u32;
     let next_depth = parent_item.depth.saturating_add(1);
 
     for child in &node.children {
         if child.bytes == 0 {
+            skipped_zero_unreadable = skipped_zero_unreadable.saturating_add(child.unreadable);
             continue;
         }
         children_sum = children_sum.saturating_add(child.bytes);
+        included_unreadable = included_unreadable.saturating_add(child.unreadable);
         let mut rel_path = Vec::with_capacity(parent_rel_path.len() + 1);
         rel_path.extend_from_slice(parent_rel_path);
         rel_path.push(child.name.clone());
@@ -272,12 +284,16 @@ fn try_subdivide_folder<'a>(
     }
 
     let base_other_bytes = node.bytes.saturating_sub(children_sum);
+    let base_other_unreadable = node
+        .unreadable
+        .saturating_sub(included_unreadable)
+        .max(skipped_zero_unreadable);
     let other_display = format!("Other in {}", parent_item.display_path);
     let laid_out = layout_level(
         children,
         LevelParams {
             other_bytes: base_other_bytes,
-            other_unreadable: 0,
+            other_unreadable: base_other_unreadable,
             other_name: "Other",
             other_display_path: &other_display,
             bounds,
@@ -285,6 +301,14 @@ fn try_subdivide_folder<'a>(
             max_items: 12,
         },
     );
+
+    if base_other_unreadable > 0
+        && !laid_out
+            .iter()
+            .any(|(it, _)| matches!(it.kind, BlockKind::Other { .. }))
+    {
+        return None;
+    }
 
     // Only keep subdivision if it yields at least two usable blocks and at
     // least one clickable child folder, with every clickable block meeting
@@ -738,6 +762,169 @@ mod tests {
         assert_eq!(
             other_block.unreadable, 3,
             "folded unreadable count must be preserved on Other"
+        );
+    }
+
+    #[test]
+    fn rolled_up_unreadable_counts_propagate_to_top_level_other() {
+        let mut windows = dir("Windows", 80_000, 100, vec![]);
+        windows.unreadable = 2;
+        let users = dir("Users", 120_000, 200, vec![]);
+
+        // 20_000 bytes and 3 unreadable folders were rolled up into C:'s other_bytes.
+        let mut tree = dir("C:", 220_000, 300, vec![users, windows]);
+        tree.unreadable = 5;
+
+        let res = layout(&tree, &[], 800.0, 220.0);
+        assert_non_overlapping_within_bounds(&res);
+
+        let win_block = res.blocks.iter().find(|b| b.name == "Windows").unwrap();
+        assert_eq!(win_block.unreadable, 2);
+
+        let other_block = res
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Other { .. }))
+            .expect("rolled-up bytes should produce a top-level Other block");
+        assert_eq!(other_block.bytes, 20_000);
+        assert_eq!(
+            other_block.unreadable, 3,
+            "rolled-up unreadable count must be preserved on Other"
+        );
+    }
+
+    #[test]
+    fn skipped_zero_byte_unreadable_children_propagate_without_double_counting() {
+        let mut denied_zero = dir("System Volume Information", 0, 0, vec![]);
+        denied_zero.unreadable = 3;
+        let mut tiny_folded = dir("Recovery", 500, 1, vec![]);
+        tiny_folded.unreadable = 1;
+        let mut windows = dir("Windows", 80_000, 100, vec![]);
+        windows.unreadable = 2;
+        let users = dir("Users", 100_000, 200, vec![]);
+
+        // 19_500 bytes and 4 unreadable folders rolled up into parent, plus
+        // denied_zero (3), tiny_folded (1), and windows (2) => total 10.
+        let mut tree = dir(
+            "C:",
+            200_000,
+            301,
+            vec![users, windows, tiny_folded, denied_zero.clone()],
+        );
+        tree.unreadable = 10;
+
+        let res = layout(&tree, &[], 800.0, 220.0);
+        assert_non_overlapping_within_bounds(&res);
+
+        let win_block = res.blocks.iter().find(|b| b.name == "Windows").unwrap();
+        assert_eq!(win_block.unreadable, 2);
+
+        let other_block = res
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Other { .. }))
+            .expect("expected top-level Other block");
+        assert_eq!(
+            other_block.unreadable, 8,
+            "Other must carry rolled-up (4) + skipped zero-byte (3) + folded (1) without double counting"
+        );
+        let total_unreadable: u32 = res.blocks.iter().map(|b| b.unreadable).sum();
+        assert_eq!(total_unreadable, 10);
+
+        // Synthetic tree where parent.unreadable was not summed over the zero-byte child.
+        let mut synthetic = dir(
+            "C:",
+            200_000,
+            200,
+            vec![dir("Users", 180_000, 200, vec![]), denied_zero],
+        );
+        synthetic.unreadable = 0;
+
+        let res_syn = layout(&synthetic, &[], 800.0, 220.0);
+        assert_non_overlapping_within_bounds(&res_syn);
+        let syn_other = res_syn
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Other { .. }))
+            .expect("expected Other block for synthetic tree");
+        assert_eq!(
+            syn_other.unreadable, 3,
+            "skipped zero-byte child unreadable count must still propagate when parent.unreadable is 0"
+        );
+    }
+
+    #[test]
+    fn subdivided_folder_propagates_unreadable_counts_to_its_other_tile() {
+        let mut denied_zero = dir("Locked", 0, 0, vec![]);
+        denied_zero.unreadable = 2;
+        let mut alice = dir("Alice", 90_000, 100, vec![]);
+        alice.unreadable = 1;
+        let bob = dir("Bob", 60_000, 50, vec![]);
+
+        // Users has 30_000 rolled-up bytes with 4 rolled-up unreadable folders,
+        // plus Alice (1) and zero-byte Locked (2) => total 7.
+        let mut users = dir("Users", 180_000, 150, vec![alice, bob, denied_zero]);
+        users.unreadable = 7;
+
+        let windows = dir("Windows", 60_000, 80, vec![]);
+        let mut tree = dir("C:", 240_000, 230, vec![users, windows]);
+        tree.unreadable = 7;
+
+        let res = layout(&tree, &[], 830.0, 220.0);
+        assert_non_overlapping_within_bounds(&res);
+
+        let alice_block = res
+            .blocks
+            .iter()
+            .find(|b| b.display_path == "Users / Alice")
+            .expect("Users should subdivide into Alice");
+        assert_eq!(alice_block.unreadable, 1);
+
+        let users_other = res
+            .blocks
+            .iter()
+            .find(|b| b.display_path == "Other in Users")
+            .expect("subdivided Users should have an Other in Users block");
+        assert_eq!(users_other.bytes, 30_000);
+        assert_eq!(
+            users_other.unreadable, 6,
+            "Other in Users must carry rolled-up (4) + skipped zero-byte (2) without double counting"
+        );
+        let total_unreadable: u32 = res.blocks.iter().map(|b| b.unreadable).sum();
+        assert_eq!(total_unreadable, 7);
+    }
+
+    #[test]
+    fn subdivision_falls_back_when_no_other_tile_can_carry_unreadable_count() {
+        let mut denied_zero = dir("Locked", 0, 0, vec![]);
+        denied_zero.unreadable = 2;
+        let alice = dir("Alice", 120_000, 100, vec![]);
+        let bob = dir("Bob", 60_000, 50, vec![]);
+
+        // All 180_000 bytes belong to Alice + Bob (other_bytes == 0), so subdividing
+        // Users would emit no Other block and would lose the 2 unreadable folders.
+        let mut users = dir("Users", 180_000, 150, vec![alice, bob, denied_zero]);
+        users.unreadable = 2;
+
+        let windows = dir("Windows", 60_000, 80, vec![]);
+        let mut tree = dir("C:", 240_000, 230, vec![users, windows]);
+        tree.unreadable = 2;
+
+        let res = layout(&tree, &[], 830.0, 220.0);
+        assert_non_overlapping_within_bounds(&res);
+
+        let users_block = res
+            .blocks
+            .iter()
+            .find(|b| b.display_path == "Users")
+            .expect("Users must stay whole rather than drop its unreadable count");
+        assert_eq!(users_block.depth, 0);
+        assert_eq!(users_block.unreadable, 2);
+        assert!(
+            !res.blocks
+                .iter()
+                .any(|b| b.display_path.starts_with("Users / ")),
+            "Users must not subdivide when no Other tile can carry its unreadable count"
         );
     }
 
