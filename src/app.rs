@@ -4939,6 +4939,7 @@ impl MopperApp {
         let mut first_problem: Option<usize> = None;
         let mut cleaned = Vec::new();
         let mut cleaned_paths: Vec<PathBuf> = Vec::new();
+        let mut dirty_drives: Vec<usize> = Vec::new();
         let mut removed_personal = result.removed_personal;
         for (i, res) in result.outcomes {
             match &res {
@@ -4959,6 +4960,15 @@ impl MopperApp {
                         // Recycling frees nothing until the Bin is emptied.
                         let gained = r.free_gained().unwrap_or(r.deleted.bytes as i64);
                         dr.info.free = (dr.info.free as i64 + gained).max(0) as u64;
+                        if deduct_cleaned_unsorted(
+                            &mut dr.tree,
+                            &dr.info.root,
+                            &self.findings[i].paths,
+                            r,
+                        ) && !dirty_drives.contains(&d)
+                        {
+                            dirty_drives.push(d);
+                        }
                     }
                     sum.drive = d;
                     sum.deleted += r.deleted.bytes;
@@ -4980,6 +4990,15 @@ impl MopperApp {
                 }
             }
             self.outcome[i] = Some(res);
+        }
+        if !dirty_drives.is_empty() {
+            for d in dirty_drives {
+                if let Some(dr) = self.drives.get_mut(d) {
+                    sort_dir_tree(&mut dr.tree);
+                }
+            }
+            self.drive_tree_rev = self.drive_tree_rev.wrapping_add(1);
+            self.drive_search_cache = None;
         }
         sum.first_issue = first_refused.or(first_problem);
         if let (Some(b), Some(dr)) = (result.bin, self.drives.get_mut(sum.drive)) {
@@ -19278,6 +19297,193 @@ fn add_measured_unsorted(
             return true;
         }
     }
+}
+
+fn relative_path_segments(root: &std::path::Path, path: &std::path::Path) -> Option<Vec<String>> {
+    if !is_within(path, root) {
+        return None;
+    }
+    let root_str = root.to_string_lossy();
+    let path_str = path.to_string_lossy();
+    let root_count = root_str
+        .split(['\\', '/'])
+        .filter(|seg| !seg.is_empty())
+        .count();
+    let mut segs = path_str.split(['\\', '/']).filter(|seg| !seg.is_empty());
+    for _ in 0..root_count {
+        segs.next()?;
+    }
+    Some(segs.map(str::to_owned).collect())
+}
+
+fn deduct_cleaned_node(
+    node: &mut DirNode,
+    lca: &[String],
+    affected_children: Option<&[&str]>,
+    removed_bytes: u64,
+    removed_files: u64,
+) {
+    node.bytes = node.bytes.saturating_sub(removed_bytes);
+    node.files = node.files.saturating_sub(removed_files);
+
+    if let Some((first, rest)) = lca.split_first() {
+        if let Some(idx) = node
+            .children
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(first))
+        {
+            deduct_cleaned_node(
+                &mut node.children[idx],
+                rest,
+                affected_children,
+                removed_bytes,
+                removed_files,
+            );
+            let child = &node.children[idx];
+            if child.bytes == 0 && child.unreadable == 0 && child.cloud_files == 0 {
+                node.children.remove(idx);
+            }
+            return;
+        }
+        // Target path was folded into this ancestor's other_bytes.
+        node.other_bytes = node
+            .other_bytes
+            .saturating_sub(removed_bytes)
+            .min(node.bytes);
+        if node.bytes == 0 {
+            node.children.clear();
+            node.other_bytes = 0;
+        }
+        return;
+    }
+
+    if node.bytes == 0 {
+        node.children.clear();
+        node.other_bytes = 0;
+        return;
+    }
+
+    if let Some(affected) = affected_children {
+        if removed_bytes > 0 {
+            // Multi-path findings report one aggregate receipt total. Fold only the
+            // child branches containing finding paths into other_bytes so unaffected
+            // sibling folders keep their exact sizes while stale branch sizes disappear.
+            let mut folded_bytes = 0u64;
+            node.children.retain(|c| {
+                if affected.iter().any(|seg| c.name.eq_ignore_ascii_case(seg)) {
+                    folded_bytes = folded_bytes.saturating_add(c.bytes);
+                    false
+                } else {
+                    true
+                }
+            });
+            node.other_bytes = node
+                .other_bytes
+                .saturating_add(folded_bytes)
+                .saturating_sub(removed_bytes)
+                .min(node.bytes);
+        }
+    } else if node.children.is_empty() {
+        node.other_bytes = node
+            .other_bytes
+            .saturating_sub(removed_bytes)
+            .min(node.bytes);
+    } else if removed_bytes > 0 {
+        // Partial clean on a folder that still has child nodes: we do not know how
+        // the receipt split across its subfolders, so fold them into other_bytes
+        // rather than showing stale subfolder totals.
+        node.children.clear();
+        node.other_bytes = node.bytes;
+    }
+}
+
+/// Deducts deleted and recycled bytes and files from a drive's `DirNode` tree
+/// after a clean, leaving `children` unsorted until `sort_dir_tree` runs.
+///
+/// Recycled bytes leave their source folder (and ancestors below the drive root)
+/// but remain on the drive until the Recycle Bin is emptied, so they are credited
+/// back to `$Recycle.Bin` when present or to the drive root's `other_bytes`
+/// otherwise, keeping the drive total accurate without inventing bytes on an
+/// unscanned tree. Returns `true` if `tree` was updated.
+fn deduct_cleaned_unsorted(
+    tree: &mut DirNode,
+    root: &std::path::Path,
+    paths: &[PathBuf],
+    r: &Receipt,
+) -> bool {
+    let removed_bytes = r.deleted.bytes.saturating_add(r.recycled.bytes);
+    let removed_files = r.deleted.files.saturating_add(r.recycled.files);
+    if removed_bytes == 0 && removed_files == 0 {
+        return false;
+    }
+    if tree.bytes == 0 && tree.files == 0 && tree.children.is_empty() && tree.other_bytes == 0 {
+        return false;
+    }
+
+    let mut unique_paths: Vec<Vec<String>> = Vec::new();
+    for path in paths {
+        let Some(segs) = relative_path_segments(root, path) else {
+            continue;
+        };
+        if !unique_paths.iter().any(|existing| {
+            existing.len() == segs.len()
+                && existing
+                    .iter()
+                    .zip(&segs)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        }) {
+            unique_paths.push(segs);
+        }
+    }
+    if unique_paths.is_empty() {
+        return false;
+    }
+
+    let mut lca_len = unique_paths[0].len();
+    for other in &unique_paths[1..] {
+        lca_len = unique_paths[0][..lca_len.min(other.len())]
+            .iter()
+            .zip(other)
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count();
+    }
+    let lca = &unique_paths[0][..lca_len];
+    let affected_vec: Vec<&str> = if unique_paths.len() > 1 {
+        unique_paths
+            .iter()
+            .filter_map(|segs| segs.get(lca_len).map(String::as_str))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let affected_children = (unique_paths.len() > 1).then_some(affected_vec.as_slice());
+
+    let root_bytes_before = tree.bytes;
+    let root_files_before = tree.files;
+
+    deduct_cleaned_node(tree, lca, affected_children, removed_bytes, removed_files);
+
+    let actual_removed_bytes = root_bytes_before.saturating_sub(tree.bytes);
+    let actual_removed_files = root_files_before.saturating_sub(tree.files);
+    let recycled_in_tree_bytes = r.recycled.bytes.min(actual_removed_bytes);
+    let recycled_in_tree_files = r.recycled.files.min(actual_removed_files);
+    if recycled_in_tree_bytes > 0 || recycled_in_tree_files > 0 {
+        tree.bytes = tree.bytes.saturating_add(recycled_in_tree_bytes);
+        tree.files = tree.files.saturating_add(recycled_in_tree_files);
+        if let Some(bin) = tree
+            .children
+            .iter_mut()
+            .find(|c| c.name.eq_ignore_ascii_case("$Recycle.Bin"))
+        {
+            bin.bytes = bin.bytes.saturating_add(recycled_in_tree_bytes);
+            bin.files = bin.files.saturating_add(recycled_in_tree_files);
+            bin.other_bytes = bin.other_bytes.saturating_add(recycled_in_tree_bytes);
+        } else {
+            tree.other_bytes = tree.other_bytes.saturating_add(recycled_in_tree_bytes);
+        }
+    }
+
+    true
 }
 
 fn sort_dir_tree(node: &mut DirNode) {
@@ -56750,6 +56956,499 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    mod finish_cleaning_drive_tree_deduction {
+        use super::*;
+        use crate::clean::Refused;
+
+        const MB: u64 = 1024 * 1024;
+        const GB: u64 = 1024 * MB;
+
+        fn dir_node(
+            name: &str,
+            bytes: u64,
+            files: u64,
+            other_bytes: u64,
+            children: Vec<DirNode>,
+        ) -> DirNode {
+            DirNode {
+                name: name.into(),
+                bytes,
+                files,
+                other_bytes,
+                children,
+                ..Default::default()
+            }
+        }
+
+        fn make_finding(
+            title: &str,
+            paths: Vec<PathBuf>,
+            bytes: u64,
+            files: u64,
+            action: Action,
+            rule: Option<&'static str>,
+        ) -> Finding {
+            Finding {
+                group: Group::CachesTemp,
+                title: title.into(),
+                app: "Test".into(),
+                paths,
+                bytes,
+                files,
+                newest: 0,
+                confidence: Confidence::Verified,
+                action,
+                consequence: String::new(),
+                evidence: vec![],
+                personal: vec![],
+                inside: vec![],
+                preselect: true,
+                rebuilt: action == Action::DeleteNow,
+                rule,
+                scope: Scope::default(),
+                seen: vec![],
+                measured_at: 0,
+                unreadable: 0,
+                exclude: vec![],
+                denied: vec![],
+                left_by: None,
+            }
+        }
+
+        fn setup_drive_app(
+            root: &str,
+            free: u64,
+            children: Vec<DirNode>,
+            root_other_bytes: u64,
+            findings: Vec<Finding>,
+        ) -> MopperApp {
+            let (mut app, tx) = bare_app(KnownDirs::default());
+            let mut drive = test_drive(std::path::Path::new(root));
+            drive.total = 100 * GB;
+            drive.free = free;
+            tx.send(ScanEvent::Drives(vec![drive])).unwrap();
+            for child in children {
+                tx.send(ScanEvent::DriveChild {
+                    drive: 0,
+                    node: child,
+                })
+                .unwrap();
+            }
+            for f in findings {
+                tx.send(ScanEvent::Finding(Box::new(f))).unwrap();
+            }
+            tx.send(ScanEvent::Done).unwrap();
+            app.drain_events();
+            if root_other_bytes > 0 {
+                app.drives[0].tree.other_bytes += root_other_bytes;
+                app.drives[0].tree.bytes += root_other_bytes;
+            }
+            app
+        }
+
+        fn finish_one(
+            app: &mut MopperApp,
+            finding_idx: usize,
+            outcome: Result<Receipt, CleanError>,
+        ) {
+            let result = CleanResult {
+                outcomes: vec![(finding_idx, outcome)],
+                removed_personal: Default::default(),
+                bin: None,
+                stopped: false,
+            };
+            let handle = std::thread::spawn(move || result);
+            app.clean_state = CleanState::Running {
+                handle: Some(handle),
+                logs: vec![(finding_idx, Arc::new(Mutex::new(clean::Log::default())))],
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopping: false,
+            };
+            app.finish_cleaning();
+        }
+
+        #[test]
+        fn single_path_delete_deducts_ancestors_prunes_resorts_and_invalidates_caches() {
+            let tree_children = vec![
+                dir_node(
+                    "BigCacheParent",
+                    600 * MB,
+                    60,
+                    0,
+                    vec![
+                        dir_node("Cache", 500 * MB, 50, 500 * MB, vec![]),
+                        dir_node("Keep", 100 * MB, 10, 100 * MB, vec![]),
+                    ],
+                ),
+                dir_node("Games", 400 * MB, 40, 400 * MB, vec![]),
+            ];
+            let finding = make_finding(
+                "Cache",
+                vec![PathBuf::from(r"c:\bigcacheparent\cache")],
+                500 * MB,
+                50,
+                Action::DeleteNow,
+                Some("thumbnails"),
+            );
+            let mut app = setup_drive_app(r"C:\", 10 * GB, tree_children, 0, vec![finding]);
+
+            let layout_before = app.drive_map_layout(&app.drives[0], 600.0, 300.0);
+            assert_eq!(layout_before.total_bytes, 1000 * MB);
+
+            app.drive_query = "cache".into();
+            app.sync_drive_search();
+            assert!(app.drive_search_cache.is_some());
+            let rev_before = app.drive_tree_rev;
+
+            let mut receipt = Receipt::default();
+            receipt.deleted.bytes = 500 * MB;
+            receipt.deleted.files = 50;
+            finish_one(&mut app, 0, Ok(receipt));
+
+            let dr = &app.drives[0];
+            assert_eq!(dr.tree.bytes, 500 * MB);
+            assert_eq!(dr.tree.files, 50);
+            assert_eq!(
+                dr.tree
+                    .children
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["Games", "BigCacheParent"],
+                "drive root children must be re-sorted descending by bytes"
+            );
+            let parent = dr.tree.child("BigCacheParent").unwrap();
+            assert_eq!(parent.bytes, 100 * MB);
+            assert_eq!(parent.files, 10);
+            assert!(
+                parent.child("Cache").is_none(),
+                "emptied Cache child must be pruned"
+            );
+            assert_eq!(parent.child("Keep").map(|n| n.bytes), Some(100 * MB));
+            assert_eq!(app.drive_tree_rev, rev_before.wrapping_add(1));
+            assert!(
+                app.drive_search_cache.is_none(),
+                "drive_search_cache must be cleared"
+            );
+
+            let layout_after = app.drive_map_layout(&app.drives[0], 600.0, 300.0);
+            assert_eq!(layout_after.total_bytes, 500 * MB);
+        }
+
+        #[test]
+        fn multi_path_finding_deducts_at_common_ancestor_and_folds_affected_branches() {
+            let local = dir_node(
+                "Local",
+                900 * MB,
+                90,
+                0,
+                vec![
+                    dir_node("Unaffected", 500 * MB, 50, 500 * MB, vec![]),
+                    dir_node("AppA", 250 * MB, 25, 250 * MB, vec![]),
+                    dir_node("AppB", 150 * MB, 15, 150 * MB, vec![]),
+                ],
+            );
+            let users = dir_node(
+                "Users",
+                900 * MB,
+                90,
+                0,
+                vec![dir_node("Alice", 900 * MB, 90, 0, vec![local])],
+            );
+            let finding = make_finding(
+                "Shared Cache",
+                vec![
+                    PathBuf::from(r"C:\Users\Alice\Local\AppA\Cache"),
+                    PathBuf::from(r"C:\Users\Alice\Local\AppB\Cache"),
+                ],
+                400 * MB,
+                40,
+                Action::DeleteNow,
+                Some("thumbnails"),
+            );
+            let mut app = setup_drive_app(r"C:\", 10 * GB, vec![users], 0, vec![finding]);
+
+            let mut receipt = Receipt::default();
+            receipt.deleted.bytes = 200 * MB;
+            receipt.deleted.files = 20;
+            finish_one(&mut app, 0, Ok(receipt));
+
+            let dr = &app.drives[0];
+            assert_eq!(dr.tree.bytes, 700 * MB);
+            assert_eq!(dr.tree.files, 70);
+            let users = dr.tree.child("Users").unwrap();
+            assert_eq!(users.bytes, 700 * MB);
+            let alice = users.child("Alice").unwrap();
+            assert_eq!(alice.bytes, 700 * MB);
+            let local = alice.child("Local").unwrap();
+            assert_eq!(local.bytes, 700 * MB);
+            assert_eq!(local.files, 70);
+            assert_eq!(
+                local.children.len(),
+                1,
+                "affected sibling branches must be folded into other_bytes"
+            );
+            assert_eq!(local.child("Unaffected").map(|n| n.bytes), Some(500 * MB));
+            assert_eq!(local.other_bytes, 200 * MB);
+        }
+
+        #[test]
+        fn partial_and_stopped_clean_deducts_only_receipt_amounts_and_folds_stale_children() {
+            let temp = dir_node(
+                "Temp",
+                800 * MB,
+                80,
+                0,
+                vec![
+                    dir_node("SubA", 500 * MB, 50, 500 * MB, vec![]),
+                    dir_node("SubB", 300 * MB, 30, 300 * MB, vec![]),
+                ],
+            );
+            let finding = make_finding(
+                "Temp",
+                vec![PathBuf::from(r"C:\Temp")],
+                800 * MB,
+                80,
+                Action::DeleteNow,
+                Some("thumbnails"),
+            );
+            let mut app = setup_drive_app(r"C:\", 10 * GB, vec![temp], 0, vec![finding]);
+
+            let mut log = clean::Log::default();
+            log.deleted.bytes = 200 * MB;
+            log.deleted.files = 20;
+            let mut receipt = Receipt::stopped_partway(800 * MB, log);
+            receipt.in_use.bytes = 600 * MB;
+            receipt.in_use.files = 60;
+            finish_one(&mut app, 0, Ok(receipt));
+
+            let dr = &app.drives[0];
+            assert_eq!(dr.tree.bytes, 600 * MB);
+            assert_eq!(dr.tree.files, 60);
+            let temp = dr.tree.child("Temp").unwrap();
+            assert_eq!(temp.bytes, 600 * MB);
+            assert_eq!(temp.files, 60);
+            assert!(
+                temp.children.is_empty(),
+                "stale subfolder totals must not remain under a partially cleaned folder"
+            );
+            assert_eq!(temp.other_bytes, 600 * MB);
+        }
+
+        #[test]
+        fn refused_finding_deducts_nothing_and_leaves_rev_unchanged() {
+            let cache = dir_node("Cache", 500 * MB, 50, 500 * MB, vec![]);
+            let finding = make_finding(
+                "Chrome cache",
+                vec![PathBuf::from(r"C:\Cache")],
+                500 * MB,
+                50,
+                Action::DeleteNow,
+                Some("thumbnails"),
+            );
+            let mut app = setup_drive_app(r"C:\", 10 * GB, vec![cache], 0, vec![finding]);
+            let rev_before = app.drive_tree_rev;
+
+            finish_one(
+                &mut app,
+                0,
+                Err(CleanError::Refused(Refused::AppRunning {
+                    app: "Chrome".into(),
+                    exe: "chrome.exe".into(),
+                })),
+            );
+
+            let dr = &app.drives[0];
+            assert_eq!(dr.tree.bytes, 500 * MB);
+            assert_eq!(dr.tree.child("Cache").map(|n| n.bytes), Some(500 * MB));
+            assert_eq!(app.drive_tree_rev, rev_before);
+        }
+
+        #[test]
+        fn recycled_vs_deleted_keeps_drive_total_and_free_space_accurate() {
+            // 1. Recycled with an existing $Recycle.Bin node in dr.tree.
+            let mut app_with_bin = setup_drive_app(
+                r"C:\",
+                500 * MB,
+                vec![
+                    dir_node("Games", 500 * MB, 50, 500 * MB, vec![]),
+                    dir_node("Leftover", 400 * MB, 40, 400 * MB, vec![]),
+                    dir_node("$Recycle.Bin", 100 * MB, 10, 100 * MB, vec![]),
+                ],
+                0,
+                vec![make_finding(
+                    "Leftover",
+                    vec![PathBuf::from(r"C:\Leftover")],
+                    400 * MB,
+                    40,
+                    Action::Recycle,
+                    None,
+                )],
+            );
+            let mut r_rec = Receipt::default();
+            r_rec.recycled.bytes = 400 * MB;
+            r_rec.recycled.files = 40;
+            finish_one(&mut app_with_bin, 0, Ok(r_rec));
+
+            let dr = &app_with_bin.drives[0];
+            assert!(dr.tree.child("Leftover").is_none());
+            let bin = dr.tree.child("$Recycle.Bin").unwrap();
+            assert_eq!(bin.bytes, 500 * MB);
+            assert_eq!(bin.files, 50);
+            assert_eq!(bin.other_bytes, 500 * MB);
+            assert_eq!(dr.tree.bytes, 1000 * MB);
+            assert_eq!(dr.tree.files, 100);
+            assert_eq!(dr.info.free, 500 * MB);
+
+            // 2. Recycled without a $Recycle.Bin child node (kept in drive other_bytes).
+            let mut app_no_bin = setup_drive_app(
+                r"C:\",
+                500 * MB,
+                vec![
+                    dir_node("Games", 500 * MB, 50, 500 * MB, vec![]),
+                    dir_node("Leftover", 400 * MB, 40, 400 * MB, vec![]),
+                ],
+                100 * MB,
+                vec![make_finding(
+                    "Leftover",
+                    vec![PathBuf::from(r"C:\Leftover")],
+                    400 * MB,
+                    40,
+                    Action::Recycle,
+                    None,
+                )],
+            );
+            let mut r_rec2 = Receipt::default();
+            r_rec2.recycled.bytes = 400 * MB;
+            r_rec2.recycled.files = 40;
+            finish_one(&mut app_no_bin, 0, Ok(r_rec2));
+
+            let dr2 = &app_no_bin.drives[0];
+            assert!(dr2.tree.child("Leftover").is_none());
+            assert_eq!(dr2.tree.other_bytes, 500 * MB);
+            assert_eq!(dr2.tree.bytes, 1000 * MB);
+            assert_eq!(dr2.info.free, 500 * MB);
+
+            // 3. Mixed deleted and recycled on the same drive: only deleted leaves drive total & raises free.
+            let mut app_mixed = setup_drive_app(
+                r"C:\",
+                500 * MB,
+                vec![
+                    dir_node("Games", 500 * MB, 50, 500 * MB, vec![]),
+                    dir_node("Cache", 300 * MB, 30, 300 * MB, vec![]),
+                    dir_node("$Recycle.Bin", 200 * MB, 20, 200 * MB, vec![]),
+                ],
+                0,
+                vec![make_finding(
+                    "Cache",
+                    vec![PathBuf::from(r"C:\Cache")],
+                    300 * MB,
+                    30,
+                    Action::DeleteNow,
+                    Some("thumbnails"),
+                )],
+            );
+            let mut r_mixed = Receipt::default();
+            r_mixed.deleted.bytes = 100 * MB;
+            r_mixed.deleted.files = 10;
+            r_mixed.recycled.bytes = 200 * MB;
+            r_mixed.recycled.files = 20;
+            finish_one(&mut app_mixed, 0, Ok(r_mixed));
+
+            let dr3 = &app_mixed.drives[0];
+            assert!(dr3.tree.child("Cache").is_none());
+            assert_eq!(
+                dr3.tree.child("$Recycle.Bin").map(|n| n.bytes),
+                Some(400 * MB)
+            );
+            assert_eq!(dr3.tree.bytes, 900 * MB);
+            assert_eq!(dr3.tree.files, 90);
+            assert_eq!(dr3.info.free, 600 * MB);
+        }
+
+        #[test]
+        fn folded_path_deducts_from_parent_other_bytes_without_touching_siblings() {
+            let appdata = dir_node(
+                "AppData",
+                1000 * MB,
+                100,
+                200 * MB,
+                vec![dir_node("BigSibling", 800 * MB, 80, 800 * MB, vec![])],
+            );
+            let finding = make_finding(
+                "Small folded cache",
+                vec![PathBuf::from(r"C:\AppData\SmallFoldedCache")],
+                150 * MB,
+                15,
+                Action::DeleteNow,
+                Some("thumbnails"),
+            );
+            let mut app = setup_drive_app(r"C:\", 10 * GB, vec![appdata], 0, vec![finding]);
+
+            let mut receipt = Receipt::default();
+            receipt.deleted.bytes = 150 * MB;
+            receipt.deleted.files = 15;
+            finish_one(&mut app, 0, Ok(receipt));
+
+            let dr = &app.drives[0];
+            assert_eq!(dr.tree.bytes, 850 * MB);
+            assert_eq!(dr.tree.files, 85);
+            let appdata = dr.tree.child("AppData").unwrap();
+            assert_eq!(appdata.bytes, 850 * MB);
+            assert_eq!(appdata.files, 85);
+            assert_eq!(appdata.other_bytes, 50 * MB);
+            let sibling = appdata.child("BigSibling").unwrap();
+            assert_eq!(sibling.bytes, 800 * MB);
+            assert_eq!(sibling.files, 80);
+        }
+
+        #[test]
+        fn free_up_space_does_not_grow_parent_folder_after_clean() {
+            let games = dir_node(
+                "Games",
+                20 * GB,
+                200,
+                15 * GB,
+                vec![dir_node("ShaderCache", 5 * GB, 50, 5 * GB, vec![])],
+            );
+            let finding = make_finding(
+                "Shader cache",
+                vec![PathBuf::from("/c/Games/ShaderCache")],
+                5 * GB,
+                50,
+                Action::DeleteNow,
+                Some("thumbnails"),
+            );
+            let mut app = setup_drive_app("/c", 5 * GB, vec![games], 0, vec![finding]);
+
+            let games_bytes = |plan: &planner::SpacePlan| {
+                plan.items
+                    .iter()
+                    .find(|it| it.title == "Games")
+                    .map(|it| it.bytes)
+            };
+
+            let plan_before = app.planner_plan(&app.drives[0], 30 * GB);
+            assert_eq!(
+                games_bytes(&plan_before),
+                Some(15 * GB),
+                "before clean, Games should deduct the 5 GB covered finding"
+            );
+
+            let mut receipt = Receipt::default();
+            receipt.deleted.bytes = 5 * GB;
+            receipt.deleted.files = 50;
+            finish_one(&mut app, 0, Ok(receipt));
+
+            let plan_after = app.planner_plan(&app.drives[0], 30 * GB);
+            assert_eq!(
+                games_bytes(&plan_after),
+                Some(15 * GB),
+                "after clean, Games must stay 15 GB and not grow back to 20 GB"
+            );
+        }
     }
 
     #[test]
