@@ -572,7 +572,7 @@ fn authorise(
             };
             // Installed since the scan? Then it isn't a leftover.
             let apps = batch.installed_apps(dirs);
-            if let Some(a) = leftovers::owner(&cand_path, &cand_name, apps) {
+            if let Some(a) = leftovers::owner_with_dirs(&cand_path, &cand_name, apps, dirs) {
                 return Err(Refused::NowInstalled(a.name.clone()));
             }
             vec![here]
@@ -7793,6 +7793,265 @@ pub(crate) mod tests {
                 crossed.exists(),
                 "file crossing min_age_days after measured_at must stay on disk"
             );
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
+
+    mod leftover_owner_with_dirs_tests {
+        use super::*;
+        use crate::leftovers::OwnerIndex;
+        use crate::platform::{AppSource, InstalledApp};
+
+        fn app_with_location(
+            name: &str,
+            publisher: &str,
+            location: Option<PathBuf>,
+        ) -> InstalledApp {
+            InstalledApp {
+                name: name.into(),
+                publisher: publisher.into(),
+                location,
+                source: AppSource::Programs,
+                entry: None,
+                removable: true,
+            }
+        }
+
+        fn authorise_id(
+            f: &Finding,
+            dirs: &KnownDirs,
+            batch: &mut CleanBatch,
+        ) -> Result<&'static str, Refused> {
+            authorise(f, dirs, batch).map(|r| r.id)
+        }
+
+        fn broad_root_setup(tag: &str) -> (PathBuf, KnownDirs, PathBuf) {
+            let (base, mut dirs, _) = leftover_setup(tag);
+            let pf = base.join("Program Files");
+            fs::create_dir_all(&pf).unwrap();
+            dirs.program_files = Some(pf.clone());
+            dirs.userprofile = Some(base.clone());
+            (base, dirs, pf)
+        }
+
+        #[test]
+        fn leftover_under_broad_root_is_allowed_when_unrelated_app_records_that_root() {
+            let (base, dirs, pf) = broad_root_setup("lo-broad-root-allowed");
+            let lo = pf.join("QzxOrphanApp");
+            write(&lo.join("data.bin"), 32);
+            let f = leftover(&lo, vec![]);
+
+            // An unrelated installed app records the broad root itself (and
+            // another records userprofile, which contains Program Files here).
+            let apps = vec![
+                app_with_location("Unrelated Broad Tool", "Other Corp", Some(pf.clone())),
+                app_with_location("Another Home Tool", "Different Inc", Some(base.clone())),
+            ];
+            assert!(
+                OwnerIndex::with_dirs(&apps, &dirs)
+                    .owner(&lo, "QzxOrphanApp")
+                    .is_none(),
+                "scan discovery should treat QzxOrphanApp as unowned"
+            );
+
+            let mut batch = CleanBatch::new();
+            batch.installed_apps = Some(apps);
+            let rule = authorise(&f, &dirs, &mut batch)
+                .expect("leftover under broad root should be authorised");
+            assert_eq!(rule.id, "leftover");
+
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn leftover_still_refused_when_installed_app_owns_folder_or_matches_name() {
+            let (base, dirs, pf) = broad_root_setup("lo-owned-refused");
+            let lo = pf.join("QzxOwnedTarget");
+            write(&lo.join("bin/app.bin"), 32);
+            let f = leftover(&lo, vec![]);
+
+            // 1. Installed app's own folder IS the leftover.
+            let exact_apps = vec![app_with_location(
+                "Completely Unrelated App",
+                "Other Vendor",
+                Some(lo.clone()),
+            )];
+            assert!(OwnerIndex::with_dirs(&exact_apps, &dirs)
+                .owner(&lo, "QzxOwnedTarget")
+                .is_some());
+            let mut batch = CleanBatch::new();
+            batch.installed_apps = Some(exact_apps);
+            assert_eq!(
+                authorise_id(&f, &dirs, &mut batch).unwrap_err(),
+                Refused::NowInstalled("Completely Unrelated App".into())
+            );
+
+            // 2. Installed app's own folder IS INSIDE the leftover.
+            let inside_apps = vec![app_with_location(
+                "Nested Runtime Tool",
+                "Other Vendor",
+                Some(lo.join("bin")),
+            )];
+            assert!(OwnerIndex::with_dirs(&inside_apps, &dirs)
+                .owner(&lo, "QzxOwnedTarget")
+                .is_some());
+            let mut batch = CleanBatch::new();
+            batch.installed_apps = Some(inside_apps);
+            assert_eq!(
+                authorise_id(&f, &dirs, &mut batch).unwrap_err(),
+                Refused::NowInstalled("Nested Runtime Tool".into())
+            );
+
+            // 3. Installed app's own folder CONTAINS the candidate in a way
+            //    the scan's OwnerIndex::with_dirs also treats as owned.
+            let suite = pf.join("QzxSuiteRoot");
+            let nested = suite.join("UnrelatedSub");
+            write(&nested.join("a.bin"), 16);
+            let nested_finding = leftover(&nested, vec![]);
+            let containing_apps = vec![app_with_location(
+                "Suite Parent App",
+                "Other Vendor",
+                Some(suite.clone()),
+            )];
+            assert!(OwnerIndex::with_dirs(&containing_apps, &dirs)
+                .owner(&nested, "UnrelatedSub")
+                .is_some());
+            let mut batch = CleanBatch::new();
+            batch.leftover_candidates = Some(vec![leftovers::Candidate {
+                path: nested.clone(),
+                name: "UnrelatedSub".into(),
+                place: "Program Files",
+            }]);
+            batch.installed_apps = Some(containing_apps);
+            assert_eq!(
+                authorise_id(&nested_finding, &dirs, &mut batch).unwrap_err(),
+                Refused::NowInstalled("Suite Parent App".into())
+            );
+
+            // 4. Installed app matches by name (even when its InstallLocation
+            //    is a broad root that own_folder ignores).
+            let name_apps = vec![app_with_location(
+                "QzxOwnedTarget",
+                "Some Publisher",
+                Some(pf.clone()),
+            )];
+            assert!(OwnerIndex::with_dirs(&name_apps, &dirs)
+                .owner(&lo, "QzxOwnedTarget")
+                .is_some());
+            let mut batch = CleanBatch::new();
+            batch.installed_apps = Some(name_apps);
+            assert_eq!(
+                authorise_id(&f, &dirs, &mut batch).unwrap_err(),
+                Refused::NowInstalled("QzxOwnedTarget".into())
+            );
+
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn leftover_still_refused_when_app_installed_after_scan() {
+            let (base, dirs, pf) = broad_root_setup("lo-installed-after-scan");
+            let lo = pf.join("QzxReinstalledApp");
+            write(&lo.join("data.bin"), 24);
+            let f = leftover(&lo, vec![]);
+
+            // Before reinstall: only an unrelated broad-root app exists -> allowed.
+            let broad_only = vec![app_with_location(
+                "Unrelated Broad Tool",
+                "Other Corp",
+                Some(pf.clone()),
+            )];
+            let mut batch = CleanBatch::new();
+            batch.installed_apps = Some(broad_only.clone());
+            assert!(authorise(&f, &dirs, &mut batch).is_ok());
+
+            // After scan: the app is installed into its own folder -> refused.
+            let mut after_install = broad_only;
+            after_install.push(app_with_location(
+                "Freshly Installed App",
+                "New Vendor",
+                Some(lo.clone()),
+            ));
+            let mut batch = CleanBatch::new();
+            batch.installed_apps = Some(after_install);
+            assert_eq!(
+                authorise_id(&f, &dirs, &mut batch).unwrap_err(),
+                Refused::NowInstalled("Freshly Installed App".into())
+            );
+
+            // End-to-end via CleanBatch::clean_logged with a Start menu shortcut
+            // appearing after the scan.
+            let roaming = dirs.appdata.clone().unwrap();
+            let lo_roaming = roaming.join("QzxLateShortcutApp");
+            write(&lo_roaming.join("cache.bin"), 16);
+            let f_roaming = leftover(&lo_roaming, vec![]);
+            write(
+                &roaming
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+                    .join("QzxLateShortcutApp.lnk"),
+                1,
+            );
+            let log = Mutex::new(Log::default());
+            let cancel = AtomicBool::new(false);
+            let mut batch = CleanBatch::new();
+            let err = batch
+                .clean_logged(&f_roaming, &dirs, &base, &log, &cancel)
+                .unwrap_err();
+            assert_eq!(err, Refused::NowInstalled("QzxLateShortcutApp".into()));
+            assert!(lo_roaming.join("cache.bin").exists());
+
+            fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn leftover_authorise_with_missing_or_empty_known_dirs() {
+            let (base, _, pf) = broad_root_setup("lo-empty-known-dirs");
+            let lo = pf.join("QzxEmptyDirsApp");
+            write(&lo.join("data.bin"), 16);
+            let f = leftover(&lo, vec![]);
+
+            // Completely empty KnownDirs: no leftover roots -> FolderChanged.
+            let empty_dirs = KnownDirs::default();
+            let mut batch = CleanBatch::new();
+            batch.installed_apps = Some(vec![app_with_location(
+                "Unrelated Broad Tool",
+                "Other Corp",
+                Some(pf.clone()),
+            )]);
+            assert_eq!(
+                authorise_id(&f, &empty_dirs, &mut batch).unwrap_err(),
+                Refused::FolderChanged(lo.clone())
+            );
+
+            // Partial KnownDirs (only program_files set; appdata, local_appdata,
+            // programdata, program_files_x86, userprofile, windir all None):
+            // broad root in program_files is still filtered out, while an app
+            // owning the leftover folder itself is still refused.
+            let partial_dirs = KnownDirs {
+                program_files: Some(pf.clone()),
+                ..KnownDirs::default()
+            };
+            let mut batch = CleanBatch::new();
+            batch.installed_apps = Some(vec![
+                app_with_location("Unrelated Broad Tool", "Other Corp", Some(pf.clone())),
+                app_with_location("Parent Dir Tool", "Other Corp", Some(base.clone())),
+            ]);
+            assert!(authorise(&f, &partial_dirs, &mut batch).is_ok());
+
+            let mut batch = CleanBatch::new();
+            batch.installed_apps = Some(vec![app_with_location(
+                "Actual Owner App",
+                "Owner Corp",
+                Some(lo.clone()),
+            )]);
+            assert_eq!(
+                authorise_id(&f, &partial_dirs, &mut batch).unwrap_err(),
+                Refused::NowInstalled("Actual Owner App".into())
+            );
+
             fs::remove_dir_all(&base).unwrap();
         }
     }
