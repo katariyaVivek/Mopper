@@ -1996,10 +1996,22 @@ struct CleanResult {
     /// Indices into `Finding::personal` for included personal folders that are
     /// gone after cleaning, keyed by finding index.
     removed_personal: std::collections::HashMap<usize, Vec<usize>>,
+    /// Updated `(personal_index, bytes)` sizes for surviving included personal
+    /// folders re-measured on the cleaner thread, keyed by finding index.
+    measured_personal: std::collections::HashMap<usize, Vec<(usize, u64)>>,
     /// The drive's Recycle Bin, read again after something was recycled.
     bin: Option<u64>,
     /// True if cleanup was cooperatively stopped by the user.
     stopped: bool,
+}
+
+/// Outcome of checking included personal folders on the cleaner worker thread.
+#[derive(Default)]
+struct PersonalCleanOutcome {
+    /// Indices into `Finding::personal` confirmed gone (`ErrorKind::NotFound`).
+    removed: Vec<usize>,
+    /// `(index, bytes)` for surviving included personal folders re-measured on disk.
+    measured: Vec<(usize, u64)>,
 }
 
 /// What is ticked on the selected drive, by disposition (decision 10):
@@ -4741,27 +4753,210 @@ impl MopperApp {
         });
     }
 
-    /// Filters included personal folder `(index, path)` entries down to those
-    /// confirmed absent by `probe` returning `ErrorKind::NotFound`.
+    /// Tight entry and wall-clock caps used when re-measuring a surviving
+    /// personal folder after a stopped clean so clicking Stop stays immediate.
+    const STOPPED_MEASURE_MAX_ENTRIES: usize = 4_096;
+    const STOPPED_MEASURE_BUDGET: Duration = Duration::from_millis(50);
+
+    /// Measures the remaining on-disk bytes of a surviving personal folder on
+    /// the cleaner worker thread using the same scope/exclusion rules as the
+    /// scan (`walk::list_dir`, `rules::covers`, `finding.exclude`, skipping
+    /// symlinks/reparse points and cloud-only placeholders).
     ///
-    /// Any other error (e.g. `PermissionDenied`, sharing violation, disconnected
-    /// drive, or invalid parent component) leaves the entry out of the returned
-    /// list so surviving personal data stays visible in `f.personal` (decisions 8
-    /// and 13). Runs on the cleaner worker thread, never on the UI thread.
+    /// Returns `None` if the folder cannot be read, is not a directory, or
+    /// exceeds the stop/cancellation budget — callers must not guess a size.
+    fn measure_surviving_personal_folder(
+        path: &Path,
+        finding: &Finding,
+        stopped: bool,
+        cancel: &AtomicBool,
+    ) -> Option<u64> {
+        Self::measure_surviving_personal_folder_with_budget(
+            path,
+            finding,
+            stopped,
+            cancel,
+            Self::STOPPED_MEASURE_MAX_ENTRIES,
+            Self::STOPPED_MEASURE_BUDGET,
+        )
+    }
+
+    fn measure_surviving_personal_folder_with_budget(
+        path: &Path,
+        finding: &Finding,
+        stopped: bool,
+        cancel: &AtomicBool,
+        stopped_max_entries: usize,
+        stopped_budget: Duration,
+    ) -> Option<u64> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        // Never follow symlinks or Windows junctions/reparse points.
+        if platform::is_reparse(&meta) {
+            return Some(0);
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+        let skip: std::collections::HashSet<String> =
+            finding.exclude.iter().map(|p| platform::norm(p)).collect();
+        if !skip.is_empty() && skip.contains(&platform::norm(path)) {
+            return Some(0);
+        }
+        let older_than = if finding.scope.min_age_days == 0 {
+            0
+        } else if finding.measured_at == 0 {
+            1
+        } else {
+            finding.scope.cutoff_at(finding.measured_at).max(1)
+        };
+        let only_files = finding.scope.only_files;
+        let started = stopped.then(Instant::now);
+        let mut entries_seen = 0usize;
+        let mut total = 0u64;
+        let mut stack = vec![path.to_path_buf()];
+
+        while let Some(dir) = stack.pop() {
+            if stopped {
+                if entries_seen >= stopped_max_entries
+                    || started.is_some_and(|t| t.elapsed() >= stopped_budget)
+                {
+                    return None;
+                }
+            } else if cancel.load(Relaxed) {
+                return None;
+            }
+            let mut aborted = false;
+            let res = crate::walk::list_dir(&dir, &mut |e| {
+                if aborted {
+                    return;
+                }
+                entries_seen += 1;
+                if stopped {
+                    if entries_seen > stopped_max_entries
+                        || (entries_seen & 0xFF == 0
+                            && started.is_some_and(|t| t.elapsed() >= stopped_budget))
+                    {
+                        aborted = true;
+                        return;
+                    }
+                } else if entries_seen & 0xFF == 0 && cancel.load(Relaxed) {
+                    aborted = true;
+                    return;
+                }
+                if e.is_link {
+                    return;
+                }
+                if e.is_dir {
+                    if only_files.is_empty() {
+                        let child = e.join_to(&dir);
+                        if skip.is_empty() || !skip.contains(&platform::norm(&child)) {
+                            stack.push(child);
+                        }
+                    }
+                    return;
+                }
+                if e.cloud {
+                    return;
+                }
+                let covered = if only_files.is_empty() {
+                    crate::rules::covers(&[], older_than, "", e.mtime, e.ctime)
+                } else {
+                    e.with_name(|name| {
+                        crate::rules::covers(only_files, older_than, name, e.mtime, e.ctime)
+                    })
+                };
+                if covered {
+                    total = total.saturating_add(e.size);
+                }
+            });
+            if aborted || res.is_err() {
+                return None;
+            }
+        }
+        Some(total)
+    }
+
+    /// Probes included personal folder `(index, path)` entries on the cleaner
+    /// worker thread, recording those confirmed absent (`ErrorKind::NotFound`)
+    /// in `removed` and re-measuring surviving folders (`Ok(_)`) into `measured`.
+    ///
+    /// Any other probe error (e.g. `PermissionDenied`, sharing violation,
+    /// disconnected drive) or `None` from `measure` leaves the entry out of both
+    /// lists so surviving personal data stays visible in `f.personal` (decisions
+    /// 8 and 13) and is clamped in `after_clean` without guessing. Runs on the
+    /// cleaner worker thread, never on the UI thread.
+    fn inspect_included_personal<M, P, S>(
+        included_personal: Vec<(usize, PathBuf)>,
+        finding: &Finding,
+        stopped: bool,
+        cancel: &AtomicBool,
+        mut probe: P,
+        mut measure: S,
+    ) -> PersonalCleanOutcome
+    where
+        P: FnMut(&Path) -> std::io::Result<M>,
+        S: FnMut(&Path, &Finding, bool, &AtomicBool) -> Option<u64>,
+    {
+        let mut out = PersonalCleanOutcome::default();
+        for (k, path) in included_personal {
+            match probe(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    out.removed.push(k);
+                }
+                Ok(_) => {
+                    if let Some(bytes) = measure(&path, finding, stopped, cancel) {
+                        out.measured.push((k, bytes));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
     fn confirmed_removed_personal<M, F>(
         included_personal: Vec<(usize, PathBuf)>,
-        mut probe: F,
+        probe: F,
     ) -> Vec<usize>
     where
         F: FnMut(&Path) -> std::io::Result<M>,
     {
-        included_personal
-            .into_iter()
-            .filter_map(|(k, path)| match probe(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(k),
-                Ok(_) | Err(_) => None,
-            })
-            .collect()
+        let dummy = Finding {
+            group: Group::Leftovers,
+            title: String::new(),
+            app: String::new(),
+            paths: vec![],
+            bytes: 0,
+            files: 0,
+            newest: 0,
+            confidence: Confidence::Possible,
+            action: Action::Recycle,
+            consequence: String::new(),
+            evidence: vec![],
+            personal: vec![],
+            inside: vec![],
+            preselect: false,
+            rebuilt: false,
+            rule: None,
+            scope: Scope::default(),
+            seen: vec![],
+            measured_at: 0,
+            unreadable: 0,
+            exclude: vec![],
+            denied: vec![],
+            left_by: None,
+        };
+        let cancel = AtomicBool::new(false);
+        Self::inspect_included_personal(
+            included_personal,
+            &dummy,
+            false,
+            &cancel,
+            probe,
+            |_, _, _, _| None,
+        )
+        .removed
     }
 
     fn start_cleaning_these_with(
@@ -4782,9 +4977,29 @@ impl MopperApp {
         spawn: impl FnOnce(
             Box<dyn FnOnce() -> CleanResult + Send>,
         ) -> std::io::Result<std::thread::JoinHandle<CleanResult>>,
-        mut probe: P,
+        probe: P,
     ) where
         P: FnMut(&Path) -> std::io::Result<M> + Send + 'static,
+    {
+        self.start_cleaning_these_with_probe_and_measure(
+            which,
+            spawn,
+            probe,
+            Self::measure_surviving_personal_folder,
+        );
+    }
+
+    fn start_cleaning_these_with_probe_and_measure<M, P, S>(
+        &mut self,
+        which: Vec<usize>,
+        spawn: impl FnOnce(
+            Box<dyn FnOnce() -> CleanResult + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<CleanResult>>,
+        mut probe: P,
+        mut measure: S,
+    ) where
+        P: FnMut(&Path) -> std::io::Result<M> + Send + 'static,
+        S: FnMut(&Path, &Finding, bool, &AtomicBool) -> Option<u64> + Send + 'static,
     {
         self.cancel_preview();
         self.preview_cache.clear();
@@ -4835,6 +5050,8 @@ impl MopperApp {
                 Vec::with_capacity(jobs.len());
             let mut removed_personal: std::collections::HashMap<usize, Vec<usize>> =
                 std::collections::HashMap::new();
+            let mut measured_personal: std::collections::HashMap<usize, Vec<(usize, u64)>> =
+                std::collections::HashMap::new();
             for (job, log) in jobs.into_iter().zip(theirs) {
                 if cancel_worker.load(Relaxed) {
                     break;
@@ -4842,11 +5059,23 @@ impl MopperApp {
                 let res = batch
                     .clean_logged(&job.finding, &dirs, &root, &log, &cancel_worker)
                     .map_err(CleanError::Refused);
-                if res.is_ok() && !job.included_personal.is_empty() {
-                    let removed =
-                        Self::confirmed_removed_personal(job.included_personal, &mut probe);
-                    if !removed.is_empty() {
-                        removed_personal.insert(job.index, removed);
+                if let Ok(ref receipt) = res {
+                    if !job.included_personal.is_empty() {
+                        let stopped = receipt.stopped || cancel_worker.load(Relaxed);
+                        let outcome = Self::inspect_included_personal(
+                            job.included_personal,
+                            &job.finding,
+                            stopped,
+                            &cancel_worker,
+                            &mut probe,
+                            &mut measure,
+                        );
+                        if !outcome.removed.is_empty() {
+                            removed_personal.insert(job.index, outcome.removed);
+                        }
+                        if !outcome.measured.is_empty() {
+                            measured_personal.insert(job.index, outcome.measured);
+                        }
                     }
                 }
                 outcomes.push((job.index, res));
@@ -4861,6 +5090,7 @@ impl MopperApp {
             CleanResult {
                 outcomes,
                 removed_personal,
+                measured_personal,
                 bin,
                 stopped: cancel_worker.load(Relaxed),
             }
@@ -4941,6 +5171,7 @@ impl MopperApp {
         let mut cleaned_paths: Vec<PathBuf> = Vec::new();
         let mut dirty_drives: Vec<usize> = Vec::new();
         let mut removed_personal = result.removed_personal;
+        let mut measured_personal = result.measured_personal;
         for (i, res) in result.outcomes {
             match &res {
                 Ok(r) => {
@@ -4953,7 +5184,8 @@ impl MopperApp {
                     }
                     cleaned.push((i, self.findings[i].bytes));
                     let removed = removed_personal.remove(&i).unwrap_or_default();
-                    let d = self.after_clean(i, r, &removed);
+                    let measured = measured_personal.remove(&i).unwrap_or_default();
+                    let d = self.after_clean(i, r, &removed, &measured);
                     if let Some(dr) = self.drives.get_mut(d) {
                         // Move by the measured change, so the tank and "free" stay
                         // consistent with the reading taken at scan time.
@@ -5074,33 +5306,78 @@ impl MopperApp {
     /// A finding after cleaning: it loses exactly what was deleted or
     /// recycled, keeps its place (decision 12), and is unticked so a second
     /// click can't act on stale numbers. Returns its drive.
-    fn after_clean(&mut self, i: usize, r: &Receipt, removed_personal: &[usize]) -> usize {
+    fn after_clean(
+        &mut self,
+        i: usize,
+        r: &Receipt,
+        removed_personal: &[usize],
+        measured_personal: &[(usize, u64)],
+    ) -> usize {
         let d = self.finding_drive_of(i);
         let f = &mut self.findings[i];
         f.bytes = f.bytes.saturating_sub(r.deleted.bytes + r.recycled.bytes);
         f.files = f.files.saturating_sub(r.deleted.files + r.recycled.files);
         let gone = |name: &str| r.deleted.has(name) || r.recycled.has(name);
         f.seen.retain(|s| !gone(&s.0));
-        // Personal data that was included and verified gone on the cleaner thread
-        // is dropped here without touching the filesystem on the UI thread.
-        if !removed_personal.is_empty() {
-            let mut k = 0;
-            if removed_personal.windows(2).all(|w| w[0] < w[1]) {
-                let mut next = 0;
-                f.personal.retain(|_| {
-                    let remove = removed_personal.get(next) == Some(&k);
-                    if remove {
-                        next += 1;
-                    }
-                    k += 1;
-                    !remove
-                });
+        // Apply re-measured surviving personal folder sizes BEFORE dropping
+        // removed entries so pre-removal indices still match.
+        for &(k, bytes) in measured_personal {
+            if let Some(p) = f.personal.get_mut(k) {
+                p.bytes = bytes;
+            }
+        }
+        // Track which surviving personal folders were included in this clean
+        // but could not be re-measured, so clamping can keep their sizes within
+        // what is left of the finding without disturbing known/excluded sizes.
+        let mut unmeasured_included: Vec<bool> = Vec::with_capacity(f.personal.len());
+        let is_sorted_removed = removed_personal.windows(2).all(|w| w[0] < w[1]);
+        let mut k = 0;
+        let mut next = 0;
+        f.personal.retain(|_| {
+            let remove = if removed_personal.is_empty() {
+                false
+            } else if is_sorted_removed {
+                let m = removed_personal.get(next) == Some(&k);
+                if m {
+                    next += 1;
+                }
+                m
             } else {
-                f.personal.retain(|_| {
-                    let keep = !removed_personal.contains(&k);
-                    k += 1;
-                    keep
-                });
+                removed_personal.contains(&k)
+            };
+            if !remove {
+                let was_included = self.include_personal.contains(&(i, k));
+                let was_measured = measured_personal.iter().any(|&(mk, _)| mk == k);
+                unmeasured_included.push(was_included && !was_measured);
+            }
+            k += 1;
+            !remove
+        });
+        if !f.personal.is_empty() {
+            let total_personal: u64 = f.personal.iter().map(|p| p.bytes).sum();
+            if total_personal > f.bytes {
+                let known_bytes: u64 = f
+                    .personal
+                    .iter()
+                    .zip(&unmeasured_included)
+                    .filter(|(_, &unmeasured)| !unmeasured)
+                    .map(|(p, _)| p.bytes)
+                    .sum();
+                let mut unmeasured_budget = f.bytes.saturating_sub(known_bytes);
+                for (p, &unmeasured) in f.personal.iter_mut().zip(&unmeasured_included) {
+                    if unmeasured {
+                        p.bytes = p.bytes.min(unmeasured_budget);
+                        unmeasured_budget = unmeasured_budget.saturating_sub(p.bytes);
+                    }
+                }
+                let after_unmeasured: u64 = f.personal.iter().map(|p| p.bytes).sum();
+                if after_unmeasured > f.bytes {
+                    let mut remaining = f.bytes;
+                    for p in &mut f.personal {
+                        p.bytes = p.bytes.min(remaining);
+                        remaining = remaining.saturating_sub(p.bytes);
+                    }
+                }
             }
         }
         self.include_personal.retain(|(j, _)| *j != i);
@@ -5140,7 +5417,7 @@ impl MopperApp {
         for (i, log) in logs {
             let done = log.lock().unwrap_or_else(|p| p.into_inner()).clone();
             let r = Receipt::stopped_partway(self.findings[*i].bytes, done);
-            let d = self.after_clean(*i, &r, &[]);
+            let d = self.after_clean(*i, &r, &[], &[]);
             if let Some(dr) = self.drives.get_mut(d) {
                 dr.info.free = dr.info.free.saturating_add(r.deleted.bytes);
             }
@@ -24589,6 +24866,7 @@ mod tests {
             CleanResult {
                 outcomes: vec![],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             }
@@ -24784,6 +25062,7 @@ mod tests {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: Vec::new(),
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -25168,6 +25447,7 @@ mod tests {
                 CleanResult {
                     outcomes: vec![],
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -25977,6 +26257,7 @@ mod tests {
         let handle = std::thread::spawn(|| CleanResult {
             outcomes: vec![],
             removed_personal: std::collections::HashMap::new(),
+            measured_personal: std::collections::HashMap::new(),
             bin: None,
             stopped: false,
         });
@@ -39417,6 +39698,7 @@ mod tests {
                 CleanResult {
                     outcomes: vec![(0, Ok(r))],
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: cancel_clone.load(Ordering::Relaxed),
                 }
@@ -40699,6 +40981,7 @@ mod tests {
                 CleanResult {
                     outcomes: Vec::new(),
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -40780,6 +41063,7 @@ mod tests {
                 CleanResult {
                     outcomes: Vec::new(),
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -40883,6 +41167,7 @@ mod tests {
                 CleanResult {
                     outcomes: Vec::new(),
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -40980,6 +41265,7 @@ mod tests {
                 CleanResult {
                     outcomes: Vec::new(),
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -41200,6 +41486,7 @@ mod tests {
                 CleanResult {
                     outcomes: vec![(0, Ok(Receipt::stopped_partway(finding_bytes, done)))],
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: true,
                 }
@@ -41392,6 +41679,7 @@ mod tests {
                 CleanResult {
                     outcomes: Vec::new(),
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 }
@@ -41444,6 +41732,7 @@ mod tests {
                 CleanResult {
                     outcomes: Vec::new(),
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: true,
                 }
@@ -41532,7 +41821,7 @@ mod tests {
         };
         r.deleted.files = 1_240;
         r.deleted.bytes = 412 * 1024 * 1024;
-        app.after_clean(0, &r, &[]);
+        app.after_clean(0, &r, &[], &[]);
         app.outcome[0] = Some(Ok(r));
 
         assert!(!app.is_row_selectable(0));
@@ -41618,7 +41907,7 @@ mod tests {
             ..Default::default()
         };
         r0.deleted.bytes = 412 * 1024 * 1024;
-        app.after_clean(0, &r0, &[]);
+        app.after_clean(0, &r0, &[], &[]);
         app.outcome[0] = Some(Ok(r0));
 
         // Toggling the group box ticks only row 1, never row 0.
@@ -41643,7 +41932,7 @@ mod tests {
             ..Default::default()
         };
         r1.deleted.bytes = 185 * 1024 * 1024;
-        app.after_clean(1, &r1, &[]);
+        app.after_clean(1, &r1, &[], &[]);
         app.outcome[1] = Some(Ok(r1));
 
         // Group checkbox renders disabled in AccessKit with rec_total == 0.
@@ -41788,6 +42077,7 @@ mod tests {
                     CleanResult {
                         outcomes: Vec::new(),
                         removed_personal: std::collections::HashMap::new(),
+                        measured_personal: std::collections::HashMap::new(),
                         bin: None,
                         stopped: true,
                     }
@@ -42462,6 +42752,7 @@ mod tests {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: vec![],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: Some(9_000),
                 stopped: false,
             })),
@@ -43051,6 +43342,7 @@ mod tests {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: vec![],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -43074,6 +43366,7 @@ mod tests {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(5, Ok(r5))],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -43095,6 +43388,7 @@ mod tests {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(5, Ok(r5_mid))],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -43128,6 +43422,7 @@ mod tests {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: vec![],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -43160,6 +43455,7 @@ mod tests {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(5, Ok(r5)), (6, Ok(r6))],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -43186,6 +43482,7 @@ mod tests {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(6, Ok(r6))],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -43211,6 +43508,7 @@ mod tests {
                     (0, Ok(Receipt::stopped_partway(500, clean::Log::default()))),
                 ],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -44356,6 +44654,7 @@ mod tests {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(0, Ok(Receipt::stopped_partway(300, clean::Log::default())))],
                 removed_personal: removed,
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -44481,7 +44780,11 @@ mod tests {
                 bytes: 20,
             },
         ];
-        let f = leftover(&lo, personal);
+        let mut f = leftover(&lo, personal);
+        // Include the synthetic external personal entries in `f.bytes` so the
+        // fixture reflects a real scan finding where `f.bytes` covers all
+        // `f.personal` entries.
+        f.bytes += 30 + 25 + 15;
         let mut app = app_with(dirs, base.clone(), f);
         for k in 0..4 {
             app.include_personal.insert((0, k));
@@ -44661,6 +44964,7 @@ mod tests {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(0, Ok(Receipt::stopped_partway(110, clean::Log::default())))],
                 removed_personal: removed,
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -44729,6 +45033,7 @@ mod tests {
                 let res = CleanResult {
                     outcomes: vec![(0, Ok(receipt))],
                     removed_personal: removed,
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 };
@@ -53117,6 +53422,7 @@ mod tests {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(0, Ok(receipt))],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -53187,6 +53493,7 @@ mod tests {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: vec![(0, Err(CleanError::Refused(clean::Refused::NotCleanable)))],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -53207,6 +53514,7 @@ mod tests {
             handle: Some(std::thread::spawn(|| CleanResult {
                 outcomes: vec![],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: true,
             })),
@@ -53366,6 +53674,7 @@ mod tests {
             Ok(std::thread::spawn(|| CleanResult {
                 outcomes: vec![],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             }))
@@ -56130,6 +56439,7 @@ mod tests {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(1, Ok(receipt_d))],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -56152,6 +56462,7 @@ mod tests {
             handle: Some(std::thread::spawn(move || CleanResult {
                 outcomes: vec![(0, Ok(receipt_c))],
                 removed_personal: std::collections::HashMap::new(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             })),
@@ -56891,6 +57202,7 @@ mod tests {
             let result = CleanResult {
                 outcomes: vec![(finding_idx, Ok(receipt))],
                 removed_personal: Default::default(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             };
@@ -57056,6 +57368,7 @@ mod tests {
             let result = CleanResult {
                 outcomes: vec![(finding_idx, outcome)],
                 removed_personal: Default::default(),
+                measured_personal: std::collections::HashMap::new(),
                 bin: None,
                 stopped: false,
             };
@@ -64618,6 +64931,7 @@ mod tests {
                 handle: Some(std::thread::spawn(move || CleanResult {
                     outcomes: vec![(0, Ok(r))],
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 })),
@@ -64642,6 +64956,7 @@ mod tests {
                 handle: Some(std::thread::spawn(move || CleanResult {
                     outcomes: vec![(0, Ok(r))],
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 })),
@@ -64671,6 +64986,7 @@ mod tests {
                 handle: Some(std::thread::spawn(move || CleanResult {
                     outcomes: vec![(1, Ok(r))],
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 })),
@@ -64694,6 +65010,7 @@ mod tests {
                 handle: Some(std::thread::spawn(move || CleanResult {
                     outcomes: vec![(0, Ok(r))],
                     removed_personal: std::collections::HashMap::new(),
+                    measured_personal: std::collections::HashMap::new(),
                     bin: None,
                     stopped: false,
                 })),
@@ -70770,6 +71087,507 @@ mod tests {
                     .any(|(_, n)| n.live() == Some(Live::Assertive)),
                 "error state must emit an assertive live alert"
             );
+        }
+    }
+
+    mod personal_remeasure_tests {
+        use super::*;
+
+        #[cfg(unix)]
+        struct PartialCleanLock(PathBuf);
+        #[cfg(unix)]
+        impl Drop for PartialCleanLock {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        #[cfg(windows)]
+        type PartialCleanLock = std::fs::File;
+
+        /// Locks `file` (on Windows via share_mode) or its parent directory
+        /// (on Unix via 0o555, which still permits listing and stat) so
+        /// recycling `file` fails while re-measuring still succeeds.
+        fn lock_for_partial_clean(file: &Path) -> PartialCleanLock {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0x1 | 0x2)
+                    .open(file)
+                    .unwrap()
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let parent = file.parent().unwrap().to_path_buf();
+                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+                PartialCleanLock(parent)
+            }
+        }
+
+        #[test]
+        fn partial_clean_with_locked_file_remeasures_surviving_personal_folder_and_preserves_reclaimable(
+        ) {
+            let (base, dirs, roaming) = leftover_setup("personal-remeasure-locked");
+            let lo = roaming.join("LockedPersonalApp");
+            // Non-personal file that cannot be recycled (locked): 200 B should stay reclaimable.
+            let cache_dir = lo.join("cache");
+            let non_personal_locked = cache_dir.join("c.bin");
+            write(&non_personal_locked, 200);
+            let cache_anchor = cache_dir.join("anchor");
+            std::fs::create_dir_all(&cache_anchor).unwrap();
+            // Included personal folder #0 that gets fully removed: 150 B.
+            write(&lo.join("Profiles").join("p.dat"), 150);
+            // Included personal folder #1 with a deletable file (400 B) and a locked file (100 B).
+            let saves = lo.join("Saves");
+            write(&saves.join("deletable.sav"), 400);
+            let locked_dir = saves.join("locked_dir");
+            let locked_sav = locked_dir.join("locked.sav");
+            write(&locked_sav, 100);
+            let saves_anchor = locked_dir.join("anchor");
+            std::fs::create_dir_all(&saves_anchor).unwrap();
+            // Excluded personal folder #2: 50 B, untouched.
+            write(&lo.join("KeepExcluded").join("prefs.json"), 50);
+            settle();
+
+            let personal = vec![
+                crate::model::PersonalData {
+                    label: "Profile data".into(),
+                    path: lo.join("Profiles"),
+                    bytes: 150,
+                },
+                crate::model::PersonalData {
+                    label: "Saved progress".into(),
+                    path: saves.clone(),
+                    bytes: 500,
+                },
+                crate::model::PersonalData {
+                    label: "Excluded saves".into(),
+                    path: lo.join("KeepExcluded"),
+                    bytes: 50,
+                },
+            ];
+            let mut f = leftover(&lo, personal);
+            // Empty excluded anchors force clean.rs to descend into `cache` and `Saves`
+            // instead of renaming the parent folders as a whole on Unix.
+            f.exclude = vec![cache_anchor, saves_anchor];
+            assert_eq!(f.bytes, 200 + 150 + 500 + 50);
+            let mut app = app_with(dirs, base.clone(), f);
+            // Include personal #0 (fully removed) and #1 (partially cleaned); leave #2 excluded.
+            app.include_personal.insert((0, 0));
+            app.include_personal.insert((0, 1));
+
+            let _lock_cache = lock_for_partial_clean(&non_personal_locked);
+            let _lock_sav = lock_for_partial_clean(&locked_sav);
+
+            clean_now(&mut app);
+
+            drop(_lock_sav);
+            drop(_lock_cache);
+
+            // Profiles (150 B) and deletable.sav (400 B) were recycled = 550 B.
+            // Remaining in finding: 200 (cache) + 100 (locked.sav) + 50 (KeepExcluded) = 350 B.
+            assert_eq!(app.findings[0].bytes, 350);
+            let remaining: Vec<(&str, u64)> = app.findings[0]
+                .personal
+                .iter()
+                .map(|p| (p.label.as_str(), p.bytes))
+                .collect();
+            assert_eq!(
+                remaining,
+                vec![("Saved progress", 100), ("Excluded saves", 50)],
+                "surviving included personal folder must be re-measured to 100 B before removed index 0 is dropped"
+            );
+            assert_eq!(
+                app.reclaimable(0),
+                200,
+                "remaining non-personal bytes must not saturate to 0 B"
+            );
+            assert!(app.include_personal.is_empty());
+
+            // Verify UI group total and expanded row personal size rendering reflect the updated values.
+            app.show_more[Group::Leftovers as usize] = true;
+            app.open_row = Some(0);
+            app.open_kept = true;
+            let mut clicks = Clicks::default();
+            let ui_text = painted(|ui| {
+                ui.set_width(780.0);
+                app.group(ui, Group::Leftovers, &mut clicks, false);
+            });
+            let joined = ui_text.join(" ");
+            assert!(
+                joined.contains("App leftovers 200 B"),
+                "App leftovers group total must show 200 B, got: {joined}"
+            );
+            assert!(
+                joined.contains("Saved progress · 100 B · kept"),
+                "expanded row must show updated personal folder size (100 B), got: {joined}"
+            );
+
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn stopped_clean_remeasures_small_surviving_folder_and_aborts_long_walk_immediately() {
+            let (base, dirs, roaming) = leftover_setup("personal-remeasure-stopped");
+            let lo = roaming.join("StoppedPersonalApp");
+            // 200 B non-personal + 500 B in Saves (before stop); after partial clean before stop,
+            // 350 B were recycled from Saves leaving 150 B on disk in Saves and 200 B non-personal.
+            let saves = lo.join("Saves");
+            write(&lo.join("cache").join("c.bin"), 200);
+            write(&saves.join("remaining.sav"), 150);
+            settle();
+
+            let personal = vec![
+                crate::model::PersonalData {
+                    label: "Removed before stop".into(),
+                    path: lo.join("GoneBeforeStop"),
+                    bytes: 100,
+                },
+                crate::model::PersonalData {
+                    label: "Saved progress".into(),
+                    path: saves.clone(),
+                    bytes: 500,
+                },
+            ];
+            let mut f = leftover(&lo, personal);
+            // Pre-clean scanned total: 200 (cache) + 100 (GoneBeforeStop) + 500 (Saves) = 800 B.
+            f.bytes = 800;
+            let cancel = AtomicBool::new(true);
+
+            // 1. Small surviving folder under stopped=true is re-measured on the worker thread.
+            let outcome = MopperApp::inspect_included_personal(
+                vec![(0, lo.join("GoneBeforeStop")), (1, saves.clone())],
+                &f,
+                true,
+                &cancel,
+                |p| std::fs::symlink_metadata(p),
+                MopperApp::measure_surviving_personal_folder,
+            );
+            assert_eq!(outcome.removed, vec![0]);
+            assert_eq!(outcome.measured, vec![(1, 150)]);
+
+            // Apply via finish_cleaning with a stopped receipt (450 B recycled: 100 + 350).
+            let mut app = app_with(dirs, base.clone(), f.clone());
+            app.include_personal.insert((0, 0));
+            app.include_personal.insert((0, 1));
+            let mut log = clean::Log::default();
+            log.recycled.add("GoneBeforeStop".into(), 100);
+            log.recycled.add("old.sav".into(), 350);
+            let receipt = Receipt::stopped_partway(800, log);
+            let mut removed_map = std::collections::HashMap::new();
+            removed_map.insert(0, outcome.removed);
+            let mut measured_map = std::collections::HashMap::new();
+            measured_map.insert(0, outcome.measured);
+            app.clean_state = CleanState::Running {
+                handle: Some(std::thread::spawn(move || CleanResult {
+                    outcomes: vec![(0, Ok(receipt))],
+                    removed_personal: removed_map,
+                    measured_personal: measured_map,
+                    bin: None,
+                    stopped: true,
+                })),
+                logs: vec![(0, CleanLog::default())],
+                cancel: Arc::new(AtomicBool::new(true)),
+                stopping: true,
+            };
+            app.finish_cleaning();
+
+            assert_eq!(app.findings[0].bytes, 350);
+            assert_eq!(app.findings[0].personal.len(), 1);
+            assert_eq!(app.findings[0].personal[0].label, "Saved progress");
+            assert_eq!(app.findings[0].personal[0].bytes, 150);
+            assert_eq!(app.reclaimable(0), 200);
+
+            // 2. A stopped clean must not wait for a long walk: exceeding the entry budget
+            //    aborts immediately and returns None instead of walking the whole tree.
+            let big_dir = base.join("BigSaves");
+            for idx in 0..20 {
+                write(&big_dir.join(format!("slot_{idx}.sav")), 10);
+            }
+            let aborted = MopperApp::measure_surviving_personal_folder_with_budget(
+                &big_dir,
+                &f,
+                true,
+                &cancel,
+                5,
+                Duration::from_secs(5),
+            );
+            assert_eq!(
+                aborted, None,
+                "stopped walk exceeding entry budget must abort and return None"
+            );
+            // With stopped=false and cancel=false, the same folder is measured in full.
+            let not_cancelled = AtomicBool::new(false);
+            let full = MopperApp::measure_surviving_personal_folder_with_budget(
+                &big_dir,
+                &f,
+                false,
+                &not_cancelled,
+                5,
+                Duration::from_secs(5),
+            );
+            assert_eq!(full, Some(200));
+
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn fully_removed_included_personal_folder_is_dropped_and_sizes_stay_exact() {
+            let (base, dirs, roaming) = leftover_setup("personal-remeasure-removed");
+            let lo = roaming.join("RemovedPersonalApp");
+            let cache_dir = lo.join("cache");
+            let non_personal_locked = cache_dir.join("c.bin");
+            write(&non_personal_locked, 180);
+            let cache_anchor = cache_dir.join("anchor");
+            std::fs::create_dir_all(&cache_anchor).unwrap();
+            let saves = lo.join("Saves");
+            write(&saves.join("slot1.sav"), 320);
+            settle();
+
+            let personal = vec![crate::model::PersonalData {
+                label: "Saved progress".into(),
+                path: saves.clone(),
+                bytes: 320,
+            }];
+            let mut f = leftover(&lo, personal);
+            f.exclude = vec![cache_anchor];
+            assert_eq!(f.bytes, 500);
+            let mut app = app_with(dirs, base.clone(), f);
+            app.include_personal.insert((0, 0));
+
+            let _lock_cache = lock_for_partial_clean(&non_personal_locked);
+            clean_now(&mut app);
+            drop(_lock_cache);
+
+            assert!(!saves.exists(), "included personal folder must be removed");
+            assert!(
+                app.findings[0].personal.is_empty(),
+                "fully removed personal folder must be dropped from f.personal"
+            );
+            assert_eq!(app.findings[0].bytes, 180);
+            assert_eq!(app.reclaimable(0), 180);
+
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn unmeasurable_surviving_personal_folder_clamps_within_remaining_finding_bytes() {
+            let (base, dirs, roaming) = leftover_setup("personal-remeasure-unmeasurable");
+            let lo = roaming.join("UnmeasurablePersonalApp");
+            write(&lo.join("cache").join("c.bin"), 200);
+            write(&lo.join("KeepExcluded").join("prefs.json"), 100);
+            settle();
+
+            let denied_saves = base.join("DeniedSaves");
+            let measured_saves = base.join("MeasuredSaves");
+            write(&measured_saves.join("left.sav"), 50);
+
+            let personal = vec![
+                crate::model::PersonalData {
+                    label: "Unreadable saves".into(),
+                    path: denied_saves.clone(),
+                    bytes: 600,
+                },
+                crate::model::PersonalData {
+                    label: "Measured saves".into(),
+                    path: measured_saves.clone(),
+                    bytes: 300,
+                },
+                crate::model::PersonalData {
+                    label: "Excluded saves".into(),
+                    path: lo.join("KeepExcluded"),
+                    bytes: 100,
+                },
+            ];
+            let mut f = leftover(&lo, personal);
+            // Total scanned: 200 (non-personal) + 600 (unreadable) + 300 (measured) + 100 (excluded) = 1200.
+            f.bytes = 1_200;
+            let mut app = app_with(dirs, base.clone(), f);
+            app.include_personal.insert((0, 0));
+            app.include_personal.insert((0, 1));
+
+            // Simulate 750 B recycled (e.g. 500 from unreadable + 250 from measured),
+            // leaving f.bytes = 450. Entry 0 fails probe (PermissionDenied -> unmeasured);
+            // entry 1 is re-measured as 50 B; entry 2 (excluded) stays 100 B.
+            // Known surviving personal = 50 + 100 = 150 B.
+            // Unreadable entry 0 (stale 600 B) must be clamped to 450 - 150 = 300 B,
+            // never exceeding what is left of the finding and never disturbing known sizes.
+            let mut r = Receipt {
+                measured: 1_200,
+                ..Default::default()
+            };
+            r.recycled.bytes = 750;
+            app.after_clean(0, &r, &[], &[(1, 50)]);
+
+            assert_eq!(app.findings[0].bytes, 450);
+            let sizes: Vec<(&str, u64)> = app.findings[0]
+                .personal
+                .iter()
+                .map(|p| (p.label.as_str(), p.bytes))
+                .collect();
+            assert_eq!(
+                sizes,
+                vec![
+                    ("Unreadable saves", 300),
+                    ("Measured saves", 50),
+                    ("Excluded saves", 100),
+                ]
+            );
+            assert!(
+                app.kept(0) <= app.findings[0].bytes,
+                "kept personal bytes must never exceed remaining finding bytes"
+            );
+
+            // Second case: when remaining f.bytes (700) still has room for unmeasured entry (400)
+            // plus measured entry (50) and excluded (100), unmeasured entry is NOT guessed down
+            // and reclaimable preserves the remaining 150 B instead of saturating to 0 B.
+            let mut f2 = app.findings[0].clone();
+            f2.bytes = 1_000;
+            f2.personal[0].bytes = 400;
+            f2.personal[1].bytes = 350;
+            f2.personal[2].bytes = 100;
+            app.findings[0] = f2;
+            app.include_personal.insert((0, 0));
+            app.include_personal.insert((0, 1));
+            let mut r2 = Receipt {
+                measured: 1_000,
+                ..Default::default()
+            };
+            r2.recycled.bytes = 300;
+            app.after_clean(0, &r2, &[], &[(1, 50)]);
+
+            assert_eq!(app.findings[0].bytes, 700);
+            assert_eq!(app.findings[0].personal[0].bytes, 400);
+            assert_eq!(app.findings[0].personal[1].bytes, 50);
+            assert_eq!(app.findings[0].personal[2].bytes, 100);
+            assert_eq!(app.reclaimable(0), 150);
+
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn clean_with_no_personal_folder_included_skips_probe_and_measure_unchanged() {
+            let (base, dirs, roaming) = leftover_setup("personal-remeasure-none-included");
+            let lo = roaming.join("NoIncludeApp");
+            write(&lo.join("cache").join("c.bin"), 120);
+            write(&lo.join("Saves").join("slot1.sav"), 80);
+            settle();
+
+            let personal = vec![crate::model::PersonalData {
+                label: "Saved progress".into(),
+                path: lo.join("Saves"),
+                bytes: 80,
+            }];
+            let f = leftover(&lo, personal);
+            assert_eq!(f.bytes, 200);
+            let mut app = app_with(dirs, base.clone(), f);
+            // Do NOT insert anything into `app.include_personal`.
+
+            let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let measure_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let probe_calls_w = probe_calls.clone();
+            let measure_calls_w = measure_calls.clone();
+
+            app.start_cleaning_these_with_probe_and_measure(
+                vec![0],
+                |work| Ok(std::thread::spawn(work)),
+                move |p| {
+                    probe_calls_w.fetch_add(1, Ordering::Relaxed);
+                    std::fs::symlink_metadata(p)
+                },
+                move |p, f, stopped, cancel| {
+                    measure_calls_w.fetch_add(1, Ordering::Relaxed);
+                    MopperApp::measure_surviving_personal_folder(p, f, stopped, cancel)
+                },
+            );
+            app.finish_cleaning();
+
+            assert_eq!(
+                probe_calls.load(Ordering::Relaxed),
+                0,
+                "probe must not run when no personal folder was included"
+            );
+            assert_eq!(
+                measure_calls.load(Ordering::Relaxed),
+                0,
+                "measure must not run when no personal folder was included"
+            );
+            assert_eq!(app.findings[0].bytes, 80);
+            assert_eq!(app.findings[0].personal.len(), 1);
+            assert_eq!(app.findings[0].personal[0].bytes, 80);
+            assert_eq!(app.reclaimable(0), 0);
+
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+
+        #[test]
+        fn measure_surviving_personal_folder_matches_scan_exclude_scope_and_skips_symlinks() {
+            let (base, _dirs, roaming) = leftover_setup("personal-remeasure-scan-parity");
+            let lo = roaming.join("ParityApp");
+            let user_data = lo.join("User Data");
+            write(&user_data.join("Bookmarks"), 120);
+            // Excluded cache inside User Data must NOT be counted (matches scanner::leftover_finding).
+            let excluded_cache = user_data.join("Default").join("Cache");
+            write(&excluded_cache.join("data_0"), 500);
+            // External target referenced by a symlink inside User Data must NOT be followed.
+            let outside = base.join("OutsideTarget");
+            write(&outside.join("huge.bin"), 9_000);
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, user_data.join("LinkOut")).unwrap();
+                std::os::unix::fs::symlink(&outside, lo.join("SymlinkPersonal")).unwrap();
+            }
+            settle();
+
+            let mut f = leftover(&lo, vec![]);
+            f.exclude = vec![excluded_cache];
+            let cancel = AtomicBool::new(false);
+
+            let measured =
+                MopperApp::measure_surviving_personal_folder(&user_data, &f, false, &cancel);
+            assert_eq!(
+                measured,
+                Some(120),
+                "re-measurement must exclude finding.exclude subtrees and skip child symlinks"
+            );
+
+            #[cfg(unix)]
+            {
+                let link_measured = MopperApp::measure_surviving_personal_folder(
+                    &lo.join("SymlinkPersonal"),
+                    &f,
+                    false,
+                    &cancel,
+                );
+                assert_eq!(
+                    link_measured,
+                    Some(0),
+                    "a personal folder that is itself a symlink must not be followed"
+                );
+            }
+
+            // Scope::only_files test: only matching direct files are counted.
+            let scoped_dir = base.join("ScopedPersonal");
+            write(&scoped_dir.join("thumbcache_32.db"), 77);
+            write(&scoped_dir.join("other.db"), 200);
+            write(&scoped_dir.join("sub").join("thumbcache_96.db"), 300);
+            f.scope = Scope {
+                min_age_days: 0,
+                only_files: &["thumbcache_"],
+            };
+            let scoped_measured =
+                MopperApp::measure_surviving_personal_folder(&scoped_dir, &f, false, &cancel);
+            assert_eq!(
+                scoped_measured,
+                Some(77),
+                "re-measurement must apply finding.scope (rules::covers) just like the scan"
+            );
+
+            std::fs::remove_dir_all(&base).unwrap();
         }
     }
 }
