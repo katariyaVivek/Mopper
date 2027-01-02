@@ -319,6 +319,7 @@ impl<'a> MatchableApp<'a> for &IndexedApp<'a> {
     }
 }
 
+#[cfg(test)]
 impl<'a> MatchableApp<'a> for &'a InstalledApp {
     fn app(&self) -> &'a InstalledApp {
         self
@@ -383,6 +384,7 @@ where
 }
 
 /// Returns the installed app this folder most likely belongs to, if any.
+#[cfg(test)]
 pub fn owner<'a>(folder: &Path, name: &str, apps: &'a [InstalledApp]) -> Option<&'a InstalledApp> {
     find_owner(folder, name, apps.iter())
 }
