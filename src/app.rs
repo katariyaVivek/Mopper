@@ -71093,38 +71093,38 @@ mod tests {
     mod personal_remeasure_tests {
         use super::*;
 
-        struct RestorePerm(PathBuf);
-        impl Drop for RestorePerm {
+        #[cfg(unix)]
+        struct PartialCleanLock(PathBuf);
+        #[cfg(unix)]
+        impl Drop for PartialCleanLock {
             fn drop(&mut self) {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-                }
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
             }
         }
+
+        #[cfg(windows)]
+        type PartialCleanLock = std::fs::File;
 
         /// Locks `file` (on Windows via share_mode) or its parent directory
         /// (on Unix via 0o555, which still permits listing and stat) so
         /// recycling `file` fails while re-measuring still succeeds.
-        fn lock_for_partial_clean(file: &Path) -> (Option<std::fs::File>, Option<RestorePerm>) {
+        fn lock_for_partial_clean(file: &Path) -> PartialCleanLock {
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
-                let held = std::fs::OpenOptions::new()
+                std::fs::OpenOptions::new()
                     .read(true)
                     .share_mode(0x1 | 0x2)
                     .open(file)
-                    .unwrap();
-                (Some(held), None)
+                    .unwrap()
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let parent = file.parent().unwrap().to_path_buf();
                 std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
-                (None, Some(RestorePerm(parent)))
+                PartialCleanLock(parent)
             }
         }
 
